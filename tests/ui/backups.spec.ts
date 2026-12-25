@@ -126,12 +126,13 @@ test("operator backup list fits mobile", async ({ page }) => {
   expect(await part.evaluate(element => element.scrollWidth > element.clientWidth)).toBe(false);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
 });
-const schedulesPart = (page: Page) => page.getByRole("region", { name: translate("en", "userBackups.title"), exact: true });
+/** Another part of the view, which every installation session has. */
+const queuePart = (page: Page) => page.getByRole("region", { name: translate("en", "tests.queueTitle"), exact: true });
 test("an installation token session offers the installation backups in the System view", async ({ page }) => {
   await mountDashboard(page);
   await expect(page.locator('[data-project-id="web"]')).toBeVisible();
   await openView(page, "layout.system");
-  await expect(schedulesPart(page)).toBeVisible();
+  await expect(queuePart(page)).toBeVisible();
   await expect(backupsPart(page)).toHaveCount(1);
 });
 test("open session has no installation backups, even after a linked installation token was discarded", async ({ page }) => {
@@ -141,7 +142,7 @@ test("open session has no installation backups, even after a linked installation
   await expect(page.locator('[data-project-id="web"]')).toBeVisible();
   await openView(page, "layout.system");
   // The view is there with its other parts, so a missing backups part is an absence, not a closed view.
-  await expect(schedulesPart(page)).toBeVisible();
+  await expect(queuePart(page)).toBeVisible();
   await expect(backupsPart(page)).toHaveCount(0);
 });
 test("a legacy pairing credential is refused before it is sent: sign-in, and no installation backups, dialog or request", async ({ page }) => {

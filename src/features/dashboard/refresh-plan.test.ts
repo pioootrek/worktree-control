@@ -121,6 +121,7 @@ describe("nextReads", () => {
     ["resources", { configuration: ["web"], worktrees: ["web"], storage: ["web"], runs: ["web"] }],
     ["logs", { configuration: ["web"] }],
     ["vault", {}],
+    ["exports", {}],
     ["knowledge", {}],
     ["configuration", { configuration: ["web"], godotWeb: ["web"] }],
     ["system", {}],

@@ -42,6 +42,11 @@ import {
   type VaultInput, type VaultMutationId, type VaultOperationId,
 } from "@/shared/contracts/vault-operations";
 import { decodeVaultResult, type VaultResult } from "@/shared/contracts/vault-results";
+import {
+  isUserBackupOperationId, parseUserBackupInput, userBackupMutationIds,
+  type UserBackupInput, type UserBackupMutationId, type UserBackupOperationId,
+} from "@/shared/contracts/user-backup-operations";
+import { decodeUserBackupResult, USER_BACKUP_OVERVIEW_BYTES, USER_EXPORT_RESPONSE_BYTES, type UserBackupResult } from "@/shared/contracts/user-backup-results";
 import { pageLargeRequests, type LargeRequestPriority } from "@/features/projects/large-request-gate";
 import { knowledgeThreadContentConfirms, knowledgeWriteConfirmationFault } from "@/features/knowledge/knowledge-write-confirmation";
 import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attachment-answers";
@@ -238,6 +243,10 @@ import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attach
  * The DEV Vault (D3-9). `vaultOperation` sends one of its six operations: the three reads under the read rules, the
  * three writes under the single-send and key rules of a project mutation. `vault.read` alone answers with values and
  * only an import or an update sends them; nothing here keeps either.
+ *
+ * Export schedules (D3-10). `userBackupOperation` sends one of the seven operations of the schedules, their results
+ * and the recovery of files: the five reads under the read rules, the two writes under the single-send and key rules of
+ * a project mutation. `user_backup.artifact` alone answers with content, which nothing here keeps.
  *
  * Nothing here sends to the retired `/api/knowledge` route: every request is
  * `POST /api/operations/{id}`. `tabCoordinationEnd` gives the handle's end
@@ -525,7 +534,7 @@ export async function openEventStream(credential: ProjectReadCredential, signal:
  */
 async function post(prepared: Prepared,
   operation: ProjectReadOperationId | CoordinationOperationId | KnowledgeOperationId | ProjectMutationId | ClaimOperationId | RuntimeOperationId | ConfigurationOperationId
-    | TestRunOperationId | SystemOperationId | VaultOperationId,
+    | TestRunOperationId | SystemOperationId | VaultOperationId | UserBackupOperationId,
   input: object,
   signal: AbortSignal | undefined,
   options: { presentation?: string; mutation?: boolean; idempotencyKey?: string; serialized?: string; responseBytes?: number } = {}): Promise<unknown> {
@@ -1941,6 +1950,75 @@ export async function vaultOperation<N extends VaultOperationId>(credential: Pro
     }
   }, write);
   return large ? pageLargeRequests.run("high", signal, send) : send();
+}
+
+// Export schedules (D3-10) --------------------------------------------------------
+
+export type UserBackupReadId = Exclude<UserBackupOperationId, UserBackupMutationId>;
+
+export function isUserBackupMutationId(operation: unknown): operation is UserBackupMutationId {
+  return typeof operation === "string" && (userBackupMutationIds as readonly string[]).includes(operation);
+}
+
+/**
+ * The checked copy of an export answer for the parsed request: `decodeUserBackupResult` decides its shape, and the
+ * answer must be about what was asked for. A save confirms the project and the version that follows the expected one,
+ * results belong to the schedule named, a page is no longer than its limit, and content is of the export asked for.
+ */
+function userBackupAnswer<N extends UserBackupOperationId>(operation: N, request: UserBackupInput<N>, answer: unknown): UserBackupResult<N> {
+  let result: UserBackupResult<N>;
+  try { result = decodeUserBackupResult(operation, answer); } catch { throw malformed(); }
+  const sent = request as { projectId?: string; scheduleId?: string; expectedVersion?: number; executionId?: string; limit?: number };
+  const got = result as {
+    projectId?: string; scheduleId?: string; version?: number; executionId?: string; items?: unknown[]; results?: { scheduleId: string }[]; data?: { project: { id: string } };
+  };
+  if (operation === "user_backup.save" && (got.projectId !== sent.projectId || got.version !== (sent.expectedVersion ?? 0) + 1
+    || (sent.scheduleId !== undefined && got.scheduleId !== sent.scheduleId))) throw mismatched();
+  if (sent.executionId !== undefined && got.executionId !== sent.executionId) throw mismatched();
+  if (got.data !== undefined && got.data.project.id !== got.projectId) throw mismatched();
+  const page = got.results ?? got.items;
+  if (page !== undefined && sent.limit !== undefined && page.length > sent.limit) throw mismatched();
+  if (got.results?.some(({ scheduleId }) => sent.scheduleId !== undefined && scheduleId !== sent.scheduleId)) throw mismatched();
+  return result;
+}
+
+const USER_BACKUP_RESPONSE_BYTES: Partial<Record<UserBackupOperationId, number>> = Object.freeze({
+  "user_backup.overview": USER_BACKUP_OVERVIEW_BYTES, "user_backup.artifact": USER_EXPORT_RESPONSE_BYTES,
+});
+
+/**
+ * One operation of the export schedules (D3-10) as `POST /api/operations/<id>`, under the same credential, bounds and
+ * tab coordination as every other request here. The input must pass the shared `parseUserBackupInput` and never carries
+ * `idempotencyKey`.
+ *
+ * A read never carries a key. A write takes at most one, is sent at most once and reports an unclassified failure after
+ * sending with the effect `unknown`. An answer is delivered only as the checked copy `userBackupAnswer` gives.
+ */
+export async function userBackupOperation<N extends UserBackupOperationId>(credential: ProjectReadCredential, operation: N, input: object,
+  options: { idempotencyKey?: string; signal?: AbortSignal; tab?: TabCoordination } = {}): Promise<UserBackupResult<N>> {
+  const prepared = prepare(credential);
+  if (!isUserBackupOperationId(operation)) throw localError("unknown_operation");
+  const raw = plainInput(input);
+  if (Object.prototype.hasOwnProperty.call(raw, "idempotencyKey")) throw localError("invalid_input");
+  const { idempotencyKey: key, signal, tab } = options;
+  const write = isUserBackupMutationId(operation);
+  if (key !== undefined && (!write || typeof key !== "string" || !IDEMPOTENCY_KEY.test(key))) throw localError("invalid_idempotency_key");
+  let serialized: string;
+  // The parsed body as sent: the answer is confirmed against it, never against `raw`, which the caller may change.
+  let request: UserBackupInput<N>;
+  try { serialized = JSON.stringify(raw); request = parseUserBackupInput(operation, JSON.parse(serialized)); } catch { throw localError("invalid_input"); }
+  const responseBytes = USER_BACKUP_RESPONSE_BYTES[operation];
+  return coordinated(prepared, tab, signal, async presentation => {
+    try {
+      const answer = await post(prepared, operation, raw, signal, {
+        ...(presentation === undefined ? {} : { presentation }), ...(write ? { mutation: true } : {}),
+        ...(key === undefined ? {} : { idempotencyKey: key }), serialized, ...(responseBytes === undefined ? {} : { responseBytes }),
+      });
+      return userBackupAnswer(operation, request, answer);
+    } catch (error) {
+      throw write ? sentWriteFailure(error) : error;
+    }
+  }, write);
 }
 
 /**

@@ -363,7 +363,6 @@ test("the sign-in form asks for the installation token alone, and a schedule cre
   // The token is the only field.
   await expect(page.getByRole("textbox")).toHaveCount(1);
   await expect(page.getByLabel(en("access.token"), { exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: en("userBackups.title"), exact: true })).toHaveCount(0);
   expect(await readStorage()).toEqual([null, null]);
   expect(carried).toEqual([]);
   expect(errors).toEqual([]);

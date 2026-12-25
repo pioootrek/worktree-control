@@ -224,7 +224,6 @@ test("Account: the System view shows the counts without installation permissions
   await expect(page.locator("[data-test-queue-usage]")).toHaveText(en("tests.queueUsageAvailable", { running: 0, queued: 0, available: 1 }));
   await expect(page.getByRole("button", { name: en("tests.openSettings"), exact: true })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: en("backups.title"), exact: true })).toHaveCount(0);
-  await expect(page.getByRole("heading", { name: en("userBackups.title"), exact: true })).toHaveCount(0);
   await settle();
   expect([...new Set(fixture.system.calls.map(call => call.operation))]).toEqual(["capacity.read"]);
   expectAccountTransport(fixture);

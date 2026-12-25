@@ -11,8 +11,8 @@ export interface SessionAccess {
   installation(permission: InstallationPermission): Hint;
   /** Through the registration's project; a registration of no project belongs to full authority alone. */
   project(registrationId: string, permission: ProjectPermission): Hint;
-  /** Whether at least one project grants it. */
-  any(permission: ProjectPermission): Hint;
+  /** Whether at least one project grants them all. */
+  any(...permissions: ProjectPermission[]): Hint;
   configuration(registrationId: string): ConfigurationAccess;
 }
 
@@ -51,8 +51,8 @@ export function sessionAccess(description: SessionDescription | null, parents: R
       if (!permissions) return projectsTruncated ? "unknown" : "denied";
       return hint(permissions.has(permission));
     },
-    any(permission) {
-      if (fullAuthority || [...granted.values()].some(permissions => permissions.has(permission))) return "allowed";
+    any(...wanted) {
+      if (fullAuthority || [...granted.values()].some(permissions => wanted.every(permission => permissions.has(permission)))) return "allowed";
       return projectsTruncated ? "unknown" : "denied";
     },
     configuration(registrationId) {

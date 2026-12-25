@@ -15,6 +15,7 @@ import { mcpDiagnosticsFixture } from "./mcp-sessions-fixture";
 import { mainNavigation, openPreferences, openProjectManagement, openView, selectLanguage } from "./shell-actions";
 import { systemRefusal } from "./system-fixture";
 import { fixtureRunId, testRunFixture } from "./test-run-fixture";
+import { exportSchedule, scheduleId, type FixtureSchedule, type FixtureUserBackups } from "./user-backup-fixture";
 import { vaultEntry } from "./vault-fixture";
 
 // ---------------------------------------------------------------------------
@@ -59,6 +60,11 @@ const RUNNING_RUN = testRunFixture({
   runId: fixtureRunId(2), phase: "running", processOutcome: null, finishedAt: null, exitCode: null, attribution: "pending", sourceReasonCodes: [],
 });
 const VAULT = [vaultEntry("web-local", "local", { API_TOKEN: "FAKE_TOKEN" })];
+/** One export schedule of the session and one of somebody else. */
+const exportsOf = (owner: FixtureSchedule["owner"]): Pick<FixtureUserBackups, "projects" | "schedules"> => ({
+  projects: [{ projectId: FIXTURE_PROJECT_ID, name: "Fixture Web" }],
+  schedules: [exportSchedule(1, { projectId: FIXTURE_PROJECT_ID, owner }), exportSchedule(2, { projectId: FIXTURE_PROJECT_ID, owner: { kind: "account", accountId: "acct-other" } })],
+});
 const PROFILES = [{ name: "default", environment: { API_TOKEN: "fixture-literal" } }];
 
 async function mountSession(page: Page, { kind, project, installation }: Session): Promise<{ errors: () => string[] }> {
@@ -81,6 +87,7 @@ async function mountSession(page: Page, { kind, project, installation }: Session
     }];
     const fixture = await mountAccount(page, { preAuthenticated: true, installationPermissions: installation, projects });
     fixture.vault.entries.web = VAULT;
+    Object.assign(fixture.userBackups, exportsOf({ kind: "account", accountId: fixture.session!.principal.id }));
     return { errors: () => fixture.errors };
   }
   const data = dashboardFixture();
@@ -96,7 +103,7 @@ async function mountSession(page: Page, { kind, project, installation }: Session
   web.worktrees.push({ ...web.worktrees[0]!, path: FEATURE, branch: "feature" });
   web.testRuns = [RUNNING_RUN, FINISHED_RUN];
   data.projects = [web, registration("held", 3001, true), registration("mine", 3002, false)];
-  await mountDashboard(page, data, {
+  const { userBackups } = await mountDashboard(page, data, {
     vault: { entries: { web: VAULT } },
     registry: {
       projects: [{ projectId: FIXTURE_PROJECT_ID, name: "Fixture Web", registrationIds: ["web", "held", "mine"] }],
@@ -106,6 +113,7 @@ async function mountSession(page: Page, { kind, project, installation }: Session
       },
     },
   });
+  Object.assign(userBackups, exportsOf({ kind: "installation" }));
   // Accounts asks for operations this fixture does not have; only what the view offers is of interest here.
   return { errors: () => [] };
 }
@@ -113,6 +121,8 @@ async function mountSession(page: Page, { kind, project, installation }: Session
 const readsAnything: Allowed = ({ may, mayAll }) => may("project:read") || mayAll("capacity:read") || mayAll("diagnostics:read");
 const usesEntries: Allowed = ({ may }) => may("secrets:read") || may("secrets:write");
 const usesVault: Allowed = ({ may, mayAll }) => may("secrets:read") || may("secrets:write") || may("roles:manage") || mayAll("vault:recover");
+const exportsProjects: Allowed = both(needs("knowledge:export"), needs("attachments:read"));
+const usesExports: Allowed = held => exportsProjects(held) || held.mayAll("backups:manage");
 /** The views in the order of the sidebar; `denied` is the permission a link to a view left out names. */
 const VIEWS: ReadonlyArray<{ id: string; label: TranslationKey; allowed: Allowed; denied?: string }> = [
   { id: "worktrees", label: "dashboard.navWorktrees", allowed: ({ may, mayAll }) => may("project:read") || mayAll("projects:create"), denied: "project:read" },
@@ -123,6 +133,7 @@ const VIEWS: ReadonlyArray<{ id: string; label: TranslationKey; allowed: Allowed
   { id: "configuration", label: "dashboard.navConfiguration", allowed: always },
   { id: "knowledge", label: "knowledge.title", allowed: needs("knowledge:read"), denied: "knowledge:read" },
   { id: "vault", label: "dashboard.navVault", allowed: usesVault, denied: "secrets:read" },
+  { id: "exports", label: "dashboard.navExports", allowed: usesExports, denied: "knowledge:export" },
   { id: "system", label: "layout.system", allowed: readsAnything, denied: "project:read" },
   { id: "accounts", label: "accountAdmin.title", allowed: needsAll("accounts:manage"), denied: "accounts:manage" },
   { id: "roles", label: "account.tab.roles", allowed: both(forKind("account"), needs("roles:manage")), denied: "roles:manage" },
@@ -241,6 +252,15 @@ const CONTROLS: readonly ControlGroup[] = [
     ],
   },
   {
+    view: "exports", anchor: page => page.locator("[data-exports-view]"),
+    rows: [
+      ["the schedules", exportsProjects, page => page.locator("[data-export-schedules]")],
+      ["add a schedule", exportsProjects, page => page.locator("[data-export-new]:not(:disabled)")],
+      ["a schedule of somebody else", forKind("installation"), page => page.locator(`[data-export-schedule="${scheduleId(2)}"]`)],
+      ["the recovery of files", needsAll("backups:manage"), page => button(page, "exports.recovery.title")],
+    ],
+  },
+  {
     view: "system", anchor: page => page.locator("[data-system-view]"),
     rows: [
       ["the server count", readsAnything, page => page.locator("[data-system-capacity] [data-capacity-usage]")],
@@ -249,7 +269,6 @@ const CONTROLS: readonly ControlGroup[] = [
       ["the test queue", not(needsAll("settings:write")), page => page.locator("[data-test-queue-usage]")],
       ["the test queue's limit", needsAll("settings:write"), page => button(page, "tests.openSettings")],
       ["installation backups", forKind("installation"), page => heading(page, "backups.title")],
-      ["own export schedules", forKind("installation"), page => heading(page, "userBackups.title")],
     ],
   },
   {

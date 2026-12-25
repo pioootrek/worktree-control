@@ -32,6 +32,7 @@ import { accountOperationsFixture, answerAccountOperation, publicError, type Acc
 import { createCoordination, isCoordinationOperation, type CoordinationCredential, type CoordinationFixture } from "./coordination-fixture";
 import { answerSubscription, installEventStreams, isEventSubscription, quiet, type FixtureEventSubscriptions } from "./event-fixture";
 import { answerSystem, createSystem, isSystemOperation, type FixtureSystem, type RetainedAnswers, type SystemCall, type SystemRegistration, type SystemStore } from "./system-fixture";
+import { answerUserBackups, createUserBackups, isUserBackupOperation, type FixtureUserBackups, type UserBackupCall } from "./user-backup-fixture";
 import { answerVault, createVault, isVaultOperation, type FixtureVault, type VaultCall } from "./vault-fixture";
 import {
   admitTestRun, decideTestRun, isKeyedTestRunWrite, isTestRunMutation, isTestRunOperation, type FixtureTestQueue, type FixtureTestRun,
@@ -265,6 +266,8 @@ export interface AccountFixture {
   system: FixtureSystem;
   /** The DEV Vault (D3-9): what it holds, every call as it arrived, and a test's controls. */
   vault: FixtureVault;
+  /** The export schedules (D3-10): what is stored, every call as it arrived, and a test's controls. */
+  userBackups: FixtureUserBackups;
   /** The event subscriptions as they arrived, and a test's refusal of the next ones. */
   events: FixtureEventSubscriptions;
   /** The installation's server limit and occupied slots. */
@@ -1315,6 +1318,7 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     testRunOverride: null,
     system: createSystem(),
     vault: { ...createVault(), actor: { kind: "account", accountId: "acct-1" } },
+    userBackups: createUserBackups(),
     events: { calls: [], refusal: null },
     serverCapacity: { enabled: false, limit: 2, used: 0, available: null, holders: [] },
     testQueue: { limit: 1, running: 0, queued: 0 },
@@ -1415,6 +1419,11 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
         authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, coordination: headers["coordination-session"] ?? null,
       } : null;
       if (vaultCall) fixture.vault.calls.push(vaultCall);
+      const userBackupCall: UserBackupCall | null = operation !== null && isUserBackupOperation(operation) ? {
+        operation, body, idempotencyKey: headers["idempotency-key"] ?? null,
+        authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, coordination: headers["coordination-session"] ?? null,
+      } : null;
+      if (userBackupCall) fixture.userBackups.calls.push(userBackupCall);
       if (fixture.holds.has(url.pathname)) { held.push({ path: url.pathname, route }); return; }
       const fail = (status: number, code: string) => route.fulfill({ status, json: { code, error: `Fixture ${code}` } });
       const requireSession = () => {
@@ -1673,6 +1682,19 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
                 : fixture.coordination.admit(request, operation, cookieCredential());
               const answer = await answerSystem(fixture.system, systemCall, refused, () => systemStoreOf(fixture), retainedSystem, fixture.errors);
               // A closed section gives up on its read before the answer arrives.
+              return (answer === "abort" ? route.abort("connectionreset")
+                : route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } })).catch(() => undefined);
+            }
+            if (userBackupCall) {
+              const leaked = userBackupCall.authorization !== null || userBackupCall.productToken !== null;
+              if (leaked) fixture.errors.push(`Export operation ${userBackupCall.operation} carried a credential header`);
+              const refused = leaked ? publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null)
+                : fixture.coordination.admit(request, operation, cookieCredential());
+              const store = () => ({
+                accountId: fixture.session?.principal.id ?? "", installationPermissions: new Set(fixture.installationPermissions),
+                projects: fixture.projects.map(project => ({ projectId: project.projectId, permissions: new Set(permissionsOf(project)) })),
+              });
+              const answer = await answerUserBackups(fixture.userBackups, userBackupCall, refused, store, retainedSystem, fixture.errors);
               return (answer === "abort" ? route.abort("connectionreset")
                 : route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } })).catch(() => undefined);
             }

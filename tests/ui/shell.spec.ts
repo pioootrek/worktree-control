@@ -314,7 +314,7 @@ test("every view opens from the sidebar, by its shortcut and by its address", as
   const nav = mainNavigation(page);
   const views = [
     ["t", "tests", "dashboard.navTests"], ["a", "analysis", "dashboard.navAnalysis"], ["r", "resources", "dashboard.navResources"], ["l", "logs", "project.logs"],
-    ["c", "configuration", "dashboard.navConfiguration"], ["k", "knowledge", "knowledge.title"], ["v", "vault", "dashboard.navVault"], ["s", "system", "layout.system"],
+    ["c", "configuration", "dashboard.navConfiguration"], ["k", "knowledge", "knowledge.title"], ["v", "vault", "dashboard.navVault"], ["e", "exports", "dashboard.navExports"], ["s", "system", "layout.system"],
     ["u", "accounts", "accountAdmin.title"], ["w", null, "dashboard.navWorktrees"],
   ] as const;
   await expect(nav.getByRole("button")).toHaveCount(views.length);

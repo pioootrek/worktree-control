@@ -10,6 +10,7 @@ import { backups } from "./messages/backups";
 import { cli } from "./messages/cli";
 import { common } from "./messages/common";
 import { configuration } from "./messages/configuration";
+import { userExports } from "./messages/exports";
 import { knowledge } from "./messages/knowledge";
 import { projects } from "./messages/projects";
 import { resources } from "./messages/resources";
@@ -21,7 +22,7 @@ import { worktrees } from "./messages/worktrees";
 
 type Part = Record<Locale, Record<string, string>>;
 
-const PARTS: Readonly<Record<string, Part>> = { accounts, analysis, backups, cli, common, configuration, knowledge, projects, resources, shell, system, tests, vault, worktrees };
+const PARTS: Readonly<Record<string, Part>> = { accounts, analysis, backups, cli, common, configuration, exports: userExports, knowledge, projects, resources, shell, system, tests, vault, worktrees };
 const parts = Object.entries(PARTS);
 
 const placeholders = (message: string) => [...new Set(message.match(/\{[^{}]*\}/g))].sort();

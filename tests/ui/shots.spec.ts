@@ -3,6 +3,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { translate, type Locale, type TranslationKey } from "../../src/i18n/messages";
 import { storageKey } from "../../src/lib/browser-storage";
 import { quiet } from "./event-fixture";
+import { executionId, scheduleId } from "./user-backup-fixture";
 import { FAILED_RUN, MEMORY, mountWorld, STOREFRONT, TASK, WEB, type SessionName } from "./shots-world";
 
 /**
@@ -29,6 +30,7 @@ const VIEWS: readonly { name: string; search: string; title: TranslationKey; onl
   { name: "discussions", search: `?view=knowledge&knowledgeProject=${STOREFRONT}&knowledgeTab=discussions`, title: "knowledge.title" },
   { name: "memory", search: `?view=knowledge&knowledgeProject=${STOREFRONT}&knowledgeTab=memory`, title: "knowledge.title" },
   { name: "vault", search: `?view=vault&project=${WEB}`, title: "dashboard.navVault" },
+  { name: "exports", search: "?view=exports", title: "dashboard.navExports" },
   { name: "system", search: "?view=system", title: "layout.system" },
   { name: "roles", search: `?view=roles&rolesProject=${STOREFRONT}`, title: "account.tab.roles", only: "maintainer" },
   { name: "security", search: "?view=security", title: "account.tab.security", only: "maintainer" },
@@ -73,7 +75,7 @@ for (const session of SESSIONS) for (const { width, theme, locale } of PASSES) {
 
     await page.setViewportSize({ width, height: width > 700 ? 1000 : 720 });
     await dress(page, theme, locale);
-    const { errors, vault } = await mountWorld(page, session);
+    const { errors, vault, userBackups } = await mountWorld(page, session);
 
     for (const { name, search, title, only } of VIEWS) {
       if (only && only !== session) continue;
@@ -148,6 +150,54 @@ for (const session of SESSIONS) for (const { width, theme, locale } of PASSES) {
         await button("vault.recovery.title").click();
         await settled(page);
         await shoot("vault-history", true);
+      }
+      if (name === "exports") {
+        const button = (key: TranslationKey) => page.getByRole("button", { name: t(key), exact: true });
+        const tab = (key: TranslationKey) => page.getByRole("tab", { name: t(key), exact: true });
+        await tab("exports.results").click();
+        await settled(page);
+        await shoot("exports-results", true);
+        await page.locator(`[data-export-result="${executionId(1)}"]`).getByRole("button").first().click();
+        await settled(page);
+        await page.getByLabel(t("exports.preview.search"), { exact: true }).fill("checkout");
+        await expect(page.locator("[data-export-thread]")).toHaveCount(1);
+        await shoot("exports-preview");
+        await close();
+        await tab("exports.schedules").click();
+        await page.locator("[data-export-new]").click();
+        await page.getByRole("radio", { name: t("exports.every.custom"), exact: true }).check();
+        await page.getByLabel(t("exports.custom.every"), { exact: true }).fill("3");
+        await shoot("exports-new", true);
+        await button("common.cancel").click();
+        await button("shell.unsaved.discard").click();
+        await page.locator(`[data-export-edit="${scheduleId(1)}"]`).click();
+        await page.getByLabel(t("exports.field.retainCount"), { exact: true }).fill("20");
+        Object.assign(userBackups.schedules[0]!, { version: 4, retainCount: 5, intervalSeconds: 43_200 });
+        await page.locator("[data-export-save]").click();
+        await expect(page.locator("[data-export-conflict]")).toBeVisible();
+        await settled(page);
+        await shoot("exports-conflict", true);
+        await button("exports.conflict.discard").click();
+        await button("shell.unsaved.discard").click();
+        if (session === "installation") {
+          await button("exports.recovery.title").click();
+          await settled(page);
+          await shoot("exports-recovery", true);
+          await page.locator("[data-export-file] button").first().click();
+          await expect(page.getByRole("alertdialog")).toBeVisible();
+          await shoot("exports-recovery-confirm");
+          await page.keyboard.press("Escape");
+        }
+        const { schedules, policy } = userBackups;
+        Object.assign(userBackups, { schedules: [] });
+        await open(page, "?view=system", t("layout.system"));
+        await open(page, search, t(title));
+        await shoot("exports-empty", true);
+        Object.assign(userBackups, { policy: { ...policy, enabled: false } });
+        await open(page, "?view=system", t("layout.system"));
+        await open(page, search, t(title));
+        await shoot("exports-off", true);
+        Object.assign(userBackups, { schedules, policy });
       }
       if (name === "analysis") {
         const details = page.getByRole("button", { name: t("analysis.details"), exact: true });
