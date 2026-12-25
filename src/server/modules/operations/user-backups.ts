@@ -130,6 +130,8 @@ export function createUserBackupOperations(configured: UserBackupOperationPorts 
         const { owner, ...saved } = synchronous(ports().save(input, durablePrincipal(scope.authority), scope.commit), "user_backups_not_synchronous");
         const value = checked("user_backup.save", saved);
         if (value.projectId !== input.projectId || (input.scheduleId === undefined ? value.version !== 1 : value.scheduleId !== input.scheduleId || value.version !== input.expectedVersion! + 1)) throw invalidResult();
+        const kept = input.scheduleId === undefined ? { kind: "schedule" as const, owner: durablePrincipal(scope.authority) } : scope.resources.schedule.relation;
+        if (!sameRelation({ kind: "schedule", owner }, kept)) throw invalidResult();
         // A new schedule leaves its vacant place as it was: the next one is created from the same place.
         scope.transition("schedule", input.scheduleId === undefined ? { kind: "unchanged" }
           : { kind: "changed", projectId: input.projectId as ProjectId, relation: { kind: "schedule", owner }, version: value.version });
