@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import { OWNER_CONSENT_METHODS, runKnowledgeContent, type KnowledgeOperationsMutationContext } from "@/server/modules/knowledge";
+import { EXPECTED_PROJECT_TRANSFER_IDS } from "@/server/transports/project-transfer-expectations-fixture";
 import type {
   KnowledgeHistoryEntry, KnowledgePage, KnowledgeRelation, KnowledgeRelationView, KnowledgeReply, KnowledgeReplyPage, KnowledgeTask,
   KnowledgeTaskPage, KnowledgeTaskSummary, KnowledgeThread, KnowledgeThreadSummary,
@@ -438,8 +439,9 @@ describe("Knowledge content operations mounted in the production composition (D3
       const f = await knowledgeFixture(mode, { grants }); fixtures.push(f);
       const built = buildOperationsRuntime(f.runtimeOptions());
       if (!built.supported) throw new Error(`expected ${mode} to be supported`);
-      // D3-2c: the five attachment operations, from the independent fixture, are the only other Knowledge registrations.
-      expect(built.registry.ids().filter(id => id.startsWith("knowledge.")), mode).toEqual([...ids, "knowledge.create_thread", ...EXPECTED_KNOWLEDGE_ATTACHMENT_IDS].sort());
+      // D3-2c: the five attachment operations, from the independent fixture, and the two Knowledge transfers (D3-10b) are the only other Knowledge registrations.
+      expect(built.registry.ids().filter(id => id.startsWith("knowledge.")), mode).toEqual([...ids, "knowledge.create_thread", ...EXPECTED_KNOWLEDGE_ATTACHMENT_IDS,
+        ...EXPECTED_PROJECT_TRANSFER_IDS.filter(id => id.startsWith("knowledge."))].sort());
       for (const id of EXPECTED_KNOWLEDGE_ATTACHMENT_IDS) {
         const kind = EXPECTED_KNOWLEDGE_ATTACHMENT_WRITES.includes(id) ? "mutation" : "read";
         expect(built.registry.get(id), id).toMatchObject({ id, kind, excludedListeners: ["worker"] });

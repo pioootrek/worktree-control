@@ -42,7 +42,7 @@ a family into PRs does not defer its removal to the end of the release.
 | D3-7 | 10: local tests, cancellation, history/metrics/admin and intent lookup | D1c, D3-6 | queued work outlives transport; truthful outcome and original-intent proof |
 | D3-8 | 11: storage, capacity/settings, logs/diagnostics, Godot, events | read projections from preceding families | separately review long-lived event release, destructive cache work and Godot; remove remaining aggregate consumers |
 | D3-9 | 12: Vault | D3-3/6, secret delivery contract | ciphertext grants confer no authority; preserve AAD and mapping semantics |
-| D3-10 | 13: user schedules/artifacts and logical transfer | Knowledge, grants, safe file delivery | operator-owned schedules invisible to accounts; imported history never authorizes. In three PRs: 10a (schedules, artifacts, recovery) done; 10b (project transfer) and 10c (dashboard view) open |
+| D3-10 | 13: user schedules/artifacts and logical transfer | Knowledge, grants, safe file delivery | operator-owned schedules invisible to accounts; imported history never authorizes. In three PRs: 10a (schedules, artifacts, recovery) and 10b (project transfer) done; 10c (dashboard view) open |
 | D3-11 | 14: installation backups/restore/rebind | S1, earlier authority/state adapters | post-shutdown completion authority and restore handoff; old backup adapters |
 | D3-12 | 15: remote submitters and worker protocol/recovery | D1c, D3-7/9/11 as used | separately authorized requester/executor, generation-bound work, open-mode exposure acknowledgement |
 | E | Slice 5: common shell, descriptors and remaining named shell deferrals | all families | remove mode/prefix UI gating; no remaining duplicate family API |

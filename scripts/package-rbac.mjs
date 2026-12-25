@@ -2066,8 +2066,10 @@ for (const catalogue of [FULL_TOOLS, OPERATION_TOOLS]) {
 const FORCE_OPERATIONS = ["claim.force_release", "runtime.force_stop"];
 /** D3-8b: the event stream is served on the API listener alone. */
 const EVENTS_SUBSCRIBE = "events.subscribe";
+/** D3-10b: served on the private socket and offline alone, because their input is a path on this host. */
+const TRANSFER_OPERATIONS = ["knowledge.project_export", "knowledge.project_import", "project.create_from_import"];
 const REGISTRY_OPERATIONS = 131, COORDINATION_OPERATIONS = 3;
-assert.equal(FULL_TOOLS.length + COORDINATION_OPERATIONS + FORCE_OPERATIONS.length + 1, REGISTRY_OPERATIONS);
+assert.equal(FULL_TOOLS.length + COORDINATION_OPERATIONS + FORCE_OPERATIONS.length + TRANSFER_OPERATIONS.length + 1, REGISTRY_OPERATIONS);
 assert.deepEqual(FULL_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS, "Full authority lists all 32 Knowledge tools.");
 assert.deepEqual(OPERATION_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS.filter(name => !KNOWLEDGE_FULL_AUTHORITY_TOOLS.includes(name)),
   "An agent lists the 31 Knowledge tools without the approval.");
@@ -2077,7 +2079,7 @@ assert.deepEqual(FULL_TOOLS.filter(name => !OPERATION_TOOLS.includes(name)), [..
   "Only the account, role, approval and Vault key recovery tools are full authority's alone.");
 knowledgeChecks.evidence.catalogue = { full: FULL_TOOLS.length, agent: OPERATION_TOOLS.length, knowledgeTools: { full: KNOWLEDGE_TOOLS.length, agent: KNOWLEDGE_TOOLS.length - 1 },
   contentTools: KNOWLEDGE_CONTENT_TOOLS.length, attachmentTools: KNOWLEDGE_ATTACHMENT_TOOLS.length, retiredLegacy: RETIRED_LEGACY_KNOWLEDGE.length,
-  projectMutationTools: PROJECT_MUTATION_TOOLS.length, registry: { operations: REGISTRY_OPERATIONS, tools: FULL_TOOLS.length, coordination: COORDINATION_OPERATIONS, excludedForce: FORCE_OPERATIONS, apiOnly: EVENTS_SUBSCRIBE },
+  projectMutationTools: PROJECT_MUTATION_TOOLS.length, registry: { operations: REGISTRY_OPERATIONS, tools: FULL_TOOLS.length, coordination: COORDINATION_OPERATIONS, excludedForce: FORCE_OPERATIONS, transfers: TRANSFER_OPERATIONS, apiOnly: EVENTS_SUBSCRIBE },
   fullAuthorityOnly: KNOWLEDGE_FULL_AUTHORITY_TOOLS, order: "operation ID" };
 /** The operations catalogue of one MCP caller in `mode`: 122 tools for the installation, 107 for a better-auth agent. */
 const mcpToolsFor = mode => mode === "better-auth" ? OPERATION_TOOLS : FULL_TOOLS;
@@ -2174,8 +2176,6 @@ const MISSING_PROJECT_MUTATION_INPUTS = Object.freeze({
 });
 /** D3-3b evidence: labels, surfaces and outcomes only, never a path, a token or a record body. */
 const projectMutationEvidence = { worker: [], installed: null };
-/** D3-10b: served on the private socket and offline alone, because their input is a path on this host. */
-const TRANSFER_OPERATIONS = ["knowledge.project_export", "knowledge.project_import", "project.create_from_import"];
 /** The retained account records: caller key, principal and state. */
 const accountRecords = () => observe(db => db.prepare("SELECT idempotency_key AS key, principal, state FROM operation_idempotency WHERE operation_id LIKE 'account.%' ORDER BY idempotency_key, principal").all());
 /** What nothing but an account write changes: the accounts, every account grant, the account audit and the account records. */
