@@ -18,7 +18,9 @@ import { resourceKinds, type ResourceKind, type ResourceRef } from "../requireme
 import { registrationId } from "@/shared/contracts/operations";
 import { canonicalJson } from "../release";
 import { resolveAll, sameResolution } from "../resolver";
+import { scheduleExecutionRef, scheduleRef, vacantScheduleRef } from "../schedule-address";
 import type { TestRunResolutionPorts } from "../test-run-ports";
+import type { UserBackupResolutionPorts } from "../user-backup-ports";
 import { KNOWLEDGE_RECORD_KINDS, knowledgeRecordRef, type KnowledgeRecordRefKind } from "../knowledge-record";
 import { KNOWLEDGE_RECORD_VERSION, MAX_LISTED_PROJECTS, PROJECT_VERSION, SqliteResourceResolver, type ProjectDirectoryReader } from "./sqlite-resolver";
 
@@ -301,6 +303,39 @@ describe("SQLite resolver: namespaces and refusals", () => {
     expect(() => with_({ projects: () => Array.from({ length: MAX_LISTED_PROJECTS + 1 }, (_, index) => ({ id: `p${index}`, status: "active" })) }).listProjects())
       .toThrowError(internal("project_list_limit_exceeded"));
     expect(() => new SqliteResourceResolver({} as ProjectDirectoryReader)).toThrow(TypeError);
+  });
+});
+
+describe("SQLite resolver: export schedules (D3-10)", () => {
+  const ID = "00000000-0000-4000-8000-000000000001", owner = { kind: "account" as const, accountId: "alice" };
+  const row = { projectId: "project-a", owner, version: 3 };
+  const withPorts = (change: { resolveSchedule?: (id: string) => unknown; resolveExecution?: (id: string) => unknown } | null) => {
+    const f = freshInstall(); f.project("project-a");
+    return new SqliteResourceResolver(f.directory, undefined, undefined, change && { resolveSchedule: () => null, resolveExecution: () => null, ...change } as UserBackupResolutionPorts);
+  };
+
+  it("resolves a schedule at its version, a run at a fixed one, and a vacant place without an owner in its project", () => {
+    const asked: string[] = [];
+    const resolver = withPorts({ resolveSchedule: id => { asked.push(`schedule ${id}`); return row; }, resolveExecution: id => { asked.push(`execution ${id}`); return row; } });
+    expect(resolver.resolve(scheduleRef(ID))).toEqual({ ref: scheduleRef(ID), projectId: "project-a", version: 3, relation: { kind: "schedule", owner } });
+    expect(resolver.resolve(scheduleExecutionRef(ID))).toEqual({ ref: scheduleExecutionRef(ID), projectId: "project-a", version: 1, relation: { kind: "schedule", owner } });
+    expect(resolver.resolve(vacantScheduleRef("project-a"))).toMatchObject({ ref: vacantScheduleRef("project-a"), projectId: "project-a", relation: { kind: "schedule", owner: null } });
+    expect(asked).toEqual([`schedule ${ID}`, `execution ${ID}`]);
+  });
+
+  it("answers null for a missing schedule, run and project, and refuses an ID outside the encoding", () => {
+    const resolver = withPorts({});
+    for (const ref of [scheduleRef(ID), scheduleExecutionRef(ID), vacantScheduleRef("missing")]) expect(resolver.resolve(ref), ref.id).toBeNull();
+    for (const id of [ID, "schedule:", "other:x"]) expect(() => resolver.resolve({ kind: "schedule", id }), id).toThrowError(internal("invalid_resource_reference"));
+  });
+
+  it("is unavailable without configured exports, and fails closed on a faulty port or stored row", () => {
+    expect(() => withPorts(null).resolve(scheduleRef(ID))).toThrowError(expect.objectContaining({ category: "unavailable", reason: "user_backups_unavailable" }));
+    expect(() => withPorts({ resolveSchedule: () => { throw new Error("disk /secret"); } }).resolve(scheduleRef(ID))).toThrowError(internal("schedule_read_failed"));
+    expect(() => withPorts({ resolveSchedule: () => Promise.resolve(row) }).resolve(scheduleRef(ID))).toThrowError(internal("resolver_not_synchronous"));
+    for (const bad of ["row", { ...row, projectId: "" }, { ...row, version: 0 }, { ...row, version: 1.5 }, { ...row, owner: null }, { ...row, owner: { kind: "account" } }, { ...row, owner: { kind: "agent", accountId: "x" } }]) {
+      expect(() => withPorts({ resolveSchedule: () => bad }).resolve(scheduleRef(ID)), JSON.stringify(bad)).toThrowError(internal("invalid_stored_schedule"));
+    }
   });
 });
 

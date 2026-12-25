@@ -88,6 +88,14 @@ describe("schedule_owner", () => {
     }
   });
 
+  it("a vacant place has no owner to refuse: the project permission alone decides", async () => {
+    const { world: fixture, alice, bob, runner } = world();
+    fixture.resolver.put(SCHEDULE, projectA, { kind: "schedule", owner: null });
+    for (const context of [alice.context, bob.context, fixture.operator()]) expect(await runner.run(guarded(requirement, SCHEDULE), context, {})).toMatchObject({ ok: true });
+    fixture.grants.revokeAll(bob.id);
+    expect(await runner.run(guarded(requirement, SCHEDULE), bob.context, {})).toEqual({ ok: false, error: notFound });
+  });
+
   it("records the durable owner: an account, `operator` in better-auth, otherwise `installation`", () => {
     const { world: fixture, alice } = world();
     expect(durablePrincipal(alice.context.revalidate())).toEqual({ kind: "account", accountId: alice.id });
