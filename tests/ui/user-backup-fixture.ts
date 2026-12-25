@@ -42,11 +42,14 @@ export interface FixtureUserBackups {
   projects: Overview["projects"];
   targets: string[];
   busy: boolean;
+  /** `reason` is what the last try left behind; the overview answers with the policy of the moment first, as the controller does. */
   schedules: FixtureSchedule[];
   /** Newest first. */
   results: UserExportResultDto[];
   /** What the file of an execution holds. */
   contents: Record<string, Content>;
+  /** Where the file of an execution lies, if its schedule names another place now. */
+  places: Record<string, string>;
   /** Files the recovery finds, oldest first. */
   files: FixtureExportFile[];
   /** The moment every answer is given at; the test's own clock when it has one. */
@@ -58,7 +61,7 @@ export interface FixtureUserBackups {
 export const createUserBackups = (): FixtureUserBackups => ({
   calls: [],
   policy: { enabled: true, minIntervalSeconds: 3_600, maxSchedules: 4, maxBytes: 64 * 1024 ** 2, timeoutSeconds: 60, queueLimit: 8, retainCount: 100, retainDays: 365 },
-  projects: [], targets: ["local"], busy: false, schedules: [], results: [], contents: {}, files: [], now: () => Date.now(), override: null,
+  projects: [], targets: ["local"], busy: false, schedules: [], results: [], contents: {}, places: {}, files: [], now: () => Date.now(), override: null,
 });
 
 const padded = (n: number) => String(n).padStart(12, "0");
@@ -124,6 +127,17 @@ function pageAfter<T extends { executionId: string }>(items: readonly T[], { lim
   return { page, nextCursor: items.length > start + limit ? page.at(-1)!.executionId : null };
 }
 
+const sameOwner = (a: FixtureSchedule["owner"], b: FixtureSchedule["owner"]) => JSON.stringify(a) === JSON.stringify(b);
+
+/** The reason the overview gives, as `UserScheduleManager.attention` decides it. */
+function attention({ policy, projects, targets, schedules }: FixtureUserBackups, schedule: FixtureSchedule): FixtureSchedule["reason"] {
+  if (!schedule.enabled || schedule.suspended !== null) return null;
+  const within = policy.enabled && projects.some(({ projectId }) => projectId === schedule.projectId) && targets.includes(schedule.targetId)
+    && schedule.intervalSeconds >= policy.minIntervalSeconds && schedule.retainCount <= policy.retainCount && schedule.retainDays <= policy.retainDays
+    && schedules.filter(other => other.enabled && other !== schedule && sameOwner(other.owner, schedule.owner)).length < policy.maxSchedules;
+  return within ? schedule.reason : "policy";
+}
+
 function decideUserBackups(state: FixtureUserBackups, operation: UserBackupOperationId, input: UserBackupInput<UserBackupOperationId>, store: UserBackupStore): SystemAnswer {
   const effect = isWrite(operation) ? "not_started" : null;
   const ok = (json: UserBackupResult<UserBackupOperationId>): SystemAnswer => ({ status: 200, json });
@@ -148,7 +162,7 @@ function decideUserBackups(state: FixtureUserBackups, operation: UserBackupOpera
       return ok({
         policy: state.policy, projects, targets: projects.length > 0 ? state.targets : [], remainingSchedules: remaining, busy: state.busy,
         schedules: state.schedules.filter(sees)
-          .map(schedule => ({ ...schedule, own: isOwn(schedule), lastResult: schedule.lastResult && may(schedule.lastResult.projectId) ? schedule.lastResult : null })),
+          .map(schedule => ({ ...schedule, reason: attention(state, schedule), own: isOwn(schedule), lastResult: schedule.lastResult && may(schedule.lastResult.projectId) ? schedule.lastResult : null })),
       });
     }
     case "user_backup.status": {
@@ -161,6 +175,8 @@ function decideUserBackups(state: FixtureUserBackups, operation: UserBackupOpera
       if (!result || !may(result.projectId) || !scheduleOf(result.scheduleId)) return missing();
       const data = state.contents[result.executionId];
       if (!result.available || !data) return refuse("not_found", 404, "user_export_not_found");
+      const place = state.places[result.executionId] ?? scheduleOf(result.scheduleId)!.targetId;
+      if (!state.policy.enabled || !state.projects.some(({ projectId }) => projectId === result.projectId) || !state.targets.includes(place)) return refuse("conflict", 409, "user_backup_policy");
       const { executionId: id, scheduleId: schedule, projectId, version, dueAt } = result;
       return ok({ executionId: id, scheduleId: schedule, projectId, scope: USER_BACKUP_SCOPE, version, dueAt, data });
     }
@@ -199,7 +215,8 @@ function decideRecovery(state: FixtureUserBackups, operation: UserBackupOperatio
   const file = state.files.find(entry => entry.executionId === id);
   if (!file) return refuse("not_found", 404, "user_export_not_found");
   const { staging = false, ...facts } = file;
-  const bytes = facts.bytes ?? 0;
+  // The list may not know a size; the preview measures the file.
+  const bytes = facts.bytes ?? 48 * 1024;
   if (operation === "user_export.recovery_preview") return ok({ ...facts, bytes, staging, eligible: facts.recoveryState !== "completed", confirmation: confirmationOf(id) });
   if (confirmation !== confirmationOf(id)) return refuse("conflict", 409, "user_backup_changed");
   state.files = state.files.filter(entry => entry !== file);

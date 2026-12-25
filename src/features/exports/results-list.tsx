@@ -9,55 +9,55 @@ import { Button } from "@/components/ui/button";
 import { ViewEmpty, ViewFailed, ViewLoading, ViewStale } from "@/components/view-state";
 import { Busy } from "@/features/configuration/section-parts";
 import { useI18n } from "@/i18n/provider";
-import type { UserExportResultDto, UserScheduleDto } from "@/shared/contracts/user-backup-results";
+import type { UserExportResultDto } from "@/shared/contracts/user-backup-results";
 import { downloadExport } from "./download-export";
 import { ExportPreview } from "./export-preview";
-import { cadence, RESULT_REASON_KEYS } from "./exports-model";
+import { contentRefused, RESULT_REASON_KEYS, type ExportsOverview } from "./exports-model";
 import { ResultState } from "./result-state";
-import { ExportsFailure, type ExportsSession } from "./use-exports-session";
+import { ExportsFailure, refusedForGood, type ExportsSession } from "./use-exports-session";
+import { PLACES, useFocusPlace } from "./use-focus-place";
 import { useResults } from "./use-results";
 import { When } from "./when";
 
 const EVERY = "all";
 
 /** The results of one schedule or of all, newest first, with the files that are still there. */
-export function ResultsList({ session, schedules, scheduleId, onSchedule, revision, now, projectName }: {
+export function ResultsList({ session, overview, names, scheduleId, onSchedule, onStale, revision, now, projectName, activeProject }: {
   session: ExportsSession;
-  schedules: readonly UserScheduleDto[];
+  overview: ExportsOverview;
+  names: ReadonlyMap<string, string>;
   /** The one schedule shown; null for all. */
   scheduleId: string | null;
   onSchedule: (scheduleId: string | null) => void;
+  /** The operator's rules are others than the ones on screen. */
+  onStale: () => void;
   /** Changes when a schedule has a new result. */
   revision: string;
   now: number;
   projectName: (projectId: string) => string;
+  /** Whether the session lists the project as an active one. */
+  activeProject: (projectId: string) => boolean;
 }) {
-  const { t, locale } = useI18n();
-  const options = schedules.map(schedule => [
-    schedule.scheduleId, `${projectName(schedule.projectId)} · ${cadence(schedule.intervalSeconds, t, locale)}`,
-  ] as const);
+  const { t } = useI18n();
+  const { schedules, policy } = overview;
   return (
     <div className="grid min-w-0 gap-3" data-export-results>
-      {schedules.length > 1 && <div className="flex"><FilterSelect icon={CalendarClock} label={t("exports.schedule")} value={scheduleId ?? EVERY} options={[[EVERY, t("exports.allSchedules")], ...options]} onChange={value => onSchedule(value === EVERY ? null : value)} /></div>}
-      <Results key={scheduleId ?? EVERY} session={session} scheduleId={scheduleId} named={scheduleId === null && schedules.length > 1} revision={revision} now={now} projectName={projectName} />
+      {schedules.length > 1 && <div className="flex"><FilterSelect icon={CalendarClock} label={t("exports.schedule")} value={scheduleId ?? EVERY} options={[[EVERY, t("exports.allSchedules")], ...names]} onChange={value => onSchedule(value === EVERY ? null : value)} /></div>}
+      {!policy.enabled && <p className="max-w-prose text-sm text-muted-foreground" data-export-files-off>{t("exports.results.off")}</p>}
+      <Results key={scheduleId ?? EVERY} session={session} overview={overview} names={names} scheduleId={scheduleId} onStale={onStale} revision={revision} now={now} projectName={projectName} activeProject={activeProject} />
     </div>
   );
 }
 
-function Results({ session, scheduleId, named, revision, now, projectName }: {
-  session: ExportsSession;
-  scheduleId: string | null;
-  named: boolean;
-  revision: string;
-  now: number;
-  projectName: (projectId: string) => string;
-}) {
+function Results({ session, overview, names, scheduleId, onStale, revision, now, projectName, activeProject }: Omit<Parameters<typeof ResultsList>[0], "onSchedule">) {
   const { t, locale } = useI18n();
   const { value, failure, receivedAt, loading, refresh, older } = useResults(session, scheduleId, revision);
   const [preview, setPreview] = useState<UserExportResultDto | null>(null);
   const [download, setDownload] = useState<{ executionId: string; failure: string | null } | null>(null);
   const reading = useRef<AbortController | null>(null);
   useEffect(() => () => reading.current?.abort(), []);
+  const { keep } = useFocusPlace();
+  const refused = useCallback(() => { refresh(); onStale(); }, [onStale, refresh]);
 
   const save = useCallback(async (executionId: string) => {
     const controller = new AbortController();
@@ -71,9 +71,9 @@ function Results({ session, scheduleId, named, revision, now, projectName }: {
       if (controller.signal.aborted) return;
       if (!(cause instanceof ExportsFailure)) throw cause;
       setDownload({ executionId, failure: cause.message });
-      if (cause.reason === "user_export_not_found") refresh();
+      if (refusedForGood(cause)) refused();
     }
-  }, [refresh, session]);
+  }, [refused, session]);
 
   if (!value) return failure ? <ViewFailed title={t("exports.results.unread")} detail={failure.message} onRetry={refresh} /> : <ViewLoading shape="table" />;
   if (value.results.length === 0) return <ViewEmpty title={t("exports.results.none")} description={t("exports.results.noneHint")} />;
@@ -83,7 +83,12 @@ function Results({ session, scheduleId, named, revision, now, projectName }: {
       <ol className="min-w-0 divide-y rounded-lg border text-sm" aria-label={t("exports.results")}>
         {value.results.map(result => {
           const { executionId, state, reason, available, dueAt, projectId } = result;
-          const name = projectName(projectId);
+          const schedule = overview.schedules.find(entry => entry.scheduleId === result.scheduleId);
+          // A schedule may have exported another project before.
+          const elsewhere = schedule?.projectId !== projectId;
+          const name = elsewhere ? projectName(projectId) : names.get(result.scheduleId)!;
+          const named = elsewhere || (scheduleId === null && overview.schedules.length > 1);
+          const closed = available ? contentRefused(result, overview, activeProject) : null;
           const when = new Date(dueAt).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" });
           const saving = download?.executionId === executionId && download.failure === null;
           return (
@@ -94,11 +99,12 @@ function Results({ session, scheduleId, named, revision, now, projectName }: {
                   <p className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5"><ResultState state={state} />{named && <span className="min-w-0 wrap-anywhere">{name}</span>}</p>
                   {reason !== null && <p className="mt-0.5 max-w-prose text-muted-foreground">{t(RESULT_REASON_KEYS[reason])}</p>}
                   {state === "succeeded" && !available && <p className="mt-0.5 text-muted-foreground">{t("exports.results.removed")}</p>}
+                  {closed !== null && closed !== "off" && <p className="mt-0.5 max-w-prose text-muted-foreground">{t(`exports.results.${closed}`)}</p>}
                 </div>
-                {available && (
+                {available && closed === null && (
                   <div className="flex flex-wrap gap-2">
                     <Button type="button" variant="outline" size="sm" aria-label={t("exports.previewOf", { project: name, time: when })} onClick={() => setPreview(result)}><Eye aria-hidden />{t("exports.preview")}</Button>
-                    <Button type="button" variant="outline" size="sm" aria-label={t("exports.downloadOf", { project: name, time: when })} disabled={saving} onClick={() => void save(executionId)}>{saving ? <Busy /> : <Download aria-hidden />}{t("exports.download")}</Button>
+                    <Button type="button" variant="outline" size="sm" aria-label={t("exports.downloadOf", { project: name, time: when })} aria-disabled={saving || undefined} onClick={() => { if (!saving) { keep(`[data-export-result="${CSS.escape(executionId)}"] button`, PLACES.resultsTab); void save(executionId); } }}>{saving ? <Busy /> : <Download aria-hidden />}{t("exports.download")}</Button>
                   </div>
                 )}
               </div>
@@ -108,9 +114,9 @@ function Results({ session, scheduleId, named, revision, now, projectName }: {
         })}
       </ol>
       {value.nextCursor !== null
-        ? <Button type="button" variant="outline" size="sm" className="justify-self-center" disabled={loading !== null} onClick={older}>{loading === "older" && <Busy />}{t("exports.results.older")}</Button>
-        : <p className="text-center text-xs text-muted-foreground">{t("exports.results.end")}</p>}
-      {preview && <ExportPreview session={session} result={preview} projectName={projectName(preview.projectId)} onClose={() => setPreview(null)} />}
+        ? <Button type="button" variant="outline" size="sm" className="justify-self-center" aria-disabled={loading !== null || undefined} onClick={() => { if (loading === null) { keep(PLACES.older, PLACES.end); older(); } }} data-export-older>{loading === "older" && <Busy />}{t("exports.results.older")}</Button>
+        : <p tabIndex={-1} className="text-center text-xs text-muted-foreground outline-none" data-export-end>{t("exports.results.end")}</p>}
+      {preview && <ExportPreview session={session} result={preview} projectName={projectName(preview.projectId)} onRefused={refused} onClose={() => setPreview(null)} />}
     </div>
   );
 }

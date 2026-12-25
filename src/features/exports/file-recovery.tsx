@@ -15,6 +15,7 @@ import type { UserBackupInput } from "@/shared/contracts/user-backup-operations"
 import type { UserBackupResult } from "@/shared/contracts/user-backup-results";
 import { ResultState } from "./result-state";
 import { ExportsFailure, unsettled, type ExportsSession } from "./use-exports-session";
+import { useFocusPlace } from "./use-focus-place";
 
 type Files = UserBackupResult<"user_export.recovery_list">;
 type Preview = UserBackupResult<"user_export.recovery_preview">;
@@ -26,7 +27,7 @@ const PAGE = 25;
 export function FileRecovery({ session, notify, onDeleted }: { session: ExportsSession; notify: (message: string) => void; onDeleted: () => void }) {
   const { t } = useI18n();
   return (
-    <Disclosure title={t("exports.recovery.title")} className="border-b" data-export-recovery>
+    <Disclosure level="h2" title={t("exports.recovery.title")} className="border-b" data-export-recovery>
       <p className="max-w-prose text-sm text-muted-foreground">{t("exports.recovery.explain")}</p>
       <p className="max-w-prose text-sm text-muted-foreground">{t("exports.recovery.private")}</p>
       <RecoverableFiles session={session} notify={notify} onDeleted={onDeleted} />
@@ -51,6 +52,7 @@ function RecoverableFiles({ session, notify, onDeleted }: Parameters<typeof File
   /** What a file's preview or deletion was refused with, and the deletion whose outcome is open. */
   const [refused, setRefused] = useState<{ executionId: string; message: string; again: Cleanup | null } | null>(null);
   const alive = useRef<AbortController | null>(null);
+  const { keep } = useFocusPlace();
 
   const read = useCallback(async (cursor: string | null) => {
     const signal = alive.current?.signal;
@@ -114,7 +116,7 @@ function RecoverableFiles({ session, notify, onDeleted }: Parameters<typeof File
             <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2">
               <span className="min-w-0 grow basis-40"><span className="block font-medium tabular-nums">{time(dueAt)}</span><ResultState state={state} className="text-xs" /></span>
               <span className="font-mono text-xs tabular-nums">{formatBytes(bytes) ?? t("exports.recovery.unknownSize")}</span>
-              <Button type="button" variant="outline" size="sm" disabled={pending !== null} aria-label={t("exports.recovery.reviewOf", { time: time(dueAt) })} onClick={() => void look(executionId)}>{pending === executionId ? <Busy /> : <Trash2 aria-hidden />}{t("exports.recovery.review")}</Button>
+              <Button type="button" variant="outline" size="sm" disabled={pending !== null && pending !== executionId} aria-disabled={pending === executionId || undefined} aria-label={t("exports.recovery.reviewOf", { time: time(dueAt) })} onClick={() => { if (pending === null) void look(executionId); }}>{pending === executionId ? <Busy /> : <Trash2 aria-hidden />}{t("exports.recovery.review")}</Button>
             </div>
             {refused?.executionId === executionId && (
               <Alert variant="destructive"><TriangleAlert aria-hidden /><AlertDescription className="grid justify-items-start gap-2">
@@ -126,7 +128,8 @@ function RecoverableFiles({ session, notify, onDeleted }: Parameters<typeof File
         ))}
       </ul>
       {failure !== null && <Alert variant="destructive"><AlertDescription>{failure}</AlertDescription></Alert>}
-      {files.nextCursor !== null && <Button type="button" variant="outline" size="sm" className="justify-self-center" disabled={pending !== null} onClick={() => void read(files.nextCursor)}>{t("exports.recovery.more")}</Button>}
+      {files.nextCursor !== null && <Button type="button" variant="outline" size="sm" className="justify-self-center" disabled={pending !== null && pending !== "list"} aria-disabled={pending === "list" || undefined} data-export-files-more
+        onClick={() => { if (pending !== null) return; keep("[data-export-files-more]", "[data-export-file]:last-child button"); void read(files.nextCursor); }}>{t("exports.recovery.more")}</Button>}
       <ConfirmDialog open={confirming} onOpenChange={setConfirming} title={t("exports.recovery.confirm")}
         description={t(preview?.eligible === false ? "exports.recovery.already" : "exports.recovery.confirmText")} confirmLabel={t("exports.recovery.delete")} disabled={preview?.eligible !== true}
         onCloseAutoFocus={event => { event.preventDefault(); if (preview) focusFile(preview.executionId); }}

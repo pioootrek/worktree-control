@@ -1,7 +1,7 @@
 "use client";
 
 import { CalendarPlus, History, Info, RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 
 import { CopyButton } from "@/components/copy-button";
 import { Button } from "@/components/ui/button";
@@ -14,14 +14,15 @@ import { useLeave } from "@/features/navigation/unsaved-changes";
 import type { ProjectReadCredential } from "@/features/projects/project-reads-client";
 import { useI18n } from "@/i18n/provider";
 import type { UserScheduleDto } from "@/shared/contracts/user-backup-results";
-import { cadence, exportsVerdict, formatUntil, newScheduleBlocker, nextExport, type ExportsOverview } from "./exports-model";
+import { cadence, exportsVerdict, lastExport, newScheduleBlocker, nextExport, scheduleNames, type ExportsOverview } from "./exports-model";
 import { FileRecovery } from "./file-recovery";
 import { ResultsList } from "./results-list";
 import { ScheduleEditor } from "./schedule-editor";
 import { ScheduleList } from "./schedule-list";
 import { useExportsSession, type ExportsSession } from "./use-exports-session";
 import { useOverview } from "./use-overview";
-import { useNow } from "./when";
+import { PLACES, useFocusPlace } from "./use-focus-place";
+import { dueText, useNow } from "./when";
 
 /**
  * The export schedules of the session: its own, or all of them with full authority, with their results; and the
@@ -35,62 +36,66 @@ export function ExportsView({ credential, coordination, onSessionLost, schedules
   schedules: boolean;
   /** Whether the session may recover files. */
   recovery: boolean;
-  /** The names of the projects the session lists. */
-  projects: ReadonlyMap<string, string>;
+  /** The projects the session lists. */
+  projects: Projects;
   notify: (message: string) => void;
 }) {
   const { t } = useI18n();
   const session = useExportsSession({ credential, tab: coordination, onSessionLost });
   const [deleted, setDeleted] = useState(0);
+  const [editing, setEditing] = useState<Editing>(null);
   return (
     <div className="grid min-w-0 gap-8" data-exports-view>
-      {schedules ? <Schedules session={session} projects={projects} notify={notify} deleted={deleted} /> : <ViewEmpty title={t("exports.recoveryOnly")} description={t("exports.recoveryOnlyHint")} />}
-      {recovery && <FileRecovery session={session} notify={notify} onDeleted={() => setDeleted(count => count + 1)} />}
+      {schedules ? <Schedules session={session} projects={projects} notify={notify} deleted={deleted} editing={editing} setEditing={setEditing} /> : <ViewEmpty title={t("exports.recoveryOnly")} description={t("exports.recoveryOnlyHint")} />}
+      {/* Beside a form it would only distract, but it keeps what it has read and what it is doing. */}
+      {recovery && <div hidden={editing !== null}><FileRecovery session={session} notify={notify} onDeleted={() => setDeleted(count => count + 1)} /></div>}
     </div>
   );
 }
 
+type Projects = ReadonlyMap<string, { name: string; archived: boolean }>;
 type Tab = "schedules" | "results";
 /** The form that stands in place of the lists. */
 type Editing = { schedule: UserScheduleDto | null } | null;
 
-function Schedules({ session, projects, notify, deleted }: { session: ExportsSession; projects: ReadonlyMap<string, string>; notify: (message: string) => void; deleted: number }) {
+function Schedules({ session, projects, notify, deleted, editing, setEditing }: {
+  session: ExportsSession;
+  projects: Projects;
+  notify: (message: string) => void;
+  /** How many files the recovery deleted. */
+  deleted: number;
+  editing: Editing;
+  setEditing: (editing: Editing) => void;
+}) {
   const { t, locale } = useI18n();
   const now = useNow();
   const leave = useLeave();
   const { value: overview, failure, receivedAt, loading, refresh } = useOverview(session);
   const [tab, setTab] = useState<Tab>("schedules");
   const [only, setOnly] = useState<string | null>(null);
-  const [editing, setEditing] = useState<Editing>(null);
+  const { keep, move } = useFocusPlace();
 
   const allowed = overview?.projects;
-  const projectName = useCallback((projectId: string) => allowed?.find(project => project.projectId === projectId)?.name ?? projects.get(projectId) ?? projectId, [allowed, projects]);
+  const projectName = useCallback((projectId: string) => allowed?.find(project => project.projectId === projectId)?.name ?? projects.get(projectId)?.name ?? projectId, [allowed, projects]);
+  const activeProject = useCallback((projectId: string) => projects.get(projectId)?.archived === false, [projects]);
+  const listed = overview?.schedules;
+  const names = useMemo(() => scheduleNames(listed ?? [], projectName, t, locale), [listed, locale, projectName, t]);
   const blocker = overview === null || !overview.policy.enabled ? null : newScheduleBlocker(overview);
   const blocked = blocker === null ? null : t(`exports.blocked.${blocker}`, { limit: overview!.policy.maxSchedules });
   const creatable = overview?.policy.enabled === true;
 
-  const create = useCallback(() => { if (editing === null || editing.schedule !== null) leave(() => setEditing({ schedule: null })); }, [editing, leave]);
-  const show = useCallback((next: Tab, scheduleId: string | null = null) => leave(() => { setEditing(null); setTab(next); setOnly(scheduleId); }), [leave]);
-  /** Back to the list, with the focus on what opened the form. */
-  const close = useCallback(() => {
-    const scheduleId = editing?.schedule?.scheduleId;
+  const create = useCallback(() => { if (editing === null || editing.schedule !== null) leave(() => setEditing({ schedule: null })); }, [editing, leave, setEditing]);
+  const show = useCallback((next: Tab, scheduleId: string | null = null) => leave(() => { setEditing(null); setTab(next); setOnly(scheduleId); }), [leave, setEditing]);
+  /** Back to the list, with the focus on the row of the schedule, or on the button for a new one. */
+  const back = useCallback((scheduleId: string | undefined) => {
     setEditing(null);
     setTab("schedules");
-    const focus = () => {
-      const row = scheduleId === undefined ? null : document.querySelector<HTMLElement>(`[data-export-edit="${CSS.escape(scheduleId)}"]`);
-      (row ?? document.querySelector<HTMLElement>("[data-export-new]:not(:disabled)"))?.focus();
-    };
-    requestAnimationFrame(focus);
-    return focus;
-  }, [editing]);
-  /** The first schedule replaces the empty view, and the focused button with it, once it is read. */
-  const refocus = useRef<(() => void) | null>(null);
-  const saved = useCallback(() => { refocus.current = close(); refresh(); }, [close, refresh]);
-  useEffect(() => {
-    const focus = refocus.current;
-    refocus.current = null;
-    if (document.activeElement === document.body) focus?.();
-  }, [overview]);
+    move(...(scheduleId === undefined ? [] : [PLACES.edit(scheduleId)]), PLACES.create, PLACES.schedulesTab);
+  }, [move, setEditing]);
+  const close = useCallback(() => back(editing?.schedule?.scheduleId), [back, editing]);
+  const saved = useCallback((scheduleId: string) => { back(scheduleId); refresh(); }, [back, refresh]);
+  /** The answer takes the button away. */
+  const retry = useCallback(() => { keep(PLACES.schedulesTab, PLACES.create); refresh(); }, [keep, refresh]);
 
   useCommands("view", useMemo<Command[]>(() => [
     ...(creatable ? [{ id: "exports.new", title: t("exports.new"), icon: CalendarPlus, shortcut: "n", run: create, ...(blocked === null ? {} : { disabled: blocked }) }] : []),
@@ -98,7 +103,7 @@ function Schedules({ session, projects, notify, deleted }: { session: ExportsSes
     { id: "exports.refresh", title: t("exports.refresh"), icon: RefreshCw, run: refresh },
   ], [blocked, creatable, create, overview, refresh, show, t]));
 
-  if (overview === null) return failure ? <ViewFailed title={t("exports.unread")} detail={failure.message} onRetry={refresh} /> : <ViewLoading shape="table" />;
+  if (overview === null) return failure ? <ViewFailed title={t("exports.unread")} detail={failure.message} onRetry={retry} /> : <ViewLoading shape="table" />;
 
   const newButton = creatable && <Button type="button" onClick={create} disabled={blocked !== null} aria-describedby={blocked === null ? undefined : "export-blocked"} data-export-new><CalendarPlus aria-hidden />{t("exports.new")}</Button>;
   const blockedNote = blocked !== null && <p id="export-blocked" className="max-w-prose text-sm text-muted-foreground">{blocked}</p>;
@@ -106,13 +111,13 @@ function Schedules({ session, projects, notify, deleted }: { session: ExportsSes
   const empty = overview.schedules.length === 0;
   const verdict = exportsVerdict(overview, now);
   const next = nextExport(overview);
-  const last = overview.schedules.flatMap(({ lastResult }) => (lastResult?.state === "succeeded" ? [lastResult] : [])).sort((a, b) => Date.parse(b.dueAt) - Date.parse(a.dueAt))[0];
+  const last = lastExport(overview);
 
   let content;
   if (editing !== null) {
-    content = <ScheduleEditor key={editing.schedule?.scheduleId ?? "new"} session={session} overview={overview} schedule={editing.schedule} now={now} projectName={projectName} notify={notify} onSaved={saved} onClose={close} onStale={refresh} />;
+    content = <ScheduleEditor key={editing.schedule?.scheduleId ?? "new"} session={session} overview={overview} schedule={editing.schedule} now={now} projectName={projectName} name={editing.schedule && (names.get(editing.schedule.scheduleId) ?? null)} notify={notify} onSaved={saved} onClose={close} onStale={refresh} />;
   } else if (empty && overview.policy.enabled) {
-    content = <ViewEmpty title={t("exports.none")} description={blocked === null ? t("exports.noneHint") : blocked} action={newButton} />;
+    content = <ViewEmpty title={t("exports.none")} description={blocked === null ? t("exports.noneHint") : <span id="export-blocked">{blocked}</span>} action={newButton} />;
   } else if (empty) {
     content = <SwitchedOff overview={overview} alone />;
   } else {
@@ -120,21 +125,22 @@ function Schedules({ session, projects, notify, deleted }: { session: ExportsSes
     content = (
       <>
         <Verdict tone={verdict.tone} text={t(`exports.verdict.${verdict.text}`, { count: verdict.count })}
-          action={<div className="flex flex-wrap items-center gap-2"><Button type="button" variant="ghost" size="icon" aria-label={t("exports.refresh")} title={t("exports.refresh")} disabled={loading} onClick={refresh}><RefreshCw aria-hidden className={loading ? "animate-spin motion-reduce:animate-none" : undefined} /></Button>{newButton}</div>}
+          action={<div className="flex flex-wrap items-center gap-2"><Button type="button" variant="ghost" size="icon" aria-label={t("exports.refresh")} title={t("exports.refresh")} onClick={refresh}><RefreshCw aria-hidden className={loading ? "animate-spin motion-reduce:animate-none" : undefined} /></Button>{newButton}</div>}
           figures={[
-            { label: t("exports.figure.next"), value: next ? formatUntil(locale, Date.parse(next.nextAt), now) ?? t("exports.anyMoment") : "—", ...(next && overview.schedules.length > 1 ? { hint: projectName(next.projectId) } : {}) },
-            { label: t("exports.figure.last"), value: last ? formatAge(locale, Date.parse(last.finishedAt ?? last.dueAt), now) : "—", ...(last && overview.schedules.length > 1 ? { hint: projectName(last.projectId) } : {}) },
+            { label: t("exports.next"), value: next ? dueText(locale, Date.parse(next.nextAt), now, t) : "—", ...(next && overview.schedules.length > 1 ? { hint: projectName(next.projectId) } : {}) },
+            { label: t("exports.last"), value: last ? formatAge(locale, Date.parse(last.finishedAt ?? last.dueAt), now) : "—", ...(last ? { hint: `${t(`exports.result.${last.state}`)}${overview.schedules.length > 1 ? ` · ${projectName(last.projectId)}` : ""}` } : {}) },
             { label: t("exports.figure.on"), value: `${overview.schedules.filter(({ enabled }) => enabled).length} / ${overview.schedules.length}`, ...(creatable ? { hint: t("exports.figure.more", { count: overview.remainingSchedules }) } : {}) },
           ]} />
         {blockedNote}
         {!overview.policy.enabled && <SwitchedOff overview={overview} />}
         <Tabs value={tab} onValueChange={value => show(value as Tab)} className="min-w-0 gap-4">
-          <TabsList><TabsTrigger value="schedules">{t("exports.schedules")}</TabsTrigger><TabsTrigger value="results">{t("exports.results")}</TabsTrigger></TabsList>
+          <TabsList><TabsTrigger value="schedules" data-export-tab="schedules">{t("exports.schedules")}</TabsTrigger><TabsTrigger value="results" data-export-tab="results">{t("exports.results")}</TabsTrigger></TabsList>
           <TabsContent value="schedules" className="min-w-0">
-            <ScheduleList session={session} overview={overview} now={now} projectName={projectName} notify={notify} onChanged={refresh} onResults={scheduleId => show("results", scheduleId)} onEdit={schedule => setEditing({ schedule })} />
+            <h2 className="sr-only">{t("exports.schedules")}</h2>
+            <ScheduleList session={session} overview={overview} now={now} names={names} notify={notify} onChanged={refresh} onResults={scheduleId => { show("results", scheduleId); keep(PLACES.resultsTab); }} onEdit={schedule => setEditing({ schedule })} />
           </TabsContent>
           <TabsContent value="results" className="min-w-0">
-            <ResultsList session={session} schedules={overview.schedules} scheduleId={overview.schedules.some(({ scheduleId }) => scheduleId === only) ? only : null} onSchedule={setOnly} revision={revision} now={now} projectName={projectName} />
+            <ResultsList session={session} overview={overview} names={names} activeProject={activeProject} onStale={refresh} scheduleId={overview.schedules.some(({ scheduleId }) => scheduleId === only) ? only : null} onSchedule={setOnly} revision={revision} now={now} projectName={projectName} />
           </TabsContent>
         </Tabs>
       </>

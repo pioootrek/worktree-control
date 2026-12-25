@@ -4,8 +4,8 @@ import { translate, type Locale, type TranslationKey } from "@/i18n/messages";
 import { parseUserBackupInput } from "@/shared/contracts/user-backup-operations";
 import type { UserExportResultDto, UserScheduleDto } from "@/shared/contracts/user-backup-results";
 import {
-  appendResults, cadence, changedFields, draftInterval, draftOf, draftProblems, draftSettings, exportFileName, exportsVerdict, formatUntil, markWords, mergeResults, newDraft, newScheduleBlocker, nextExport,
-  nextReadIn, overlaps, policyFaults, POLL_FIRST_MS, POLL_MAX_MS, rebaseDraft, scheduleState, searchContent, searchWords, sortSchedules, switched, tooManyOn, writeFailureText,
+  appendResults, cadence, changedFields, contentRefused, draftInterval, draftOf, draftProblems, draftSettings, exportFileName, exportsVerdict, formatUntil, lastExport, markWords, mergeResults, newDraft, newScheduleBlocker, nextExport,
+  nextReadIn, overlaps, policyFaults, POLL_FIRST_MS, POLL_MAX_MS, readFailureText, rebaseDraft, scheduleNames, scheduleState, searchContent, searchWords, sortSchedules, switched, tooManyOn, writeFailureText,
   type ExportContent, type ExportsOverview,
 } from "./exports-model";
 
@@ -25,25 +25,41 @@ const overview = (change: Partial<ExportsOverview> = {}): ExportsOverview => ({
   projects: [{ projectId: "web", name: "Web" }], targets: ["local"], schedules: [], remainingSchedules: 4, busy: false, ...change,
 });
 
+const english = (key: TranslationKey, values?: Record<string, string | number>) => translate("en", key, values);
+
 describe("the state of a schedule", () => {
+  const stateOf = (value: UserScheduleDto, change: Partial<ExportsOverview> = {}) => scheduleState(value, overview(change), NOW);
+
   it("names what matters most first", () => {
     const failed = result(1, { state: "failed", reason: "limit" });
     expect([
       schedule(1), schedule(1, { lastResult: result(1, { state: "running" }) }), schedule(1, { enabled: false, suspended: "restored" }), schedule(1, { suspended: "permission_lost", reason: "permission_lost" }),
       schedule(1, { reason: "policy" }), schedule(1, { lastResult: failed }), schedule(1, { retention: "failed", lastResult: result(1) }),
-    ].map(scheduleState)).toEqual([
+    ].map(value => stateOf(value))).toEqual([
       { kind: "onTime" }, { kind: "running" }, { kind: "off" }, { kind: "suspended", reason: "permission_lost" },
       { kind: "attention", reason: "policy" }, { kind: "attention", reason: "limit" }, { kind: "attention", reason: "retention" },
     ]);
   });
 
   it("does not hold a failure of earlier settings against the schedule", () => {
-    expect(scheduleState(schedule(1, { version: 2, lastResult: result(1, { state: "failed", reason: "policy" }) }))).toEqual({ kind: "onTime" });
+    expect(stateOf(schedule(1, { version: 2, lastResult: result(1, { state: "failed", reason: "policy" }) }))).toEqual({ kind: "onTime" });
+  });
+
+  it("waits, instead of asking for attention, while the operator's switch or the controller holds every export", () => {
+    const off = { policy: { ...overview().policy, enabled: false } };
+    expect([stateOf(schedule(1, { reason: "policy" }), off), stateOf(schedule(1, { suspended: "restored" }), off).kind, stateOf(schedule(1, { enabled: false }), off).kind]).toEqual([{ kind: "waiting", reason: "off" }, "suspended", "off"]);
+    expect([stateOf(schedule(1), { busy: true }), stateOf(schedule(1, { reason: "busy" }), { busy: true })]).toEqual([{ kind: "waiting", reason: "busy" }, { kind: "waiting", reason: "busy" }]);
+    // What an earlier refusal left behind stays a matter for the user.
+    expect(stateOf(schedule(1, { reason: "busy" }))).toEqual({ kind: "attention", reason: "busy" });
+  });
+
+  it("does not call a schedule on time that should have run", () => {
+    expect([at(-1), at(-10), at(-3 * 24 * 60)].map(nextAt => stateOf(schedule(1, { nextAt })).kind)).toEqual(["onTime", "late", "late"]);
   });
 
   it("puts what needs the user first and what is off last", () => {
     const schedules = [schedule(1, { enabled: false, nextAt: null }), schedule(2, { nextAt: at(90) }), schedule(3, { nextAt: at(30) }), schedule(4, { suspended: "upgraded" })];
-    expect(sortSchedules(schedules).map(({ scheduleId }) => scheduleId)).toEqual([id(4), id(3), id(2), id(1)]);
+    expect(sortSchedules(overview({ schedules }), NOW).map(({ scheduleId }) => scheduleId)).toEqual([id(4), id(3), id(2), id(1)]);
   });
 
   it("names every rule of the operator a schedule breaks", () => {
@@ -72,6 +88,22 @@ describe("the state of a schedule", () => {
     const schedules = [schedule(1, { enabled: false, nextAt: at(1) }), schedule(2, { nextAt: at(90) }), schedule(3, { nextAt: at(30) })];
     expect(nextExport(overview({ schedules }))?.scheduleId).toBe(id(3));
     expect(nextExport(overview({ schedules, policy: { ...overview().policy, enabled: false } }))).toBeNull();
+  });
+
+  it("names the latest export that is over, however it ended", () => {
+    const schedules = [schedule(1, { lastResult: result(1, { dueAt: at(-90) }) }), schedule(2, { lastResult: result(2, { dueAt: at(-30), state: "failed" }) }), schedule(3, { lastResult: result(3, { dueAt: at(0), state: "running" }) })];
+    expect([lastExport(overview({ schedules }))?.executionId, lastExport(overview({ schedules: [schedules[2]!] }))]).toEqual([id(902), null]);
+  });
+
+  it("tells the schedules of one project apart, and only those", () => {
+    const names = (...schedules: UserScheduleDto[]) => [...scheduleNames(schedules, projectId => (projectId === "web" ? "Web" : "API"), english, "en").values()];
+    const other = { kind: "account", accountId: "ann" } as const;
+    expect(names(schedule(1), schedule(2, { projectId: "api" }))).toEqual(["Web", "API"]);
+    expect(names(schedule(1), schedule(2, { intervalSeconds: 604_800 }))).toEqual(["Web · every day", "Web · every week"]);
+    expect(names(schedule(1), schedule(2, { targetId: "archive" }), schedule(3, { owner: other }))).toEqual([
+      "Web · every day · to local · Owner: the installation", "Web · every day · to archive · Owner: the installation", "Web · every day · to local · Owner: ann",
+    ]);
+    expect(names(schedule(1), schedule(2))).toEqual(["Web · every day", "Web · every day (2)"]);
   });
 
   it("says why there can be no new schedule", () => {
@@ -156,6 +188,13 @@ describe("results", () => {
 });
 
 describe("the content of an export", () => {
+  it("is not offered where the operator's rules are known to refuse it", () => {
+    const refused = (change: Partial<ExportsOverview>, active = true, version = 1) => contentRefused(result(1, { version }), overview({ schedules: [schedule(1)], ...change }), () => active);
+    expect([refused({}), refused({ policy: { ...overview().policy, enabled: false } }), refused({ projects: [{ projectId: "api", name: "API" }] }), refused({ targets: ["archive"] })]).toEqual([null, "off", "project", "target"]);
+    // An archived project is left out of the overview, and an earlier version may have used another place: only the controller knows.
+    expect([refused({ projects: [{ projectId: "api", name: "API" }] }, false), refused({ projects: [], targets: [] }, false), refused({ targets: ["archive"] }, true, 9)]).toEqual([null, null, null]);
+  });
+
   const thread = (n: number, title: string, body = "", updatedAt = at(n)) => ({ id: `t${n}`, title, body, revision: 1, createdAt: at(0), updatedAt });
   const reply = (n: number, threadId: string, body: string) => ({ id: `r${n}`, threadId, body, revision: 1, createdAt: at(n), updatedAt: at(n) });
   const content: ExportContent = {
@@ -197,8 +236,9 @@ describe("texts", () => {
   });
 
   it("explains a known reason alone, and an open outcome always", () => {
-    const t = (key: TranslationKey, values?: Record<string, string | number>) => translate("en", key, values);
+    const t = english;
     expect(writeFailureText("conflict", "user_backup_limit", t)).toBe(t("exports.reason.limit"));
     expect(writeFailureText("unknown", null, t)).toBe(t("projectManage.failure.unknown"));
+    expect([writeFailureText("conflict", "user_backup_policy", t), readFailureText("failed", "user_backup_policy", t)]).toEqual([t("exports.reason.policy"), t("exports.reason.policyContent")]);
   });
 });

@@ -31,6 +31,9 @@ export class ExportsFailure extends Error {
 /** The outcome of the write is open: only the same input, sent again under its key, can settle it. */
 export const unsettled = (failure: ExportsFailure): boolean => failure.write === "unknown" || failure.write === "committed";
 
+/** The content of an export will not come by asking again: its file is gone, or the operator no longer allows it. */
+export const refusedForGood = ({ reason }: ExportsFailure): boolean => reason === "user_export_not_found" || reason === "user_backup_policy";
+
 /**
  * One session's requests about exports. `read` keeps nothing of its answer. `write` sends one mutation under one
  * idempotency key per input, held while its outcome is open. Both reject with an `ExportsFailure`; a lost login is

@@ -1,7 +1,7 @@
 "use client";
 
-import { CalendarClock, TriangleAlert } from "lucide-react";
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { CalendarClock, TriangleAlert, UserRound } from "lucide-react";
+import { Fragment, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 
 import { Combobox } from "@/components/combobox";
 import { FieldDiffView } from "@/components/diff-view";
@@ -18,10 +18,11 @@ import { cn } from "@/lib/utils";
 import { USER_BACKUP_MAX_INTERVAL_SECONDS } from "@/shared/contracts/user-backup-operations";
 import type { UserScheduleDto } from "@/shared/contracts/user-backup-results";
 import {
-  cadence, changedFields, draftInterval, draftOf, draftProblems, draftSettings, FIELD_KEYS, INTERVAL_PRESETS, INTERVAL_UNITS, minimumInterval, newDraft, overlaps, rebaseDraft, retentionLimits, settingsRecord,
+  cadence, changedFields, draftInterval, draftOf, draftProblems, draftSettings, draftText, FIELD_KEYS, INTERVAL_PRESETS, INTERVAL_UNITS, minimumInterval, newDraft, overlaps, ownerName, rebaseDraft, retentionLimits, settingsRecord,
   type DraftProblem, type ExportsOverview, type IntervalPreset, type IntervalUnit, type ScheduleDraft, type ScheduleSave,
 } from "./exports-model";
 import { ExportsFailure, unsettled, type ExportsSession } from "./use-exports-session";
+import { PLACES, useFocusPlace } from "./use-focus-place";
 
 const PRESETS = Object.keys(INTERVAL_PRESETS) as IntervalPreset[];
 const UNITS = Object.keys(INTERVAL_UNITS) as IntervalUnit[];
@@ -33,7 +34,7 @@ const CHANGED: ReadonlySet<string | null> = new Set(["user_backup_changed", "res
  * meanwhile, the draft stays and can be put on top. After an unclear answer the form is locked: only the same save can
  * settle it, and another one could add a second schedule, which nobody can delete.
  */
-export function ScheduleEditor({ session, overview, schedule, now, projectName, notify, onSaved, onClose, onStale }: {
+export function ScheduleEditor({ session, overview, schedule, now, projectName, name, notify, onSaved, onClose, onStale }: {
   session: ExportsSession;
   /** The last read: it brings the newest version of the schedule and the operator's limits. */
   overview: ExportsOverview;
@@ -41,8 +42,10 @@ export function ScheduleEditor({ session, overview, schedule, now, projectName, 
   schedule: UserScheduleDto | null;
   now: number;
   projectName: (projectId: string) => string;
+  /** What the lists call the schedule; null for a new one. */
+  name: string | null;
   notify: (message: string) => void;
-  onSaved: () => void;
+  onSaved: (scheduleId: string) => void;
   onClose: () => void;
   onStale: () => void;
 }) {
@@ -63,7 +66,7 @@ export function ScheduleEditor({ session, overview, schedule, now, projectName, 
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
-  useEffect(() => { heading.current?.focus(); }, [comparing]);
+  const { keep } = useFocusPlace();
 
   const { policy, projects, targets, busy } = overview;
   const problems = draftProblems(draft, overview);
@@ -71,19 +74,23 @@ export function ScheduleEditor({ session, overview, schedule, now, projectName, 
   const stored = base === null ? null : overview.schedules.find(({ scheduleId }) => scheduleId === base.scheduleId) ?? null;
   const theirs = base !== null && stored !== null && stored.version > base.version && open === null ? stored : null;
   const resumes = base !== null && base.enabled && base.suspended !== null;
-  const locked = saving || open !== null;
+  const locked = open !== null;
+  const differs = comparing && theirs !== null;
+  useEffect(() => { heading.current?.focus(); }, [differs]);
   useUnsavedChanges(changed.length > 0 || open !== null, onClose);
   const leave = useLeave();
 
-  const change = (part: Partial<ScheduleDraft>) => { setDraft(current => ({ ...current, ...part })); setFailure(null); };
+  // The fields stay enabled while the save is on its way, because one of them may hold the focus.
+  const change = (part: Partial<ScheduleDraft>) => { if (saving) return; setDraft(current => ({ ...current, ...part })); setFailure(null); };
   const send = async (input: ScheduleSave) => {
     setSaving(true);
     setFailure(null);
+    keep(PLACES.save);
     try {
-      await session.write("user_backup.save", input);
+      const { scheduleId } = await session.write("user_backup.save", input);
       setOpen(null);
       notify(t(base === null ? "exports.saved.new" : input.enabled ? "exports.saved.on" : "exports.saved.changed", { project: projectName(input.projectId) }));
-      if (mounted.current) onSaved(); else onStale();
+      if (mounted.current) onSaved(scheduleId); else onStale();
     } catch (cause) {
       if (!(cause instanceof ExportsFailure)) throw cause;
       setOpen(unsettled(cause) ? input : null);
@@ -99,16 +106,19 @@ export function ScheduleEditor({ session, overview, schedule, now, projectName, 
     if (saving) return;
     if (open !== null) { void send(open); return; }
     if (problems.length > 0) {
-      if (problems[0] === "project") projectTrigger.current?.focus();
-      else document.getElementById(`${id}-${FIELD_OF[problems[0]!]}`)?.focus();
+      const field = problems[0]!;
+      if (field === "project") projectTrigger.current?.focus();
+      // A stored interval the operator no longer allows is a disabled choice: the first allowed one takes the focus.
+      else if (FIELD_OF[field] === "interval" && draft.every !== "custom") document.querySelector<HTMLElement>(`input[name="${id}-every"]:not(:disabled)`)?.focus();
+      else document.getElementById(`${id}-${FIELD_OF[field]}`)?.focus();
       return;
     }
     void send({ ...draftSettings(draft, base?.enabled ?? true), ...(base === null ? {} : { scheduleId: base.scheduleId, expectedVersion: base.version }) });
   };
 
-  const title = <h2 ref={heading} id={`${id}-heading`} tabIndex={-1} className="text-lg font-semibold wrap-anywhere outline-none">{base === null ? t("exports.new") : t("exports.editing", { project: projectName(base.projectId) })}</h2>;
+  const title = <h2 ref={heading} id={`${id}-heading`} tabIndex={-1} className="text-lg font-semibold wrap-anywhere outline-none">{base === null ? t("exports.new") : t("exports.editing", { project: name ?? projectName(base.projectId) })}</h2>;
 
-  if (comparing && theirs !== null && base !== null) {
+  if (differs && base !== null) {
     const both = overlaps(draft, start, draftOf(theirs));
     const record = (value: UserScheduleDto) => settingsRecord(value, projectName, t, locale);
     return (
@@ -116,9 +126,15 @@ export function ScheduleEditor({ session, overview, schedule, now, projectName, 
         {title}
         <Alert variant="warning"><TriangleAlert aria-hidden /><AlertTitle>{t("exports.conflict.meanwhile")}</AlertTitle><AlertDescription>{t("exports.conflict.kept")}</AlertDescription></Alert>
         <FieldDiffView label={t("exports.conflict.theirs")} beforeLabel={t("exports.conflict.before")} afterLabel={t("exports.conflict.now")} before={record(base)} after={record(theirs)} fieldLabel={name => t(FIELD_KEYS[name as keyof typeof FIELD_KEYS])} />
+        {changed.length > 0 && (
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 rounded-lg border px-3 py-2.5 text-sm" data-export-mine>
+            <dt className="col-span-2 font-medium">{t("exports.conflict.mine")}</dt>
+            {changed.map(field => <Fragment key={field}><dt className="text-muted-foreground">{t(FIELD_KEYS[field])}</dt><dd className="font-mono wrap-anywhere">{draftText(draft, field, projectName, t, locale)}</dd></Fragment>)}
+          </dl>
+        )}
         {both.length > 0 && <p className="max-w-prose text-sm" data-export-overlap>{t("exports.conflict.both", { fields: both.map(field => t(FIELD_KEYS[field])).join(", ") })}</p>}
         <FormActions>
-          <Button type="button" variant="ghost" onClick={() => leave(onClose)}>{t("exports.conflict.discard")}</Button>
+          <Button type="button" variant="ghost" onClick={onClose}>{t("exports.conflict.discard")}</Button>
           <Button type="button" onClick={() => {
             const next = draftOf(theirs);
             setDraft(rebaseDraft(draft, start, next));
@@ -146,6 +162,7 @@ export function ScheduleEditor({ session, overview, schedule, now, projectName, 
       <div className="grid gap-1">
         {title}
         {base === null && <p className="max-w-prose text-sm text-muted-foreground">{t("exports.newHint")}</p>}
+        {base !== null && !base.own && <p className="flex items-start gap-1.5 text-sm text-muted-foreground" data-export-owner><UserRound aria-hidden className="mt-0.5 size-4 shrink-0" /><span className="min-w-0 wrap-anywhere">{t("exports.ownerIs", { owner: ownerName(base.owner, t) })}</span></p>}
       </div>
       {theirs !== null && (
         <Alert variant="warning"><TriangleAlert aria-hidden /><AlertDescription className="flex flex-wrap items-center gap-2">
@@ -158,7 +175,7 @@ export function ScheduleEditor({ session, overview, schedule, now, projectName, 
         <Field label={t("exports.field.what")} note={problem("project") && t("exports.problem.project")} noteId={`${id}-project-note`} hint={t("exports.whatHint")}>
           {projects.length === 1 && draft.projectId === projects[0]!.projectId ? <p className="text-sm font-medium wrap-anywhere">{projects[0]!.name}</p> : (
             <Combobox label={t("exports.field.project")} value={draft.projectId} placeholder={projectName(draft.projectId) || t("exports.chooseProject")} disabled={locked}
-              items={projects.map(({ projectId, name }) => ({ value: projectId, label: name }))} onValueChange={projectId => change({ projectId })} triggerRef={projectTrigger} className="sm:max-w-full" />
+              items={projects.map(({ projectId, name }) => ({ value: projectId, label: name }))} onValueChange={projectId => change({ projectId })} triggerRef={projectTrigger} describedBy={`${id}-project-note`} className="sm:max-w-full" />
           )}
         </Field>
 
@@ -169,7 +186,7 @@ export function ScheduleEditor({ session, overview, schedule, now, projectName, 
               const short = name !== "custom" && INTERVAL_PRESETS[name] < least;
               return (
                 <label key={name} className={cn(
-                  "relative inline-flex h-9 cursor-pointer items-center rounded-lg border bg-background px-3 text-sm font-medium transition-colors hover:bg-muted has-checked:border-primary has-checked:bg-primary has-checked:text-primary-foreground has-focus-visible:ring-3 has-focus-visible:ring-ring/50 has-disabled:cursor-not-allowed has-disabled:opacity-50 dark:bg-input/30",
+                  "relative inline-flex h-9 cursor-pointer items-center rounded-lg border bg-background px-3 text-sm font-medium transition-colors hover:bg-muted has-checked:border-primary has-checked:bg-primary has-checked:text-primary-foreground has-focus-visible:ring-3 has-focus-visible:ring-ring/50 has-disabled:cursor-not-allowed has-disabled:opacity-50 dark:bg-input/30 dark:has-checked:bg-primary",
                 )}>
                   <input type="radio" className="absolute inset-0 cursor-[inherit] appearance-none rounded-lg outline-none" name={`${id}-every`} value={name} checked={draft.every === name} disabled={short}
                     id={draft.every === name && name !== "custom" ? `${id}-interval` : undefined} onChange={() => change({ every: name })} />
@@ -202,16 +219,16 @@ export function ScheduleEditor({ session, overview, schedule, now, projectName, 
           </Field>
         )}
 
-        <fieldset disabled={locked} className="grid min-w-0 gap-3 sm:grid-cols-2">
+        <fieldset disabled={locked} className="grid min-w-0 grid-cols-[repeat(2,minmax(0,11rem))] gap-x-4 gap-y-3">
           <legend className="mb-2 text-sm font-medium">{t("exports.field.retention")}</legend>
           {(["retainCount", "retainDays"] as const).map(name => (
             <div key={name} className="grid min-w-0 content-start gap-1.5">
               <Label htmlFor={`${id}-${name}`} className="font-normal">{t(FIELD_KEYS[name])}</Label>
-              <Input id={`${id}-${name}`} inputMode="numeric" className="w-28" value={draft[name]} maxLength={6} autoComplete="off" aria-invalid={problem(name) !== null || undefined} aria-describedby={`${id}-${name}-note`} onChange={event => change({ [name]: event.target.value })} />
+              <Input id={`${id}-${name}`} inputMode="numeric" className="w-full max-w-28" value={draft[name]} maxLength={6} autoComplete="off" aria-invalid={problem(name) !== null || undefined} aria-describedby={`${id}-${name}-note`} onChange={event => change({ [name]: event.target.value })} />
               <Note id={`${id}-${name}-note`} problem={problem(name) && t("exports.problem.range", { most: limits[name] })}>{t("exports.upTo", { most: limits[name] })}</Note>
             </div>
           ))}
-          <p className="text-xs text-muted-foreground sm:col-span-2">{t("exports.retentionHint")}</p>
+          <p className="col-span-2 text-xs text-muted-foreground">{t("exports.retentionHint")}</p>
         </fieldset>
       </div>
 
@@ -225,7 +242,7 @@ export function ScheduleEditor({ session, overview, schedule, now, projectName, 
       <FormActions>
         {base !== null && changed.length === 0 && !resumes && <p className="mr-auto text-sm text-muted-foreground">{t("exports.nothingChanged")}</p>}
         <Button type="button" variant="ghost" disabled={saving} onClick={() => leave(onClose)}>{t("common.cancel")}</Button>
-        <Button type="submit" disabled={saving || (open === null && base !== null && changed.length === 0 && !resumes)} data-export-save>
+        <Button type="submit" aria-disabled={saving || undefined} disabled={!saving && (open === null && base !== null && changed.length === 0 && !resumes)} data-export-save>
           {saving && <Busy />}{t(open !== null ? "exports.sendAgain" : base === null ? "exports.create" : resumes ? "exports.saveAndResume" : "exports.save")}
         </Button>
       </FormActions>

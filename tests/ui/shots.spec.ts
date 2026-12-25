@@ -180,7 +180,6 @@ for (const session of SESSIONS) for (const { width, theme, locale, view } of PAS
         await settled(page);
         await shoot("exports-conflict", true);
         await button("exports.conflict.discard").click();
-        await button("shell.unsaved.discard").click();
         if (session === "installation") {
           await button("exports.recovery.title").click();
           await settled(page);
@@ -191,6 +190,11 @@ for (const session of SESSIONS) for (const { width, theme, locale, view } of PAS
           await page.keyboard.press("Escape");
         }
         const { schedules, policy } = userBackups;
+        Object.assign(userBackups, { policy: { ...policy, enabled: false } });
+        await open(page, "?view=system", t("layout.system"));
+        await open(page, search, t(title));
+        await shoot("exports-waiting", true);
+        Object.assign(userBackups, { policy });
         Object.assign(userBackups, { schedules: [] });
         await open(page, "?view=system", t("layout.system"));
         await open(page, search, t(title));

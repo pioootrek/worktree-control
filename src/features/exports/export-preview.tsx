@@ -6,13 +6,15 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Value } from "@/components/value";
 import { ViewEmpty, ViewFailed, ViewLoading } from "@/components/view-state";
 import { ViewSearch } from "@/features/commands";
 import { useI18n } from "@/i18n/provider";
 import type { UserBackupResult, UserExportResultDto } from "@/shared/contracts/user-backup-results";
 import { downloadExport } from "./download-export";
 import { markWords, searchContent, searchWords, type FoundThread } from "./exports-model";
-import { ExportsFailure, type ExportsSession } from "./use-exports-session";
+import { ExportsFailure, refusedForGood, type ExportsSession } from "./use-exports-session";
+import { PLACES } from "./use-focus-place";
 
 /** How many discussions, or replies of one, are put on the page at a time. */
 const STEP = 50;
@@ -20,23 +22,33 @@ const STEP = 50;
 const TEXT = 4_000;
 
 /** What one export holds, read when it opens and dropped when it closes. The texts stay in the state of this component. */
-export function ExportPreview({ session, result, projectName, onClose }: { session: ExportsSession; result: UserExportResultDto; projectName: string; onClose: () => void }) {
+export function ExportPreview({ session, result, projectName, onRefused, onClose }: {
+  session: ExportsSession;
+  result: UserExportResultDto;
+  projectName: string;
+  /** The file is gone or the operator no longer allows it, so the lists behind are out of date. */
+  onRefused: () => void;
+  onClose: () => void;
+}) {
   const { t, locale } = useI18n();
   const [artifact, setArtifact] = useState<UserBackupResult<"user_backup.artifact"> | null>(null);
-  const [failure, setFailure] = useState<string | null>(null);
+  const [failure, setFailure] = useState<ExportsFailure | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [query, setQuery] = useState("");
   const [shown, setShown] = useState(STEP);
   const [origin] = useState(() => (document.activeElement instanceof HTMLElement ? document.activeElement : null));
   const title = useRef<HTMLHeadingElement>(null);
   const { executionId } = result;
+  const refused = useRef(onRefused);
+  useEffect(() => { refused.current = onRefused; }, [onRefused]);
 
   useEffect(() => {
     const controller = new AbortController();
     session.read("user_backup.artifact", { executionId }, controller.signal).then(setArtifact, (cause: unknown) => {
       if (controller.signal.aborted) return;
       if (!(cause instanceof ExportsFailure)) throw cause;
-      setFailure(cause.message);
+      setFailure(cause);
+      if (refusedForGood(cause)) refused.current();
     });
     return () => controller.abort();
   }, [attempt, executionId, session]);
@@ -49,10 +61,11 @@ export function ExportPreview({ session, result, projectName, onClose }: { sessi
     <Sheet open onOpenChange={open => { if (!open) onClose(); }}>
       <SheetContent closeLabel={t("common.close")} className="gap-0 data-[side=right]:w-full data-[side=right]:sm:max-w-3xl" data-export-preview
         onOpenAutoFocus={event => { event.preventDefault(); title.current?.focus(); }}
-        onCloseAutoFocus={event => { event.preventDefault(); if (origin?.isConnected) origin.focus(); }}>
+        onCloseAutoFocus={event => { event.preventDefault(); (origin?.isConnected ? origin : document.querySelector<HTMLElement>(PLACES.resultsTab))?.focus(); }}>
         <SheetHeader className="border-b pr-12">
           <SheetTitle ref={title} tabIndex={-1} className="wrap-anywhere outline-none">{t("exports.preview.title", { project: artifact?.data.project.name ?? projectName })}</SheetTitle>
           <SheetDescription>{new Date(result.dueAt).toLocaleString(locale, { dateStyle: "long", timeStyle: "short" })}{artifact && ` · ${t("exports.preview.counts", { threads: artifact.data.threads.length, replies: artifact.data.replies.length })}`}</SheetDescription>
+          <Value kind="id" value={executionId} label={t("exports.preview.id")} className="mt-1 w-fit max-w-full" />
           {artifact && !empty && (
             <div className="mt-3 flex flex-wrap items-center gap-2">
               <ViewSearch className="min-w-48 flex-1" value={query} onChange={event => { setQuery(event.target.value); setShown(STEP); }} placeholder={t("exports.preview.search")} aria-label={t("exports.preview.search")} />
@@ -61,7 +74,7 @@ export function ExportPreview({ session, result, projectName, onClose }: { sessi
           )}
         </SheetHeader>
         <div className="min-h-0 flex-1 overflow-y-auto p-4">
-          {artifact === null ? (failure === null ? <ViewLoading shape="text" /> : <ViewFailed title={t("exports.preview.unread")} detail={failure} onRetry={() => { setFailure(null); setAttempt(count => count + 1); }} />)
+          {artifact === null ? (failure === null ? <ViewLoading shape="text" /> : <ViewFailed title={t("exports.preview.unread")} detail={failure.message} {...(refusedForGood(failure) ? {} : { onRetry: () => { setFailure(null); setAttempt(count => count + 1); } })} />)
             : empty ? <ViewEmpty title={t("exports.preview.empty")} />
               : (
                 <div className="grid min-w-0 gap-3">

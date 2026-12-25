@@ -71,6 +71,23 @@ const result = (page: Page, n: number) => page.locator(`[data-export-result="${e
 const editor = (page: Page) => page.locator("[data-export-editor]");
 const own = (n: number, change: Parameters<typeof exportSchedule>[1] = {}) => exportSchedule(n, { projectId: WEB, owner: SELF, nextAt: from(6 * HOUR), ...change });
 
+const edit = (page: Page, n: number) => page.locator(`[data-export-edit="${scheduleId(n)}"]`);
+const toggle = (page: Page, n: number) => row(page, n).getByRole("switch");
+/** How much the text of an element stands out from its own background, by the WCAG formula. */
+const contrast = (element: Locator) => element.evaluate(node => {
+  const context = Object.assign(document.createElement("canvas"), { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true })!;
+  const luminance = (colour: string) => {
+    context.clearRect(0, 0, 1, 1);
+    context.fillStyle = colour;
+    context.fillRect(0, 0, 1, 1);
+    const [r, g, b] = [...context.getImageData(0, 0, 1, 1).data].map(value => (value / 255 <= 0.04045 ? value / 255 / 12.92 : ((value / 255 + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+  };
+  const { color, backgroundColor } = getComputedStyle(node);
+  const [light, dark] = [luminance(color), luminance(backgroundColor)].sort((a, b) => b - a);
+  return (light! + 0.05) / (dark! + 0.05);
+});
+
 const LEAK = "FAKE_content_of_a_discussion";
 const content = (projectId = WEB) => ({
   project: { id: projectId, name: "Fixture Web" },
@@ -97,7 +114,8 @@ for (const locale of ["en", "pl"] as const) {
     await expect(row(page, 1)).toContainText(t("exports.state.onTime"));
     await expect(row(page, 1)).toContainText(t("exports.result.succeeded"));
     await expect(row(page, 1)).toContainText(new Intl.RelativeTimeFormat(locale, { numeric: "always" }).format(6, "hour"));
-    await expect(row(page, 1).getByText(/acct-/)).toHaveCount(0);
+    // Only a foreign schedule has an owner to name.
+    await expect(row(page, 1)).not.toContainText(t("exports.ownerIs", { owner: "" }).trim());
     await expect(row(page, 2)).toContainText(t("exports.ownerIs", { owner: "acct-other" }));
     await expect(row(page, 2)).toContainText(t("exports.why.limit"));
     await expect(row(page, 3)).toContainText(t("exports.noNext"));
@@ -108,17 +126,14 @@ for (const locale of ["en", "pl"] as const) {
   });
 }
 
-test("an account is shown its own schedules alone, and nothing says there are others", async ({ page }) => {
-  const mine = own(1), theirs = own(2, { projectId: API, owner: OTHER });
-  const { sent, errors } = await openExports(page, {
-    as: "account", state: { schedules: [mine, theirs], results: [exportResult(2, theirs), exportResult(1, mine)], contents: { [executionId(1)]: content(), [executionId(2)]: content(API) } },
-  });
-  await expect(page.locator("[data-export-schedule]")).toHaveCount(1);
-  await expect(row(page, 1).getByText("Fixture Web", { exact: true })).toBeVisible();
-  await page.getByRole("tab", { name: en("exports.results"), exact: true }).click();
-  await expect(page.locator("[data-export-result]")).toHaveCount(1);
-  await expect(page.locator("[data-exports-view]")).not.toContainText("acct-");
-  await expect(page.locator("[data-exports-view]")).not.toContainText("Fixture API");
+test("an account's own schedule names no owner, and the recovery is neither offered nor read without its permission", async ({ page }) => {
+  const { sent, errors } = await openExports(page, { as: "account", state: { schedules: [own(1)] } });
+  await expect(row(page, 1).getByRole("heading", { name: "Fixture Web", exact: true })).toBeVisible();
+  await expect(row(page, 1)).not.toContainText("Owner");
+  await edit(page, 1).click();
+  await expect(editor(page)).toBeVisible();
+  await expect(page.locator("[data-export-owner]")).toHaveCount(0);
+  await button(editor(page), en("common.cancel")).click();
   // An account without the installation permission is not offered the recovery, and does not ask for it.
   await expect(button(page, en("exports.recovery.title"))).toHaveCount(0);
   expect(sent("user_export.recovery_list")).toHaveLength(0);
@@ -150,7 +165,8 @@ for (const locale of ["en", "pl"] as const) {
     await page.keyboard.press("Enter");
     await expect(shellNotice(page)).toContainText(t("exports.saved.new", { project: "Fixture API" }));
     await expect(page.locator("[data-export-schedule]")).toHaveCount(1);
-    await expect(page.locator("[data-export-new]")).toBeFocused();
+    // The keyboard is at what was just added, although the first schedule replaced the empty view.
+    await expect(edit(page, 100)).toBeFocused();
     expect(sent("user_backup.save").map(({ body }) => body)).toEqual([
       { projectId: API, scope: "knowledge-discussions", targetId: "local", enabled: true, intervalSeconds: 604_800, retainCount: 5, retainDays: 30 },
     ]);
@@ -189,13 +205,16 @@ test("the operator's limits stand beside each field, and a wrong value never lea
 
 test("switches a schedule off and on in one action, with its settings as they are", async ({ page }) => {
   const { sent, errors } = await openExports(page, { as: "account", state: { schedules: [own(1, { version: 4, intervalSeconds: 5_400 })] } });
-  const toggle = row(page, 1).getByRole("switch", { name: en("exports.switch", { project: "Fixture Web" }), exact: true });
-  await toggle.click();
-  await expect(toggle).not.toBeChecked();
+  const power = row(page, 1).getByRole("switch", { name: en("exports.switch", { project: "Fixture Web" }), exact: true });
+  await power.focus();
+  await page.keyboard.press("Space");
+  await expect(power).not.toBeChecked();
   await expect(shellNotice(page)).toContainText(en("exports.saved.off", { project: "Fixture Web" }));
   await expect(row(page, 1)).toHaveAttribute("data-state", "off");
-  await toggle.click();
-  await expect(toggle).toBeChecked();
+  await expect(power).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(power).toBeChecked();
+  await expect(power).toBeFocused();
   const settings = { projectId: WEB, scope: "knowledge-discussions", targetId: "local", intervalSeconds: 5_400, retainCount: 10, retainDays: 30, scheduleId: scheduleId(1) };
   expect(sent("user_backup.save").map(({ body }) => body)).toEqual([{ ...settings, enabled: false, expectedVersion: 4 }, { ...settings, enabled: true, expectedVersion: 5 }]);
   expect(errors).toEqual([]);
@@ -213,20 +232,38 @@ for (const locale of ["en", "pl"] as const) {
     userBackups.override = call => (call.operation === "user_backup.save" && (call.body as { scheduleId: string }).scheduleId === scheduleId(1) ? systemRefusal("conflict", 409, "schedule_owner_not_permitted") : null);
     await button(row(page, 1), t("exports.resume")).click();
     await expect(row(page, 1).locator("[data-export-failure]")).toContainText(t("exports.reason.ownerNotPermitted"));
+    await expect(button(row(page, 1), t("exports.resume"))).toBeFocused();
     await button(row(page, 4), t("exports.resume")).click();
     await expect(row(page, 4)).toHaveAttribute("data-state", "onTime");
+    // The button went with the reason to resume.
+    await expect(toggle(page, 4)).toBeFocused();
     expect(sent("user_backup.save").at(-1)!.body).toEqual({ projectId: WEB, scope: "knowledge-discussions", targetId: "local", enabled: true, intervalSeconds: 86_400, retainCount: 10, retainDays: 30, scheduleId: scheduleId(4), expectedVersion: 2 });
   });
 }
 
 test("a schedule the operator's rules no longer allow can only be switched off or changed", async ({ page }) => {
-  await openExports(page, { state: { schedules: [own(1, { targetId: "gone", reason: "policy" }), own(2, { enabled: false, intervalSeconds: 60, nextAt: null })] } });
+  await openExports(page, { state: { schedules: [own(1, { targetId: "gone" }), own(2, { enabled: false, intervalSeconds: 60, nextAt: null })] } });
   await expect(row(page, 1).locator("[data-export-faults]")).toContainText(en("exports.fault.target", { target: "gone" }));
   await expect(row(page, 2).locator("[data-export-faults]")).toContainText(en("exports.fault.interval", { interval: "every hour" }));
-  await expect(row(page, 1).getByRole("switch")).toBeEnabled();
-  await expect(row(page, 2).getByRole("switch")).toBeDisabled();
-  await page.locator(`[data-export-edit="${scheduleId(1)}"]`).click();
+  await expect(toggle(page, 2)).toBeDisabled();
+  await toggle(page, 1).click();
+  await expect(row(page, 1)).toHaveAttribute("data-state", "off");
+  // It cannot be switched on again, so the keyboard goes to what can be done next.
+  await expect(toggle(page, 1)).toBeDisabled();
+  await expect(edit(page, 1)).toBeFocused();
+  await edit(page, 1).click();
   await expect(editor(page)).toContainText(en("exports.problem.target", { target: "gone" }));
+});
+
+test("a stored interval that became too short leads to the first one still allowed", async ({ page }) => {
+  const { userBackups } = await openExports(page, { state: { schedules: [own(1, { intervalSeconds: 3_600, retainCount: 5 })] } });
+  userBackups.policy = { ...userBackups.policy, minIntervalSeconds: 7_200 };
+  await button(page, en("exports.refresh")).click();
+  await expect(row(page, 1).locator("[data-export-faults]")).toContainText(en("exports.fault.interval", { interval: "every 2 hours" }));
+  await edit(page, 1).click();
+  await editor(page).getByLabel(en("exports.field.retainCount"), { exact: true }).fill("6");
+  await page.locator("[data-export-save]").click();
+  await expect(editor(page).getByRole("radio", { name: en("exports.every.daily"), exact: true })).toBeFocused();
 });
 
 test("keeps the draft when someone saved the schedule meanwhile, and puts it on top", async ({ page }) => {
@@ -240,6 +277,9 @@ test("keeps the draft when someone saved the schedule meanwhile, and puts it on 
   await expect(conflict).toBeVisible();
   await expect(conflict).toContainText(en("exports.conflict.kept"));
   await expect(conflict).toContainText("60");
+  await expect(conflict.getByRole("heading", { name: en("exports.editing", { project: "Fixture Web" }), exact: true })).toBeFocused();
+  await expect(conflict.locator("[data-export-mine]")).toContainText("every week");
+  await expect(conflict.locator("[data-export-mine]")).toContainText("20");
   await expect(page.locator("[data-export-overlap]")).toContainText(en("exports.field.retainCount"));
   await button(conflict, en("exports.conflict.apply")).click();
   await expect(editor(page).getByLabel(en("exports.field.retainDays"), { exact: true })).toHaveValue("60");
@@ -253,8 +293,10 @@ test("a new schedule whose answer was lost is sent again as it was, and exists o
   const { sent, userBackups, errors } = await openExports(page);
   userBackups.override = call => (call.operation === "user_backup.save" ? { commit: true, deliver: "abort" } : null);
   await page.locator("[data-export-new]").click();
-  await page.locator("[data-export-save]").click();
+  await editor(page).getByLabel(en("exports.field.retainCount"), { exact: true }).press("Enter");
   await expect(editor(page)).toContainText(en("projectManage.failure.unknown"));
+  // The fields are locked, the used one included.
+  await expect(page.locator("[data-export-save]")).toBeFocused();
   // Only the same request can settle it: another one could add a second schedule, which nobody can delete.
   await expect(editor(page).getByRole("radio", { name: en("exports.every.weekly"), exact: true })).toBeDisabled();
   await expect(page.locator("[data-export-save]")).toHaveText(en("exports.sendAgain"));
@@ -264,6 +306,21 @@ test("a new schedule whose answer was lost is sent again as it was, and exists o
   expect([second!.idempotencyKey, second!.body, more]).toEqual([first!.idempotencyKey, first!.body, []]);
   expect(userBackups.schedules).toHaveLength(1);
   expect(errors).toEqual([]);
+});
+
+test("a refusal by the limit after a lost answer keeps the key, because the first attempt is still open", async ({ page }) => {
+  const { sent, userBackups } = await openExports(page);
+  const answers = ["abort" as const, systemRefusal("conflict", 409, "user_backup_limit"), null];
+  userBackups.override = call => (call.operation === "user_backup.save" ? answers.shift()! : null);
+  await page.locator("[data-export-new]").click();
+  await page.locator("[data-export-save]").click();
+  await expect(editor(page)).toContainText(en("projectManage.failure.unknown"));
+  await page.locator("[data-export-save]").click();
+  await expect(editor(page)).toContainText(en("exports.reason.limit"));
+  await page.locator("[data-export-save]").click();
+  await expect(page.locator("[data-export-schedule]")).toHaveCount(1);
+  const keys = sent("user_backup.save").map(({ idempotencyKey }) => idempotencyKey);
+  expect([keys.length, new Set(keys).size]).toEqual([3, 1]);
 });
 
 test("a switch whose answer was lost is sent again under its key", async ({ page }) => {
@@ -278,6 +335,7 @@ test("a switch whose answer was lost is sent again under its key", async ({ page
   await button(row(page, 1).locator("[data-export-failure]"), en("exports.sendAgain")).click();
   await expect(row(page, 1).getByRole("switch")).not.toBeChecked();
   await expect(row(page, 1).locator("[data-export-failure]")).toHaveCount(0);
+  await expect(toggle(page, 1)).toBeFocused();
   const [first, second] = sent("user_backup.save");
   expect(second!.idempotencyKey).toBe(first!.idempotencyKey);
 });
@@ -311,13 +369,55 @@ test("pages through the results, newest first, says why one failed, and follows 
   await expect(result(page, 4).getByRole("button")).toHaveCount(0);
   await button(page, en("exports.results.older")).click();
   await expect(page.locator("[data-export-result]")).toHaveCount(30);
-  await expect(page.getByText(en("exports.results.end"), { exact: true })).toBeVisible();
+  await expect(page.getByText(en("exports.results.end"), { exact: true })).toBeFocused();
   expect(sent("user_backup.status").at(-1)!.body).toEqual({ limit: 25, cursor: executionId(25) });
   await page.getByRole("tab", { name: en("exports.schedules"), exact: true }).click();
   await button(row(page, 2), en("exports.resultsOf", { project: "Fixture API" })).click();
   await expect(page.locator("[data-export-result]")).toHaveCount(1);
   await expect(result(page, 2)).toBeVisible();
+  await expect(page.getByRole("tab", { name: en("exports.results"), exact: true })).toBeFocused();
   expect(errors).toEqual([]);
+});
+
+test("tells two schedules of one project apart wherever they are named", async ({ page }) => {
+  const daily = own(1), weekly = own(2, { intervalSeconds: 604_800, targetId: "archive" }), other = own(3, { projectId: API });
+  await openExports(page, { state: { targets: ["local", "archive"], schedules: [daily, weekly, other], results: [exportResult(1, daily), exportResult(2, weekly), exportResult(3, other)] } });
+  const [first, second] = ["Fixture Web · every day · to local", "Fixture Web · every week · to archive"];
+  await expect(page.getByRole("switch", { name: en("exports.switch", { project: first! }), exact: true })).toBeVisible();
+  await expect(button(page, en("exports.editOf", { project: second! }))).toBeVisible();
+  await expect(row(page, 3).getByRole("heading", { name: "Fixture API", exact: true })).toBeVisible();
+  await button(page, en("exports.resultsOf", { project: second! })).click();
+  await expect(page.getByRole("combobox", { name: en("exports.schedule"), exact: true })).toContainText(second!);
+  await page.getByRole("combobox", { name: en("exports.schedule"), exact: true }).click();
+  await page.getByRole("option", { name: en("exports.allSchedules"), exact: true }).click();
+  await expect(result(page, 1)).toContainText(first!);
+  await expect(result(page, 2)).toContainText(second!);
+});
+
+test("offers no file the operator's rules refuse, and tells what a refused one lacks", async ({ page }) => {
+  const mine = own(1), moved = own(2, { version: 2 }), stranded = own(3, { targetId: "gone" });
+  const results = [exportResult(1, mine), exportResult(2, { ...mine, projectId: API }), exportResult(3, stranded), exportResult(4, { ...moved, version: 1 })];
+  const { userBackups, sent } = await openExports(page, {
+    state: { projects: [PROJECTS[0]!], schedules: [mine, moved, stranded], results, places: { [executionId(4)]: "gone" }, contents: Object.fromEntries(results.map(entry => [entry.executionId, content()])) },
+  });
+  await page.getByRole("tab", { name: en("exports.results"), exact: true }).click();
+  await expect(result(page, 2)).toContainText(en("exports.results.project"));
+  await expect(result(page, 3)).toContainText(en("exports.results.target"));
+  for (const n of [2, 3]) await expect(result(page, n).getByRole("button")).toHaveCount(0);
+  // Only the controller knows where an earlier version put its file; its refusal is explained, and not tried again.
+  await result(page, 4).getByRole("button", { name: /^Preview the export/ }).click();
+  const preview = page.locator("[data-export-preview]");
+  await expect(preview).toContainText(en("exports.reason.policyContent"));
+  await expect(button(preview, en("viewState.retry"))).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(result(page, 4).getByRole("button", { name: /^Preview the export/ })).toBeFocused();
+  // Exports go off: one sentence takes the place of every button, and nothing is asked in vain.
+  const asked = sent("user_backup.artifact").length;
+  userBackups.policy = { ...userBackups.policy, enabled: false };
+  await button(page, en("exports.refresh")).click();
+  await expect(page.locator("[data-export-files-off]")).toHaveText(en("exports.results.off"));
+  await expect(page.locator("[data-export-result]").getByRole("button")).toHaveCount(0);
+  expect(sent("user_backup.artifact")).toHaveLength(asked);
 });
 
 test("previews, searches and downloads an export, and leaves nothing of it in the browser", async ({ page }) => {
@@ -329,6 +429,8 @@ test("previews, searches and downloads an export, and leaves nothing of it in th
   const preview = page.locator("[data-export-preview]");
   await expect(preview.getByRole("heading", { name: en("exports.preview.title", { project: "Fixture Web" }), exact: true })).toBeFocused();
   await expect(preview).toContainText(en("exports.preview.counts", { threads: 2, replies: 2 }));
+  await expect(preview).toContainText(executionId(1));
+  await expect(button(preview, en("copy.id"))).toBeVisible();
   // The latest discussion first, closed to its title.
   await expect(preview.locator("[data-export-thread]").first()).toContainText("Colour palette");
   await expect(preview).not.toContainText(LEAK);
@@ -359,13 +461,28 @@ test("previews, searches and downloads an export, and leaves nothing of it in th
   userBackups.results[0]!.available = false;
   await result(page, 1).getByRole("button", { name: /^Download the export/ }).click();
   await expect(result(page, 1)).toContainText(en("exports.results.removed"));
+  await expect(page.getByRole("tab", { name: en("exports.results"), exact: true })).toBeFocused();
   expect(sent("user_backup.artifact")).toHaveLength(2);
   expect(errors).toEqual([]);
 });
 
+test("a preview of a file that went meanwhile offers no vain retry and corrects the list behind it", async ({ page }) => {
+  const schedule = own(1);
+  const { userBackups } = await openExports(page, { state: { schedules: [schedule], results: [exportResult(1, schedule)], contents: { [executionId(1)]: content() } } });
+  await page.getByRole("tab", { name: en("exports.results"), exact: true }).click();
+  userBackups.results[0]!.available = false;
+  await result(page, 1).getByRole("button", { name: /^Preview the export/ }).click();
+  const preview = page.locator("[data-export-preview]");
+  await expect(preview).toContainText(en("exports.reason.notFound"));
+  await expect(button(preview, en("viewState.retry"))).toHaveCount(0);
+  await expect(result(page, 1)).toContainText(en("exports.results.removed"));
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("tab", { name: en("exports.results"), exact: true })).toBeFocused();
+});
+
 test("the recovery is read only when opened, names nobody, and deletes a file after its size and dates are shown", async ({ page }) => {
   const mine = own(1);
-  const files = [1, 2].map(n => ({ executionId: executionId(n), state: "succeeded" as const, recoveryState: "pending" as const, dueAt: from(-n * 24 * HOUR), finishedAt: from(-n * 24 * HOUR), bytes: n * 1_048_576 }));
+  const files = [1, 2].map(n => ({ executionId: executionId(n), state: "succeeded" as const, recoveryState: "pending" as const, dueAt: from(-n * 24 * HOUR), finishedAt: from(-n * 24 * HOUR + 5 * 60_000), bytes: n * 1_048_576 }));
   const { sent, userBackups, errors } = await openExports(page, { as: "account", installationPermissions: ["backups:manage"], state: { schedules: [mine], files } });
   expect(sent("user_export.recovery_list")).toHaveLength(0);
   await button(page, en("exports.recovery.title")).click();
@@ -375,8 +492,9 @@ test("the recovery is read only when opened, names nobody, and deletes a file af
   const file = part.locator(`[data-export-file="${executionId(2)}"]`);
   await file.getByRole("button").click();
   const dialog = page.getByRole("alertdialog");
-  await expect(dialog.locator("[data-export-file-preview]")).toContainText(en("exports.recovery.size"));
-  await expect(dialog).toContainText("2");
+  const facts = dialog.locator("[data-export-file-preview]");
+  await expect(facts).toContainText("2.0 MiB");
+  for (const at of [files[1]!.dueAt, files[1]!.finishedAt]) await expect(facts).toContainText(new Date(at).toLocaleString("en", { dateStyle: "medium", timeStyle: "short" }));
   await page.keyboard.press("Escape");
   await expect(file.getByRole("button")).toBeFocused();
   expect(sent("user_export.recovery_cleanup")).toHaveLength(0);
@@ -413,16 +531,21 @@ test("says what is missing before there can be a schedule", async ({ page }) => 
   };
   await expect(page.locator("[data-exports-off]")).toContainText("--user-backup-enabled");
   await expect(page.locator("[data-export-new]")).toHaveCount(0);
+  const view = page.locator("[data-exports-view]");
   const policy = { ...userBackups.policy, enabled: true };
   // A regained focus reads again after two seconds of rest.
   await expect(async () => { await reread({ policy, projects: [] }); await expect(page.getByText(en("exports.blocked.noProject"), { exact: true })).toBeVisible({ timeout: 500 }); }).toPass();
+  expect(await accessibilityFaults(view)).toEqual([]);
   await expect(async () => { await reread({ projects: PROJECTS, targets: [] }); await expect(page.getByText(en("exports.blocked.noTarget"), { exact: true })).toBeVisible({ timeout: 500 }); }).toPass();
   await expect(async () => { await reread({ targets: ["local"], policy: { ...policy, maxSchedules: 1 }, schedules: [own(1, { owner: { kind: "installation" } })] }); await expect(page.getByText(en("exports.blocked.limit", { limit: 1 }), { exact: true })).toBeVisible({ timeout: 500 }); }).toPass();
   await expect(page.locator("[data-export-new]")).toBeDisabled();
   await expect(async () => { await reread({ busy: true }); await expect(page.getByText(en("exports.verdict.busy"), { exact: true })).toBeVisible({ timeout: 500 }); }).toPass();
+  await expect(row(page, 1)).toHaveAttribute("data-state", "waiting");
+  await expect(row(page, 1)).toContainText(en("exports.state.waiting.busy"));
   await expect(row(page, 1).getByRole("switch")).toBeDisabled();
   // The operator switched it off again: a schedule stays, can be switched off, and nothing promises a next run.
   await expect(async () => { await reread({ busy: false, policy: { ...policy, enabled: false } }); await expect(page.locator("[data-exports-off]")).toBeVisible({ timeout: 500 }); }).toPass();
+  await expect(row(page, 1)).toContainText(en("exports.state.waiting.off"));
   await expect(row(page, 1)).toContainText(en("exports.noNext"));
   await expect(row(page, 1).getByRole("switch")).toBeEnabled();
 });
@@ -452,12 +575,14 @@ test("follows a running export at a slowing pace, and stops once it is over", as
   // The next pause starts once the answer is drawn.
   await expect(page.locator("[data-exports-view] [aria-busy]")).toHaveCount(0);
   await page.clock.runFor(6_000);
+  await quiet(page);
   expect(reads()).toBe(before + 1);
   userBackups.schedules[0]!.lastResult = exportResult(1, schedule, { dueAt: from(-1_000) });
   await page.clock.runFor(6_000);
   await expect(row(page, 1)).toHaveAttribute("data-state", "onTime");
   const after = reads();
   await page.clock.runFor(10 * 60_000);
+  await quiet(page);
   expect(reads()).toBe(after);
 });
 
@@ -482,13 +607,34 @@ test("a controller without a free large slot leaves the schedules on screen, and
 
 test("with more schedules on than a lowered limit allows, each says so and is switched off in place", async ({ page }) => {
   const policy = { enabled: true, minIntervalSeconds: 3_600, maxSchedules: 1, maxBytes: 1, timeoutSeconds: 1, queueLimit: 1, retainCount: 100, retainDays: 365 };
-  const { userBackups } = await openExports(page, { as: "account", state: { policy, schedules: [own(1, { reason: "policy" }), own(2, { projectId: API, reason: "policy" })] } });
+  await openExports(page, { as: "account", state: { policy, schedules: [own(1), own(2, { projectId: API })] } });
   for (const n of [1, 2]) await expect(row(page, n)).toContainText(en("exports.tooManyOn", { limit: 1 }));
-  // The controller lets the other one run once enough are off.
-  userBackups.override = call => { if (call.operation === "user_backup.save") userBackups.schedules[0]!.reason = null; return null; };
   await row(page, 2).getByRole("switch").click();
   await expect(row(page, 2)).toHaveAttribute("data-state", "off");
   await expect(row(page, 1)).toHaveAttribute("data-state", "onTime");
+});
+
+test("a schedule that should have run days ago is called late, not on time", async ({ page }) => {
+  await openExports(page, { state: { schedules: [own(1, { nextAt: from(-72 * HOUR) })] } });
+  await expect(row(page, 1)).toHaveAttribute("data-state", "late");
+  await expect(row(page, 1)).toContainText(en("exports.wasDue", { age: "3 days ago" }));
+  await expect(page.getByText(en("exports.verdict.late"), { exact: true })).toBeVisible();
+});
+
+test("keeps a row on one line on a laptop, and the chosen interval readable in both themes", async ({ page }) => {
+  await page.setViewportSize({ width: 1366, height: 768 });
+  await openExports(page, { state: { schedules: [own(1, { owner: OTHER })] } });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(1366);
+  const [name, action] = [await row(page, 1).getByRole("heading").boundingBox(), await edit(page, 1).boundingBox()];
+  expect(Math.abs(name!.y - action!.y)).toBeLessThan(16);
+  await edit(page, 1).click();
+  await expect(page.locator("[data-export-owner]")).toContainText(en("exports.ownerIs", { owner: "acct-other" }));
+  const chosen = editor(page).locator("label", { has: page.getByRole("radio", { name: en("exports.every.daily"), exact: true }) });
+  await expect(editor(page).getByRole("radio", { name: en("exports.every.daily"), exact: true })).toBeChecked();
+  for (const theme of ["light", "dark"]) {
+    await page.evaluate(name => document.documentElement.classList.toggle("dark", name === "dark"), theme);
+    await expect.poll(() => contrast(chosen), { message: theme }).toBeGreaterThan(4.5);
+  }
 });
 
 for (const locale of ["en", "pl"] as const) {

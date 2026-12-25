@@ -44,28 +44,39 @@ const active = (result: UserExportResultDto | null) => result?.state === "queued
 
 export type ScheduleState =
   | { kind: "onTime" | "running" | "off" }
+  /** Due for a while, but not started. */
+  | { kind: "late" }
+  /** On and in order, but nothing runs now: the operator switched all exports off, or the controller takes no work. */
+  | { kind: "waiting"; reason: "off" | "busy" }
   | { kind: "suspended"; reason: UserScheduleSuspension }
   /** On, but its last export or its clean-up did not succeed, or the next one will be refused. */
   | { kind: "attention"; reason: UserExportReason | "retention" };
 
-export function scheduleState(schedule: UserScheduleDto): ScheduleState {
-  const { enabled, suspended, reason, lastResult, version, retention } = schedule;
+/** A schedule that is due starts within a second; after this time something holds it back. */
+export const LATE_MS = 5 * 60_000;
+
+export function scheduleState(schedule: UserScheduleDto, { policy, busy }: ExportsOverview, now: number): ScheduleState {
+  const { enabled, suspended, reason, lastResult, version, retention, nextAt } = schedule;
   if (!enabled) return { kind: "off" };
   if (suspended !== null) return { kind: "suspended", reason: suspended };
+  if (!policy.enabled) return { kind: "waiting", reason: "off" };
+  if (busy && reason === "busy") return { kind: "waiting", reason: "busy" };
   if (reason !== null) return { kind: "attention", reason };
   if (active(lastResult)) return { kind: "running" };
   // A result of an older version says nothing about the settings that replaced it.
   if (lastResult !== null && lastResult.version === version && lastResult.state !== "succeeded") return { kind: "attention", reason: lastResult.reason ?? "failed" };
-  return retention === "failed" ? { kind: "attention", reason: "retention" } : { kind: "onTime" };
+  if (retention === "failed") return { kind: "attention", reason: "retention" };
+  if (busy) return { kind: "waiting", reason: "busy" };
+  return { kind: nextAt !== null && now - Date.parse(nextAt) > LATE_MS ? "late" : "onTime" };
 }
 
-export const needsAttention = (schedule: UserScheduleDto): boolean => ["suspended", "attention"].includes(scheduleState(schedule).kind);
+const needsAttention = ({ kind }: ScheduleState): boolean => kind === "suspended" || kind === "attention";
 
 /** Schedules that need the user first, then by the next export; those that are off come last. */
-export function sortSchedules(schedules: readonly UserScheduleDto[]): UserScheduleDto[] {
-  const rank = (schedule: UserScheduleDto) => (needsAttention(schedule) ? 0 : schedule.enabled ? 1 : 2);
+export function sortSchedules(overview: ExportsOverview, now: number): UserScheduleDto[] {
+  const rank = (schedule: UserScheduleDto) => (needsAttention(scheduleState(schedule, overview, now)) ? 0 : schedule.enabled ? 1 : 2);
   const next = ({ nextAt }: UserScheduleDto) => (nextAt === null ? Infinity : Date.parse(nextAt));
-  return [...schedules].sort((a, b) => rank(a) - rank(b) || (next(a) === next(b) ? 0 : next(a) - next(b)) || (a.scheduleId < b.scheduleId ? -1 : 1));
+  return [...overview.schedules].sort((a, b) => rank(a) - rank(b) || (next(a) === next(b) ? 0 : next(a) - next(b)) || (a.scheduleId < b.scheduleId ? -1 : 1));
 }
 
 export interface ExportsVerdict {
@@ -74,17 +85,15 @@ export interface ExportsVerdict {
   count: number;
 }
 
-/** A schedule that is due starts within a second; after this time something holds it back. */
-const LATE_MS = 5 * 60_000;
-
-export function exportsVerdict({ policy, busy, schedules }: ExportsOverview, now: number): ExportsVerdict {
-  const count = schedules.filter(needsAttention).length;
+export function exportsVerdict(overview: ExportsOverview, now: number): ExportsVerdict {
+  const { policy, busy, schedules } = overview;
+  const states = schedules.map(schedule => scheduleState(schedule, overview, now));
+  const count = states.filter(needsAttention).length;
   if (!policy.enabled) return { tone: "attention", text: "off", count };
   if (busy) return { tone: "attention", text: "busy", count };
   if (count > 0) return { tone: "attention", text: "attention", count };
-  const running = schedules.filter(({ enabled }) => enabled);
-  if (running.length === 0) return { tone: "unknown", text: "paused", count };
-  if (running.some(({ nextAt }) => nextAt !== null && now - Date.parse(nextAt) > LATE_MS)) return { tone: "attention", text: "late", count };
+  if (states.every(({ kind }) => kind === "off")) return { tone: "unknown", text: "paused", count };
+  if (states.some(({ kind }) => kind === "late")) return { tone: "attention", text: "late", count };
   return { tone: "good", text: "good", count };
 }
 
@@ -98,6 +107,10 @@ export function nextExport({ policy, schedules }: ExportsOverview): UserSchedule
   }
   return next;
 }
+
+/** The latest export of all schedules that is over, however it ended. */
+export const lastExport = ({ schedules }: ExportsOverview): UserExportResultDto | null =>
+  schedules.flatMap(({ lastResult }) => (lastResult === null || active(lastResult) ? [] : [lastResult])).sort((a, b) => Date.parse(b.dueAt) - Date.parse(a.dueAt))[0] ?? null;
 
 export type NewScheduleBlocker = "busy" | "noProject" | "noTarget" | "limit";
 
@@ -249,6 +262,13 @@ export const FIELD_KEYS = Object.freeze({
   enabled: "exports.field.enabled",
 } as const satisfies Record<Field | "enabled", TranslationKey>);
 
+/** What a draft says in one field, as typed where it is no valid value yet. */
+export function draftText(draft: ScheduleDraft, field: Field, projectName: (projectId: string) => string, t: Translate, locale: Locale): string {
+  const seconds = draftInterval(draft);
+  if (field === "interval") return seconds === null ? draft.amount : cadence(seconds, t, locale);
+  return field === "projectId" ? projectName(draft.projectId) : draft[field];
+}
+
 /** The settings as named, readable fields, for a difference. */
 export function settingsRecord(settings: Omit<UserScheduleSettings, "scope">, projectName: (projectId: string) => string, t: Translate, locale: Locale): DiffRecord {
   return {
@@ -271,6 +291,19 @@ export function mergeResults(known: ExportResults | null, fresh: ExportResults):
 export function appendResults(known: ExportResults, older: ExportResults): ExportResults {
   const seen = new Set(known.results.map(({ executionId }) => executionId));
   return { results: [...known.results, ...older.results.filter(({ executionId }) => !seen.has(executionId))], nextCursor: older.nextCursor };
+}
+
+/**
+ * Why the controller would refuse to open the file of `result`, as far as the overview tells: it obeys the operator's
+ * rules of today. `activeProject` answers for the projects the session lists, because the overview leaves out archived
+ * ones the operator may still allow. The place of a file made by earlier settings is unknown, so such a file is offered.
+ */
+export function contentRefused(result: UserExportResultDto, { policy, projects, targets, schedules }: ExportsOverview, activeProject: (projectId: string) => boolean): "off" | "project" | "target" | null {
+  if (!policy.enabled) return "off";
+  if (activeProject(result.projectId) && !projects.some(({ projectId }) => projectId === result.projectId)) return "project";
+  const schedule = schedules.find(({ scheduleId }) => scheduleId === result.scheduleId);
+  // Without a project to export the overview names no place at all.
+  return projects.length > 0 && schedule?.version === result.version && !targets.includes(schedule.targetId) ? "target" : null;
 }
 
 // The content of one export ---------------------------------------------------------
@@ -327,6 +360,27 @@ const ONE_UNIT: Readonly<Record<number, TranslationKey>> = Object.freeze({ 60: "
 /** How often, as a sentence says it: "every day", "every 90 minutes". */
 export const cadence = (seconds: number, t: Translate, locale: Locale): string =>
   t(ONE_UNIT[seconds] ?? "exports.cadence.other", { interval: formatInterval(locale, seconds, "long") });
+
+/** A name for every schedule: its project alone, and what sets it apart where the project has more of them. */
+export function scheduleNames(schedules: readonly UserScheduleDto[], projectName: (projectId: string) => string, t: Translate, locale: Locale): ReadonlyMap<string, string> {
+  const names = new Map<string, string>();
+  const taken = new Map<string, number>();
+  for (const schedule of schedules) {
+    const others = schedules.filter(({ scheduleId, projectId }) => projectId === schedule.projectId && scheduleId !== schedule.scheduleId);
+    const name = [
+      projectName(schedule.projectId),
+      ...(others.length > 0 ? [cadence(schedule.intervalSeconds, t, locale)] : []),
+      ...(others.some(({ targetId }) => targetId !== schedule.targetId) ? [t("exports.to", { target: schedule.targetId })] : []),
+      ...(others.some(({ owner }) => !sameOwner(owner, schedule.owner)) ? [t("exports.ownerIs", { owner: ownerName(schedule.owner, t) })] : []),
+    ].join(" · ");
+    const times = (taken.get(name) ?? 0) + 1;
+    taken.set(name, times);
+    names.set(schedule.scheduleId, times === 1 ? name : `${name} (${times})`);
+  }
+  return names;
+}
+
+export const ownerName = (owner: UserScheduleDto["owner"], t: Translate): string => (owner.kind === "account" ? owner.accountId : t(`exports.owner.${owner.kind}`));
 
 /** The time left until `at`, in the largest unit that says enough; null once it passed. */
 export function formatUntil(locale: Locale, at: number, now: number): string | null {
@@ -394,4 +448,6 @@ const READ_KEYS = Object.freeze({
   access: "exports.read.access", busy: "exports.read.busy", unavailable: "exports.read.unavailable", failed: "exports.read.failed",
 } as const satisfies Record<ReadFailure, TranslationKey>);
 
-export const readFailureText = (failure: ReadFailure, reason: string | null, t: Translate): string => t(explained(reason) ?? READ_KEYS[failure]);
+/** Of the reads only the content of an export is refused by the operator's rules. */
+export const readFailureText = (failure: ReadFailure, reason: string | null, t: Translate): string =>
+  t(reason === "user_backup_policy" ? "exports.reason.policyContent" : explained(reason) ?? READ_KEYS[failure]);
