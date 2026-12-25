@@ -22,7 +22,7 @@ const TableLoading = () => <ViewLoading shape="table" />;
 const TextLoading = () => <ViewLoading shape="text" />;
 const FiguresLoading = () => <ViewLoading shape="figures" />;
 
-export const DevVaultDashboard = dynamic(() => orUnavailable(import("@/features/dev-vault/dev-vault-dashboard").then(part => part.DevVaultDashboard)), { ssr: false, loading: TextLoading });
+export const VaultView = dynamic(() => orUnavailable(import("@/features/dev-vault/vault-view").then(part => part.VaultView)), { ssr: false, loading: TableLoading });
 export const TelemetryDashboard = dynamic(() => orUnavailable(import("@/features/telemetry/telemetry-dashboard").then(part => part.TelemetryDashboard)), { ssr: false, loading: FiguresLoading });
 export const BackupsSection = dynamic(() => orUnavailable(import("@/features/backups/backups-section").then(part => part.BackupsSection)), { ssr: false, loading: TableLoading });
 export const UserSchedulesSection = dynamic(() => orUnavailable(import("@/features/backups/user-schedules-section").then(part => part.UserSchedulesSection)), { ssr: false, loading: TextLoading });

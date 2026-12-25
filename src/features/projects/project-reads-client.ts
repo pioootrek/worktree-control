@@ -37,6 +37,11 @@ import {
   isSystemOperationId, parseSystemInput, systemMutationIds, type SystemInput, type SystemMutationId, type SystemOperationId,
 } from "@/shared/contracts/system-operations";
 import { decodeSystemResult, type SystemResult } from "@/shared/contracts/system-results";
+import {
+  isVaultOperationId, parseVaultInput, VAULT_BODY_BYTES, vaultMutationIds, vaultValueWrites,
+  type VaultInput, type VaultMutationId, type VaultOperationId,
+} from "@/shared/contracts/vault-operations";
+import { decodeVaultResult, type VaultResult } from "@/shared/contracts/vault-results";
 import { pageLargeRequests, type LargeRequestPriority } from "@/features/projects/large-request-gate";
 import { knowledgeThreadContentConfirms, knowledgeWriteConfirmationFault } from "@/features/knowledge/knowledge-write-confirmation";
 import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attachment-answers";
@@ -229,6 +234,10 @@ import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attach
  * System operations (D3-8a). `systemOperation` sends one of the twelve storage, server limit, runtime log, MCP
  * diagnostics, directory and Godot Web operations: the seven reads under the read rules, the four retained writes under
  * the single-send and key rules of a project mutation, and the absolute server limit once, without a key.
+ *
+ * The DEV Vault (D3-9). `vaultOperation` sends one of its six operations: the three reads under the read rules, the
+ * three writes under the single-send and key rules of a project mutation. `vault.read` alone answers with values and
+ * only an import or an update sends them; nothing here keeps either.
  *
  * Nothing here sends to the retired `/api/knowledge` route: every request is
  * `POST /api/operations/{id}`. `tabCoordinationEnd` gives the handle's end
@@ -516,7 +525,7 @@ export async function openEventStream(credential: ProjectReadCredential, signal:
  */
 async function post(prepared: Prepared,
   operation: ProjectReadOperationId | CoordinationOperationId | KnowledgeOperationId | ProjectMutationId | ClaimOperationId | RuntimeOperationId | ConfigurationOperationId
-    | TestRunOperationId | SystemOperationId,
+    | TestRunOperationId | SystemOperationId | VaultOperationId,
   input: object,
   signal: AbortSignal | undefined,
   options: { presentation?: string; mutation?: boolean; idempotencyKey?: string; serialized?: string; responseBytes?: number } = {}): Promise<unknown> {
@@ -1868,6 +1877,70 @@ export async function systemOperation<N extends SystemOperationId>(credential: P
       throw write ? sentWriteFailure(error) : error;
     }
   }, write);
+}
+
+// The DEV Vault (D3-9) -----------------------------------------------------------
+
+export type VaultReadId = Exclude<VaultOperationId, VaultMutationId>;
+
+export function isVaultMutationId(operation: unknown): operation is VaultMutationId {
+  return typeof operation === "string" && (vaultMutationIds as readonly string[]).includes(operation);
+}
+
+/**
+ * The checked copy of a Vault answer for the parsed request: `decodeVaultResult` decides its shape, and the answer must
+ * name the registration and the entry asked for, the name a write gave, and the revision that follows the expected one.
+ */
+function vaultAnswer<N extends VaultOperationId>(operation: N, request: VaultInput<N>, answer: unknown): VaultResult<N> {
+  let result: VaultResult<N>;
+  try { result = decodeVaultResult(operation, answer); } catch { throw malformed(); }
+  const sent = request as { registrationId?: string; entryId?: string; name?: string; expectedRevision?: number };
+  const got = result as { registrationId?: string; entryId?: string; name?: string; revision?: number };
+  if (got.registrationId !== sent.registrationId) throw mismatched();
+  if (sent.entryId !== undefined && got.entryId !== sent.entryId) throw mismatched();
+  if (sent.name !== undefined && got.name !== sent.name) throw mismatched();
+  if (operation === "vault.import" && got.revision !== 1) throw mismatched();
+  if (sent.expectedRevision !== undefined && got.revision !== sent.expectedRevision + 1) throw mismatched();
+  return result;
+}
+
+/**
+ * One operation of the DEV Vault (D3-9) as `POST /api/operations/<id>`, under the same credential, bounds and tab
+ * coordination as every other request here. The input must pass the shared `parseVaultInput` and never carries
+ * `idempotencyKey`.
+ *
+ * A read never carries a key. A write takes at most one, is sent at most once and reports an unclassified failure after
+ * sending with the effect `unknown`. Values travel only in the answer of `vault.read` and in the body of an import or
+ * update, which may be `VAULT_BODY_BYTES` long and waits for one of the page's large slots. An answer is delivered only
+ * as the checked copy `vaultAnswer` gives.
+ */
+export async function vaultOperation<N extends VaultOperationId>(credential: ProjectReadCredential, operation: N, input: object,
+  options: { idempotencyKey?: string; signal?: AbortSignal; tab?: TabCoordination } = {}): Promise<VaultResult<N>> {
+  const prepared = prepare(credential);
+  if (!isVaultOperationId(operation)) throw localError("unknown_operation");
+  const raw = plainInput(input);
+  if (Object.prototype.hasOwnProperty.call(raw, "idempotencyKey")) throw localError("invalid_input");
+  const { idempotencyKey: key, signal, tab } = options;
+  const write = isVaultMutationId(operation);
+  if (key !== undefined && (!write || typeof key !== "string" || !IDEMPOTENCY_KEY.test(key))) throw localError("invalid_idempotency_key");
+  let serialized: string;
+  // The parsed body as sent: the answer is confirmed against it, never against `raw`, which the caller may change.
+  let request: VaultInput<N>;
+  try { serialized = JSON.stringify(raw); request = parseVaultInput(operation, JSON.parse(serialized)); } catch { throw localError("invalid_input"); }
+  const large = (vaultValueWrites as readonly string[]).includes(operation);
+  if (new TextEncoder().encode(serialized).byteLength > (large ? VAULT_BODY_BYTES : PROJECT_MUTATION_BODY_BYTES)) throw localError("request_too_large");
+  const send = () => coordinated(prepared, tab, signal, async presentation => {
+    try {
+      const answer = await post(prepared, operation, raw, signal, {
+        ...(presentation === undefined ? {} : { presentation }), ...(write ? { mutation: true } : {}),
+        ...(key === undefined ? {} : { idempotencyKey: key }), serialized,
+      });
+      return vaultAnswer(operation, request, answer);
+    } catch (error) {
+      throw write ? sentWriteFailure(error) : error;
+    }
+  }, write);
+  return large ? pageLargeRequests.run("high", signal, send) : send();
 }
 
 /**

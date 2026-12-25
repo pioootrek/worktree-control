@@ -74,16 +74,14 @@ export function FieldDiffView({ before, after, masked, fieldLabel = name => name
           return (
             <div key={index} className="border-t py-1">
               <div className="px-2 pb-0.5 font-sans break-words text-muted-foreground">{fieldLabel(row.name)}</div>
-              {row.masked ? (
-                <p className="flex items-center gap-1.5 border-l-2 border-transparent px-2 font-sans">
-                  <LockKeyhole aria-hidden className="size-3 shrink-0" />{t(`diff.masked.${row.kind}`)}
-                </p>
-              ) : (
-                <Pair>
-                  <Cell side="before" kind={row.kind} segments={row.before} />
-                  <Cell side="after" kind={row.kind} segments={row.after} />
-                </Pair>
-              )}
+              <Pair>
+                {row.masked ? <><MaskedCell side="before" kind={row.kind} /><MaskedCell side="after" kind={row.kind} /></> : (
+                  <>
+                    <Cell side="before" kind={row.kind} segments={row.before} />
+                    <Cell side="after" kind={row.kind} segments={row.after} />
+                  </>
+                )}
+              </Pair>
             </div>
           );
         }}
@@ -105,7 +103,7 @@ function DiffFrame({ label, beforeLabel, afterLabel, added, removed, beforeText,
   const heading = (sign: string, name: string, text: string) => (
     <div className="flex min-w-0 items-center justify-between gap-1 px-2 py-1 text-muted-foreground">
       <span className="min-w-0 break-words"><span aria-hidden className="font-mono">{sign} </span>{name}</span>
-      <CopyButton value={text} label={t("diff.copySide", { side: name })} />
+      <CopyButton value={text} dropOn={text} label={t("diff.copySide", { side: name })} />
     </div>
   );
   return (
@@ -174,10 +172,30 @@ const TONE: Record<Side, { cell: string; word: string }> = {
   after: { cell: "border-success-foreground bg-success", word: "bg-success-foreground/25" },
 };
 
+/** The side a line or field is missing from, where the sides stand beside each other. */
+const Absent = () => <div aria-hidden className="hidden bg-muted/50 lg:@2xl:block" />;
+const signOf = (side: Side, same: boolean) => <span aria-hidden className="w-[2ch] shrink-0 font-mono font-semibold select-none">{same ? "" : side === "before" ? "−" : "+"}</span>;
+
+/** One side of a secret field. What became of its value stands once; the side before it repeats only that there was one. */
+function MaskedCell({ side, kind }: { side: Side; kind: DiffKind }) {
+  const { t } = useI18n();
+  if (kind === (side === "before" ? "added" : "removed")) return <Absent />;
+  const same = kind === "same";
+  const repeated = side === "before" && kind !== "removed";
+  return (
+    <div aria-hidden={repeated || undefined}
+      className={cn("min-w-0 items-center border-l-2 px-2 font-sans", repeated ? "hidden lg:@2xl:flex" : "flex", same ? "border-transparent" : TONE[side].cell)}>
+      {signOf(side, same)}
+      <LockKeyhole aria-hidden className="mr-1.5 size-3 shrink-0" />
+      <span className="min-w-0 wrap-anywhere">{t(repeated ? "diff.hidden" : `diff.masked.${kind}`)}</span>
+    </div>
+  );
+}
+
 /** One side of a row. An unchanged row shows both sides only when they stand side by side. */
 function Cell({ side, kind, segments, number }: { side: Side; kind: DiffKind; segments: DiffSegment[] | null; number?: number }) {
   const { t } = useI18n();
-  if (!segments) return <div aria-hidden className="hidden bg-muted/50 lg:@2xl:block" />;
+  if (!segments) return <Absent />;
   const same = kind === "same";
   const repeated = same && side === "before";
   const Word = side === "before" ? "del" : "ins";
@@ -187,7 +205,7 @@ function Cell({ side, kind, segments, number }: { side: Side; kind: DiffKind; se
     <div aria-hidden={repeated || undefined}
       className={cn("min-w-0 border-l-2 px-2", repeated ? "hidden lg:@2xl:flex" : "flex", same ? "border-transparent" : TONE[side].cell)}>
       {number !== undefined && <span className="w-[5ch] shrink-0 pr-[1ch] text-right text-foreground/70 select-none">{number}</span>}
-      <span aria-hidden className="w-[2ch] shrink-0 font-semibold select-none">{same ? "" : side === "before" ? "−" : "+"}</span>
+      {signOf(side, same)}
       <span className="min-w-0 grow wrap-anywhere whitespace-pre-wrap">
         {!same && <span className="sr-only select-none">{t(meaning)} </span>}
         {number === undefined && segments.every(segment => segment.text === "")

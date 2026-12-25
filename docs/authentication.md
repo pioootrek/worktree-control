@@ -2166,7 +2166,9 @@ Knowledge roles. Individual human accounts use the protected membership workflow
 under [account mode](#account-mode-better-auth). ENV roles are not implemented.
 Runtime credential scopes and optional expiry are available through A2 below. The
 shared policy denies reserved ENV actions; the existing DEV vault continues to
-require its separate signed proof and exact grants, with `use` unavailable.
+require its separate signed proof and exact grants, with `use` unavailable. On
+the integration branch the DEV Vault follows
+[the `secrets` role](#keep-development-credentials-integration-branch) instead.
 
 Full backups retain bindings, revisions, tombstones and audit. As with existing
 credentials, restoring an older snapshot can restore older authorization state.
@@ -2201,7 +2203,7 @@ stored owner sponsor. Both credential and delegation expiry apply. A sponsor
 is derived from the authenticated owner session; callers cannot supply one.
 The owner's session may expire without ending durable sponsorship. Revoking the
 owner principal blocks sponsored authority. Knowledge grants, DEV vault grants
-and remote-verification grants remain independent.
+(release candidate only) and remote-verification grants remain independent.
 Adding actions to a delegation never widens an existing credential. Issue a new
 credential with the intended ceiling; rotation can only preserve or narrow it.
 These actions assign no manager role and grant no ENV or secret access.
@@ -2716,7 +2718,7 @@ The table below describes the release candidate unless marked otherwise.
 | Agent HTTP Knowledge and online Knowledge CLI | Individual agent credential, current principal and resource grants in `IdentityService` and `KnowledgeService` |
 | Agent MCP tools/resources | Per-request bearer resolution, session binding and shared Knowledge/runtime/configuration/verification policy; retained results reauthorize |
 | Agent remote verification | Existing submitter/project and worker/project/preset checks remain independent |
-| Agent DEV vault | Existing explicit vault grants and separate Ed25519 owner proof remain required |
+| Agent DEV vault (release candidate only) | Existing explicit vault grants and separate Ed25519 owner proof remain required. The integration branch uses the [Vault operations](dev-environment-vault.md#use-the-vault) with the `secrets` role |
 | Public identity bootstrap/admin, broad dashboard/runtime API, directories, ENV, TLS and storage cleanup | Denied before effects; cookies and machine tokens gain no installation authority |
 | Cookie downloads/attachments/exports, SSE (release candidate only; the integration branch uses `events.subscribe`), Godot preview, backups/restore and schedules | Unsupported and denied; use converted operations or protected operator workflows |
 | Agent attachments/exports/schedules | Only existing explicit Knowledge permissions and resource checks; no runtime right implies them |
@@ -3011,8 +3013,9 @@ sign-out across a reload; it is never authority.
 The release candidate has no live updates in account mode. On the integration
 branch the dashboard follows changes with `events.subscribe` on the same
 session cookie. Accounts can also use storage, logs, configuration, project
-management and the Godot Web preview, as far as their permissions allow. The
-DEV vault, installation backups and export schedules are not offered to
+management, the Godot Web preview and the
+[DEV vault](dev-environment-vault.md#use-the-dashboard), as far as their
+permissions allow. Installation backups and export schedules are not offered to
 accounts.
 Account mode of the release candidate excludes runtime downloads, ENV and DEV vault administration, backups,
 schedules, project registration and settings, Godot Web preview, and the broad

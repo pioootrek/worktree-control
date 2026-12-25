@@ -5,10 +5,15 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { cn } from "@/lib/utils";
 
 /** A part of a view kept closed: its title opens it, and `value` is its main figure, readable without opening. */
-export function Disclosure({ title, value, children, className, ...props }: Omit<ComponentProps<"section">, "title"> & { title: string; value?: ReactNode }) {
+export function Disclosure({ title, value, defaultOpen = false, children, className, ...props }: Omit<ComponentProps<"section">, "title"> & {
+  title: string;
+  value?: ReactNode;
+  /** Open from the start, where the state of the view asks for it. */
+  defaultOpen?: boolean;
+}) {
   return (
     <section className={cn("min-w-0 border-t", className)} {...props}>
-      <Collapsible>
+      <Collapsible defaultOpen={defaultOpen}>
         <div className="relative flex min-h-10 flex-wrap items-center justify-between gap-x-4 gap-y-0.5 py-2 text-sm">
           <h3 className="min-w-0 font-medium">
             <CollapsibleTrigger className="group flex items-center gap-1.5 rounded-sm text-left outline-none after:absolute after:inset-0 after:rounded-sm focus-visible:after:ring-2 focus-visible:after:ring-ring">

@@ -32,6 +32,7 @@ import { accountOperationsFixture, answerAccountOperation, publicError, type Acc
 import { createCoordination, isCoordinationOperation, type CoordinationCredential, type CoordinationFixture } from "./coordination-fixture";
 import { answerSubscription, installEventStreams, isEventSubscription, quiet, type FixtureEventSubscriptions } from "./event-fixture";
 import { answerSystem, createSystem, isSystemOperation, type FixtureSystem, type RetainedAnswers, type SystemCall, type SystemRegistration, type SystemStore } from "./system-fixture";
+import { answerVault, createVault, isVaultOperation, type FixtureVault, type VaultCall } from "./vault-fixture";
 import {
   admitTestRun, decideTestRun, isKeyedTestRunWrite, isTestRunMutation, isTestRunOperation, type FixtureTestQueue, type FixtureTestRun,
 } from "./test-run-fixture";
@@ -262,6 +263,8 @@ export interface AccountFixture {
   committedTestRuns: Map<string, TestRunOperationId>;
   /** The system operations (D3-8a): every call as it arrived, and a test's controls. */
   system: FixtureSystem;
+  /** The DEV Vault (D3-9): what it holds, every call as it arrived, and a test's controls. */
+  vault: FixtureVault;
   /** The event subscriptions as they arrived, and a test's refusal of the next ones. */
   events: FixtureEventSubscriptions;
   /** The installation's server limit and occupied slots. */
@@ -1311,6 +1314,7 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     testRunCalls: [],
     testRunOverride: null,
     system: createSystem(),
+    vault: { ...createVault(), actor: { kind: "account", accountId: "acct-1" } },
     events: { calls: [], refusal: null },
     serverCapacity: { enabled: false, limit: 2, used: 0, available: null, holders: [] },
     testQueue: { limit: 1, running: 0, queued: 0 },
@@ -1406,6 +1410,11 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
         authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, coordination: headers["coordination-session"] ?? null,
       } : null;
       if (systemCall) fixture.system.calls.push(systemCall);
+      const vaultCall: VaultCall | null = operation !== null && isVaultOperation(operation) ? {
+        operation, body, idempotencyKey: headers["idempotency-key"] ?? null,
+        authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, coordination: headers["coordination-session"] ?? null,
+      } : null;
+      if (vaultCall) fixture.vault.calls.push(vaultCall);
       if (fixture.holds.has(url.pathname)) { held.push({ path: url.pathname, route }); return; }
       const fail = (status: number, code: string) => route.fulfill({ status, json: { code, error: `Fixture ${code}` } });
       const requireSession = () => {
@@ -1664,6 +1673,15 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
                 : fixture.coordination.admit(request, operation, cookieCredential());
               const answer = await answerSystem(fixture.system, systemCall, refused, () => systemStoreOf(fixture), retainedSystem, fixture.errors);
               // A closed section gives up on its read before the answer arrives.
+              return (answer === "abort" ? route.abort("connectionreset")
+                : route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } })).catch(() => undefined);
+            }
+            if (vaultCall) {
+              const leaked = vaultCall.authorization !== null || vaultCall.productToken !== null;
+              if (leaked) fixture.errors.push(`Vault operation ${vaultCall.operation} carried a credential header`);
+              const refused = leaked ? publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null)
+                : fixture.coordination.admit(request, operation, cookieCredential());
+              const answer = await answerVault(fixture.vault, vaultCall, refused, () => ({ ...systemStoreOf(fixture), freshLogin: fixture.freshLogin.state === "satisfied" }), retainedSystem, fixture.errors);
               return (answer === "abort" ? route.abort("connectionreset")
                 : route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } })).catch(() => undefined);
             }

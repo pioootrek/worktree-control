@@ -42,6 +42,10 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   moves every Vault to a new key. `/api/dev-vault`, the `dev_vault` MCP tool and
   `vault --endpoint` are retired. See the
   [Vault guide](docs/dev-environment-vault.md).
+- **The DEV vault view of the dashboard works again, for accounts too.** It
+  finds, shows, copies, edits and compares entries, takes a `.env` and names its
+  errors by line, and shows the history and the recovery of a changed key. See
+  [Use the dashboard](docs/dev-environment-vault.md#use-the-dashboard).
 
 - **One dashboard for every session on the authorization integration branch.**
   Accounts and installation sessions use the same views, each limited to what

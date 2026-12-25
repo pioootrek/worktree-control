@@ -17,6 +17,7 @@ import { admitTestRun, decideTestRun, isKeyedTestRunWrite, isTestRunOperation, t
 import type { TestRunOperationId } from "../../src/shared/contracts/test-run-operations";
 import { answerSubscription, installEventStreams, isEventSubscription, quiet, type FixtureEventSubscriptions } from "./event-fixture";
 import { answerSystem, createSystem, disabledDiagnostics, isSystemOperation, type FixtureSystem, type SystemStore } from "./system-fixture";
+import { answerVault, createVault, isVaultOperation, type FixtureVault } from "./vault-fixture";
 import {
   COORDINATION_HEADER, createCoordination, installationIdentity, isCoordinationOperation,
   type CoordinationCredential, type CoordinationFixture, type OperationAnswer,
@@ -666,6 +667,8 @@ export async function mountDashboard(
     operationApi?: FixtureOperationApi;
     /** `system.override` from the first read on. */
     systemOverride?: FixtureSystem["override"];
+    /** The DEV Vault from the first read on; a test may also change `vault` later. */
+    vault?: Partial<FixtureVault>;
     /** Configuration revisions by registration ID; 1 when omitted. */
     configurationRevisions?: Record<string, number>;
     /** Runs once the fixture's routes are installed and before the first navigation, e.g. to add a route of its own. */
@@ -700,6 +703,7 @@ export async function mountDashboard(
   const system = createSystem();
   system.override = options.systemOverride ?? null;
   system.diagnostics = () => ({ ...disabledDiagnostics(), server: data.mcp, listen: data.listen });
+  const vault = Object.assign(createVault(), options.vault);
   const systemStore = (): SystemStore => ({
     capacity: data.capacity, installationPermissions: new Set(installationPermissions),
     registrations: data.projects.filter(({ project }) => !registry.unlisted?.includes(project.id)).map(snapshot => {
@@ -1008,6 +1012,13 @@ export async function mountDashboard(
           // The page may have given up on the request meanwhile.
           return (answer === "abort" ? route.abort("connectionreset") : route.fulfill({ status: answer.status, json: answer.json })).catch(() => undefined);
         }
+        // The DEV Vault (D3-9), recorded apart as well.
+        if (isVaultOperation(operation)) {
+          const call = { ...callOf(request, operation, body), operation };
+          vault.calls.push(call);
+          const answer = await answerVault(vault, call, coordination.admit(request, operation, credential), () => ({ ...systemStore(), freshLogin: true }), retained, errors);
+          return (answer === "abort" ? route.abort("connectionreset") : route.fulfill({ status: answer.status, json: answer.json })).catch(() => undefined);
+        }
         (operation === "project.worktrees" ? scans : operations).push(callOf(request, operation, body));
         const refused = coordination.admit(request, operation, credential);
         if (isProjectMutation(operation)) return answerMutation(route, operation, operations.at(-1)!, refused);
@@ -1062,7 +1073,7 @@ export async function mountDashboard(
   await page.goto(options.openWithToken === false ? `${origin}/` : `${origin}/#token=${accessToken}`);
   await quiet(page);
   return {
-    requests, errors, operations, scans, metricsCalls, coordination, mutations, configuration, tests, system, events,
+    requests, errors, operations, scans, metricsCalls, coordination, mutations, configuration, tests, system, vault, events,
     /** The installation runs in open mode from now on: a request with a credential is refused as such. */
     openInstallation: () => { openMode = true; },
   };
