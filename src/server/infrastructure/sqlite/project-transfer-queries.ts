@@ -106,11 +106,14 @@ export class ProjectTransferQueries {
       const result = { added: counts(key => added[key].length), present: counts(key => snapshot[key].length - added[key].length) };
       const projectId = snapshot.project.id as string;
       if (stored && RECORDS.every(({ key }) => added[key].length === 0)) return result;
-      if (!stored) this.insert("knowledge_projects", PROJECT_COLUMNS, [snapshot.project]);
+      // The project's row is the first protected one, new or changed, and it is written after the bulk. From that row until COMMIT ends,
+      // a killed process can leave an installation that needs `auth fence resume`, which revokes every credential.
+      if (!stored) this.database.pragma("defer_foreign_keys = ON");
       for (const { key, table, columns } of RECORDS) this.insert(table, columns, added[key]);
       const written = new Set(RECORDS.flatMap(({ key, kind }) => kind ? added[key].map(row => `${kind}:${String(row.id)}`) : []));
       const history = stored ? snapshot.history.filter(entry => written.has(`${String(entry.record_kind)}:${String(entry.record_id)}`)) : snapshot.history;
       this.insert("knowledge_history", HISTORY_COLUMNS, history);
+      if (!stored) this.insert("knowledge_projects", PROJECT_COLUMNS, [snapshot.project]);
       const imported = { historyRows: history.length };
       let revision = snapshot.project.revision as number;
       if (stored) {

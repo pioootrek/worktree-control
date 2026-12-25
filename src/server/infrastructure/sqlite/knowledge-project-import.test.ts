@@ -74,6 +74,22 @@ const refusedWithoutTrace = async (i: Installation, directory: string, destinati
   expect(i.objectCount()).toBe(objects);
 };
 
+it("writes the project's protected row after every record, so that a killed import seldom leaves the fence in doubt", async () => {
+  const from = source(), to = installation("Target"), seen: unknown[] = [];
+  to.database.function("records_so_far", (...counts: unknown[]) => { seen.push(counts); return null; });
+  const count = (table: string) => `(SELECT count(*) FROM ${table} WHERE project_id=NEW.id)`;
+  for (const event of ["INSERT", "UPDATE"]) to.database.exec(`CREATE TEMP TRIGGER before_project_${event} BEFORE ${event} ON main.knowledge_projects
+    BEGIN SELECT records_so_far(${["knowledge_threads", "knowledge_attachments", "knowledge_history"].map(count).join(",")}); END`);
+  await to.run(await from.exported(), null);
+  const history = from.rows("knowledge_history").length;
+  expect(seen).toEqual([[1, 1, history]]);
+  expect(to.database.pragma("foreign_key_check")).toEqual([]);
+  // An existing project: its revision changes after the new records.
+  from.content(WRITER, T1, "thread-2").thread({ projectId: PROJECT, title: "Next", body: "More" });
+  await to.run(await from.exported(), { projectId: PROJECT });
+  expect(seen).toEqual([[1, 1, history], [2, 1, history + 2]]);
+});
+
 describe("an import into an existing project", () => {
   it("adds what is missing with its history, counts the rest, and keeps the destination's name and local records", async () => {
     const from = source(), to = installation("Local"); to.project(PROJECT, "Local name");

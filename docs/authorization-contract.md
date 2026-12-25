@@ -3569,6 +3569,12 @@ idempotency record, so no import writes one from it. An imported approval is
 | Import or create, after it and before the transaction ends | As above | `outcome_unknown` | Runs again |
 | Import or create, after the transaction | The complete import | `outcome_unknown` | Import: everything is `present`. Create: `project_exists` |
 
+The project's row is protected by the [security fence](authentication.md#after-an-unclean-stop-or-a-storage-failure),
+as in every change of a project. An import writes it after all other records. A process killed
+between that row and the end of COMMIT leaves an installation that can need
+`auth fence resume` and the upgrade, which revoke credentials. For a bundle near the
+size limit that is less than a second, otherwise milliseconds.
+
 An export is refused in the data and state directories and among the attachment objects,
 also through a symbolic link. If another process takes the export's name between the last
 check and the rename, a file or a directory with content stays and the answer
