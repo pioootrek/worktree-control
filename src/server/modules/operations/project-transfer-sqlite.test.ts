@@ -174,16 +174,25 @@ describe("project transfers for their two surfaces", () => {
     expect((await fresh.rows("SELECT principal_id,authentication_method FROM knowledge_history WHERE record_kind='project'"))).toEqual([{ principal_id: "admin", authentication_method: "provider_session" }]);
   });
 
-  it("gives the installation token full authority in token mode and an agent without a grant none", async () => {
-    const { directory } = await bundle(), target = await installation("token");
-    const installationToken = await target.mint("api", presentedBearer(target.f.installationSecret));
-    const agent = await target.mint("mcp", await target.f.agent("bot"));
-    expect(await target.run(target.lifted(CREATE), { directory }, { context: agent })).toMatchObject(refused("forbidden", "permission_denied"));
-    expect(await target.run(target.lifted(CREATE), { directory }, { context: installationToken })).toMatchObject({ ok: true });
-    expect(await target.run(target.lifted(IMPORT), { projectId: PROJECT, directory }, { context: agent })).toMatchObject(refused("not_found", "resource_not_found"));
-    expect(await target.run(target.lifted(EXPORT), { projectId: PROJECT, directory: place(target, "bundle-agent") }, { context: agent })).toMatchObject(refused("not_found", "resource_not_found"));
+  it("gives the installation token full authority in token mode, where an agent token is not accepted", async () => {
+    const { directory } = await bundle(), target = await installation("token"), agent = await target.f.agent("bot");
+    for (const listener of ["api", "mcp", "worker"] as const) await expect(target.mint(listener, agent), listener).rejects.toThrow("credential_not_accepted_here");
+    const context = await target.mint("api", presentedBearer(target.f.installationSecret));
+    expect(await target.run(target.lifted(CREATE), { directory }, { context })).toMatchObject({ ok: true });
+    expect(await target.run(target.lifted(IMPORT), { projectId: PROJECT, directory }, { context })).toMatchObject({ ok: true });
+    expect(await target.run(target.lifted(EXPORT), { projectId: PROJECT, directory: place(target, "bundle-token") }, { context })).toMatchObject({ ok: true });
     expect(await target.run(EXPORT, { projectId: PROJECT, directory: place(target, "bundle-unix") })).toMatchObject({ ok: true });
-    expect(beside(target)).toEqual(["bundle-unix"]);
+    expect(beside(target)).toEqual(["bundle-token", "bundle-unix"]);
+  });
+
+  it("gives an agent without a grant none of the three", async () => {
+    const { directory } = await bundle(), target = await imported(directory, "better-auth");
+    const context = await target.mint("mcp", await target.f.agent("bot")), before = await target.durable();
+    expect(await target.run(target.lifted(CREATE), { directory }, { context })).toMatchObject(refused("forbidden", "permission_denied"));
+    expect(await target.run(target.lifted(IMPORT), { projectId: PROJECT, directory }, { context })).toMatchObject(refused("not_found", "resource_not_found"));
+    expect(await target.run(target.lifted(EXPORT), { projectId: PROJECT, directory: place(target, "bundle-agent") }, { context })).toMatchObject(refused("not_found", "resource_not_found"));
+    expect(beside(target)).toEqual([]);
+    expect(await target.durable()).toEqual(before);
   });
 });
 
