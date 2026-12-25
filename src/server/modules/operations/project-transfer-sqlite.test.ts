@@ -384,7 +384,7 @@ describe("transfer refusals", () => {
     // The controller's own directories, by their name, through a link and by an attachment object's future path.
     const { dataDirectory, stateDirectory } = source.f.paths, link = place(source, "own-data"), stateLink = place(source, "own-state");
     mkdirSync(stateDirectory, { recursive: true, mode: 0o700 });
-    const own = () => [dataDirectory, stateDirectory].flatMap(directory => readdirSync(directory, { recursive: true })).filter(name => String(name).includes("bundle") || String(name).includes(".partial-"));
+    const own = () => [dataDirectory, stateDirectory].flatMap(directory => readdirSync(directory, { encoding: "utf8", recursive: true })).filter(name => name.includes("bundle") || name.includes(".partial-"));
     symlinkSync(dataDirectory, link); symlinkSync(stateDirectory, stateLink);
     mkdirSync(join(source.objects, "ab"), { recursive: true, mode: 0o700 });
     for (const path of [join(dataDirectory, "bundle-own"), join(link, "bundle-own"), join(stateDirectory, "bundle-own"), join(stateLink, "bundle-own"), join(source.objects, "bundle-own"), join(source.objects, "ab", "ab".repeat(32))]) {
