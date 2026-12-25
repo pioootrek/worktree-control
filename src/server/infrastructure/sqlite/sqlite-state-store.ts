@@ -75,9 +75,10 @@ import { ProjectCatalogQueries, ProjectDirectoryQueries, type KnowledgeRecordKin
 import { KnowledgeQueries } from "./knowledge-queries";
 import { KnowledgeThreadWriterQueries } from "./knowledge-thread-writer";
 import { ProjectCreationQueries, type NewRegistration } from "./project-creation-queries";
+import { ProjectTransferQueries } from "./project-transfer-queries";
 import { RegistrationTransitionQueries } from "./registration-transition-queries";
 import type { KnowledgeTaskStateView, TaskCurrentState } from "@/shared/contracts/knowledge-task-state";
-import type { TaskStateFacts } from "@/server/modules/knowledge";
+import type { ProjectImportCounts, ProjectImportScope, TaskStateFacts } from "@/server/modules/knowledge";
 import { mapProject, type ProjectRow } from "./project-mapping";
 import { equalBinding, equalHash, mapReservation, type ReservationRow } from "./reservation-mapping";
 import { AuthenticationQueries } from "./authentication-queries";
@@ -440,71 +441,10 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     })();
   }
 
-  exportKnowledgeProject(projectId: string): KnowledgeProjectSnapshot | null {
-    const project = this.database.prepare("SELECT * FROM knowledge_projects WHERE id = ?").get(projectId) as Record<string, unknown> | undefined;
-    if (!project) return null;
-    const table = (name: string) => this.database.prepare(`SELECT * FROM ${name} WHERE project_id = ? ORDER BY id`).all(projectId) as Array<Record<string, unknown>>;
-    const memories = table("knowledge_memories");
-    const history:Array<Record<string,unknown>> = table("knowledge_history").map((value, index) => { const { id, ...row }=value; void id; return { ordinal: index + 1, ...row }; });
-    const required = new Set<string>();
-    for (const rows of [table("knowledge_threads"), table("knowledge_replies"), table("knowledge_tasks"), memories, table("knowledge_relations"), history, table("knowledge_attachments")]) {
-      for (const row of rows) for (const key of ["created_by", "principal_id"]) if (typeof row[key] === "string") required.add(row[key] as string);
-    }
-    for (const row of memories) {
-      if (typeof row.approval_json !== "string" || !row.approval_json) continue;
-      const approval = JSON.parse(row.approval_json) as { principalId?: unknown };
-      if (typeof approval.principalId === "string") required.add(approval.principalId);
-    }
-    const importSources=table("knowledge_import_sources").map(row=>{const result={...row};delete result.batch_id;return result;});
-    return { project, threads: table("knowledge_threads"), replies: table("knowledge_replies"), tasks: table("knowledge_tasks"), memories,
-      relations: table("knowledge_relations"), history, attachments: table("knowledge_attachments"), importSources, requiredPrincipals: [...required].sort() };
-  }
-
-  /**
-   * The first of `ids` with no `remote_principals` row, or null. Read-only:
-   * the logical import checks every historical author before it publishes an
-   * attachment, and the import transaction checks again. The reserved
-   * operator author (step 56) is found only as the row the schema admits.
-   */
-  missingKnowledgePrincipal(ids: readonly string[]): string | null {
-    const present = this.database.prepare("SELECT 1 FROM remote_principals WHERE id = ?");
-    for (const id of ids) if (!present.get(id)) return id;
-    return null;
-  }
-
-  importKnowledgeProject(snapshot: KnowledgeProjectSnapshot): void {
-    this.database.transaction(() => {
-      const projectId = snapshot.project.id;
-      if (typeof projectId !== "string" || this.database.prepare("SELECT 1 FROM knowledge_projects WHERE id = ?").get(projectId)) throw new KnowledgeError("invalid_request", "Knowledge project already exists or has an invalid ID.");
-      for (const principalId of snapshot.requiredPrincipals) if (!this.database.prepare("SELECT 1 FROM remote_principals WHERE id = ?").get(principalId)) throw new KnowledgeError("invalid_request", `Required historical principal is missing: ${principalId}`);
-      const columns:Record<string,string[]>={
-        knowledge_projects:["id","name","status","revision","created_at","updated_at"],
-        knowledge_threads:["id","project_id","title","body","revision","created_by","created_at","updated_at"],
-        knowledge_replies:["id","project_id","thread_id","body","revision","created_by","created_at","updated_at"],
-        knowledge_tasks:["id","project_id","title","description","status","priority","revision","created_by","created_at","updated_at","current_state_json"],
-        knowledge_memories:["id","project_id","title","body","category","tags_json","legacy_id","sources_json","status","superseded_by_json","approval_json","revision","created_by","created_at","updated_at"],
-        knowledge_relations:["id","project_id","type","source_kind","source_id","target_kind","target_id","revision","created_by","created_at"],
-        knowledge_history:["ordinal","project_id","record_kind","record_id","operation","previous_json","principal_id","authentication_method","revision","created_at"],
-        knowledge_attachments:["id","project_id","record_kind","record_id","filename","media_type","size","sha256","created_by","created_at"],
-        knowledge_import_sources:["id","project_id","source_id","source_repository","source_commit","source_path","legacy_id","source_sha256","mapping_version","target_kind","target_id","original_payload_json","created_at","target_revision"],
-      };
-      const insert = (table: string, rows: Array<Record<string, unknown>>) => {
-        const expected=columns[table]!;
-        for (const original of rows) {
-          // Exports before schema 33 have no task state column; a missing state means none was recorded.
-          const row=table==="knowledge_tasks"&&!("current_state_json" in original)?{...original,current_state_json:null}:original;
-          if(Object.keys(row).sort().join("\0")!==[...expected].sort().join("\0")) throw new KnowledgeError("invalid_request", `Invalid ${table} record shape.`);
-          if(table!=="knowledge_projects"&&row.project_id!==projectId) throw new KnowledgeError("invalid_request", `Foreign project record in ${table}.`);
-          const inserted=table==="knowledge_history"?expected.filter(column=>column!=="ordinal"):expected;
-          this.database.prepare(`INSERT INTO ${table} (${inserted.join(",")}) VALUES (${inserted.map(() => "?").join(",")})`).run(...inserted.map(key => row[key]));
-        }
-      };
-      insert("knowledge_projects", [snapshot.project]);
-      insert("knowledge_threads", snapshot.threads); insert("knowledge_tasks", snapshot.tasks); insert("knowledge_memories", snapshot.memories);
-      insert("knowledge_replies", snapshot.replies); insert("knowledge_relations", snapshot.relations); insert("knowledge_history", snapshot.history); insert("knowledge_attachments", snapshot.attachments);
-      insert("knowledge_import_sources", snapshot.importSources);
-    }).immediate();
-  }
+  exportKnowledgeProject(projectId: string): KnowledgeProjectSnapshot | null { return new ProjectTransferQueries(this.database).snapshot(projectId); }
+  missingKnowledgePrincipal(ids: readonly string[]): string | null { return new ProjectTransferQueries(this.database).missingPrincipal(ids); }
+  checkKnowledgeProjectImport(snapshot: KnowledgeProjectSnapshot, scope: Pick<ProjectImportScope, "destination" | "limits">): void { new ProjectTransferQueries(this.database).check(snapshot, scope); }
+  importKnowledgeProject(snapshot: KnowledgeProjectSnapshot, scope: ProjectImportScope): ProjectImportCounts { return new ProjectTransferQueries(this.database).write(snapshot, scope); }
 
   listProjects(): Project[] {
     const rows = this.database.prepare("SELECT * FROM projects ORDER BY name COLLATE NOCASE").all() as ProjectRow[];

@@ -7,13 +7,19 @@ import type { KnowledgeProjectExportManifest, KnowledgeProjectSnapshot } from ".
 const id = z.string().min(1).max(160);
 const timestamp = z.string().datetime({ offset: true });
 const revision = z.number().int().positive();
-const json = (schema: z.ZodType) => z.string().superRefine((value, context) => {
-  try { schema.parse(JSON.parse(value)); } catch { context.addIssue({ code: "custom", message: "Invalid nested JSON." }); }
-});
-const nullableJson = (schema: z.ZodType) => z.string().nullable().superRefine((value, context) => {
-  if (value === null) return;
-  try { schema.parse(JSON.parse(value)); } catch { context.addIssue({ code: "custom", message: "Invalid nested JSON." }); }
-});
+/** An unpaired surrogate. SQLite stores U+FFFD in its place, so the content would change and two IDs could become one. */
+const ILL_FORMED = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+function wellFormed(value: unknown): boolean {
+  if (typeof value === "string") return !ILL_FORMED.test(value);
+  if (value === null || typeof value !== "object") return true;
+  return Array.isArray(value) ? value.every(item => wellFormed(item)) : Object.entries(value).every(([key, item]) => wellFormed(key) && wellFormed(item));
+}
+/** Whether `text` is JSON of `schema`. An unpaired surrogate escaped in it is allowed: its text is ASCII, SQLite keeps it, and a Hub import can write one. */
+function nested(schema: z.ZodType, text: string): boolean {
+  try { return schema.safeParse(JSON.parse(text)).success; } catch { return false; }
+}
+const json = (schema: z.ZodType) => z.string().refine(value => nested(schema, value), "Invalid nested JSON.");
+const nullableJson = (schema: z.ZodType) => z.string().nullable().refine(value => value === null || nested(schema, value), "Invalid nested JSON.");
 const projectId = { project_id: id };
 const authored = { created_by: id, created_at: timestamp };
 const record = { id, ...projectId };
@@ -80,6 +86,7 @@ const manifestSchema=z.strictObject({formatVersion:z.number().int().positive(),a
 /** Parses a snapshot of the given export format (version 1 unless stated). Provenance pairing and approvals are the importer's next check. */
 export function parseKnowledgeProjectSnapshot(value: unknown, formatVersion: KnowledgeExportFormatVersion = 1): KnowledgeProjectSnapshot {
   if (!isKnowledgeExportFormatVersion(formatVersion)) throw new TypeError("Unsupported knowledge export version.");
+  if (!wellFormed(value)) throw new TypeError("A knowledge export holds text that is not well-formed.");
   return snapshotSchemas[formatVersion].parse(value) as KnowledgeProjectSnapshot;
 }
 export function parseKnowledgeProjectExportManifest(value:unknown):ParsedKnowledgeProjectExportManifest{return manifestSchema.parse(value) as ParsedKnowledgeProjectExportManifest;}

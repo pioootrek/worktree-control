@@ -116,6 +116,8 @@ export { createUserBackupOperations, type UserBackupOperations } from "./user-ba
 export type { UserBackupOperationPorts, UserBackupResolutionPorts } from "./user-backup-ports";
 export { createVaultOperations, type VaultOperations } from "./vault";
 export type { VaultOperationPorts, VaultReadRequest, VaultWriteRequest } from "./vault-ports";
+export { createProjectTransferOperations, type ProjectTransferOperations } from "./project-transfer";
+export type { PreparedProjectTransfer, ProjectTransferPorts, ProjectTransferRequest } from "./project-transfer-ports";
 export type {
   CacheDeletionPreparation, GodotWebConfigurationPreparation, StorageRefreshPreparation, SystemOperationPorts, SystemReadGrants, SystemReadRequest,
   WorkRequester,

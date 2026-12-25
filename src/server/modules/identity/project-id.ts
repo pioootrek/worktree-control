@@ -3,13 +3,14 @@
  * `src/shared/contracts/operations.ts`), which the owner decided on
  * 2026-11-17 Knowledge project IDs must follow. Every path that creates a
  * Knowledge project checks the exact ID it would store against it: the
- * generated ID of `IdentityService.createKnowledgeProject` and the explicit
+ * generated ID of `IdentityService.createKnowledgeProject`, the explicit
  * target ID of the Hub import, which is tested raw, before any trimming,
- * hashing or lookup. A non-conforming ID is refused, never renamed.
+ * hashing or lookup, and the project ID in a transfer bundle. A
+ * non-conforming ID is refused, never renamed.
  *
  * Existing rows are not read or changed here: a stored project whose ID is
  * outside the grammar keeps working where it did, and `upgrade inspect`
- * reports it. The project transfer import (D3-10) is a separate step.
+ * reports it.
  *
  * The pattern is declared here, not imported: `unmounted.test.ts` refuses
  * imports of the unmounted operations contract outside its approved

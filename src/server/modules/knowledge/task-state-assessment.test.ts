@@ -77,8 +77,8 @@ describe("task state assessment", () => {
   it("derives consent from approval and the accepted authentication methods", () => {
     const recorded = state({ ownerDecision: { state: "recorded", decisionRef: { id: "m", revision: 2 } } });
     expect(assessTaskState(task, recorded, facts())).toMatchObject({ ownerConsent: "proposal_only" });
-    expect(assessTaskState(task, recorded, facts({ decision: { approvedAtCurrentRevision: false, matchesReferencedRevision: false, approvalMethod: null, everApproved: true } }))).toMatchObject({ ownerConsent: "approval_invalidated" });
-    const installation = facts({ decision: { approvedAtCurrentRevision: true, matchesReferencedRevision: true, approvalMethod: "installation_token", everApproved: true } });
+    expect(assessTaskState(task, recorded, facts({ decision: { approvedAtCurrentRevision: false, matchesReferencedRevision: false, approvalMethod: null, approvalImported: false, everApproved: true } }))).toMatchObject({ ownerConsent: "approval_invalidated" });
+    const installation = facts({ decision: { approvedAtCurrentRevision: true, matchesReferencedRevision: true, approvalMethod: "installation_token", approvalImported: false, everApproved: true } });
     expect(OWNER_CONSENT_METHODS.has("installation_token")).toBe(true);
     expect(assessTaskState(task, recorded, installation)).toMatchObject({ ownerConsent: "approved", approvalMethod: "installation_token", findings: [] });
     const separated = assessTaskState(task, recorded, installation, new Set(["owner_session"]));
@@ -87,6 +87,11 @@ describe("task state assessment", () => {
     const changedText = assessTaskState(task, recorded, facts({ decision: { ...installation.decision!, matchesReferencedRevision: false } }));
     expect(changedText).toMatchObject({ ownerConsent: "approval_invalidated", approvalMethod: null });
     expect(codes(changedText)).toEqual(["attention:consent_missing"]);
+    // An approval given in another installation keeps its method and never counts as the owner's here.
+    for (const approvalMethod of ["installation_token", "agent_token"] as const) {
+      expect(assessTaskState(task, recorded, facts({ decision: { ...installation.decision!, approvalMethod, approvalImported: true } }))).toMatchObject({ ownerConsent: "approved_method_not_accepted", approvalMethod,
+        findings: [{ code: "consent_approval_imported", severity: "attention", fields: ["ownerDecision"], values: {} }] });
+    }
     expect(assessTaskState(task, state({ ownerDecision: { state: "needed", question: "A or B?" } }), facts())).toMatchObject({ ownerConsent: "needed" });
   });
 
@@ -94,7 +99,7 @@ describe("task state assessment", () => {
     expect([...OWNER_CONSENT_METHODS].sort()).toEqual(["installation_token", "owner_session"]);
     const recorded = state({ ownerDecision: { state: "recorded", decisionRef: { id: "m", revision: 2 } } });
     for (const method of ["local_socket", "local_lock"] as const) {
-      const value = assessTaskState(task, recorded, facts({ decision: { approvedAtCurrentRevision: true, matchesReferencedRevision: true, approvalMethod: method, everApproved: true } }));
+      const value = assessTaskState(task, recorded, facts({ decision: { approvedAtCurrentRevision: true, matchesReferencedRevision: true, approvalMethod: method, approvalImported: false, everApproved: true } }));
       expect(value).toMatchObject({ ownerConsent: "approved_method_not_accepted", approvalMethod: method });
       expect(value.findings).toEqual([{ code: "consent_method_not_accepted", severity: "attention", fields: ["ownerDecision"], values: { method } }]);
     }

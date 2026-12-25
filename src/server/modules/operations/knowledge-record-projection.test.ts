@@ -200,6 +200,7 @@ describe("projectRecordResult: legacy shapes", () => {
       { code: "consent_missing", severity: "attention", fields: ["ownerDecision"], values: {} },
       { code: "consent_method_not_accepted", severity: "attention", fields: ["ownerDecision"], values: { method: "unknown" } },
       { code: "consent_method_not_accepted", severity: "attention", fields: ["ownerDecision"], values: { method: "provider_session" } },
+      { code: "consent_approval_imported", severity: "attention", fields: ["ownerDecision"], values: {} },
       { code: "next_step_on_done", severity: "attention", fields: ["status", "nextStep"], values: {} },
     ];
     const value = { ...view, assessment: { ...assessment, findings } };

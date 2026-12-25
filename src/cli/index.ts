@@ -16,6 +16,7 @@ import { createDevVault, vaultPorts } from "../server/bootstrap/vault";
 import { runVaultCommand, vaultWrite } from "./vault-commands";
 import { scheduleOwnerRefusal, userBackupPorts } from "../server/bootstrap/user-backups";
 import { runUserBackupCommand, userBackupWrite } from "./user-backup-commands";
+import { runTransferCommand } from "./transfer-commands";
 import { loadRemoteVerificationConfig, runRemoteVerificationCommand } from "./remote-verification";
 import { LinuxWorkerRecoveryHost } from "../server/infrastructure/git";
 import { hasUnconfirmedRemoteExecution, WorkerRecoveryService } from "../server/modules/remote-verification";
@@ -140,6 +141,11 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   if (command === "user-backup") {
     sessionOutput = userBackupWrite(process.argv[3]) ? createThreadsCreateOutput() : createSessionDescribeOutput();
     await runUserBackupCommand(process.argv.slice(3), sessionOutput);
+    return;
+  }
+  if (command === "transfer") {
+    sessionOutput = createThreadsCreateOutput();
+    await runTransferCommand(process.argv.slice(3), sessionOutput);
     return;
   }
   if (command === "configuration") {
@@ -532,6 +538,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     projectReads: { placement: processes, git, waitPool: service.statusWaitPool() }, knowledge: { changed: events.publishKnowledge },
     // The attachment family (D3-2c) over this controller's object directory and installed policy.
     attachments: { objectDirectory: paths.knowledgeAttachmentDirectory, limits: knowledgeLimits },
+    projectTransfer: { applicationVersion: packageJson.version, stateDirectory: paths.stateDirectory },
     testRuns: testRunPorts(store, { jobs: tests, git, service, logs }),
     system: systemPorts(store, { lifecycle, git, processes, storage, godotWeb, logs,
       directories: new DirectoryBrowser(option("--browse-root") ?? homedir()),

@@ -634,18 +634,33 @@ the upgrade.
 Every enabled schedule is suspended as `upgraded`; a disabled one stays off. To
 resume one, its owner needs the permissions above. The
 [explicit upgrade](docs/authentication.md#the-explicit-upgrade-unreleased-integration-build)
-revokes the old grants, so grant the role first. Roles can be granted only in
-`better-auth` mode. In `open` or `token` mode, switch the schedule off and create
-a new one, which the installation owns. A schedule that an agent owned cannot be
-resumed either. A controller in `legacy`
-mode runs no schedule.
+revokes the old grants, but it makes a
+[sole active owner](docs/authentication.md#owner-accounts-at-upgrade) an
+administrator, who may export. The operator can resume that owner's schedules at
+once, and their files still belong to that account. Any other owner needs a role
+first, and roles can be granted only in `better-auth` mode. Without it, switch
+the schedule off and create a new one, which the installation owns. A schedule
+that an agent owned cannot be resumed. A controller in `legacy` mode runs no
+schedule.
 
-To go back to the previous controller, stop the service and restore the
-pre-upgrade database backup, because earlier releases use an older schema. Then
-copy `user-schedules.format-<n>.json` over `user-schedules.json` in the same
-directory and start the previous version. Files exported after
-the upgrade are not in the old ledger; they stay in their target directory and
-the old version does not manage them.
+There is no downgrade in place. To read the old schedules with the previous
+version, set up a separate installation:
+
+1. Install that version separately and give it new, empty data and state
+   directories.
+2. Restore the backup that the upgrade wrote with that version's
+   `backup restore`: `pre-establishment-…` for 0.1.x, `pre-upgrade-…` for 0.2.0.
+3. For 0.2.0, run `auth fence inspect`, `auth fence resume` and
+   `auth token generate`. This revokes every old credential and grant.
+4. Copy `user-schedules.format-<n>.json` of the upgraded installation to
+   `<database>.backup-operations/user-schedules.json` of the new one, in a private
+   directory (mode `0700`), before the first start.
+
+The old version then keeps the schedules, their results and the files they still
+name. Their runs are refused as `forbidden`. If both installations use the same
+target directory, switch the schedules of the new one off first, because each
+prunes files that the other still names. Files exported after
+the upgrade are not in the old ledger, so the old version does not manage them.
 
 ### Restore and retention
 

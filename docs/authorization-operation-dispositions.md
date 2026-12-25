@@ -462,9 +462,9 @@ still requires an accepted method.
 | `knowledge.check_attachment_batch` | read | `project`, `knowledge_record` | `allOf(attachments:write on project, attachments:read on project)` | - | - | - | no | H M C | Resolve the same target as the upload before checking retained results. Manifest at most 10,000 files, request at most 4 MiB. |
 | `knowledge.attachment` | read | `project`, `knowledge_record` | `attachments:read on project` | - | - | - | no | H M C | Returns base64 content. |
 | `knowledge.create_attachment` | mutation | `project`, `knowledge_record` | `attachments:write on project` | - | - | declared after object publication and capacity checks, before the metadata transaction | yes | H M C | `payload_too_large` above 14.1 MB. Recheck access after publication and inside the metadata transaction. Retain the metadata only. |
-| `knowledge.project_export` | mutation | `project` | `allOf(knowledge:export on project, attachments:read on project)` | - | - | declared: limits and destination checks before the write | yes | C (unix or offline); H and M excluded in this release (owner decision `17802524`) | Writes a directory on the controller host: Knowledge and attachments only, no Vault data, grants or credentials. Raw host paths stay local (OPEN-10). No account-facing form in this release (owner decision `17802524`). |
-| `knowledge.project_import` | mutation | `project` as `destination` | `knowledge:import on destination` | - | - | declared: manifest and integrity checks before the first write | yes | C (unix or offline); H and M excluded in this release (owner decision `17802524`) | OPEN-13: import into an existing project. Fixed schema ([section 4.5](#45-project-transfer-and-import)). Today owner-session only; the first enforcement of `knowledge:import`. |
-| `project.create_from_import` | mutation | none | `installation projects:create` | - | - | declared: manifest and integrity checks before the first write | yes | C (unix or offline); H and M excluded in this release (owner decision `17802524`) | OPEN-13: import that creates a new project. Fixed schema, same restrictions. No matrix row of its own; row 7.39 splits by destination. |
+| `knowledge.project_export` | mutation | `project` | `allOf(knowledge:export on project, attachments:read on project)` | - | - | declared: after the files are written beside the destination, before the rename | yes | C (unix or offline); H and M excluded in this release (owner decision `17802524`) | Writes a directory on the controller host: Knowledge and attachments only, no Vault data, grants or credentials. Raw host paths stay local (OPEN-10). No account-facing form in this release (owner decision `17802524`). |
+| `knowledge.project_import` | mutation | `project` as `destination` | `knowledge:import on destination` | - | - | declared: after every check and the attachment objects, before the transaction | yes | C (unix or offline); H and M excluded in this release (owner decision `17802524`) | OPEN-13: import into the existing project that the bundle names. Adds missing records and overwrites nothing. Fixed schema ([section 4.5](#45-project-transfer-and-import)). The first enforcement of `knowledge:import`. |
+| `project.create_from_import` | mutation | none | `installation projects:create` | - | - | declared: as above | yes | C (unix or offline); H and M excluded in this release (owner decision `17802524`) | OPEN-13: import that creates a new project. Fixed schema, same restrictions. No matrix row of its own; row 7.39 splits by destination. |
 
 ### 3.9 Vault
 
@@ -719,13 +719,16 @@ not under a live session. The exact adapter is deferred.
 
 ### 4.5 Project transfer and import
 
-OPEN-10, OPEN-13, `ce8aa214` F6 and required change 8.
+OPEN-10, OPEN-13, `ce8aa214` F6 and required change 8. Built in D3-10b; the
+[contract](authorization-contract.md#project-transfer-d3-10b) describes the
+result.
 
 - Two fixed schemas, not one operation with a conditional requirement:
   `knowledge.project_import` (existing destination, `knowledge:import` on it)
   and `project.create_from_import` (new destination, `projects:create`).
 - The real destination is resolved and authorized, never only an input project
-  id while data is written elsewhere.
+  id while data is written elsewhere. The bundle's own project ID must be that
+  destination, so an import cannot place a project under another ID.
 - Both reject restored grants, credentials and automatic registration startup.
 - Both are restricted to Knowledge and attachments. A bundle carrying secrets
   is not accepted under import or create permission alone; no secret-transfer
@@ -1076,8 +1079,8 @@ matrix's order; `7.38` to `7.41` are its four CLI-only items.
 | 7.35 | `check_attachment_batch` | REPLACED BY `knowledge.check_attachment_batch` | |
 | 7.36 | `attachment` | REPLACED BY `knowledge.attachment` | |
 | 7.37 | `create_attachment` | REPLACED BY `knowledge.create_attachment` | |
-| 7.38 | project export: CLI `backup export-project` (offline) | REPLACED BY `knowledge.project_export` | Needs `knowledge:export` and `attachments:read`. CLI only in this release (owner decision `17802524`). |
-| 7.39 | project import: CLI `backup import-project` (offline) | REPLACED BY `knowledge.project_import` and `project.create_from_import` | Split by destination (OPEN-13): existing project with `knowledge:import` (its first real consumer), new project with `projects:create`. Today owner session. CLI only in this release (owner decision `17802524`). |
+| 7.38 | project export: CLI `backup export-project` (offline) | REPLACED BY `knowledge.project_export` | CLI `transfer export`. Needs `knowledge:export` and `attachments:read`. CLI only in this release (owner decision `17802524`). |
+| 7.39 | project import: CLI `backup import-project` (offline) | REPLACED BY `knowledge.project_import` and `project.create_from_import` | CLI `transfer import` and `transfer create`. Split by destination (OPEN-13): existing project with `knowledge:import` (its first real consumer), new project with `projects:create`. CLI only in this release (owner decision `17802524`). |
 | 7.40 | hub `knowledge plan-import` (offline, no authentication) | LOCAL: `knowledge plan-import` | Offline file read of a legacy Hub plan; stays local maintenance (OPEN-10). |
 | 7.41 | hub `knowledge execute-import` (offline, owner or installation credential) | LOCAL: `knowledge execute-import` | Local offline operator authentication replaces the owner credential; the lock, validation and provenance are retained; no remote fallback (OPEN-10). |
 
@@ -1560,8 +1563,7 @@ up are added.
     Owner decision `17802524`. Rows 7.38, 7.39, 12.7.
 37. **Expanded human access by role.** Human maintainers hold Knowledge approval,
     export and import and project administration by role; `knowledge:import` is
-    enforced for the first time (today no operation checks it,
-    `project-transfer.ts:70`); attachment access follows the reader and operator roles. Rows 7.5, 7.38, 7.39, 7.30, 7.31.
+    enforced for the first time (no released operation checks it); attachment access follows the reader and operator roles. Rows 7.5, 7.38, 7.39, 7.30, 7.31.
 38. **Agents lose configuration-write capability they held.** Structure writes
     need `config:write`, which only humans hold; an agent changes literal values
     only with the `secrets` role. Rows 3.1, 3.3, 3.7, 3.10.

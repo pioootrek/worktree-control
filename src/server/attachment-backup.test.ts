@@ -52,7 +52,7 @@ describe("immutable attachments during backup", () => {
   for (const operation of ["upload", "hub", "project"]) {
     it.each(["legacy", "execute-only"])(`backs up and runs ${operation} with %s directories`, async layout => {
       const f = fixture(layout === "execute-only"), external = fixture(), exported = join(external.root, "export");
-      exportKnowledgeProject(external.store, external.identity, external.project.id, exported, external.attachments, external.installation, { applicationVersion: "test" });
+      await exportKnowledgeProject(external.store, external.project.id, exported, external.attachments, { applicationVersion: "test" });
       const original = f.store.exportKnowledgeProject(f.project.id)!.attachments[0];
       const shard = join(f.attachments, String(original.sha256).slice(0, 2));
       const legacy = () => { if (layout === "legacy") { fs.chmodSync(f.attachments, 0o775); fs.chmodSync(shard, 0o775); } };
@@ -62,7 +62,7 @@ describe("immutable attachments during backup", () => {
       legacy();
       if (operation === "upload") f.upload(Buffer.from("original"), "legacy");
       if (operation === "hub") hub(f, Buffer.from("original"));
-      if (operation === "project") importKnowledgeProject(f.store, f.identity, exported, f.attachments, f.installation);
+      if (operation === "project") await importKnowledgeProject(f.store, exported, f.attachments, { author: f.installation });
       const destination = join(f.root, "after"), after = await createControllerBackup(f.store, destination, { applicationVersion: "test", attachmentDirectory: f.attachments });
       expect(after.attachments).toHaveLength(1);
       expect(fs.readFileSync(join(destination, "attachments", after.attachments[0].file), "utf8")).toBe("original");
@@ -76,16 +76,16 @@ describe("immutable attachments during backup", () => {
     it.each(["before", "after"])(`copies exactly the snapshot references with ${operation} committing %s the snapshot`, async boundary => {
       const f = fixture(), external = fixture(), exported = join(external.root, "export");
       external.upload(Buffer.from("external"), "external");
-      exportKnowledgeProject(external.store, external.identity, external.project.id, exported, external.attachments, external.installation, { applicationVersion: "test" });
-      const mutate = () => {
+      await exportKnowledgeProject(external.store, external.project.id, exported, external.attachments, { applicationVersion: "test" });
+      const mutate = async () => {
         if (operation === "upload") f.upload(Buffer.from("new upload"), "new");
         if (operation === "hub") hub(f, Buffer.from("imported hub"));
-        if (operation === "project") importKnowledgeProject(f.store, f.identity, exported, f.attachments, f.installation);
+        if (operation === "project") await importKnowledgeProject(f.store, exported, f.attachments, { author: f.installation });
       };
       const source = { backup: async (path: string) => {
-        if (boundary === "before") mutate();
+        if (boundary === "before") await mutate();
         await f.store.backup(path);
-        if (boundary === "after") mutate();
+        if (boundary === "after") await mutate();
         // Remove metadata after the snapshot, then roll back a shared-hash upload.
         const original = f.store.exportKnowledgeProject(f.project.id)!.attachments[0];
         const failing = new KnowledgeAttachmentService(f.store, f.identity, f.attachments, undefined, undefined, () => String(original.id));
@@ -106,31 +106,31 @@ describe("immutable attachments during backup", () => {
     });
   }
 
-  it.each(["upload", "hub", "project"])("preserves a committed shared hash after %s SQL rollback and retries", operation => {
+  it.each(["upload", "hub", "project"])("preserves a committed shared hash after %s SQL rollback and retries", async operation => {
     const f = fixture(), external = fixture(), exported = join(external.root, "export");
-    exportKnowledgeProject(external.store, external.identity, external.project.id, exported, external.attachments, external.installation, { applicationVersion: "test" });
+    await exportKnowledgeProject(external.store, external.project.id, exported, external.attachments, { applicationVersion: "test" });
     const original = f.store.exportKnowledgeProject(f.project.id)!.attachments[0];
-    const run = () => {
+    const run = async () => {
       if (operation === "upload") return f.upload(Buffer.from("original"), "retry");
       if (operation === "hub") return hub(f, Buffer.from("original"));
-      return importKnowledgeProject(f.store, f.identity, exported, f.attachments, f.installation);
+      return importKnowledgeProject(f.store, exported, f.attachments, { author: f.installation });
     };
     f.owned.database.exec("CREATE TEMP TRIGGER fail_attachment BEFORE INSERT ON knowledge_attachments BEGIN SELECT RAISE(ABORT, 'test transaction failure'); END;");
-    expect(run).toThrow("test transaction failure");
+    await expect(run()).rejects.toThrow("test transaction failure");
     expect(f.service.download(f.project.id, String(original.id), f.installation).data.toString()).toBe("original");
     expect(f.store.getKnowledgeProject("hub")).toBeNull(); expect(f.store.getKnowledgeProject(external.project.id)).toBeNull();
     f.owned.database.exec("DROP TRIGGER fail_attachment;");
-    run();
+    await run();
     expect(f.service.download(f.project.id, String(original.id), f.installation).data.toString()).toBe("original");
     const imported = operation === "hub" ? "hub" : operation === "project" ? external.project.id : f.project.id;
     expect(f.store.exportKnowledgeProject(imported)!.attachments).toHaveLength(operation === "upload" ? 2 : 1);
     expect(fs.readdirSync(f.attachments, { recursive: true }).filter(name => /^[a-f0-9]{2}\/[a-f0-9]{64}$/.test(String(name)))).toHaveLength(1);
   });
 
-  it.each(["upload", "hub", "project"])("refuses %s metadata after a file/directory synchronization failure", operation => {
+  it.each(["upload", "hub", "project"])("refuses %s metadata after a file/directory synchronization failure", async operation => {
     const f = fixture(), external = fixture(), exported = join(external.root, "export");
     external.upload(Buffer.from("external"), "external");
-    exportKnowledgeProject(external.store, external.identity, external.project.id, exported, external.attachments, external.installation, { applicationVersion: "test" });
+    await exportKnowledgeProject(external.store, external.project.id, exported, external.attachments, { applicationVersion: "test" });
     const sync = fs.fsyncSync, open=fs.openSync, opened=new Map<number,string>();
     vi.spyOn(fs,"openSync").mockImplementation((path,flags,mode)=>{const fd=open(path,flags,mode);opened.set(fd,String(path));return fd;});
     // Fail attachment publication, not an earlier security-witness publication.
@@ -140,11 +140,11 @@ describe("immutable attachments during backup", () => {
       if (fs.fstatSync(fd).isDirectory() && (path===f.attachments || path.startsWith(join(f.attachments,"/"))))throw Object.assign(new Error("sync failed"), { code: "ENOSPC" });
       sync(fd);
     });
-    expect(() => {
+    await expect((async () => {
       if (operation === "upload") f.upload(Buffer.from("failed"), "failed");
       if (operation === "hub") hub(f, Buffer.from("failed"));
-      if (operation === "project") importKnowledgeProject(f.store, f.identity, exported, f.attachments, f.installation);
-    }).toThrow("sync failed");
+      if (operation === "project") await importKnowledgeProject(f.store, exported, f.attachments, { author: f.installation });
+    })()).rejects.toThrow("sync failed");
     expect(f.store.exportKnowledgeProject(f.project.id)!.attachments).toHaveLength(1);
     expect(f.store.getKnowledgeProject("hub")).toBeNull();
     expect(f.store.getKnowledgeProject(external.project.id)).toBeNull();

@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { IdentityService } from "@/server/modules/identity";
 import { AuthenticationService } from "@/server/modules/authentication";
-import { calculateHubImportPlanHash, exportKnowledgeProject, importKnowledgeProject, type HubImportMapping, type HubImportPlan } from "@/server/modules/knowledge";
+import { calculateHubImportPlanHash, DEFAULT_ATTACHMENT_LIMITS, exportKnowledgeProject, importKnowledgeProject, type HubImportMapping, type HubImportPlan } from "@/server/modules/knowledge";
 import { executeHubImport } from "@/server/modules/knowledge/hub-import-history-fixture";
 import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import { knowledgeContent } from "./fixtures/knowledge-content-fixture";
@@ -602,17 +602,46 @@ describe("K6b Hub import execution",()=>{
     expect(()=>execute(f.store,f.identity,f.installation,{plan:legacy,targetProjectId:"legacy",targetProjectName:"Legacy"})).toThrowError(expect.objectContaining({code:"invalid_request"}));expect(f.store.getKnowledgeProject("legacy")).toBeNull();f.store.close();
   });
 
-  it("round-trips imported memories and their original provenance",()=>{
+  it("round-trips imported memories and their original provenance",async()=>{
     const source=fixture(),comment=mapping("docs/backlog/feature/one.json#notes/0","task_note","historical_comment",{id:"one:note:0",text:"History",author:"Ada",date:"2026-09-13"});comment.legacyId="one:note:0";const report=plan([mapping("docs/backlog/notes/NOTE-one/note.json","note","memory",{id:"NOTE-one",title:"Decision",body:"Keep source",status:"archived",custom:{answer:42}}),mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"One"}),comment]);
     execute(source.store,source.identity,source.installation,{plan:report,targetProjectId:"portable",targetProjectName:"Portable"});
     const before=source.store.exportKnowledgeProject("portable")!,directory=join(source.root,"export");
-    exportKnowledgeProject(source.store,source.identity,"portable",directory,join(source.root,"attachments"),source.installation,{applicationVersion:"test",clock:()=>NOW}); source.store.close();
-    const target=fixture(); importKnowledgeProject(target.store,target.identity,directory,join(target.root,"attachments"),target.installation);
+    await exportKnowledgeProject(source.store, "portable", directory, join(source.root,"attachments"), {applicationVersion:"test",clock:()=>NOW}); source.store.close();
+    const target=fixture(); await importKnowledgeProject(target.store, directory, join(target.root,"attachments"), { author: target.installation });
     expect(target.store.exportKnowledgeProject("portable")?.importSources).toEqual(before.importSources);
     expect(target.store.searchKnowledge("portable",25,0,{legacyId:"one"}).items.map(hit=>hit.kind)).toEqual(["task","thread"]);
     expect(target.store.searchKnowledge("portable",25,0,{legacyId:"NOTE-one",includeInactive:true}).items.map(hit=>hit.kind)).toEqual(["memory"]);
     expect(target.store.listMemories("portable",25,0,"",true).items[0]).toMatchObject({status:"archived",sources:[{kind:"repository",sourceId:"fixture",repository:"/source",commit:"d".repeat(40),path:"docs/backlog/notes/NOTE-one/note.json"}]});
     const thread=target.store.listThreads("portable",25,0).items[0]!;expect(target.store.listReplies("portable",thread.id,25,0).items[0]?.historicalImport).toEqual({sourceAttribution:"verified",sourceAuthor:"Ada",sourceDate:"2026-09-13",sourceDateStatus:"valid",sourceOrder:"verified"}); target.store.close();
+  });
+
+  it("round-trips the unpaired surrogates that a Hub import and a later change keep escaped in JSON columns",async()=>{
+    // The text of a file cut in the middle of an emoji. SQLite replaces it in a plain column; in JSON it is the ASCII escape.
+    const cut="cut \ud83d",source=fixture(),report=plan([
+      mapping("docs/backlog/notes/NOTE-cut/note.json","note","memory",{id:"NOTE-cut",title:cut,body:cut,tags:[cut],[cut]:cut}),
+      mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:cut,status:"open"}),
+    ]);
+    execute(source.store,source.identity,source.installation,{plan:report,targetProjectId:"portable",targetProjectName:"Portable"});
+    const imported=source.store.listMemories("portable",25,0,"",true).items[0]!;
+    knowledgeContent(source.store,{author:{principalId:source.installation.principalId,authenticationMethod:"installation_token"},clock:()=>NOW})
+      .run("archive_memory",{projectId:"portable",memoryId:imported.id,expectedRevision:imported.revision});
+    const before=source.store.exportKnowledgeProject("portable")!;
+    expect(before.memories[0]).toMatchObject({title:"cut \ufffd",body:"cut \ufffd",tags_json:'["cut \\ud83d"]'});
+    expect(before.history.filter(row=>row.record_id===imported.id&&String(row.previous_json).includes("cut \\ud83d"))).toHaveLength(1);
+    expect(before.importSources.map(row=>String(row.original_payload_json).includes("cut \\ud83d"))).toEqual([true,true]);
+
+    const directory=join(source.root,"export"),target=fixture(),objects=join(target.root,"attachments");
+    await exportKnowledgeProject(source.store,"portable",directory,join(source.root,"attachments"),{applicationVersion:"test",clock:()=>NOW});
+    await importKnowledgeProject(target.store,directory,objects,{author:target.installation});
+    // Every row is the source's; the import adds one history entry of its own at the end.
+    const after=target.store.exportKnowledgeProject("portable")!;
+    expect({...after,history:after.history.slice(0,-1)}).toEqual(before);
+    const reads=({store}:typeof source)=>({memory:store.getMemory("portable",imported.id),list:store.listMemories("portable",25,0,"",true),
+      search:["cut","\ufffd"].map(query=>store.searchKnowledge("portable",25,0,{query,includeInactive:true})),tag:store.searchKnowledge("portable",25,0,{tag:cut,includeInactive:true}),
+      history:store.listHistory("portable","memory",imported.id,25,0,true).items.map(({id,...entry})=>{void id;return entry;})});
+    expect(reads(target)).toEqual(reads(source));
+    expect(reads(target).memory?.tags).toEqual([cut]);
+    source.store.close();target.store.close();
   });
 
   it("projects only proven current imported note bodies across detail, list and search",()=>{
@@ -746,7 +775,7 @@ describe("K6b Hub import execution",()=>{
     snapshot.tasks[0]!.description="Work";
     source.store.close();
 
-    const target=fixture();target.store.importKnowledgeProject(snapshot);
+    const target=fixture();target.store.importKnowledgeProject(snapshot,{destination:null,limits:DEFAULT_ATTACHMENT_LIMITS,author:target.installation,at:NOW});
     const updated=atCommit(plan([mapping("docs/backlog/done/DONE-one.json","done","task_completion",{id:"DONE-one",item_id:"one",title:"One",summary:"After"})]),"f".repeat(40));
     execute(target.store,target.identity,target.installation,{plan:updated,targetProjectId:"legacy-copy",targetProjectName:"Legacy copy",expectedTargetRevision:1});
     expect(target.store.exportKnowledgeProject("legacy-copy")!.importSources.find(row=>row.target_kind==="task_completion")?.mapping_version).toBe(2);

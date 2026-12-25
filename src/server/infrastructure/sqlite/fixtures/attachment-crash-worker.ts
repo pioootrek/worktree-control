@@ -47,11 +47,15 @@ if (operation === "hub") {
   run = () => executeLocalHubImport(store, lock, { plan, targetProjectId: "imported", targetProjectName: "Imported", attachmentDirectory: attachments, batchId: "crash-batch" }, undefined, plan => plan, () => bytes);
 } else if (operation === "project") {
   upload();
-  exportKnowledgeProject(store, identity, project.id, join(root, "export"), attachments, installation, { applicationVersion: "test" });
+  await exportKnowledgeProject(store, project.id, join(root, "export"), attachments, { applicationVersion: "test" });
   // Use a separate isolated target with the same principals, without the project.
   (store as unknown as {database:import("better-sqlite3").Database}).database.exec("DELETE FROM knowledge_idempotency; DELETE FROM knowledge_attachments; DELETE FROM knowledge_history; DELETE FROM knowledge_tasks; DELETE FROM knowledge_project_grants; DELETE FROM knowledge_projects; DELETE FROM knowledge_idempotency;");
   fs.rmSync(attachments, { recursive: true });
-  run = () => importKnowledgeProject(store, identity, join(root, "export"), attachments, installation);
+  run = () => importKnowledgeProject(store, join(root, "export"), attachments, { author });
+}
+if (operation === "export") {
+  upload();
+  run = () => exportKnowledgeProject(store, project.id, join(root, "export"), attachments, { applicationVersion: "test" });
 }
 fs.writeFileSync(join(root, "fixture.json"), JSON.stringify({ token, projectId: project.id, taskId: task.id, sha256, size: bytes.length }), { mode: 0o600 });
 function hold() {
@@ -61,7 +65,16 @@ function hold() {
   while (Date.now() < deadline) { /* bounded IPC handoff */ }
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
 }
-if (point === "before-commit") {
+if (operation === "export") {
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    const publishing = to === join(fs.realpathSync(root), "export");
+    if (publishing && point === "before-rename") hold();
+    rename(from, to);
+    if (publishing && point === "after-rename") hold();
+  };
+  syncBuiltinESMExports();
+} else if (point === "before-commit") {
   owned.database.function("hold_publication", hold);
   owned.database.exec("CREATE TEMP TRIGGER hold_attachment AFTER INSERT ON knowledge_attachments BEGIN SELECT hold_publication(); END;");
 } else {
@@ -73,5 +86,5 @@ if (point === "before-commit") {
   };
   syncBuiltinESMExports();
 }
-run();
+await run();
 throw new Error("Crash fixture missed the requested boundary.");

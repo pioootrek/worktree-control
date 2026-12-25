@@ -17,7 +17,9 @@ export interface TaskStateFacts {
   /** Evidence attachment IDs that exist on this task. */
   presentAttachments: ReadonlySet<string>;
   /** The decision memory referenced by `ownerDecision.recorded`, when it exists. */
-  decision: { approvedAtCurrentRevision: boolean; matchesReferencedRevision: boolean; approvalMethod: TaskStateAuthenticationMethod | null; everApproved: boolean } | null;
+  decision: { approvedAtCurrentRevision: boolean; matchesReferencedRevision: boolean; approvalMethod: TaskStateAuthenticationMethod | null;
+    /** A project import brought the approval: it was given in another installation and is never the owner's consent here. */
+    approvalImported: boolean; everApproved: boolean } | null;
 }
 
 const short = (commit: string) => commit.slice(0, 7);
@@ -72,8 +74,9 @@ export function assessTaskState(task: { status: KnowledgeTaskStatus; revision: n
     const memory = facts.decision;
     if (memory?.approvedAtCurrentRevision && memory.matchesReferencedRevision) {
       approvalMethod = memory.approvalMethod;
-      ownerConsent = approvalMethod && accepted.has(approvalMethod) ? "approved" : "approved_method_not_accepted";
-      if (ownerConsent === "approved_method_not_accepted") add("consent_method_not_accepted", "attention", ["ownerDecision"], { method: approvalMethod ?? "unknown" });
+      ownerConsent = approvalMethod && accepted.has(approvalMethod) && !memory.approvalImported ? "approved" : "approved_method_not_accepted";
+      if (memory.approvalImported) add("consent_approval_imported", "attention", ["ownerDecision"]);
+      else if (ownerConsent === "approved_method_not_accepted") add("consent_method_not_accepted", "attention", ["ownerDecision"], { method: approvalMethod ?? "unknown" });
     } else {
       ownerConsent = memory?.everApproved ? "approval_invalidated" : "proposal_only";
       add("consent_missing", "attention", ["ownerDecision"]);

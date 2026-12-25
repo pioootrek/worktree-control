@@ -1131,8 +1131,8 @@ export class SecurityFence implements SqliteExecutionBoundary {
   }
   /**
    * The prepared witness, immediately before the statement that ends the outer
-   * transaction by COMMIT, after every application statement and constraint
-   * of the transaction ran. On this same connection it reads the final
+   * transaction by COMMIT, after every application statement of the
+   * transaction ran, with every constraint that is not deferred to COMMIT. On this same connection it reads the final
    * checkpoint, policy and owner, and checks the live binding: the witness is
    * the announcement this fence published, the same file at the path, the
    * same installation and restore state, and the image this owner accounted

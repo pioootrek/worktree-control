@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import { projectMutationPorts } from "@/server/bootstrap/project-mutations";
 import { ProjectLaunchCommandResolver } from "@/server/launch-command";
+import { EXPECTED_PROJECT_TRANSFER_IDS } from "@/server/transports/project-transfer-expectations-fixture";
 import type { Worktree } from "@/shared/contracts";
 import type { PublicOperationError } from "@/shared/contracts/operations";
 import { projectMutationIds, type ProjectMutationId, type ProjectMutationResults } from "@/shared/contracts/project-mutations";
@@ -243,9 +244,9 @@ describe("project mutations over the real store, ports, runner and composition",
       expect(registered?.excludedListeners, id).toEqual(["worker"]);
       expect(w.c.registry.availableOn(id, "worker"), id).toBe(false);
     }
-    // Exactly these six: no other project write and no other registration operation is registered.
+    // Exactly these six and the create from a bundle (D3-10b): no other project write and no other registration operation is registered.
     const projectWrites = w.c.registry.ids().filter(id => id.startsWith("registration.") || (id.startsWith("project.") && w.c.registry.get(id)?.kind === "mutation"));
-    expect(projectWrites).toEqual([...projectMutationIds].sort());
+    expect(projectWrites).toEqual([...projectMutationIds, ...EXPECTED_PROJECT_TRANSFER_IDS.filter(id => id.startsWith("project."))].sort());
     // The composed six run over the runtime's unavailable ports here: each refuses before any effect.
     const before = await w.durable();
     const operator = await w.mint("unix");

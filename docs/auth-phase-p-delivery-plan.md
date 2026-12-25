@@ -42,7 +42,7 @@ a family into PRs does not defer its removal to the end of the release.
 | D3-7 | 10: local tests, cancellation, history/metrics/admin and intent lookup | D1c, D3-6 | queued work outlives transport; truthful outcome and original-intent proof |
 | D3-8 | 11: storage, capacity/settings, logs/diagnostics, Godot, events | read projections from preceding families | separately review long-lived event release, destructive cache work and Godot; remove remaining aggregate consumers |
 | D3-9 | 12: Vault | D3-3/6, secret delivery contract | ciphertext grants confer no authority; preserve AAD and mapping semantics |
-| D3-10 | 13: user schedules/artifacts and logical transfer | Knowledge, grants, safe file delivery | operator-owned schedules invisible to accounts; imported history never authorizes. In three PRs: 10a (schedules, artifacts, recovery) done; 10b (project transfer) and 10c (dashboard view) open |
+| D3-10 | 13: user schedules/artifacts and logical transfer | Knowledge, grants, safe file delivery | operator-owned schedules invisible to accounts; imported history never authorizes. In three PRs: 10a (schedules, artifacts, recovery) and 10b (project transfer) done; 10c (dashboard view) open |
 | D3-11 | 14: installation backups/restore/rebind | S1, earlier authority/state adapters | post-shutdown completion authority and restore handoff; old backup adapters |
 | D3-12 | 15: remote submitters and worker protocol/recovery | D1c, D3-7/9/11 as used | separately authorized requester/executor, generation-bound work, open-mode exposure acknowledgement |
 | E | Slice 5: common shell, descriptors and remaining named shell deferrals | all families | remove mode/prefix UI gating; no remaining duplicate family API |
@@ -188,7 +188,7 @@ operations and five attachment operations. The work has three steps.
 | `knowledge-client.ts`, editors, memory, task, export and attachment views in both dashboards | Operation calls under the current installation, open or account session. No separate bearer or automatic retry of an uncertain write. |
 | Package smoke and authorization checks, proxy trial, provider proofs, browser fixtures and integration clients | Exercise the replacement routes and retain explicit refusal probes on the retired paths. |
 | Project archive, restore and runtime links (7.30–7.32) | D3-3 replaces archive and restore and removes linking. Until then only these cases may remain on the old routers after D3-2. |
-| Offline project transfer (7.38–7.39) | D3-2b covers the local approval provenance change above. D3-10 owns the transport switch and destination validation, including project IDs on import. |
+| Offline project transfer (7.38–7.39) | D3-2b covers the local approval provenance change above. D3-10b moved the transport and validates the destination, including project IDs on import. |
 
 Legacy idempotency records cannot answer a retry through the operations
 registry. Reconcile any uncertain legacy write before switching clients.
@@ -560,7 +560,7 @@ and rows 7.38, 7.39 and 10.1 to 10.7 apply. The work is three pull requests:
 | PR | Content | State |
 | --- | --- | --- |
 | 10a | The [seven schedule, artifact and recovery operations](authorization-contract.md#user-schedules-and-exports-d3-10), registry 121 to 128, ledger format 3 | done |
-| 10b | `knowledge.project_export`, `knowledge.project_import` and `project.create_from_import`, registry 128 to 131 | open |
+| 10b | The [three project transfers](authorization-contract.md#project-transfer-d3-10b), registry 128 to 131 | done |
 | 10c | The new dashboard view | open |
 
 | Retired with D3-10a | Replacement |
@@ -569,6 +569,17 @@ and rows 7.38, 7.39 and 10.1 to 10.7 apply. The work is three pull requests:
 | Socket command `user-export-recovery` and CLI `backup user-cleanup` | `user_export.recovery_*`; CLI `user-backup` |
 | The dashboard schedule panel and its separate credential | The view of 10c |
 | `UserSchedules.authorize` and the stored actor | The stored principal, decided on current grants |
+
+| Retired with D3-10b | Replacement |
+| --- | --- |
+| CLI `backup export-project` | `transfer export` |
+| CLI `backup import-project`, for new projects alone | `transfer create`, and `transfer import` into the existing project |
+| Offline use alone | The controller's private socket, or offline |
+
+For 10b, review the file handling, the merge into an existing project and the reading
+of imported approvals separately. The step
+`project-transfer-between-two-installations` of the installed acceptance moves
+a project between two installations.
 
 ## Explicit deferrals and exclusions
 

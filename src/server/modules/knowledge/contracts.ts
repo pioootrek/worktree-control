@@ -4,7 +4,7 @@ import type { KnowledgeMemory, KnowledgeSearchHit, KnowledgeSearchOptions } from
 import type { AuthenticatedPrincipal, KnowledgeProject, KnowledgeProjectRuntimeLink } from "@/server/modules/identity";
 
 import type { KnowledgeRecordKind, KnowledgeThread, KnowledgeReply, KnowledgeReplyPage, KnowledgeTask, KnowledgeRelation, KnowledgeRelationDestination, KnowledgeHistoryEntry, KnowledgeMutationResult, KnowledgePage, KnowledgeFilters, KnowledgeProjectSummary } from "@/shared/contracts/knowledge";
-import type { KnowledgeAttachment } from "@/shared/contracts/knowledge-attachments";
+import type { KnowledgeAttachment, KnowledgeAttachmentLimits } from "@/shared/contracts/knowledge-attachments";
 import type { KnowledgeTaskStateView, TaskCurrentState } from "@/shared/contracts/knowledge-task-state";
 import type { KnowledgeProvenanceMethod } from "@/shared/contracts/operator-provenance";
 import type { TaskStateFacts } from "./task-state-assessment";
@@ -111,3 +111,17 @@ export interface KnowledgeStore {
   updateKnowledgeProject(project: KnowledgeProject, expectedRevision: number, context: KnowledgeMutationContext): KnowledgeMutationResult<KnowledgeProject>;
   setKnowledgeProjectRuntimeLink(link: KnowledgeProjectRuntimeLink, expectedRevision: number, context: KnowledgeMutationContext): KnowledgeMutationResult<KnowledgeRuntimeLinkResult>;
 }
+
+/** The active project an import adds to, or null to create the bundle's project. */
+export type ProjectImportDestination = { readonly projectId: string } | null;
+/** Who runs the import and when: the author of its own history row. The records keep their authors. */
+export interface ProjectImportScope {
+  destination: ProjectImportDestination;
+  /** The installation's attachment policy, for what an existing project would hold afterwards. */
+  limits: KnowledgeAttachmentLimits;
+  author: { principalId: string; authenticationMethod: string };
+  at: string;
+}
+export type ProjectRecordCounts = Record<"threads" | "replies" | "tasks" | "memories" | "relations" | "attachments" | "importSources", number>;
+/** `present`: records the destination already held with the same content. */
+export interface ProjectImportCounts { added: ProjectRecordCounts; present: ProjectRecordCounts }

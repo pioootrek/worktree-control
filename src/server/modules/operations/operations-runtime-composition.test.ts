@@ -1,7 +1,7 @@
 // test-tier: heavy (durable SQLite stores)
 import { AuthenticationRequestBudget } from "@/server/bootstrap/authentication-request-budget";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -23,6 +23,7 @@ import { projectMutationIds } from "@/shared/contracts/project-mutations";
 import { systemMutationIds, systemOperationIds, systemQueryIds } from "@/shared/contracts/system-operations";
 import { userBackupMutationIds, userBackupOperationIds } from "@/shared/contracts/user-backup-operations";
 import { vaultMutationIds, vaultOperationIds } from "@/shared/contracts/vault-operations";
+import { projectTransferIds } from "@/shared/contracts/project-transfer";
 import { testRunMutationIds, testRunOperationIds } from "@/shared/contracts/test-run-operations";
 import type { AuthenticationContext } from "./authentication-context";
 import { OperationError } from "./errors";
@@ -36,6 +37,7 @@ import { EXPECTED_CONFIGURATION_IDS } from "./configuration-expectations-fixture
 import { EXPECTED_SYSTEM_IDS } from "@/server/transports/system-expectations-fixture";
 import { EXPECTED_USER_BACKUP_IDS } from "@/server/transports/user-backup-expectations-fixture";
 import { EXPECTED_VAULT_IDS } from "@/server/transports/vault-expectations-fixture";
+import { EXPECTED_PROJECT_TRANSFER_IDS } from "@/server/transports/project-transfer-expectations-fixture";
 import { EXPECTED_TEST_RUN_IDS } from "@/server/transports/test-run-expectations-fixture";
 import { createProviderWorld } from "./adapters/provider-session-fixture";
 
@@ -535,7 +537,7 @@ describe("real operations composition under strict admission", () => {
     const all = [...accounts, roles[0], roles[1], ...claims, ...coordination, events, ...EXPECTED_KNOWLEDGE_IDS, projectMutations[0], projectMutations[1], "project.list",
       projectMutations[2], "project.status", projectWait, "project.worktrees", projectMutations[3], projectMutations[4], projectMutations[5],
       roles[2], roles[3], roles[4], ...runtimeOperations, "session.describe", ...EXPECTED_CONFIGURATION_IDS, ...EXPECTED_TEST_RUN_IDS,
-      ...EXPECTED_SYSTEM_IDS, ...EXPECTED_USER_BACKUP_IDS, ...EXPECTED_VAULT_IDS].sort();
+      ...EXPECTED_SYSTEM_IDS, ...EXPECTED_USER_BACKUP_IDS, ...EXPECTED_VAULT_IDS, ...EXPECTED_PROJECT_TRANSFER_IDS].sort();
     expect([...configurationOperationIds].sort()).toEqual(EXPECTED_CONFIGURATION_IDS);
     // D3-7: the fourteen test-run operations, from the independent fixture, each once.
     expect([...testRunOperationIds].sort()).toEqual(EXPECTED_TEST_RUN_IDS);
@@ -545,8 +547,10 @@ describe("real operations composition under strict admission", () => {
     expect([...vaultOperationIds].sort()).toEqual(EXPECTED_VAULT_IDS);
     // D3-10: the seven operations of export schedules and of the recovery of their files.
     expect([...userBackupOperationIds].sort()).toEqual(EXPECTED_USER_BACKUP_IDS);
+    // D3-10b: the three project transfers.
+    expect([...projectTransferIds].sort()).toEqual(EXPECTED_PROJECT_TRANSFER_IDS);
     expect(new Set(all).size).toBe(all.length);
-    expect(all).toHaveLength(128);
+    expect(all).toHaveLength(131);
     const testRunKinds: Record<string, string> = { "test_run.wait": "stream", "test_run.lookup_intent": "query" };
     for (const id of EXPECTED_TEST_RUN_IDS) {
       const kind = testRunMutationIds.some(mutation => mutation === id) ? "mutation" : testRunKinds[id] ?? "read";
@@ -565,6 +569,10 @@ describe("real operations composition under strict admission", () => {
     for (const id of EXPECTED_USER_BACKUP_IDS) {
       expect(c.registry.get(id)?.kind, id).toBe(userBackupMutationIds.some(mutation => mutation === id) ? "mutation" : "read");
       expect([...(c.registry.get(id)?.excludedListeners ?? [])].sort(), id).toEqual(["offline", "worker"]);
+    }
+    for (const id of EXPECTED_PROJECT_TRANSFER_IDS) {
+      expect(c.registry.get(id)?.kind, id).toBe("mutation");
+      expect([...(c.registry.get(id)?.excludedListeners ?? [])].sort(), id).toEqual(["api", "mcp", "worker"]);
     }
     for (const id of configurationOperationIds) {
       const kind = configurationMutationIds.some(mutation => mutation === id) ? "mutation" : id === "test_preset.list" ? "query" : "read";
@@ -603,11 +611,12 @@ describe("real operations composition under strict admission", () => {
       // adapter lists and dispatches them for full authority only, so the registry does not exclude the listener. The coordination operations exclude
       // exactly the worker and offline listeners: no worker binding and no offline session (D1c-2). So do the project wait (D3-3c)
       // and the ten claim and runtime operations (D3-5), of which the forced claim release and runtime stop also exclude MCP.
-      // The event stream is on the API alone (D3-8b).
+      // The event stream is on the API alone (D3-8b), the project transfers on the private socket and offline alone (D3-10b).
       const offlineExcluded = [...coordination, events, projectWait, ...sessionless, ...configurationOperationIds, ...EXPECTED_TEST_RUN_IDS, ...EXPECTED_SYSTEM_IDS, ...EXPECTED_USER_BACKUP_IDS, ...EXPECTED_VAULT_IDS];
       const expected = listener === "worker" ? ["session.describe"] : listener === "offline" ? all.filter(id => !offlineExcluded.includes(id))
-        : listener === "mcp" ? all.filter(id => id !== events && !humanOnly.includes(id)) : listener === "unix" ? all.filter(id => id !== events) : all;
-      expect(expected).toHaveLength(listener === "worker" ? 1 : listener === "offline" ? 55 : listener === "mcp" ? 125 : listener === "unix" ? 127 : 128);
+        : listener === "mcp" ? all.filter(id => id !== events && !humanOnly.includes(id) && !EXPECTED_PROJECT_TRANSFER_IDS.includes(id)) : listener === "unix" ? all.filter(id => id !== events)
+          : all.filter(id => !EXPECTED_PROJECT_TRANSFER_IDS.includes(id));
+      expect(expected).toHaveLength(listener === "worker" ? 1 : listener === "offline" ? 58 : listener === "mcp" ? 125 : listener === "unix" ? 130 : 128);
       for (const id of offlineExcluded) {
         expect(availableOn(id, listener), `${id} ${listener}`).toBe(id === events ? listener === "api" : listener !== "worker" && listener !== "offline" && !(listener === "mcp" && humanOnly.includes(id)));
       }
@@ -717,6 +726,27 @@ describe("export schedule operations without ports (D3-10)", () => {
   });
 });
 
+describe("project transfers without ports (D3-10b)", () => {
+  it("keeps all three registered and refuses them offline as unavailable, and on every other listener as absent", async () => {
+    const f = await fixture("open"), c = f.composition!;
+    const offline = await c.mintOffline(() => true, {});
+    if (!offline.ok) throw new Error("expected offline operator");
+    const directory = join(f.root, "bundle");
+    const inputs: Record<string, object> = {
+      "knowledge.project_export": { projectId: "project-a", directory }, "knowledge.project_import": { projectId: "project-a", directory }, "project.create_from_import": { directory },
+    };
+    expect(Object.keys(inputs)).toEqual(EXPECTED_PROJECT_TRANSFER_IDS);
+    for (const [id, input] of Object.entries(inputs)) {
+      const operation = c.registry.get(id) as Operation<unknown, unknown, object>;
+      expect(await c.runner.run(operation, offline.context, input), id).toMatchObject({ ok: false, error: { category: "unavailable", reason: "transfer_unavailable", effect: "not_started" } });
+      for (const listener of ["api", "mcp", "worker"] as const) {
+        expect(await c.runner.run(operation, await f.context(none(), null, listener), input), `${id} ${listener}`).toMatchObject({ ok: false, error: { category: "not_found", effect: "not_started" } });
+      }
+    }
+    expect(existsSync(directory)).toBe(false);
+  });
+});
+
 describe("the event stream without a source (D3-8b)", () => {
   it("keeps events.subscribe registered and refuses it as closed", async () => {
     const f = await fixture("open"), c = f.composition!;
@@ -782,7 +812,7 @@ describe("project and registration mutations (D3-3b)", () => {
     const built = f.build({ projectMutations: configured });
     for (const id of projectMutationIds) expect(built.registry.get(id)?.kind, id).toBe("mutation");
     expect(built.registry.ids()).toEqual(f.composition!.registry.ids());
-    expect(built.registry.ids()).toHaveLength(128);
+    expect(built.registry.ids()).toHaveLength(131);
     // Both runtime hooks are required on configured options; a missing or non-function one fails the composition.
     for (const projectMutations of [
       { ...configured, registrationSettled: undefined }, { ...configured, registrationDetached: undefined },

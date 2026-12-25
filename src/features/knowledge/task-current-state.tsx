@@ -83,6 +83,7 @@ export function TaskCurrentState({ token, projectId, taskId, changeVersion, onSh
   const sources = (items: TaskStateSource[]) => items.length ? <span className="ml-1 inline-flex flex-wrap gap-x-2">{items.map(source)}</span> : null;
   const open = (Array.isArray(state.blockers) ? state.blockers : []).filter(blocker => blocker.state === "open");
   const resolved = (Array.isArray(state.blockers) ? state.blockers : []).filter(blocker => blocker.state === "resolved");
+  const approvalImported = assessment.findings.some(finding => finding.code === "consent_approval_imported");
   const consentTone: Tone = assessment.ownerConsent === "approved" ? "ok" : assessment.ownerConsent === "not_needed" ? "neutral" : assessment.ownerConsent === "unknown" ? "unknown" : "warn";
   const method = assessment.approvalMethod ? t(key(`taskState.method.${assessment.approvalMethod}`)) : "";
   const decisionRef = state.ownerDecision.state === "recorded" ? state.ownerDecision.decisionRef : state.ownerDecision.state === "needed" ? state.ownerDecision.proposalRef : undefined;
@@ -118,7 +119,7 @@ export function TaskCurrentState({ token, projectId, taskId, changeVersion, onSh
         {!state.nextStep.known ? <Unknown /> : "action" in state.nextStep ? <><strong>{t(key(`taskState.actor.${state.nextStep.actor}`))}</strong> — {state.nextStep.action}{sources(state.nextStep.sources)}</> : t("taskState.none")}
       </Cell>
       <Cell label={t("taskState.ownerDecision")} tone={consentTone}>
-        <span className={toneClass[consentTone]}>{t(key(`taskState.consent.${assessment.ownerConsent}`), { method })}</span>
+        <span className={toneClass[consentTone]}>{t(approvalImported ? "taskState.consent.approval_imported" : key(`taskState.consent.${assessment.ownerConsent}`), { method })}</span>
         {state.ownerDecision.state === "needed" && <>
           <span className="block text-sm">{state.ownerDecision.question}</span>
           {!!state.ownerDecision.options?.length && <ul className="mt-1 list-disc space-y-0.5 pl-5">

@@ -5,7 +5,7 @@ import type { LogWriter } from "../log-writer";
 import { AuthenticationProviderError, type VerifiedProviderSession } from "../modules/authentication";
 import {
   AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createAccountProviderOperations, createAccountTokenOperations,
-  createConfigurationOperations, createCoordinationOperations, createEventsSubscribe, createKnowledgeAttachmentOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectMutations, createProjectReads, createProjectWait,
+  createConfigurationOperations, createCoordinationOperations, createEventsSubscribe, createKnowledgeAttachmentOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectMutations, createProjectReads, createProjectTransferOperations, createProjectWait,
   createRoleOperations, createRuntimeOperations, createSystemOperations, createTestRunOperations, createUserBackupOperations, createVaultOperations, InstallationVerifier, OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
   sqliteGrants, SqliteResourceResolver, admissionFailureOf, classify, coordinationFacts, currentAuthorityWithCredential, mintOfflineContext, publicError,
   resolveAcceptance,
@@ -26,6 +26,7 @@ import { createCoordinationRevocation, initializeRefusal, OPERATOR_BINDING_LIMIT
 import { knowledgeAttachmentPorts, knowledgeContentPorts, type KnowledgeAttachmentConfiguration } from "./knowledge-content";
 import type { OperationRetention } from "./operation-retention";
 import { projectMutationPorts, unavailableProjectMutationPorts, type ProjectMutationOptions } from "./project-mutations";
+import { projectTransferPorts } from "./project-transfer";
 import { runtimeLifecycle, type RuntimeLifecycleOptions } from "./runtime-lifecycle";
 
 export type { ProjectMutationOptions } from "./project-mutations";
@@ -148,6 +149,13 @@ export interface OperationsRuntimeOptions {
    * relative directory or limits outside the supported policy.
    */
   attachments?: KnowledgeAttachmentConfiguration;
+  /**
+   * The project transfer (D3-10b): the version an export records in its
+   * manifest, and the state directory, where no export may lie. The three
+   * operations also need `attachments`; without both they stay registered and
+   * answer `unavailable`/`transfer_unavailable` before any file or effect.
+   */
+  projectTransfer?: { applicationVersion: string; stateDirectory: string };
   /**
    * The provider port of `account.enroll` and `account.recover` (D3-1d):
    * `accountProviderPort()` of the provider administration on this store
@@ -427,6 +435,15 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   // supported mode; each excludes the worker listener. Without configured storage they stay registered and refuse on execute.
   const knowledgeAttachments = createKnowledgeAttachmentOperations(knowledgeAttachmentPorts(store, knowledgeChanged, options.attachments));
   for (const operation of Object.values(knowledgeAttachments)) registry.register(operation);
+  // The project transfer (D3-10b), on the private socket and offline alone. A created project is published as
+  // `project.create` publishes one, an import into an existing project as any Knowledge write.
+  const { attachments: storage, projectTransfer } = options;
+  const transfers = createProjectTransferOperations(storage === undefined || projectTransfer === undefined ? undefined
+    : projectTransferPorts(store, { ...projectTransfer, storage, now, logs, knowledgeChanged,
+      projectCreated: (projectId, operationId) => {
+        try { Promise.resolve(configuredMutations?.changed(projectId, null, operationId)).catch(() => undefined); } catch { /* A missed refresh never changes the outcome. */ }
+      } }));
+  for (const operation of Object.values(transfers)) registry.register(operation);
   // Account administration (D3-1a) over the store's own account port. It administers
   // better-auth accounts only; open and token mode answer accounts_not_enabled.
   const accounts = createAccountOperations({ store: store.accountAdministration(), id: randomUUID });

@@ -10,6 +10,8 @@ import { FileLogWriter } from "./log-writer";
 import { SqliteStateStore } from "./sqlite-store";
 import { TestJobManager } from "./test-job-manager";
 
+/** For a wait that needs a real child process to start or finish: a slow runner takes longer than the default second. */
+const PROCESS_WAIT = { timeout: 10_000 };
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) await cleanup();
@@ -55,7 +57,7 @@ describe("test log lifecycle", () => {
     const finish = vi.spyOn(logs, "finishTest");
     for (let index = 0; index < 12; index += 1) {
       const run = enqueue();
-      await vi.waitFor(() => expect(store.getTestRun(run.id)?.phase).toBe("passed"));
+      await vi.waitFor(() => expect(store.getTestRun(run.id)?.phase).toBe("passed"), PROCESS_WAIT);
       expect(readFileSync(join(directory, "tests", `${run.id}.log`), "utf8")).toContain("final output");
       expect(testDescriptors()).toHaveLength(0);
       logs.test(run.id, "late output");
@@ -79,11 +81,11 @@ describe("test log lifecycle", () => {
     });
     if (outcome === "queued_cancelled") await manager.cancel(run.id, "local-user");
     if (outcome === "cancelled") {
-      await vi.waitFor(() => expect(store.getTestRun(run.id)?.logs).toContain("ready"));
+      await vi.waitFor(() => expect(store.getTestRun(run.id)?.logs).toContain("ready"), PROCESS_WAIT);
       await manager.cancel(run.id, "local-user");
     }
     const phase = outcome.includes("spawn_error") ? "failed" : outcome === "queued_cancelled" ? "cancelled" : outcome;
-    await vi.waitFor(() => expect(store.getTestRun(run.id)?.phase).toBe(phase));
+    await vi.waitFor(() => expect(store.getTestRun(run.id)?.phase).toBe(phase), PROCESS_WAIT);
     expect(finish).toHaveBeenCalledExactlyOnceWith(run.id);
     expect(testDescriptors()).toHaveLength(0);
   });
@@ -91,7 +93,7 @@ describe("test log lifecycle", () => {
   it("retains fifty completed logs and rotated copies while preserving running and queued output", async () => {
     const { directory, store, logs, manager, enqueue } = fixture();
     const running = enqueue("setInterval(() => {}, 1000)");
-    await vi.waitFor(() => expect(store.getTestRun(running.id)?.phase).toBe("running"));
+    await vi.waitFor(() => expect(store.getTestRun(running.id)?.phase).toBe("running"), PROCESS_WAIT);
     const queued = enqueue();
     const completed: string[] = [];
     for (let index = 0; index < 55; index += 1) {
@@ -149,14 +151,14 @@ describe("test log lifecycle", () => {
     });
     try {
       const run = enqueue();
-      await vi.waitFor(() => expect(finish).toHaveBeenCalledWith(run.id));
+      await vi.waitFor(() => expect(finish).toHaveBeenCalledWith(run.id), PROCESS_WAIT);
       expect(store.getTestRun(run.id)?.phase).toBe("running");
       const next = enqueue();
       await new Promise((resolve) => setImmediate(resolve));
       expect(store.getTestRun(next.id)?.phase).toBe("queued");
       expect(manager.status()).toMatchObject({ running: 1, queued: 1 });
       release();
-      await vi.waitFor(() => expect(store.getTestRun(next.id)?.phase).toBe("passed"));
+      await vi.waitFor(() => expect(store.getTestRun(next.id)?.phase).toBe("passed"), PROCESS_WAIT);
     } finally {
       release();
     }
@@ -207,7 +209,7 @@ describe("test log lifecycle", () => {
       await vi.waitFor(() => {
         expect(store.getTestRun(first.id)?.phase).toBe("passed");
         expect(store.getTestRun(second.id)?.phase).toBe("passed");
-      });
+      }, PROCESS_WAIT);
       expect(manager.status()).toMatchObject({ running: 0, queued: 0 });
       let stopped = false;
       const shutdown = manager.shutdown().then(() => { stopped = true; });
@@ -245,7 +247,7 @@ describe("test log lifecycle", () => {
     const { store, manager, enqueue, testDescriptors, expectDurabilityFailure } = fixture();
     expectDurabilityFailure();
     const running = enqueue("console.log('ready'); setInterval(() => {}, 1000)");
-    await vi.waitFor(() => expect(store.getTestRun(running.id)?.logs).toContain("ready"));
+    await vi.waitFor(() => expect(store.getTestRun(running.id)?.logs).toContain("ready"), PROCESS_WAIT);
     const queued = enqueue();
     const save = store.saveTestRun.bind(store);
     const persistence = vi.spyOn(store, "saveTestRun").mockImplementation((run, key) => {
@@ -270,7 +272,7 @@ describe("test log lifecycle", () => {
       await FileLogWriter.prototype.finishTest.call(logs, id);
       throw new Error("disk failure");
     });
-    await vi.waitFor(() => expect(store.getTestRun(run.id)?.phase).toBe("failed"));
+    await vi.waitFor(() => expect(store.getTestRun(run.id)?.phase).toBe("failed"), PROCESS_WAIT);
     expect(store.getTestRun(run.id)).toMatchObject({ exitCode: 0, error: expect.stringContaining("disk failure") });
   });
 });

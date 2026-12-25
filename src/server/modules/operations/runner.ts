@@ -1,6 +1,7 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { idleWithCompletion, type DatabaseAdmission } from "@/server/database-admission";
 import { configurationMutationIds } from "@/shared/contracts/configuration-operations";
+import { projectTransferIds } from "@/shared/contracts/project-transfer";
 import type { EffectState, ListenerKind, ProjectId, PublicOperationError } from "@/shared/contracts/operations";
 import {
   currentAuthorityWithCredential, isListenerClosure, matchesCoordinationPurpose, mintedListener, unclaimedRequester,
@@ -561,7 +562,7 @@ const ATTACHMENT_UPLOAD = "knowledge.create_attachment";
 const ATTACHMENT_BATCH = "knowledge.check_attachment_batch";
 /** The acquiring mutations (below) that decide once more inside `commit()`, on the live claim, grants and mapping. */
 const RECHECKED_ACQUIRING_MUTATIONS: ReadonlySet<string> = new Set([
-  ...configurationMutationIds, "test_run.enqueue", "storage.refresh", "godot_web.configure",
+  ...configurationMutationIds, "test_run.enqueue", "storage.refresh", "godot_web.configure", ...projectTransferIds,
 ]);
 /**
  * The mutations whose admitted effect with a declared commit point needs
@@ -570,7 +571,7 @@ const RECHECKED_ACQUIRING_MUTATIONS: ReadonlySet<string> = new Set([
  * (D3-4 decision L4: the requested worktree checked against the
  * registration's discovered worktrees), and the configuration mutations
  * (D3-6: the same hold, discovery and TLS validation), test enqueue (D3-7), the storage scan request and the Godot Web
- * configuration (D3-8a). Only these may bring `acquire` to
+ * configuration (D3-8a), and the project transfers (D3-10b: the bundle's files). Only these may bring `acquire` to
  * `mutationRelease`; any other `acquire` there, and `acquire` with any other
  * effect shape, stays `internal`/`invalid_operation` before any reservation.
  */

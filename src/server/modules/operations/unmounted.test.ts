@@ -45,6 +45,8 @@ const SYSTEM_PORTS = "src/server/bootstrap/system.ts";
 const VAULT_PORTS = "src/server/bootstrap/vault.ts";
 /** D3-10 ports of the seven export schedule operations. The composition receives them from controller start and never imports them. */
 const USER_BACKUP_PORTS = "src/server/bootstrap/user-backups.ts";
+/** D3-10b ports of the three project transfers. The composition alone builds them. */
+const PROJECT_TRANSFER_PORTS = "src/server/bootstrap/project-transfer.ts";
 /** Untracked build and dependency trees; never scanned, so the inventory does not depend on local builds. */
 const SKIPPED_DIRECTORIES = new Set(["node_modules", ".git", ".next", "dist", "out", "build", "coverage", ".turbo", "test-results", "playwright-report"]);
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".mjs", ".cjs", ".mts", ".cts", ".jsx"]);
@@ -322,6 +324,7 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   [SYSTEM_PORTS]: "D3-8a ports of the system operations over the storage manager, the process manager, Godot Web and the lifecycle hold, passed to the composition by controller start and never constructing the operations: the module's public index and the shared contract's projectId brand only",
   [VAULT_PORTS]: "D3-9 ports of the Vault operations over the encrypted Vault and its key files, passed to the composition by controller start and never constructing the operations: the module's public index only",
   [USER_BACKUP_PORTS]: "D3-10 ports of the export schedule operations over the schedules, their files and the decision about a stored owner, passed to the composition by controller start and never constructing the operations: the module's public index and the shared contract's types only",
+  [PROJECT_TRANSFER_PORTS]: "D3-10b ports of the project transfers over the store, the attachment storage and the host's files, imported by the composition alone and never constructing the operations: the module's public index only",
   "src/server/directory-browser.ts": "D3-8a directory browser raises its refusals through the module's public OperationError only",
   "src/server/bootstrap/user-backups.test.ts": "D3-10 export schedule ports test checks refusals with the module's public OperationError and names stored owners; not a production importer",
   "src/server/bootstrap/system.test.ts": "D3-8a system ports test checks refusals with the module's public OperationError and builds release contexts with the shared contract's ID brands; not a production importer",
@@ -414,6 +417,7 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
  * and, for the adapter, the contract, and their tests.
  * D3-9 adds the Vault ports, which reach the public index alone.
  * D3-10 adds the export schedule ports, which reach the public index and the shared contract.
+ * D3-10b adds the project transfer ports, which reach the public index alone.
  */
 const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/account-lifecycle.test.ts": ["src/server/modules/operations/http-boundary-driver.ts", "src/shared/contracts/operations.ts"],
@@ -479,6 +483,7 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   [SYSTEM_PORTS]: ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   [VAULT_PORTS]: ["src/server/modules/operations/index.ts"],
   [USER_BACKUP_PORTS]: ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
+  [PROJECT_TRANSFER_PORTS]: ["src/server/modules/operations/index.ts"],
   "src/server/directory-browser.ts": ["src/server/modules/operations/index.ts"],
   "src/server/bootstrap/user-backups.test.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   "src/server/bootstrap/system.test.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
@@ -528,14 +533,25 @@ const EVENT_STREAM_PROOF = "packages/auth-provider-better-auth-proof/test/event-
 const LIFECYCLE_PROOF = "packages/auth-provider-better-auth-proof/test/lifecycle-proof.ts";
 const ISOLATED_BROWSER_APPROVAL = "D3-3b isolated browser proof composition builds the operations runtime behind the provider proofs' isolated listener over production code; test support, not a production importer";
 
-interface Analysis { literals: string[]; dynamic: string[] }
+interface Analysis { readonly literals: readonly string[]; readonly dynamic: readonly string[] }
 
 function scriptKind(fileName: string): ts.ScriptKind {
   return /\.(tsx|jsx)$/.test(fileName) ? ts.ScriptKind.TSX : /\.(js|mjs|cjs)$/.test(fileName) ? ts.ScriptKind.JS : ts.ScriptKind.TS;
 }
 
+/** One analysis per file and text: the guards below read the whole repository many times, and parsing it is nearly all of their time. */
+const analysed = new Map<string, { text: string; analysis: Analysis }>();
+
 /** Every module specifier of a source text, split into literal ones and non-literal loader calls. */
 function analyse(fileName: string, text: string): Analysis {
+  const known = analysed.get(fileName);
+  if (known?.text === text) return known.analysis;
+  const analysis = parse(fileName, text);
+  analysed.set(fileName, { text, analysis });
+  return analysis;
+}
+
+function parse(fileName: string, text: string): Analysis {
   const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, scriptKind(fileName));
   const literals: string[] = [];
   const dynamic: string[] = [];
@@ -1325,6 +1341,13 @@ describe("authorization contract stays unmounted", () => {
       expect(readFileSync(join(repository, name), "utf8").includes("bootstrap/user-backups"), name).toBe(false);
     }
     expect(guard.invalidImporters(importers)).toEqual([]);
+  }, 30_000);
+
+  it("mounts the project transfer factory and its ports only once in the operations composition", () => {
+    expect(factoryMentions(repository, {
+      factory: "createProjectTransferOperations", definition: "src/server/modules/operations/project-transfer.ts", from: "./project-transfer", composed: true,
+    })).toEqual([]);
+    expect(compositionAdapterUses(repository, PROJECT_TRANSFER_PORTS, ["projectTransferPorts"], "projectTransferPorts")).toEqual([]);
   }, 30_000);
 
   it("mounts events.subscribe once, over the hub of controller start and the SSE adapter of the HTTP listener", () => {

@@ -1,34 +1,52 @@
-import { createHash } from "node:crypto";
-import { constants, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve, sep } from "node:path";
-import type { AuthenticatedPrincipal, IdentityService } from "@/server/modules/identity";
-import type { KnowledgeProjectExportManifest, KnowledgeProjectSnapshot } from "./contracts";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { renameSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { isKnowledgeProjectId } from "@/server/modules/identity";
+import { syncDirectory } from "@/server/private-storage";
+import type { KnowledgeProjectExportManifest, KnowledgeProjectSnapshot, ProjectImportCounts, ProjectImportDestination, ProjectImportScope } from "./contracts";
 import type { KnowledgeAttachmentLimits } from "@/shared/contracts/knowledge-attachments";
 import { DEFAULT_ATTACHMENT_LIMITS, assertAttachmentCapacity, attachmentLimits } from "./attachment-policy";
 import { KnowledgeError } from "./knowledge-error";
 import { publishKnowledgeAttachment } from "./durable-attachments";
+import { ProjectTransferError } from "./project-transfer-error";
+import { assertAbsent, assertOnlyDeclaredEntries, bundleRoot, exportPlace, pacer, readRegularFile, writePrivateFile, type Pause } from "./project-transfer-files";
 import { isKnowledgeExportFormatVersion, KNOWLEDGE_EXPORT_FORMAT_MINIMUM_SCHEMA, parseKnowledgeProjectExportManifest, parseKnowledgeProjectSnapshot, type KnowledgeExportFormatVersion, type ParsedKnowledgeProjectExportManifest } from "./project-transfer-schema";
 import { KNOWLEDGE_PROVENANCE_METHODS, OPERATOR_PRINCIPAL_ID, OPERATOR_PROVENANCE_METHODS, operatorProvenanceConsistent } from "@/shared/contracts/operator-provenance";
 import { taskCurrentStateSchema } from "@/shared/contracts/knowledge-task-state";
 
-interface TransferStore {
+/** Synchronous reads of the store. `TransferOptions.admit` puts each inside the caller's admission. */
+export interface ProjectExportStore {
   schemaVersion(): number;
+  /** Null when there is no such project. Refuses, without loading it, a project whose text alone is over `MAX_TRANSFER_DATA_BYTES`. */
   exportKnowledgeProject(projectId: string): KnowledgeProjectSnapshot | null;
-  importKnowledgeProject(snapshot: KnowledgeProjectSnapshot): void;
-  /** The first of `ids` with no principal row, or null. Read-only; the import checks every author and task-state writer before any attachment or data effect. */
-  missingKnowledgePrincipal(ids: readonly string[]): string | null;
 }
-const MAX_FILE_BYTES = 10 * 1024 * 1024, MAX_DATA_BYTES = 64 * 1024 * 1024, MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
+export interface ProjectImportStore {
+  schemaVersion(): number;
+  /** The first of `ids` with no principal row, or null. */
+  missingKnowledgePrincipal(ids: readonly string[]): string | null;
+  /** Throws every refusal that {@link importKnowledgeProject} would, and writes nothing. */
+  checkKnowledgeProjectImport(snapshot: KnowledgeProjectSnapshot, scope: Pick<ProjectImportScope, "destination" | "limits">): void;
+  /** One transaction: all of it or nothing. */
+  importKnowledgeProject(snapshot: KnowledgeProjectSnapshot, scope: ProjectImportScope): ProjectImportCounts;
+}
+export interface TransferOptions {
+  clock?: () => string;
+  limits?: KnowledgeAttachmentLimits;
+  signal?: AbortSignal;
+  /** Runs a synchronous store read; the default runs it at once. */
+  admit?: <T>(read: () => T) => Promise<T>;
+}
+export const MAX_TRANSFER_DATA_BYTES = 64 * 1024 * 1024;
+const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
+/** The export hands its JSON to the file in pieces of about this many characters, and the import reads this many rows at a time. */
+const PIECE_LENGTH = 1024 * 1024, PIECE_ROWS = 100;
+const ARRAYS = ["threads", "replies", "tasks", "memories", "relations", "history", "attachments", "importSources"] as const;
+const now = () => new Date().toISOString();
+const atOnce = async <T>(read: () => T): Promise<T> => read();
+export const transferDataTooLarge = () => new KnowledgeError("limit_exceeded", "Knowledge project metadata exceeds 64 MiB transfer limit.");
 function checkAttachments(snapshot: KnowledgeProjectSnapshot, limits: KnowledgeAttachmentLimits) {
   assertAttachmentCapacity(limits, { bytes: 0, files: 0 }, { bytes: snapshot.attachments.reduce((sum, item) => sum + Number(item.size), 0), files: snapshot.attachments.length }, snapshot.attachments.map(item => ({ filename: String(item.filename), size: Number(item.size) })));
 }
-const hashData = (data: Uint8Array) => createHash("sha256").update(data).digest("hex");
-function safe(root: string, file: string): string {
-  const target=resolve(root,file), base=resolve(root); if(!file||file.startsWith(sep)||target===base||!target.startsWith(base+sep)) throw new KnowledgeError("invalid_request","Export contains an unsafe path.");
-  let current=base; for(const part of target.slice(base.length+1).split(sep).slice(0,-1)){current=join(current,part); if(existsSync(current)&&lstatSync(current).isSymbolicLink()) throw new KnowledgeError("invalid_request","Export path contains a symlink.");}
-  if(existsSync(base)&&(lstatSync(base).isSymbolicLink()||!lstatSync(base).isDirectory())) throw new KnowledgeError("invalid_request","Export root is unsafe."); return target;
-}
-function readRegular(path: string, maximum=MAX_FILE_BYTES): Buffer { const info=lstatSync(path); if(info.isSymbolicLink()||!info.isFile()||info.size>maximum) throw new KnowledgeError("limit_exceeded","Export contains an unsafe or oversized file."); const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW); try{return readFileSync(fd);} finally{closeSync(fd);} }
 function canonical(value: unknown): string { if(Array.isArray(value)) return `[${value.map(canonical).join(",")}]`; if(value&&typeof value==="object") return `{${Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([key,item])=>`${JSON.stringify(key)}:${canonical(item)}`).join(",")}}`; return JSON.stringify(value); }
 function validateRelations(snapshot: KnowledgeProjectSnapshot): void {
   const ids:Record<string,Set<unknown>>={thread:new Set(snapshot.threads.map(row=>row.id)),reply:new Set(snapshot.replies.map(row=>row.id)),task:new Set(snapshot.tasks.map(row=>row.id)),memory:new Set(snapshot.memories.map(row=>row.id))};
@@ -41,6 +59,9 @@ function validateRelations(snapshot: KnowledgeProjectSnapshot): void {
     for(const source of sources) if(source.kind!=="external"&&source.kind!=="repository"&&!ids[String(source.kind)]?.has(source.id)) throw new KnowledgeError("invalid_request","Memory references a missing source.");
     if(memory.superseded_by_json){const replacement=JSON.parse(String(memory.superseded_by_json)) as {id?:unknown}; if(!ids.memory.has(replacement.id)) throw new KnowledgeError("invalid_request","Memory replacement is missing.");}
   }
+  // What a Hub import made of a source file. A source of any other kind has no `target_id`.
+  const targets=new Map<unknown,Set<unknown>>([["thread",ids.thread!],["task",ids.task!],["task_completion",ids.task!],["historical_comment",ids.reply!],["memory",ids.memory!],["attachment",new Set(snapshot.attachments.map(row=>row.id))]]);
+  for(const source of snapshot.importSources) if(source.target_id!==null&&!targets.get(source.target_kind)?.has(source.target_id)) throw new KnowledgeError("invalid_request","Import source references a missing record.");
   for(const entry of snapshot.history){const kind=String(entry.record_kind); if(kind==="project"?entry.record_id!==snapshot.project.id:kind==="relation"?!relationIds.has(entry.record_id):!ids[kind]?.has(entry.record_id)) throw new KnowledgeError("invalid_request","History references a missing record.");}
   const required=new Set<string>(); for(const rows of [snapshot.threads,snapshot.replies,snapshot.tasks,snapshot.memories,snapshot.relations,snapshot.attachments]) for(const row of rows) if(typeof row.created_by==="string") required.add(row.created_by);
   for(const entry of snapshot.history) if(typeof entry.principal_id==="string") required.add(entry.principal_id);
@@ -329,70 +350,196 @@ function latestEvidence(...moments: string[]): number {
   return latest;
 }
 
-export function exportKnowledgeProject(store: Pick<TransferStore,"schemaVersion"|"exportKnowledgeProject">, identity: Pick<IdentityService,"authorizeKnowledge">, projectId: string, destination: string,
-  attachmentDirectory: string, actor: AuthenticatedPrincipal, options: {applicationVersion:string;clock?:()=>string;limits?:KnowledgeAttachmentLimits}): KnowledgeProjectExportManifest {
-  const limits = attachmentLimits(options.limits ?? DEFAULT_ATTACHMENT_LIMITS);
-  identity.authorizeKnowledge(actor,projectId,"knowledge:export",{allowArchived:true}); identity.authorizeKnowledge(actor,projectId,"attachments:read",{allowArchived:true});
-  if(existsSync(destination)) throw new KnowledgeError("invalid_request","Export destination already exists.");
-  const snapshot=store.exportKnowledgeProject(projectId); if(!snapshot) throw new KnowledgeError("not_found","Knowledge project not found.");
-  // Version 2 only when the project names the reserved operator author. Every other export stays format 1, which a build
-  // from before schema 56 reads as long as the manifest's source schema is within that build's own ceiling.
-  const createdAt = (options.clock ?? (() => new Date().toISOString()))();
-  const formatVersion: KnowledgeExportFormatVersion = exportFormat(snapshot, createdAt);
-  checkAttachments(snapshot, limits);
-  mkdirSync(dirname(destination),{recursive:true}); const staging=mkdtempSync(join(dirname(destination),`.${basename(destination)}.partial-`));
-  try {
-    const serialized=Buffer.from(canonical(snapshot)); const data={file:"project.json" as const,size:serialized.byteLength,sha256:hashData(serialized)};
-    if (data.size > MAX_DATA_BYTES) throw new KnowledgeError("limit_exceeded", "Knowledge project metadata exceeds 64 MiB transfer limit.");
-    writeFileSync(join(staging,data.file),serialized,{mode:0o600});
-    const unique=new Map<string,number>(); for(const row of snapshot.attachments){if(typeof row.sha256!=="string"||typeof row.size!=="number") throw new KnowledgeError("invalid_request","Invalid attachment metadata."); const previous=unique.get(row.sha256); if(previous!==undefined&&previous!==row.size) throw new KnowledgeError("invalid_request","Conflicting attachment metadata."); unique.set(row.sha256,row.size);}
+/** The text of `canonical(snapshot)` in pieces, so that neither the text nor the work is one block. */
+async function* canonicalPieces(snapshot: KnowledgeProjectSnapshot, pause: Pause): AsyncGenerator<string> {
+  let text = "{", first = true;
+  for (const [key, value] of Object.entries(snapshot).sort(([a], [b]) => a.localeCompare(b))) {
+    text += `${first ? "" : ","}${JSON.stringify(key)}:`;
+    first = false;
+    if (!Array.isArray(value)) { text += canonical(value); continue; }
+    text += "[";
+    for (const [index, row] of value.entries()) {
+      text += `${index ? "," : ""}${canonical(row)}`;
+      if (text.length < PIECE_LENGTH) continue;
+      yield text;
+      text = "";
+      await pause();
+    }
+    text += "]";
+  }
+  yield `${text}}`;
+}
 
-    const attachments=[...unique].sort(([a],[b])=>a.localeCompare(b)).map(([sha256,size])=>{const file=join(sha256.slice(0,2),sha256), source=safe(attachmentDirectory,file), target=safe(join(staging,"attachments"),file); const bytes=readRegular(source,limits.fileBytes); if(bytes.byteLength!==size||hashData(bytes)!==sha256) throw new KnowledgeError("invalid_request","Attachment integrity check failed."); mkdirSync(dirname(target),{recursive:true}); copyFileSync(source,target); return {file,size,sha256};});
-    const counts=Object.fromEntries((["threads","replies","tasks","memories","relations","history","attachments","importSources"] as const).map(key=>[key,snapshot[key].length]));
-    const manifest:KnowledgeProjectExportManifest={formatVersion,applicationVersion:options.applicationVersion,schemaVersion:store.schemaVersion(),createdAt,projectId,data,attachments,counts};
-    const manifestJson = JSON.stringify(manifest,null,2);
-    if (Buffer.byteLength(manifestJson) > MAX_MANIFEST_BYTES) throw new KnowledgeError("limit_exceeded", "Knowledge project manifest exceeds 4 MiB transfer limit.");
-    writeFileSync(join(staging,"manifest.json"),manifestJson,{mode:0o600}); renameSync(staging,destination); return manifest;
-  } catch(error){rmSync(staging,{recursive:true,force:true}); throw error;}
+export interface PreparedProjectExport {
+  manifest: KnowledgeProjectExportManifest;
+  /** Refuses a destination that exists by now, calls `commit`, then gives the finished directory its final name. Synchronous. */
+  publish(commit?: () => void): void;
+  /** Removes the unpublished directory. Does nothing after {@link publish}. */
+  discard(): void;
 }
 
 /**
- * Imports an export directory as a new project. Every check, provenance and
- * operator approval evidence included, runs before the first attachment or
- * database write. `options.clock` is the importer's time (default: now):
- * approval evidence later than it, or than the export's creation, is refused.
+ * Writes the export beside its destination, under a hidden name with
+ * `.partial-` in it. The destination's parent must exist: an export creates
+ * no other directory. Whatever fails or is aborted here removes what it wrote.
+ * The destination may not lie in `attachmentDirectory` or in one of `options.closedDirectories`.
  */
-export function importKnowledgeProject(store: TransferStore, identity: Pick<IdentityService,"requireOwnerSession">, source: string, attachmentDirectory: string, actor: AuthenticatedPrincipal, configuredLimits: KnowledgeAttachmentLimits = DEFAULT_ATTACHMENT_LIMITS,
-  options: { clock?: () => string } = {}): KnowledgeProjectExportManifest {
-  const limits = attachmentLimits(configuredLimits);
-  identity.requireOwnerSession(actor);
-  let manifest:ParsedKnowledgeProjectExportManifest; try { manifest=parseKnowledgeProjectExportManifest(JSON.parse(readRegular(safe(source,"manifest.json"),MAX_MANIFEST_BYTES).toString("utf8"))); } catch(error) { if(error instanceof KnowledgeError) throw error; throw new KnowledgeError("invalid_request","Invalid knowledge export manifest."); }
-  const formatVersion = manifest.formatVersion;
-  if(!isKnowledgeExportFormatVersion(formatVersion)||manifest.schemaVersion>store.schemaVersion()) throw new KnowledgeError("invalid_request","Unsupported knowledge export version.");
-  const minimumSchema = KNOWLEDGE_EXPORT_FORMAT_MINIMUM_SCHEMA[formatVersion];
-  if(manifest.schemaVersion<minimumSchema) throw new KnowledgeError("invalid_request",`Knowledge export format ${formatVersion} requires source schema ${minimumSchema} or later.`);
-  if(!manifest.data||manifest.data.file!=="project.json"||!Number.isSafeInteger(manifest.data.size)||manifest.data.size<1||manifest.data.size>MAX_DATA_BYTES||!/^[a-f0-9]{64}$/.test(manifest.data.sha256)) throw new KnowledgeError("invalid_request","Invalid knowledge export data manifest.");
-  const dataPath=safe(source,manifest.data.file); if(lstatSync(dataPath).size!==manifest.data.size) throw new KnowledgeError("invalid_request","Knowledge export size does not match its manifest.");
-  const dataBytes=readRegular(dataPath,MAX_DATA_BYTES); if(hashData(dataBytes)!==manifest.data.sha256) throw new KnowledgeError("invalid_request","Knowledge export integrity check failed.");
-  let snapshot:KnowledgeProjectSnapshot; try { snapshot=parseKnowledgeProjectSnapshot(JSON.parse(dataBytes.toString("utf8")),formatVersion); } catch { throw new KnowledgeError("invalid_request","Knowledge project snapshot is invalid."); } if(snapshot.project.id!==manifest.projectId) throw new KnowledgeError("invalid_request","Manifest project ID does not match the snapshot.");
-  if(snapshot.project.status!=="active") throw new KnowledgeError("invalid_request","Archived knowledge projects cannot be imported.");
-  const arrays=["threads","replies","tasks","memories","relations","history","attachments","importSources"] as const; for(const key of arrays) if(!Array.isArray(snapshot[key])||snapshot[key].length!==(manifest.counts[key]??0)) throw new KnowledgeError("invalid_request",`Knowledge export count mismatch: ${key}`);
-  if(!Array.isArray(snapshot.requiredPrincipals)||snapshot.requiredPrincipals.some(id=>typeof id!=="string")) throw new KnowledgeError("invalid_request","Required principals are invalid."); validateRelations(snapshot);
-  const scan=scanProvenance(snapshot); validateProvenance(scan, formatVersion);
-  validateOperatorApprovals(snapshot, () => latestEvidence(manifest.createdAt, (options.clock ?? (() => new Date().toISOString()))()));
-  // Every author, each task-state writer included, must already exist: an import never creates, authenticates or binds a principal. Checked before any attachment is published.
-  const missing=store.missingKnowledgePrincipal(scan.authors); if(missing!==null) throw new KnowledgeError("invalid_request",`Required historical principal is missing: ${missing}`);
+export async function prepareProjectExport(store: ProjectExportStore, projectId: string, destination: string, attachmentDirectory: string,
+  options: TransferOptions & { applicationVersion: string; closedDirectories?: readonly string[] }): Promise<PreparedProjectExport> {
+  const limits = attachmentLimits(options.limits ?? DEFAULT_ATTACHMENT_LIMITS), pause = pacer(options.signal);
+  const { parent, target, name } = await exportPlace(destination, [attachmentDirectory, ...(options.closedDirectories ?? [])]);
+  const [snapshot, schemaVersion] = await (options.admit ?? atOnce)(() => [store.exportKnowledgeProject(projectId), store.schemaVersion()] as const);
+  if (!snapshot) throw new KnowledgeError("not_found", "Knowledge project not found.");
+  // Version 2 only when the project names the reserved operator author. Every other export stays format 1, which a build
+  // from before schema 56 reads as long as the manifest's source schema is within that build's own ceiling.
+  const createdAt = (options.clock ?? now)();
+  const formatVersion = exportFormat(snapshot, createdAt);
   checkAttachments(snapshot, limits);
-  if(!Array.isArray(manifest.attachments)||manifest.attachments.length>limits.projectFiles||manifest.attachments.some(item=>!Number.isSafeInteger(item.size)||item.size<1||item.size>limits.fileBytes)) throw new KnowledgeError("limit_exceeded","Knowledge import object manifest exceeds attachment limits.");
-  const declared=new Map(manifest.attachments.map(item=>[item.sha256,item.size])); const referenced=new Map(snapshot.attachments.map(item=>[String(item.sha256),Number(item.size)])); if(canonical([...declared].sort())!==canonical([...referenced].sort())) throw new KnowledgeError("invalid_request","Attachment manifest does not match project metadata.");
-  if (snapshot.attachments.some(item => declared.get(String(item.sha256)) !== Number(item.size)))
-    throw new KnowledgeError("invalid_request", "Conflicting attachment metadata in project snapshot.");
-  for (const item of manifest.attachments) {
-    if (!/^[a-f0-9]{64}$/.test(item.sha256) || item.file !== join(item.sha256.slice(0,2), item.sha256))
-      throw new KnowledgeError("invalid_request", "Invalid attachment manifest entry.");
-    const sourcePath = safe(join(source, "attachments"), item.file);
-    publishKnowledgeAttachment(attachmentDirectory, item, { path: sourcePath });
+  const sizes = new Map<string, number>();
+  for (const row of snapshot.attachments) {
+    if (typeof row.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(row.sha256) || typeof row.size !== "number") throw new KnowledgeError("invalid_request", "Invalid attachment metadata.");
+    if ((sizes.get(row.sha256) ?? row.size) !== row.size) throw new KnowledgeError("invalid_request", "Conflicting attachment metadata.");
+    sizes.set(row.sha256, row.size);
   }
-  store.importKnowledgeProject(snapshot);
-  return { ...manifest, formatVersion };
+  let staging: string;
+  try { staging = await mkdtemp(join(parent, `.${name}.partial-`)); }
+  catch { throw new ProjectTransferError("transfer_directory_unusable", "The export's parent directory cannot be written."); }
+  try {
+    const data = { file: "project.json" as const, ...await writePrivateFile(join(staging, "project.json"), canonicalPieces(snapshot, pause), MAX_TRANSFER_DATA_BYTES, transferDataTooLarge) };
+    const attachments: KnowledgeProjectExportManifest["attachments"] = [], directories = new Set<string>();
+    for (const [sha256, size] of [...sizes].sort(([a], [b]) => a.localeCompare(b))) {
+      const file = join(sha256.slice(0, 2), sha256), copy = join(staging, "attachments", file);
+      const source = await readRegularFile(join(attachmentDirectory, file), { maximum: limits.fileBytes }, pause);
+      if (source.data.byteLength !== size || source.sha256 !== sha256) throw new KnowledgeError("invalid_request", "Attachment integrity check failed.");
+      await mkdir(dirname(copy), { recursive: true, mode: 0o700 });
+      directories.add(dirname(copy)).add(join(staging, "attachments"));
+      await writePrivateFile(copy, [source.data], size, transferDataTooLarge);
+      attachments.push({ file, size, sha256 });
+      await pause();
+    }
+    const counts = Object.fromEntries(ARRAYS.map(key => [key, snapshot[key].length]));
+    const manifest: KnowledgeProjectExportManifest = { formatVersion, applicationVersion: options.applicationVersion, schemaVersion, createdAt, projectId, data, attachments, counts };
+    await writePrivateFile(join(staging, "manifest.json"), [JSON.stringify(manifest, null, 2)], MAX_MANIFEST_BYTES,
+      () => new KnowledgeError("limit_exceeded", "Knowledge project manifest exceeds 4 MiB transfer limit."));
+    for (const directory of [...directories, staging]) { syncDirectory(directory); await pause(); }
+    let published = false;
+    return {
+      manifest,
+      publish(commit = () => undefined) {
+        assertAbsent(target);
+        commit();
+        // Node has no rename that refuses to replace: an empty directory made here since the check is replaced, anything else fails the rename.
+        renameSync(staging, target);
+        published = true;
+        syncDirectory(parent);
+      },
+      discard() { if (!published) rmSync(staging, { recursive: true, force: true }); },
+    };
+  } catch (error) {
+    await rm(staging, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+/** Prepares and publishes at once, for a caller that owns the store alone. */
+export async function exportKnowledgeProject(store: ProjectExportStore, projectId: string, destination: string, attachmentDirectory: string,
+  options: TransferOptions & { applicationVersion: string }): Promise<KnowledgeProjectExportManifest> {
+  const prepared = await prepareProjectExport(store, projectId, destination, attachmentDirectory, options);
+  try { prepared.publish(); } finally { prepared.discard(); }
+  return prepared.manifest;
+}
+
+/** The snapshot parser over a few rows at a time: the same schemas, without one long step. */
+async function parseSnapshotRows(value: unknown, version: KnowledgeExportFormatVersion, pause: Pause): Promise<KnowledgeProjectSnapshot> {
+  const raw = value as Record<string, unknown>, rows = Object.fromEntries(ARRAYS.filter(key => Array.isArray(raw[key])).map(key => [key, raw[key] as unknown[]]));
+  const empty: Record<string, unknown> = { ...raw, ...Object.fromEntries(Object.keys(rows).map(key => [key, []])) };
+  const snapshot = parseKnowledgeProjectSnapshot(empty, version);
+  // Read once above, not again with every piece.
+  empty.requiredPrincipals = [];
+  for (const key of ARRAYS) for (let start = 0; start < (rows[key]?.length ?? 0); start += PIECE_ROWS) {
+    snapshot[key].push(...parseKnowledgeProjectSnapshot({ ...empty, [key]: rows[key]!.slice(start, start + PIECE_ROWS) }, version)[key]);
+    await pause();
+  }
+  return snapshot;
+}
+
+export interface PreparedProjectImport { manifest: KnowledgeProjectExportManifest; snapshot: KnowledgeProjectSnapshot }
+
+/**
+ * Reads and checks a bundle, and puts its attachment objects into the
+ * installation's object directory. Every check runs before the first object,
+ * those of the destination included; `importKnowledgeProject` of the store
+ * repeats the latter with its write. Objects are named by their content and
+ * never removed, so an import that ends here leaves at most objects that no
+ * record names.
+ *
+ * `options.clock` is the importer's time (default: now): approval evidence
+ * later than it, or than the export's creation, is refused.
+ */
+export async function prepareProjectImport(store: ProjectImportStore, source: string, attachmentDirectory: string, destination: ProjectImportDestination,
+  options: TransferOptions = {}): Promise<PreparedProjectImport> {
+  const limits = attachmentLimits(options.limits ?? DEFAULT_ATTACHMENT_LIMITS), pause = pacer(options.signal), admit = options.admit ?? atOnce;
+  const root = await bundleRoot(source);
+  const file = (path: string, maximum: number) => readRegularFile(join(root, path), { maximum, singleLink: true }, pause);
+  let manifest: ParsedKnowledgeProjectExportManifest;
+  const manifestFile = await file("manifest.json", MAX_MANIFEST_BYTES);
+  try { manifest = parseKnowledgeProjectExportManifest(JSON.parse(manifestFile.data.toString("utf8"))); }
+  catch { throw new KnowledgeError("invalid_request", "Invalid knowledge export manifest."); }
+  const formatVersion = manifest.formatVersion;
+  const unsupported = (message: string) => new ProjectTransferError("bundle_unsupported", message);
+  if (!isKnowledgeExportFormatVersion(formatVersion) || manifest.schemaVersion > await admit(() => store.schemaVersion())) throw unsupported("Unsupported knowledge export version.");
+  const minimumSchema = KNOWLEDGE_EXPORT_FORMAT_MINIMUM_SCHEMA[formatVersion];
+  if (manifest.schemaVersion < minimumSchema) throw unsupported(`Knowledge export format ${formatVersion} requires source schema ${minimumSchema} or later.`);
+  if (!isKnowledgeProjectId(manifest.projectId)) throw new KnowledgeError("invalid_request", "The export's project ID is outside the project ID grammar.");
+  if (destination && destination.projectId !== manifest.projectId) throw new ProjectTransferError("bundle_project_mismatch", "The export belongs to another project.");
+  if (manifest.data.size > MAX_TRANSFER_DATA_BYTES) throw transferDataTooLarge();
+  if (manifest.attachments.length > limits.projectFiles || manifest.attachments.some(item => item.size > limits.fileBytes)) throw new KnowledgeError("limit_exceeded", "Knowledge import object manifest exceeds attachment limits.");
+  const declared = new Map(manifest.attachments.map(item => [item.sha256, item.size]));
+  if (declared.size !== manifest.attachments.length || manifest.attachments.some(item => item.file !== join(item.sha256.slice(0, 2), item.sha256))) throw new KnowledgeError("invalid_request", "Invalid attachment manifest entry.");
+  await assertOnlyDeclaredEntries(root, [...declared.keys()], pause);
+
+  const data = await file("project.json", MAX_TRANSFER_DATA_BYTES);
+  if (data.data.byteLength !== manifest.data.size) throw new ProjectTransferError("bundle_integrity", "Knowledge export size does not match its manifest.");
+  if (data.sha256 !== manifest.data.sha256) throw new ProjectTransferError("bundle_integrity", "Knowledge export integrity check failed.");
+  let raw: unknown;
+  try { raw = JSON.parse(data.data.toString("utf8")); } catch { throw new KnowledgeError("invalid_request", "Knowledge project snapshot is invalid."); }
+  await pause();
+  let snapshot: KnowledgeProjectSnapshot;
+  try { snapshot = await parseSnapshotRows(raw, formatVersion, pause); }
+  catch { options.signal?.throwIfAborted(); throw new KnowledgeError("invalid_request", "Knowledge project snapshot is invalid."); }
+  if (snapshot.project.id !== manifest.projectId) throw new KnowledgeError("invalid_request", "Manifest project ID does not match the snapshot.");
+  if (snapshot.project.status !== "active") throw new ProjectTransferError("project_archived", "Archived knowledge projects cannot be imported.");
+  for (const key of ARRAYS) if (snapshot[key].length !== (manifest.counts[key] ?? 0)) throw new KnowledgeError("invalid_request", `Knowledge export count mismatch: ${key}`);
+  validateRelations(snapshot);
+  await pause();
+  const scan = scanProvenance(snapshot);
+  validateProvenance(scan, formatVersion);
+  validateOperatorApprovals(snapshot, () => latestEvidence(manifest.createdAt, (options.clock ?? now)()));
+  await pause();
+  checkAttachments(snapshot, limits);
+  const referenced = new Map(snapshot.attachments.map(item => [String(item.sha256), Number(item.size)]));
+  if (canonical([...declared].sort()) !== canonical([...referenced].sort())) throw new KnowledgeError("invalid_request", "Attachment manifest does not match project metadata.");
+  if (snapshot.attachments.some(item => declared.get(String(item.sha256)) !== Number(item.size))) throw new KnowledgeError("invalid_request", "Conflicting attachment metadata in project snapshot.");
+  await admit(() => {
+    // Every author, each task-state writer included, must already exist: an import never creates, authenticates or binds a principal.
+    const missing = store.missingKnowledgePrincipal(scan.authors);
+    if (missing !== null) throw new ProjectTransferError("bundle_author_missing", `Required historical principal is missing: ${missing}`);
+    store.checkKnowledgeProjectImport(snapshot, { destination, limits });
+  });
+  for (const item of manifest.attachments) {
+    const object = await file(join("attachments", item.file), limits.fileBytes);
+    if (object.data.byteLength !== item.size || object.sha256 !== item.sha256) throw new ProjectTransferError("bundle_integrity", "Attachment integrity check failed.");
+    publishKnowledgeAttachment(attachmentDirectory, item, object.data);
+    await pause();
+  }
+  return { manifest: { ...manifest, formatVersion }, snapshot };
+}
+
+/** Prepares and writes at once, for a caller that owns the store alone. */
+export async function importKnowledgeProject(store: ProjectImportStore, source: string, attachmentDirectory: string,
+  options: TransferOptions & Pick<ProjectImportScope, "author"> & Partial<Pick<ProjectImportScope, "destination">>): Promise<KnowledgeProjectExportManifest> {
+  const destination = options.destination ?? null;
+  const { manifest, snapshot } = await prepareProjectImport(store, source, attachmentDirectory, destination, options);
+  store.importKnowledgeProject(snapshot, { destination, limits: attachmentLimits(options.limits ?? DEFAULT_ATTACHMENT_LIMITS), author: options.author, at: (options.clock ?? now)() });
+  return manifest;
 }

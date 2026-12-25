@@ -510,6 +510,14 @@ write location of an existing Hub project automatically.
 
 ### Knowledge project transfer and local authorship
 
+One project moves as a directory on the controller's host, through the
+[transfer operations](authorization-contract.md#project-transfer-d3-10b) and
+their [commands](authentication.md#move-a-project-between-installations-integration-branch).
+The directory holds `manifest.json`, `project.json` and one file per
+attachment object. It carries Knowledge and attachments. It carries no
+account, credential, role, registration, startup selection, schedule,
+session, claim or idempotency record.
+
 The logical export selects its manifest format from the project's authors.
 A project that names the reserved `operator` author uses format 2. Other
 projects keep format 1. The source schema version remains a separate
@@ -523,6 +531,21 @@ schema of at least 56. It pairs `local_socket` and `local_lock` exclusively
 with the reserved ID in history and in the `writtenBy` field of stored task
 states. Even a single task state with that author requires format 2 for
 the project. The task state's own format version remains 1.
+
+The importer reads a directory only when every entry is declared in the
+manifest, a regular file and its file's only link. It follows no symbolic
+link, compares size and SHA-256 of what it read from the open file, and
+refuses a file whose size changed meanwhile. The project ID must follow the
+[project ID grammar](../src/server/modules/identity/project-id.ts).
+
+Every row of the bundle, history included, must belong to the bundle's
+project. Replies, relations, attachments, memory sources, Hub sources and
+history entries must name records of the bundle. Text with an
+unpaired surrogate is refused, because SQLite would store another character.
+Escaped inside a JSON column it is kept: a Hub import can write it there, and
+SQLite stores the escape unchanged. These checks run before the commit point, and the
+transaction repeats those on projects, IDs and unique keys. A bad bundle is
+therefore a refusal without an effect.
 
 The importer checks provenance and the presence of all historical authors
 before publishing attachments. This includes task-state writers even when
@@ -540,7 +563,13 @@ Only supersession keeps the approval from the immediately preceding
 revision on the record. A local approval records attribution and cannot
 establish owner consent.
 Only `owner_session` and `installation_token` remain eligible methods for
-owner consent. See [operator authorship](#operator-authorship-schema-step-56-integration-branch-only).
+owner consent, and only for an approval given in this installation. Each
+import ends with a `project` history row in the importer's name that counts
+the history rows it wrote directly before it. An approval among those rows
+is shown with its method and the finding `consent_approval_imported`, and
+never counts as the owner's here. Approving the
+memory again in this installation does. A project imported by an earlier
+version has no such row, so its old approvals are read as before. See [operator authorship](#operator-authorship-schema-step-56-integration-branch-only).
 
 ### Controller storage paths
 
@@ -2327,7 +2356,7 @@ keep working on a database that needs the upgrade):
 | Opening | Class |
 | --- | --- |
 | Controller start (`openControllerStore`), service install's pre-bootstrap (`openCurrentControllerStore`) | ordinary |
-| Offline `auth` status, token and mode; `auth provider`; `identity`; `knowledge execute-import`; `project` and `doctor`; `config mcp`; `remote-verification` provision, revoke-token and reconcile; `backup export-project` and `import-project`; the sandbox (fresh) | ordinary, through `SqliteStateStore` |
+| Offline `auth` status, token and mode; `auth provider`; `identity`; `knowledge execute-import`; `project` and `doctor`; `config mcp`; `remote-verification` provision, revoke-token and reconcile; `transfer`; the sandbox (fresh) | ordinary, through `SqliteStateStore` |
 | `remote-verification inspect` (`openRemoteRecoveryInspection`) | ordinary, inspection-only owner |
 | `auth fence inspect`, `establish`, `resume` | maintenance |
 | `upgrade inspect`, `apply` | maintenance |

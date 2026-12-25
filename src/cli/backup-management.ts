@@ -8,12 +8,8 @@ import { requestAdminSocket } from "@/server/admin-socket";
 import { basename, resolve, join } from "node:path";
 import { acquireControllerLock, ControllerAlreadyRunningError } from "@/server/controller-lock";
 import { OwnedSqliteDatabase } from "@/server/infrastructure/sqlite";
-import { SqliteStateStore } from "@/server/sqlite-store";
-import { authenticateOfflineActor } from "./offline-actor";
-import { cliCredential, OWNER_CREDENTIAL_REQUIRED, OWNER_CREDENTIAL_VARIABLES } from "./credentials";
-import { exportKnowledgeProject, importKnowledgeProject, loadAttachmentLimits } from "@/server/modules/knowledge";
 
-export async function runBackupCommand(args: string[], paths: AppPaths, applicationVersion: string, write: (line:string)=>void=console.log, environment:Readonly<Record<string,string|undefined>>=process.env): Promise<void> {
+export async function runBackupCommand(args: string[], paths: AppPaths, applicationVersion: string, write: (line:string)=>void=console.log): Promise<void> {
   if (args[0] === "remote") {
     if (args[1] === "rebind") {
       if (args.length !== 8 || args[2] !== "--from" || args[4] !== "--target-config" || args[6] !== "--generation" || !/^[0-9]+$/.test(args[7])) throw new Error("Usage: backup remote rebind --from <destination-id> --target-config <private-json> --generation <next-generation>");
@@ -41,12 +37,12 @@ export async function runBackupCommand(args: string[], paths: AppPaths, applicat
   const values = keyIndex >= 0 ? args.filter((_, index) => index !== keyIndex && index !== keyIndex + 1) : args;
   const [operation,...input]=values;
   if (operation === "status" && keyIndex < 0) throw new Error("Backup status requires --idempotency-key.");
-  const valid=(["now", "list"].includes(operation) && input.length === 0) || (operation === "status" && input.length <= 1) || (["create", "restore", "import-project"].includes(operation) && input.length === 1) || (operation === "export-project" && input.length === 2);
-  if(!valid) throw new Error("Usage: backup create|restore <directory> [--idempotency-key key] | backup now|list | backup status [backup-id] --idempotency-key key | backup export-project <project-id> <directory> | backup import-project <directory>");
+  const valid=(["now", "list"].includes(operation) && input.length === 0) || (operation === "status" && input.length <= 1) || (["create", "restore"].includes(operation) && input.length === 1);
+  if(!valid) throw new Error("Usage: backup create|restore <directory> [--idempotency-key key] | backup now|list | backup status [backup-id] --idempotency-key key");
   let lock;
   try { lock = acquireControllerLock(paths.controllerLockPath); }
   catch (error) {
-    if (!(error instanceof ControllerAlreadyRunningError) || !["create", "restore", "now", "list", "status"].includes(operation)) throw error;
+    if (!(error instanceof ControllerAlreadyRunningError)) throw error;
     const result = await requestAdminSocket(paths.adminSocketPath, {
       command: "backup", operation, idempotencyKey: key,
       ...(operation === "create" ? { destination: resolve(input[0]!) } : {}),
@@ -67,17 +63,11 @@ export async function runBackupCommand(args: string[], paths: AppPaths, applicat
         if (status.state !== "succeeded") throw new Error(`Backup ${status.state}: ${status.error}`);
         write(JSON.stringify(parseManifest(readBoundedJson(join(directory, "manifest.json"), BACKUP_LIMITS.manifestBytes)), null, 2));
       } finally { await operations?.close(); store.close(); }
-    } else if(operation==="restore") { const actor = { actorId: `local-uid:${process.getuid?.() ?? "unknown"}`, backupId: "offline-cli", idempotencyKey: key };
+    } else { const actor = { actorId: `local-uid:${process.getuid?.() ?? "unknown"}`, backupId: "offline-cli", idempotencyKey: key };
       // Offline local administration is explicit confirmation under singleton ownership.
       const policy = { authorize: () => {}, resolveBackup: () => input[0]! };
       requestControllerRestore(paths.databasePath, actor.actorId, { backupId: actor.backupId, idempotencyKey: actor.idempotencyKey, confirmation: "replace-entire-installation" }, policy);
       executeControllerRestoreRequest(paths.databasePath, paths.knowledgeAttachmentDirectory, actor, policy); write("Backup restored.");
-    } else {
-      const token=cliCredential(environment,OWNER_CREDENTIAL_VARIABLES);
-      const store=SqliteStateStore.open(paths.databasePath, lock); try { const {identity,actor}=authenticateOfflineActor(store,token,OWNER_CREDENTIAL_REQUIRED);
-        const result=operation==="export-project"?exportKnowledgeProject(store,identity,input[0]!,input[1]!,paths.knowledgeAttachmentDirectory,actor,{applicationVersion,limits:loadAttachmentLimits(paths.dataDirectory)})
-          :importKnowledgeProject(store,identity,input[0]!,paths.knowledgeAttachmentDirectory,actor,loadAttachmentLimits(paths.dataDirectory)); write(JSON.stringify(result,null,2));
-      } finally {store.close();}
     }
   } finally { lock.release(); }
 }

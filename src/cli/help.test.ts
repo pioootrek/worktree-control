@@ -66,7 +66,7 @@ describe("CLI help and version", () => {
   it("lists every real top-level command once", () => {
     const commands = CLI_HELP.split("\n").filter((line) => /^ {2}\S/.test(line)).map((line) => line.trim().split(/\s{2,}/)[0]);
     expect(commands).toEqual([
-      "start", "service", "auth", "session describe", "session open|renew|close", "claim", "runtime", "configuration", "projects", "account", "role", "admin-role", "backup", "doctor", "test-run", "system", "knowledge", "vault", "user-backup", "remote-verification",
+      "start", "service", "auth", "session describe", "session open|renew|close", "claim", "runtime", "configuration", "projects", "account", "role", "admin-role", "backup", "doctor", "test-run", "system", "knowledge", "vault", "user-backup", "transfer", "remote-verification",
       "sandbox", "upgrade", "config mcp", "config path", "help, --help, -h", "--version, -v",
     ]);
   });
@@ -141,6 +141,16 @@ describe("CLI help and version", () => {
     for (const rest of [[], ["list"], ["cleanup", "execution-id", "confirmation-id"]]) expect(removedCommandRefusal(["backup", "user-cleanup", ...rest])).toBe(USER_CLEANUP_REMOVED);
     for (const id of ["user_export.recovery_list", "user_export.recovery_preview", "user_export.recovery_cleanup"]) expect(USER_CLEANUP_REMOVED).toContain(id);
     expect(removedCommandRefusal(["backup", "list"])).toBeNull();
+  });
+
+  it("lists the three transfer verbs, and answers the two backup commands they replace with the new name (D3-10b)", () => {
+    const lines = CLI_HELP.split("\n"), start = lines.findIndex(line => line.startsWith("  transfer "));
+    const section = lines.slice(start, lines.findIndex((line, index) => index > start && /^ {2}\S/.test(line))).join("\n");
+    for (const text of ["export PROJECT_ID DIRECTORY", "create DIRECTORY", "import PROJECT_ID DIRECTORY", "[--idempotency-key KEY], refused offline"]) expect(section).toContain(text);
+    expect(CLI_HELP).not.toMatch(/export-project|import-project/);
+    expect(removedCommandRefusal(["backup", "export-project", "portable", "/bundle"])).toBe("backup export-project was removed. Use: transfer export PROJECT_ID DIRECTORY");
+    expect(removedCommandRefusal(["backup", "import-project", "/bundle"])).toBe("backup import-project was removed. Use: transfer create DIRECTORY, or transfer import PROJECT_ID DIRECTORY");
+    for (const args of [["backup"], ["backup", "create", "/backup"], ["backup", "constructor"], ["transfer", "export"]]) expect(removedCommandRefusal(args), args.join(" ")).toBeNull();
   });
 
   it("lists as removed only identity commands the CLI really refuses, before any path or lock", () => {
