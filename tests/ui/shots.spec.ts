@@ -143,6 +143,7 @@ for (const session of SESSIONS) for (const { width, theme, locale } of PASSES) {
         await button("vault.dotenv.read").click();
         await shoot("vault-new", true);
         await button("common.cancel").click();
+        await button("shell.unsaved.discard").click();
         await page.getByRole("tab", { name: t("vault.history.title"), exact: true }).click();
         await button("vault.recovery.title").click();
         await settled(page);
