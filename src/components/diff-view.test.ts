@@ -46,7 +46,7 @@ describe("FieldDiffView", () => {
   it("puts a hidden value only on the side that has it", () => {
     const side = (before: Record<string, string>, after: Record<string, string>) => {
       const markup = render(createElement(FieldDiffView, { label: "Environment", before, after, masked: ["TOKEN"] }));
-      return [markup.indexOf("bg-muted/50"), markup.indexOf("Hidden value")].map(at => at >= 0 ? at : null);
+      return [markup.indexOf('class="hidden bg-muted/50 '), markup.indexOf("Hidden value")].map(at => at >= 0 ? at : null);
     };
     const [emptyBefore, added] = side({}, { TOKEN: "a" });
     expect(emptyBefore).toBeLessThan(added!);
