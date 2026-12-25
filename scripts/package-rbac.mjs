@@ -429,7 +429,7 @@ const repositoryEvidence = [];
 /** D3-1e: every caller that exercised the project resources on /mcp/operations, and every legacy /mcp removal probe. */
 const resourceEvidence = [], legacyReadEvidence = [];
 /**
- * D3-1e (#28), D3-3b, D3-7, D3-8a, D3-8b and D3-9: the removed client routes and the operations that replace them. Each route is a terminal 404,
+ * D3-1e (#28), D3-3b, D3-7, D3-8a, D3-8b, D3-9 and D3-10: the removed client routes and the operations that replace them. Each route is a terminal 404,
  * answered after the fixed cookie, credential and boundary refusals and before legacy authentication, admission or any
  * handler, whatever else the request carries. With a provider session it is the authentication boundary's 401 for an
  * unknown route, and in better-auth an installation bearer is the fixed 401 for a credential of another mode. None
@@ -470,6 +470,8 @@ const RETIRED_CLIENT_ROUTES = Object.freeze([
   { path: "/api/events", method: "GET", replacement: "events.subscribe" },
   // D3-9: the Vault route with its owner proof and agent grants.
   { path: "/api/dev-vault", method: "POST", body: { command: { operation: "list", projectId: "installed-retired-registration" } }, replacement: "the vault operations" },
+  // D3-10: the export schedules of a user.
+  { path: "/api/user-backups", method: "POST", body: { action: "list" }, replacement: "the user_backup operations" },
 ]);
 /** The whole answer of a removed route: no field of the old identity or runtime-read DTO, no other route's answer. */
 const RETIRED_ROUTE_ANSWERS = Object.freeze({ 404: Object.freeze({ code: "not_found" }), 401: Object.freeze({ code: "invalid_credential" }) });
@@ -517,7 +519,7 @@ const startExits = [];
  * point and arguments run with the trusted fixture preload package-installed-fence-fault.mjs, which arms
  * one test-only security-fence fault in that process only; see there.
  */
-async function start(cli = currentCli, assets = currentRoot, fault) {
+async function start(cli = currentCli, assets = currentRoot, fault, options = []) {
   // The fixture's own three listeners never share a port: each later draw excludes the earlier ones.
   const port = await freePort(), mcpPort = await freePort([port]); endpoint = `http://127.0.0.1:${port}`; mcpURL = `http://127.0.0.1:${mcpPort}/mcp`;
   const workerArgs = [];
@@ -533,7 +535,7 @@ async function start(cli = currentCli, assets = currentRoot, fault) {
     workerArgs.push("--remote-verification-config", config);
   }
   const args = ["start", ...directoryArgs, ...workerArgs, "--service-mode", "--host", "127.0.0.1", "--port", String(port), "--mcp-port", String(mcpPort),
-    "--public-url", origin, "--web-root", join(assets, "out"), "--no-open"];
+    "--public-url", origin, "--web-root", join(assets, "out"), "--no-open", ...options];
   const child = spawn(process.execPath, fault ? faultedNodeArgs(cli, assets, fault, args) : [cli, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
   controller = child; children.add(child);
   const closed = new Promise(accept => child.once("close", accept));
@@ -938,6 +940,15 @@ async function operationOffline(mode) {
       assert.deepEqual([refused.error.category, refused.error.status, refused.error.effect], ["unavailable", 503, effect], `cli-offline/${mode}: ${operation} needs the running controller`);
     }
     assert.deepEqual(ownerLocks(), [false, false], `cli-offline/${mode}: the refused Vault commands left no lock`);
+    // D3-10: nor have the export schedules.
+    const offlineUserBackup = (operation, body) => refusal(currentCli, ["user-backup", operation, "--input-stdin"], {}, body);
+    assert.deepEqual(await offlineUserBackup("user_backup.artifact", {}), operationRefusal("invalid_user_backup_input", "invalid_request", 400, "none"), `cli-offline/${mode}: the export schedule input is refused before any socket`);
+    for (const [operation, body, effect] of [["user_backup.overview", {}, null], ["user_export.recovery_cleanup", { executionId: MISSING_TOKEN, confirmation: "0".repeat(64) }, "not_started"]]) {
+      const refused = await offlineUserBackup(operation, body);
+      assert.deepEqual([refused.error.category, refused.error.status, refused.error.effect], ["unavailable", 503, effect], `cli-offline/${mode}: ${operation} needs the running controller`);
+    }
+    assert.deepEqual(ownerLocks(), [false, false], `cli-offline/${mode}: the refused export schedule commands left no lock`);
+    userBackupEvidence.offline.push({ mode, invalidInput: "invalid_user_backup_input", refusal: "unavailable", locksLeft: false });
     vaultEvidence.offline.push({ mode, invalidInput: "invalid_vault_input", refusal: "unavailable", locksLeft: false });
     systemEvidence.offline.push({ mode, invalidInput: "invalid_system_input", refusal: "unavailable", removedCommands: REMOVED_SYSTEM_COMMANDS.map(([args]) => args.slice(0, 2).join(" ")), locksLeft: false });
     // D2b-2 offline: no retention, so an unkeyed write runs and a keyed one answers idempotency_unavailable before any effect.
@@ -1029,6 +1040,10 @@ async function operationWorker(mode, secret) {
       assert.deepEqual(await call(secret, {}, id, {}), { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") }, `worker/${mode} ${id}`);
     }
     vaultEvidence.worker.push({ mode, operations: VAULT_OPERATIONS.length, answer: "operation_not_found" });
+    for (const id of USER_BACKUP_OPERATIONS) {
+      assert.deepEqual(await call(secret, {}, id, {}), { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") }, `worker/${mode} ${id}`);
+    }
+    userBackupEvidence.worker.push({ mode, operations: USER_BACKUP_OPERATIONS.length, answer: "operation_not_found" });
     assert.deepEqual(await call(secret, {}, EVENTS_SUBSCRIBE, {}), { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") }, `worker/${mode} ${EVENTS_SUBSCRIBE}`);
     eventEvidence.notServed.push({ listener: "worker", mode });
     matrixCell("worker-tls", mode, mode === "better-auth" ? "agent" : "installation", "worker", mode === "better-auth" ? "invalid_credential" : mode === "open" ? "credential_in_open_mode" : "credential_not_accepted_here", `operations-worker-${mode}`);
@@ -2018,24 +2033,29 @@ const VAULT_TOOLS = ["vault_audit", "vault_import", "vault_list", "vault_read", 
 const VAULT_OPERATIONS = VAULT_TOOLS.map(name => name.replace("_", "."));
 /** D3-9 installed evidence: no value, variable name, entry ID or key path enters it. */
 const vaultEvidence = { worker: [], offline: [], roles: null };
+/** D3-10: the seven export schedule tools, in operation-ID order. None is `M†`. */
+const USER_BACKUP_TOOLS = ["user_backup_artifact", "user_backup_overview", "user_backup_save", "user_backup_status", "user_export_recovery_cleanup", "user_export_recovery_list", "user_export_recovery_preview"];
+const USER_BACKUP_OPERATIONS = USER_BACKUP_TOOLS.map(name => name.replace(/^(user_backup|user_export)_/, "$1."));
+/** D3-10 installed evidence: no ID, path or exported content enters it. */
+const userBackupEvidence = { worker: [], offline: [], roles: null };
 const LOCAL_OPERATION_TOOLS = [...CAPACITY_TOOLS, ...CLAIM_TOOLS, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, "knowledge_create_thread", ...PROFILE_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait",
   "project_worktrees", "registration_attach", "registration_detach", "registration_move", ...RUNTIME_TOOLS, "runtime_logs_read", "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS,
-  ...VAULT_TOOLS.filter(name => !VAULT_FULL_AUTHORITY_TOOLS.includes(name))];
-/** A better-auth agent lists 100 tools, including all Knowledge tools except approval. */
+  ...USER_BACKUP_TOOLS, ...VAULT_TOOLS.filter(name => !VAULT_FULL_AUTHORITY_TOOLS.includes(name))];
+/** A better-auth agent lists 107 tools, including all Knowledge tools except approval. */
 const OPERATION_TOOLS = withKnowledgeOperationTools(LOCAL_OPERATION_TOOLS, false);
 /** D3-1b: the five role tools, like the account tools listed to full authority only (`M†`). */
 const ROLE_TOOLS = ["admin_role_grant", "admin_role_revoke", "role_grant", "role_list", "role_revoke"];
 const LOCAL_FULL_TOOLS = ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke",
   "admin_role_grant", "admin_role_revoke", ...CAPACITY_TOOLS, ...CLAIM_TOOLS, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, "knowledge_create_thread", ...PROFILE_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait",
   "project_worktrees", "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke", ...RUNTIME_TOOLS, "runtime_logs_read", "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS,
-  ...VAULT_TOOLS];
+  ...USER_BACKUP_TOOLS, ...VAULT_TOOLS];
 assert.deepEqual([...ACCOUNT_TOOLS, ...ROLE_TOOLS, ...VAULT_FULL_AUTHORITY_TOOLS, ...LOCAL_OPERATION_TOOLS].sort(byOperation), LOCAL_FULL_TOOLS);
-/** Full authority lists 115 tools, including all 32 Knowledge tools. */
+/** Full authority lists 122 tools, including all 32 Knowledge tools. */
 const FULL_TOOLS = withKnowledgeOperationTools(LOCAL_FULL_TOOLS, true);
-assert.equal(LOCAL_FULL_TOOLS.length, 84); assert.equal(LOCAL_OPERATION_TOOLS.length, 70); assert.equal(TEST_RUN_TOOLS.length, 14); assert.equal(SYSTEM_TOOLS.length, 12); assert.equal(KNOWLEDGE_CONTENT_TOOLS.length, 26);
+assert.equal(LOCAL_FULL_TOOLS.length, 91); assert.equal(LOCAL_OPERATION_TOOLS.length, 77); assert.equal(TEST_RUN_TOOLS.length, 14); assert.equal(SYSTEM_TOOLS.length, 12); assert.equal(KNOWLEDGE_CONTENT_TOOLS.length, 26);
 assert.equal(KNOWLEDGE_ATTACHMENT_TOOLS.length, 5); assert.equal(RETIRED_LEGACY_KNOWLEDGE.length, 37); assert.equal(PROJECT_MUTATION_TOOLS.length, 6);
 assert.deepEqual([...PROJECT_MUTATION_TOOLS].sort(), PROJECT_MUTATION_TOOLS); assert.deepEqual([...LOCAL_OPERATION_TOOLS].sort(byOperation), LOCAL_OPERATION_TOOLS);
-assert.equal(FULL_TOOLS.length, 115); assert.equal(OPERATION_TOOLS.length, 100);
+assert.equal(FULL_TOOLS.length, 122); assert.equal(OPERATION_TOOLS.length, 107);
 assert(PROJECT_MUTATION_TOOLS.every(name => FULL_TOOLS.includes(name) && OPERATION_TOOLS.includes(name)), "Every caller lists the six project mutations.");
 /** D3-3c: the one bounded wait, listed to every caller right after project_status (it is not `M†`). */
 const PROJECT_WAIT_TOOL = "project_wait";
@@ -2046,7 +2066,7 @@ for (const catalogue of [FULL_TOOLS, OPERATION_TOOLS]) {
 const FORCE_OPERATIONS = ["claim.force_release", "runtime.force_stop"];
 /** D3-8b: the event stream is served on the API listener alone. */
 const EVENTS_SUBSCRIBE = "events.subscribe";
-const REGISTRY_OPERATIONS = 121, COORDINATION_OPERATIONS = 3;
+const REGISTRY_OPERATIONS = 128, COORDINATION_OPERATIONS = 3;
 assert.equal(FULL_TOOLS.length + COORDINATION_OPERATIONS + FORCE_OPERATIONS.length + 1, REGISTRY_OPERATIONS);
 assert.deepEqual(FULL_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS, "Full authority lists all 32 Knowledge tools.");
 assert.deepEqual(OPERATION_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS.filter(name => !KNOWLEDGE_FULL_AUTHORITY_TOOLS.includes(name)),
@@ -2059,7 +2079,7 @@ knowledgeChecks.evidence.catalogue = { full: FULL_TOOLS.length, agent: OPERATION
   contentTools: KNOWLEDGE_CONTENT_TOOLS.length, attachmentTools: KNOWLEDGE_ATTACHMENT_TOOLS.length, retiredLegacy: RETIRED_LEGACY_KNOWLEDGE.length,
   projectMutationTools: PROJECT_MUTATION_TOOLS.length, registry: { operations: REGISTRY_OPERATIONS, tools: FULL_TOOLS.length, coordination: COORDINATION_OPERATIONS, excludedForce: FORCE_OPERATIONS, apiOnly: EVENTS_SUBSCRIBE },
   fullAuthorityOnly: KNOWLEDGE_FULL_AUTHORITY_TOOLS, order: "operation ID" };
-/** The operations catalogue of one MCP caller in `mode`: 115 tools for the installation, 100 for a better-auth agent. */
+/** The operations catalogue of one MCP caller in `mode`: 122 tools for the installation, 107 for a better-auth agent. */
 const mcpToolsFor = mode => mode === "better-auth" ? OPERATION_TOOLS : FULL_TOOLS;
 /** A syntactically valid account ID that names no principal of the fixture. */
 const MISSING_ACCOUNT = "missing-account";
@@ -3137,6 +3157,57 @@ async function vaultRoles({ admin, reader }, { projectId, registrationId }) {
   }
   vaultEvidence.roles = { callers: ["human without a role (cookie)", "human with secrets (cookie)", "agent with secrets (MCP)", "human admin (cookie)", "operator (CLI)"],
     adminWithoutSecrets: "the audit alone", keyChange: "unreadable until vault.recover_key, then every value kept", replayed: ["vault.import", "vault.recover_key"], plaintextInDatabase: false };
+}
+/**
+ * D3-10 in better-auth, on a controller that offers one export target. A human with the maintainer role (cookie) creates
+ * a schedule, whose first export runs one interval later. The human admin learns nothing about it, the operator (CLI)
+ * sees it with its owner and finds its file for recovery without either. The next due export after the role is revoked
+ * writes no file and suspends the schedule. Two intervals of 60 s, the shortest one, pass here.
+ */
+async function userBackupRoles({ admin, reader }, projectId) {
+  const label = "exports/better-auth", target = join(root, "installed-exports");
+  const call = jar => (operation, input, key) => jar.call(`/api/operations/${operation}`, input, key ? { "Idempotency-Key": key } : {});
+  const human = call(reader.jar), administrator = call(admin), operator = (operation, input) => json(currentCli, ["user-backup", operation, "--input-stdin"], {}, input);
+  const hidden = { status: 404, body: operationRefusal("resource_not_found", "not_found", 404, "none") }, hiddenWrite = { status: 404, body: mutationRefusal("resource_not_found", "not_found", 404) };
+  const change = async operation => {
+    const { revision } = await json(currentCli, ["role", "list", projectId]);
+    await json(currentCli, roleArgs(operation, { projectId, accountId: reader.accountId, role: "maintainer", expectedRevision: revision }));
+  };
+  const input = { projectId, scope: "knowledge-discussions", targetId: "local", enabled: true, intervalSeconds: 60, retainCount: 2, retainDays: 30 }, key = "installed-export-create";
+  const files = async () => (await readdir(target, { recursive: true, withFileTypes: true })).filter(entry => entry.isFile()).length;
+  await start(currentCli, currentRoot, undefined, ["--user-backup-enabled", "--user-backup-scopes", input.scope, "--user-backup-projects", projectId,
+    "--user-backup-target", `local=${target}`, "--user-backup-min-interval-seconds", "60"]);
+  try {
+    assert.deepEqual(await human("user_backup.save", input), hiddenWrite, `${label}: no role, no schedule`);
+    await change("role.grant");
+    const created = testRunValue(await human("user_backup.save", input, key), `${label}: create`), { scheduleId } = created;
+    assert.deepEqual(created, { scheduleId, projectId, version: 1 }, `${label}: the receipt`);
+    assert.deepEqual(testRunValue(await human("user_backup.save", input, key), `${label}: replay`), created, `${label}: the key returns its first receipt`);
+    const latest = async () => testRunValue(await human("user_backup.status", { limit: 1 }), `${label}: status`).results[0];
+    const exported = await wait(async () => { const result = await latest(); return result?.finishedAt ? result : null; }, 90_000);
+    assert.deepEqual([exported.scheduleId, exported.state, exported.available], [scheduleId, "succeeded", true], `${label}: the export succeeded`);
+    const { executionId } = exported, artifact = testRunValue(await human("user_backup.artifact", { executionId }), `${label}: the owner reads the file`);
+    assert.deepEqual([artifact.executionId, artifact.data.project.id], [executionId, projectId], `${label}: the file is that of the project`);
+
+    const listed = testRunValue(await administrator("user_backup.overview", {}), `${label}: the admin's overview`);
+    assert.deepEqual(listed.schedules, [], `${label}: another account sees no schedule`);
+    assert.deepEqual(testRunValue(await administrator("user_backup.status", {}), `${label}: the admin's results`), { results: [], nextCursor: null }, `${label}: another account sees no result`);
+    for (const id of [executionId, MISSING_TOKEN]) assert.deepEqual(await administrator("user_backup.artifact", { executionId: id }), hidden, `${label}: a foreign and a missing file answer alike`);
+    for (const id of [scheduleId, MISSING_TOKEN]) assert.deepEqual(await administrator("user_backup.save", { ...input, scheduleId: id, expectedVersion: 1 }), hiddenWrite, `${label}: a foreign and a missing schedule answer alike`);
+    const seen = (await operator("user_backup.overview", {})).schedules;
+    assert.deepEqual(seen.map(schedule => [schedule.scheduleId, schedule.owner, schedule.own]), [[scheduleId, { kind: "account", accountId: reader.accountId }, false]], `${label}: the operator sees the owner`);
+    const { items } = await operator("user_export.recovery_list", {});
+    assert.deepEqual(items.map(item => [item.executionId, Object.keys(item).sort()]), [[executionId, ["bytes", "dueAt", "executionId", "finishedAt", "recoveryState", "state"]]], `${label}: recovery names no path, owner or project`);
+
+    await change("role.revoke");
+    const written = await files();
+    const suspended = await wait(async () => (await operator("user_backup.overview", {})).schedules.find(schedule => schedule.suspended), 90_000);
+    assert.deepEqual([suspended.scheduleId, suspended.suspended, suspended.lastResult.state, suspended.lastResult.reason], [scheduleId, "permission_lost", "denied", "permission_lost"], `${label}: the revoked role suspends the schedule`);
+    assert.equal(await files(), written, `${label}: the refused export wrote no file`);
+    assert.deepEqual(await human("user_backup.artifact", { executionId }), hidden, `${label}: nor does the owner read its file any more`);
+  } finally { await stop(); }
+  userBackupEvidence.roles = { callers: ["human without a role (cookie)", "human maintainer (cookie)", "human admin (cookie)", "operator (CLI)"], exported: "one interval after the save",
+    otherAccount: "no schedule, result or file", revokedRole: "suspended with permission_lost, no file written", replayed: ["user_backup.save"] };
 }
 /**
  * D3-8a, the roles in better-auth, with the clients of {@link testRunRoles}: without a role nothing is visible, a reader
@@ -5222,6 +5293,7 @@ try {
     } finally { await stop(); }
   });
   await step("vault-by-role-and-key-recovery-through-a-restart", () => vaultRoles(signedIn, { projectId: project.projectId, registrationId: project.id }));
+  await step("export-schedule-by-role-and-its-suspension", () => userBackupRoles(signedIn, project.projectId));
   await step("installed-public-integrated-totp-replay-and-durable-budget", async () => {
     await start(); const enrollment = cookieJar();
     assert.equal((await enrollment.call("/api/auth/sign-in/email", { email: HUMAN_EMAIL, password: humanPassword })).body.authenticated, true);
@@ -5677,7 +5749,7 @@ try {
     assert(legacyReadEvidence.some(entry => entry.label === label), `legacy removal: ${label}`);
   }
   assert(providerEvidence.leaks.length >= 4 && providerEvidence.leaks.every(entry => entry.found === 0), "Every provider step checked that no password leaked.");
-  // D3-1e (#28), D3-3b, D3-7, D3-8a, D3-8b and D3-9: every removed client route was probed in every installed mode without a credential, with the
+  // D3-1e (#28), D3-3b, D3-7, D3-8a, D3-8b, D3-9 and D3-10: every removed client route was probed in every installed mode without a credential, with the
   // mode's accepted bearer, with the installation bearer in better-auth, and with a live provider session (signed in,
   // and the no-role human after the quarantine recovery).
   for (const { path } of RETIRED_CLIENT_ROUTES) {
@@ -5689,7 +5761,7 @@ try {
     assert(probed("better-auth", "installation_token", 401, "api-installation-bearer/better-auth"), `${path}: installation bearer in better-auth mode`);
     for (const label of ["api-cookie/better-auth", "api-cookie/better-auth/after-quarantine-recovery"]) assert(probed("better-auth", "provider_session", 401, label), `${path}: ${label}`);
   }
-  assert.equal(RETIRED_CLIENT_ROUTES.length, 26, "The two D3-1e, four D3-3b, eight D3-7, seven D3-8a, four D3-8b and one D3-9 routes are probed.");
+  assert.equal(RETIRED_CLIENT_ROUTES.length, 27, "The two D3-1e, four D3-3b, eight D3-7, seven D3-8a, four D3-8b, one D3-9 and one D3-10 routes are probed.");
   assert(retiredRouteEvidence.every(entry => entry.status === retiredRouteStatus(entry.mode, entry.credential)), "No removed client route answered otherwise.");
   // D3-2b and D3-2c: the Knowledge content and attachment operations ran on the operations surfaces in every installed
   // mode, the legacy sessions kept only project archive, restore and linking, and the agent, human and operator
@@ -5732,6 +5804,11 @@ try {
   for (const mode of ["open", "token", "better-auth"]) for (const surface of ["worker", "offline"]) {
     assert(vaultEvidence[surface].some(entry => entry.mode === mode), `${surface}/${mode}: the Vault operations are refused`);
   }
+  // D3-10: the export schedules ran for their owner, stopped with its role, and are refused offline and on the worker listener.
+  assert(userBackupEvidence.roles, "The export schedule data flow ran in better-auth.");
+  for (const mode of ["open", "token", "better-auth"]) for (const surface of ["worker", "offline"]) {
+    assert(userBackupEvidence[surface].some(entry => entry.mode === mode), `${surface}/${mode}: the export schedule operations are refused`);
+  }
   // D3-8b: the event stream ran for every kind of caller and is offered on the API listener alone.
   assert.deepEqual(eventEvidence.installation.map(entry => entry.mode).sort(), ["open", "token"], "The installation subscribed in open and token mode.");
   assert(eventEvidence.accounts, "The accounts subscribed in better-auth.");
@@ -5753,6 +5830,7 @@ try {
     system: { tools: SYSTEM_TOOLS, cli: "system OPERATION --input-stdin [--idempotency-key KEY]", ...systemEvidence },
     events: { operation: EVENTS_SUBSCRIBE, ...eventEvidence },
     vault: { tools: VAULT_TOOLS, cli: "vault OPERATION --input-stdin [--idempotency-key KEY]", ...vaultEvidence },
+    userBackups: { tools: USER_BACKUP_TOOLS, cli: "user-backup OPERATION --input-stdin [--idempotency-key KEY]", ...userBackupEvidence },
     projectWaits: { operation: "project.wait", tool: PROJECT_WAIT_TOOL, cli: "projects wait PROJECT_ID --cursor CURSOR [--timeout-ms N] (online only)", seed: WAIT_SEED,
       timeoutsMs: { short: WAIT_SHORT_MS, default: WAIT_DEFAULT_MS, max: WAIT_MAX_MS }, cursors: { binding: "issued per caller binding, never reported",
         issued: waitIssued.size, distinct: new Set(waitIssued.values()).size, sharedPrincipalPairs: WAIT_SHARED_PRINCIPAL.map(pair => pair.join(" = ")) },

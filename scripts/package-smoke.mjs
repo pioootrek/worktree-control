@@ -633,7 +633,7 @@ async function main() {
       // (D3-2b), knowledge_approve_memory among them for full authority only, and the five Knowledge attachment tools
       // (D3-2c), the six project and registration mutations (D3-3b) and project_wait right after project_status
       // (D3-3c), plus the eight ordinary claim and runtime tools (D3-4/5), 19 configuration tools (D3-6), 14 test-run and queue
-      // tools (D3-7) and 12 system tools (D3-8a), for 109 in all. The order is that of the operation IDs.
+      // tools (D3-7), 12 system tools (D3-8a), seven export schedule tools (D3-10) and six Vault tools (D3-9), for 122 in all. The order is that of the operation IDs.
       check((await operations.listTools()).tools.map(tool => tool.name).join(",") === ["account_create", "account_disable", "account_enroll", "account_get", "account_list",
         "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
         "capacity_detail_read", "capacity_read", "capacity_set", "claim_acquire", "claim_release", "claim_renew",
@@ -647,6 +647,7 @@ async function main() {
         "test_preset_assign_profile", "test_preset_list", "test_profile_delete", "test_profile_list", "test_profile_structure_save", "test_profile_values_read", "test_profile_values_set",
         "test_queue_read", "test_queue_set", "test_run_admin_inspect", "test_run_admin_stop", "test_run_cancel", "test_run_compare", "test_run_enqueue", "test_run_history_list",
         "test_run_logs", "test_run_lookup_intent", "test_run_metrics", "test_run_read", "test_run_summary", "test_run_wait",
+        "user_backup_artifact", "user_backup_overview", "user_backup_save", "user_backup_status", "user_export_recovery_cleanup", "user_export_recovery_list", "user_export_recovery_preview",
         "vault_audit", "vault_import", "vault_list", "vault_read", "vault_recover_key", "vault_update"].join(","), "Installed operations descriptors differ.");
       const notEnabled = effect => JSON.stringify({ error: { category: "unavailable", status: 503, reason: "accounts_not_enabled", retry: "none", effect } });
       const accounts = await operations.callTool({ name: "account_list", arguments: {} });
