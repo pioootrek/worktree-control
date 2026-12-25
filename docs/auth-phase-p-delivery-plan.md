@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of auth unification"
-last_reviewed: "2026-12-22"
+last_reviewed: "2026-12-25"
 source_of_truth: "P(b) D3 delivery plan implementing the owner-accepted order of revision 5"
 status: "reference"
 ---
@@ -42,7 +42,7 @@ a family into PRs does not defer its removal to the end of the release.
 | D3-7 | 10: local tests, cancellation, history/metrics/admin and intent lookup | D1c, D3-6 | queued work outlives transport; truthful outcome and original-intent proof |
 | D3-8 | 11: storage, capacity/settings, logs/diagnostics, Godot, events | read projections from preceding families | separately review long-lived event release, destructive cache work and Godot; remove remaining aggregate consumers |
 | D3-9 | 12: Vault | D3-3/6, secret delivery contract | ciphertext grants confer no authority; preserve AAD and mapping semantics |
-| D3-10 | 13: user schedules/artifacts and logical transfer | Knowledge, grants, safe file delivery | operator-owned schedules invisible to accounts; imported history never authorizes |
+| D3-10 | 13: user schedules/artifacts and logical transfer | Knowledge, grants, safe file delivery | operator-owned schedules invisible to accounts; imported history never authorizes. In three PRs: 10a (schedules, artifacts, recovery) done; 10b (project transfer) and 10c (dashboard view) open |
 | D3-11 | 14: installation backups/restore/rebind | S1, earlier authority/state adapters | post-shutdown completion authority and restore handoff; old backup adapters |
 | D3-12 | 15: remote submitters and worker protocol/recovery | D1c, D3-7/9/11 as used | separately authorized requester/executor, generation-bound work, open-mode exposure acknowledgement |
 | E | Slice 5: common shell, descriptors and remaining named shell deferrals | all families | remove mode/prefix UI gating; no remaining duplicate family API |
@@ -551,12 +551,31 @@ operations and removes every old path. The second adds the dashboard view.
 Use `node:test:dev-vault` for focused checks. Review the encryption, the
 fenced table and the key change separately.
 
+## D3-10 user schedules and logical transfer
+
+The base is `d9d82336` (integration, schema 62). There is no schema step.
+[Section 3.10](authorization-operation-dispositions.md#310-backups-and-exports)
+and rows 7.38, 7.39 and 10.1 to 10.7 apply. The work is three pull requests:
+
+| PR | Content | State |
+| --- | --- | --- |
+| 10a | The [seven schedule, artifact and recovery operations](authorization-contract.md#user-schedules-and-exports-d3-10), registry 121 to 128, ledger format 3 | done |
+| 10b | `knowledge.project_export`, `knowledge.project_import` and `project.create_from_import`, registry 128 to 131 | open |
+| 10c | The new dashboard view | open |
+
+| Retired with D3-10a | Replacement |
+| --- | --- |
+| `GET` and `POST /api/user-backups` | `user_backup.*` under `/api/operations` and on `/mcp/operations` |
+| Socket command `user-export-recovery` and CLI `backup user-cleanup` | `user_export.recovery_*`; CLI `user-backup` |
+| The dashboard schedule panel and its separate credential | The view of 10c |
+| `UserSchedules.authorize` and the stored actor | The stored principal, decided on current grants |
+
 ## Explicit deferrals and exclusions
 
 | Old path / unfinished obligation | Why it remains | Deleting or resolving step |
 | --- | --- | --- |
 | Legacy `/mcp` in `mcp-runtime.ts` | Principals still use remote verification there. An installation finds no tool or resource | D3-12 replaces the tools. E removes the empty router and F removes legacy mode |
-| Internal `IdentityService.describeIdentity` calls | `UserSchedules.authorize` in `src/cli/index.ts` and `remote-verification-controller.ts` recheck existing actors | D3-10 and D3-12 replace those readers. D3-1a retired owner sessions and preserved historical author IDs |
+| Internal `IdentityService.describeIdentity` calls | `remote-verification-controller.ts` rechecks existing actors | D3-12 replaces this reader. D3-10a removed `UserSchedules.authorize`. D3-1a retired owner sessions and preserved historical author IDs |
 | Sensitive output field allowlists (D5) and source-reading residues (D8) | different application resources and awaited effects | each affected family, with exact DTO and await-site assertions |
 | Backup handoff adapter (deferred D3) | post-shutdown release differs from ordinary operations | D3-11 |
 

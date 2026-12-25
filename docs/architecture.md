@@ -32,6 +32,23 @@ Structure reads use the stored names. Only a separate literal read returns
 the values. The dashboard requests configuration and preset discovery
 separately from the project overview.
 
+## Export schedules on the integration branch
+
+The [schedule operations](authorization-contract.md#user-schedules-and-exports-d3-10)
+are the only way in; the [README](../README.md#optional-user-export-schedules)
+describes use. `UserSchedules` keeps a ledger in
+`<database>.backup-operations/user-schedules.json`, beside the database, so an
+SQLite restore never rewinds it. Format 3 stores each schedule's owner as an
+account, `installation` or `operator`, and no credential, session or grant. The
+operations decide who may call. The class decides for every run whether the
+stored owner may still export, inside an admitted phase, from the grants of that
+phase.
+
+The controller migrates a format 1 or 2 ledger when it starts, after copying it
+to `user-schedules.format-<n>.json`. Runs share the backup executor. A run's
+file is named only after the owner check is repeated. The recovery journal
+`user-export-recovery.json` keeps its format.
+
 ## A5 account integration in the release candidate
 
 Production bootstrap now validates the actual pinned optional provider, canonical

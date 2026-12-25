@@ -1,6 +1,6 @@
 ---
 audience: "contributors designing and implementing dashboard interfaces"
-last_reviewed: "2026-12-24"
+last_reviewed: "2026-12-25"
 source_of_truth: "UI composition and interaction standards for new dashboard work"
 status: "active"
 ---
@@ -26,9 +26,8 @@ Show the current project scope and section once where they remain easy to find.
 Keep navigation labels visible in expanded mode. Installation-wide administration
 belongs in named views, personal settings in the **Preferences** menu; important errors, unsafe authentication mode and stale
 or unavailable data stay visible outside those menus. Session actions describe
-their actual scope: one global sign-out for the session; the separate
-credential for export schedules has its own disconnect action beside the
-schedules, which preserves the session. Keep these actions out of content toolbars.
+their actual scope: one global sign-out for the session. Keep these actions out
+of content toolbars.
 A green status must
 represent known state, not merely absence of a rendered error.
 

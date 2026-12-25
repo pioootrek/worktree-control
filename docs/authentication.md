@@ -1008,13 +1008,13 @@ drafts created before the dashboard began tracking their session. If the
 controller requires sign-in when you reload an open dashboard, the 401
 ends that draft session. A temporary connection failure preserves it.
 
-When the installation session ends, the dashboard closes its dialogs,
-discards unsent form edits and forgets the separate credential for
-user backup schedules. Enter the schedule credential again
-to reconnect. A submitted backup or schedule request can outlive the
+When the installation session ends, the dashboard closes its dialogs and
+discards unsent form edits. A submitted backup request can outlive the
 session. The tab keeps its retry information so you can check the outcome
 and retry with the same request key after reconnecting with the same
-credential. Close the tab to discard its session storage.
+credential. Close the tab to discard its session storage. The dashboard has no
+export schedule view and no separate schedule credential. It removes the one an
+earlier version stored.
 
 An account sees the same [dashboard](dashboard.md) as the installation. The
 project list contains the projects where your role grants `project:read`. A
@@ -3015,8 +3015,9 @@ branch the dashboard follows changes with `events.subscribe` on the same
 session cookie. Accounts can also use storage, logs, configuration, project
 management, the Godot Web preview and the
 [DEV vault](dev-environment-vault.md#use-the-dashboard), as far as their
-permissions allow. Installation backups and export schedules are not offered to
-accounts.
+permissions allow. Installation backups are not offered to accounts. The
+dashboard has no export schedule view yet; see
+[export schedules](../README.md#optional-user-export-schedules).
 Account mode of the release candidate excludes runtime downloads, ENV and DEV vault administration, backups,
 schedules, project registration and settings, Godot Web preview, and the broad
 token-mode dashboard views. They are shown as unavailable or hidden, never
