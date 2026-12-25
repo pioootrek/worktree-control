@@ -15,6 +15,6 @@ export const userBackupPolicySchema = z.object({
   if (new Set(policy.projects).size !== policy.projects.length || new Set(policy.targets.map(value => value.id)).size !== policy.targets.length || new Set(policy.targets.map(value => value.directory)).size !== policy.targets.length) ctx.addIssue({ code: "custom", message: "Duplicate user backup project or target." });
 });
 export type UserBackupPolicy = z.infer<typeof userBackupPolicySchema>;
-export class UserBackupError extends Error {
-  constructor(readonly code: "forbidden" | "policy" | "limit" | "busy" | "changed" | "invalid" | "failed" | "expired", readonly status = 400) { super(code); }
-}
+/** `missing`: no such schedule, export or file. `owner`: the stored owner may not export the project. */
+export type UserBackupErrorCode = "missing" | "owner" | "policy" | "limit" | "busy" | "changed" | "failed";
+export class UserBackupError extends Error { constructor(readonly code: UserBackupErrorCode) { super(code); } }

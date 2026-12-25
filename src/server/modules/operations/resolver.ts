@@ -94,8 +94,8 @@ export function copyRelation(value: unknown): ResourceRelation | null | undefine
       return Object.freeze({ kind: "worker_attempt", assignee: Object.freeze({ accountId: accountId as AccountId | null, session }) });
     }
     case "schedule": {
-      const owner = copyPrincipal(source.owner);
-      return owner ? Object.freeze({ kind: "schedule", owner }) : undefined;
+      const owner = source.owner === null ? null : copyPrincipal(source.owner);
+      return owner !== undefined ? Object.freeze({ kind: "schedule", owner }) : undefined;
     }
     case "remote_request": {
       const submitter = copyPrincipal(source.submitter);
@@ -296,7 +296,10 @@ export function sameRelation(left: ResourceRelation | null, right: ResourceRelat
       const a = left.assignee, b = (right as RelationOf<"worker_attempt">).assignee;
       return !a || !b ? a === b : a.accountId === b.accountId && sameSession(a.session, b.session);
     }
-    case "schedule": return samePrincipal(left.owner, (right as RelationOf<"schedule">).owner);
+    case "schedule": {
+      const other = (right as RelationOf<"schedule">).owner;
+      return !left.owner || !other ? left.owner === other : samePrincipal(left.owner, other);
+    }
     case "remote_request": return samePrincipal(left.submitter, (right as RelationOf<"remote_request">).submitter);
     case "test_intent": {
       const a = left.origin, b = (right as RelationOf<"test_intent">).origin;

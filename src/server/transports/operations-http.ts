@@ -3,6 +3,8 @@ import { isTestRunOperationId, parseTestRunInput } from "@/shared/contracts/test
 import { configurationLargeReads, configurationStructureWrites, configurationValueWrites, CONFIGURATION_VALUE_BYTES } from "@/shared/contracts/configuration-limits";
 import { isConfigurationOperationId } from "@/shared/contracts/configuration-operations";
 import { isSystemOperationId } from "@/shared/contracts/system-operations";
+import { isUserBackupOperationId } from "@/shared/contracts/user-backup-operations";
+import { USER_BACKUP_OVERVIEW_BYTES, USER_EXPORT_RESPONSE_BYTES } from "@/shared/contracts/user-backup-results";
 import { isVaultOperationId, VAULT_BODY_BYTES, vaultValueWrites } from "@/shared/contracts/vault-operations";
 import { RUNTIME_METRICS_RESPONSE_BYTES, runtimeExtensionMs, TEST_ARGUMENT_BODY_BYTES } from "./runtime-limits";
 import type { ServerResponse, IncomingMessage } from "node:http";
@@ -215,6 +217,7 @@ export const OPERATIONS_HTTP_LIMITS = Object.freeze({ bodyBytes: 64 * 1024, unix
   operationResponseBytes: Object.freeze({
     ...Object.fromEntries(configurationLargeReads.map(id => [id, CONFIGURATION_VALUE_BYTES])),
     "test_run.history_list": TEST_RUN_RESULT_MAX_BYTES,
+    "user_backup.overview": USER_BACKUP_OVERVIEW_BYTES, "user_backup.artifact": USER_EXPORT_RESPONSE_BYTES,
     "runtime.metrics": RUNTIME_METRICS_RESPONSE_BYTES, ...Object.fromEntries<number>(KNOWLEDGE_ATTACHMENT_LARGE_RESPONSES
     .map((name): [string, number] => [`knowledge.${name}`, knowledgeAttachmentResponseBytes(name)])) }) as Readonly<Record<string, number>>,
   responseBytes: 256 * 1024, deadlineMs: 10_000, maxInFlight: 32, json: Object.freeze({ maxDepth: 8, maxFields: 128 }) });
@@ -618,7 +621,7 @@ export function createOperationsHttp(options: {
       // Even a misconfigured registry cannot expose coordination-based work or
       // either human-only force operation to the worker listener.
       if (listener === "worker" && (parsed.operation === "project.wait" || isTestRunOperationId(parsed.operation) || isConfigurationOperationId(parsed.operation)
-        || isSystemOperationId(parsed.operation) || isVaultOperationId(parsed.operation) || parsed.operation.startsWith("claim.") || parsed.operation.startsWith("runtime."))) {
+        || isSystemOperationId(parsed.operation) || isVaultOperationId(parsed.operation) || isUserBackupOperationId(parsed.operation) || parsed.operation.startsWith("claim.") || parsed.operation.startsWith("runtime."))) {
         writeRefusal(failure("not_found", "operation_not_found")); return;
       }
       if (request.method !== "POST") {

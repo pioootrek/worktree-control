@@ -1,8 +1,7 @@
 import { authenticationJson, hasProviderCookie, type AuthenticationHttp } from "./transports/authentication-http";
-import { handleUserBackupHttp } from "./transports/user-backup-http";
 import { handleBackupHttp } from "./transports/backup-http";
 import { createHttpServerCloser } from "./http-server-lifecycle";
-import { BackupError, type BackupOperations, type RestoreOperations, type UserSchedules } from "./modules/backups";
+import { BackupError, type BackupOperations, type RestoreOperations } from "./modules/backups";
 import { CONTROLLER_TOKEN_HEADER, LEGACY_CONTROLLER_TOKEN_HEADER } from "@/shared/controller-token";
 import { createOperationsHttp, type OperationsHttpRuntime } from "./transports/operations-http";
 import { timingSafeEqual } from "node:crypto";
@@ -71,12 +70,13 @@ function json(response: ServerResponse, status: number, body: unknown): void {
  * - D3-7: the run, history, account tests and queue settings routes.
  * - D3-8a: MCP diagnostics, directory browsing, the server limit and the Godot Web and storage subpaths.
  * - D3-8b: the dashboard snapshot, its live part, the event stream (replaced by `events.subscribe`) and the metadata refresh.
+ * - D3-9 and D3-10: the DEV Vault and the export schedules.
  *
  * The pathname is derived exactly as the legacy router derives it, so every spelling that once
  * reached a handler is refused.
  */
 const RETIRED_API_PATHS: ReadonlySet<string> = new Set(["/api/runtime/tests", "/api/settings/test-queue", "/api/identity", "/api/runtime/read", "/api/runtime/mutate", "/api/runtime/configuration", "/api/metrics", "/api/projects", "/api/identity/admin", "/api/knowledge",
-  "/api/mcp/diagnostics", "/api/directories", "/api/settings/capacity", "/api/dashboard", "/api/dashboard/live", "/api/events", "/api/dev-vault"]);
+  "/api/mcp/diagnostics", "/api/directories", "/api/settings/capacity", "/api/dashboard", "/api/dashboard/live", "/api/events", "/api/dev-vault", "/api/user-backups"]);
 /** Registration removal (D3-3b), the claim, runtime and configuration subpaths (D3-4 through D3-6), Godot Web and storage (D3-8a) and the metadata refresh (D3-8b). */
 const RETIRED_PROJECT_PATH = /^\/api\/projects\/[^/]+(?:\/(?:operation|reservation|tls|environment|environment-profiles|environment-profile-selection|test-environment-profiles|test-preset-timeouts|test-preset-profiles|godot-web(?:\/rebuild)?|storage\/(?:refresh|cache)|metadata\/refresh))?$/;
 
@@ -143,7 +143,6 @@ export function createControllerServer(options: {
   browserAuthentication?: AuthenticationHttp;
   backups?: BackupOperations;
   restores?: RestoreOperations;
-  userSchedules?: UserSchedules;
   maintenance?: () => boolean;
   /**
    * Each API request outside `/api/operations` runs as one admitted
@@ -220,11 +219,6 @@ export function createControllerServer(options: {
     try {
       if (url.pathname.startsWith("/api/")) {
         response.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
-        if (url.pathname === "/api/user-backups" && options.userSchedules) {
-          if (!hasValidOrigin(request, options.publicOrigin)) { json(response, 403, { code: "forbidden" }); return; }
-          await handleUserBackupHttp(request, authenticateActor(request), options.userSchedules, readBody, (status, body) => json(response, status, body));
-          return;
-        }
         if (url.pathname === "/api/backups" && options.backups && options.restores) {
           if (!hasValidOrigin(request, options.publicOrigin)) { json(response, 403, { code: "origin_forbidden", error: "origin_forbidden" }); return; }
           const runtime = authenticateRuntime(request);

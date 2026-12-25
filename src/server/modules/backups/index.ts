@@ -5,8 +5,8 @@ export { REMOTE_LIMITS, type RemoteProgress } from "./remote-records";
 export { rebindRemoteBackup } from "./remote-rebind";
 export type { RemoteBackupStatus } from "./remote-backups";
 export { backupMonitorMetadataSchema, type BackupMonitorMetadata } from "./monitor";
-export { userBackupPolicySchema, UserBackupError, type UserBackupPolicy } from "./user-policy";
-export { UserSchedules } from "./user-schedules";
+export { userBackupPolicySchema, UserBackupError, type UserBackupErrorCode, type UserBackupPolicy } from "./user-policy";
+export { UserSchedules, type StoredExecution, type UserScheduleDependencies } from "./user-schedules";
 export { RestoreOperations, recoverBackupHandoff, finishBackupHandoff, assertBackupHandoffCompleted, BackupHandoffPendingError } from "./restore-operations";
 
 export { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } from "./restore-operations";
