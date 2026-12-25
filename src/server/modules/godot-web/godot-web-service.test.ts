@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { configurationFixture } from "@/server/configuration-fixture";
 import { ProjectLaunchCommandResolver, webWorktreeKey } from "@/server/launch-command";
 import { nullLogWriter } from "@/server/log-writer";
 import type { RuntimeStatusSummary } from "@/server/process-manager";
@@ -164,7 +165,7 @@ describe("GodotWebService", () => {
 
   it("never exports in the short-run slot, even with a short preset timeout", async () => {
     const f = fixture();
-    f.store.setProjectTestPresetTimeout(f.project.id, "godot:web-export", 60_000, "local-user");
+    configurationFixture(f.store, f.project.id).timeout(f.worktrees[0].path, "godot:web-export", 60_000);
     f.jobs.setLimit(1, true);
     const environment = { environment: {}, mode: "clean" as const, profile: "unit", inheritedServerProfile: null, variableNames: [] };
     const enqueue = (path: string, timeoutMs: number, script: string) => f.jobs.enqueue({
