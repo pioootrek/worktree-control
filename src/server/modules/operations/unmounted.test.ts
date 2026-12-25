@@ -533,14 +533,25 @@ const EVENT_STREAM_PROOF = "packages/auth-provider-better-auth-proof/test/event-
 const LIFECYCLE_PROOF = "packages/auth-provider-better-auth-proof/test/lifecycle-proof.ts";
 const ISOLATED_BROWSER_APPROVAL = "D3-3b isolated browser proof composition builds the operations runtime behind the provider proofs' isolated listener over production code; test support, not a production importer";
 
-interface Analysis { literals: string[]; dynamic: string[] }
+interface Analysis { readonly literals: readonly string[]; readonly dynamic: readonly string[] }
 
 function scriptKind(fileName: string): ts.ScriptKind {
   return /\.(tsx|jsx)$/.test(fileName) ? ts.ScriptKind.TSX : /\.(js|mjs|cjs)$/.test(fileName) ? ts.ScriptKind.JS : ts.ScriptKind.TS;
 }
 
+/** One analysis per file and text: the guards below read the whole repository many times, and parsing it is nearly all of their time. */
+const analysed = new Map<string, { text: string; analysis: Analysis }>();
+
 /** Every module specifier of a source text, split into literal ones and non-literal loader calls. */
 function analyse(fileName: string, text: string): Analysis {
+  const known = analysed.get(fileName);
+  if (known?.text === text) return known.analysis;
+  const analysis = parse(fileName, text);
+  analysed.set(fileName, { text, analysis });
+  return analysis;
+}
+
+function parse(fileName: string, text: string): Analysis {
   const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, scriptKind(fileName));
   const literals: string[] = [];
   const dynamic: string[] = [];
