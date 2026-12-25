@@ -505,14 +505,18 @@ A schedule stores an owner, never a credential or a session:
 
 | Who creates it | Owner | Who sees and changes it |
 | --- | --- | --- |
-| The installation token, or anyone in `open` mode, the CLI included | `installation` | Every caller with installation authority |
+| The installation token, anyone in `open` mode, or the CLI in `open` or `token` mode | `installation` | Callers with full authority |
 | The CLI in `better-auth` mode | `operator` | Full authority only; no account |
 | A person's account | That account | The account and full authority |
+
+Full authority means the installation token, `open` mode or the local operator.
+An account with the `admin` role does not have it.
 
 The owner and the caller need `knowledge:export` and `attachments:read` on the
 project. Among accounts, only the human roles `maintainer` and `admin` grant
 `knowledge:export`, so agents cannot own schedules. An account sees only its own
-schedules; any other answers as not found.
+schedules: lists leave out the others, and saving or downloading one answers as
+not found.
 
 The dashboard has no schedule view yet. Use the `user-backup` CLI command, the
 `user_backup_*` MCP tools or `POST /api/operations/<operation>`. Each needs the
@@ -613,7 +617,8 @@ A schedule that is not suspended can still skip or fail a run. `reason`, on the
 schedule or on its last result, says why: `policy` (outside the operator's
 limits), `limit` (space, time, queue or history), `busy` (maintenance, or the
 records cannot be written), `changed` (saved after the run was queued),
-`interrupted` or `failed`.
+`interrupted` or `failed`. Results from before the upgrade can also say
+`disabled` or `forbidden`.
 
 ### Upgrading from an earlier version
 
@@ -629,14 +634,16 @@ the upgrade.
 Every enabled schedule is suspended as `upgraded`; a disabled one stays off. To
 resume one, its owner needs the permissions above. The
 [explicit upgrade](docs/authentication.md#the-explicit-upgrade-unreleased-integration-build)
-revokes the old grants, so grant the role first. A schedule that an agent owned
-cannot be resumed: switch it off and create a new one. A controller in `legacy`
+revokes the old grants, so grant the role first. Roles can be granted only in
+`better-auth` mode. In `open` or `token` mode, switch the schedule off and create
+a new one, which the installation owns. A schedule that an agent owned cannot be
+resumed either. A controller in `legacy`
 mode runs no schedule.
 
-To go back to the previous controller, stop the service, copy
-`user-schedules.format-<n>.json` over `user-schedules.json` in the same
-directory, and start the previous version. Returning to a version with an older
-database schema also needs the pre-upgrade database backup. Files exported after
+To go back to the previous controller, stop the service and restore the
+pre-upgrade database backup, because earlier releases use an older schema. Then
+copy `user-schedules.format-<n>.json` over `user-schedules.json` in the same
+directory and start the previous version. Files exported after
 the upgrade are not in the old ledger; they stay in their target directory and
 the old version does not manage them.
 
@@ -660,8 +667,8 @@ the defaults. The shared `--backup-queue-limit` (default four) also bounds all
 pending and running service backups and user exports. One runs at a time, and
 queued service jobs go first. An export holds at most 1000 threads and 1000
 replies in a file just under 4 MiB; larger content is refused. A synchronous
-phase can pass the timeout before the next check, but nothing is published after
-a failed deadline check. The ledger holds at most 256 schedules and 2048
+phase can pass the timeout before the next check, but a run that fails a deadline check is never recorded as
+succeeded. A file it already named stays for recovery. The ledger holds at most 256 schedules and 2048
 execution records in 4 MiB. Do not delete or reset it to clear a limit.
 
 ### Recover files

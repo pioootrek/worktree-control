@@ -1577,7 +1577,8 @@ up are added.
 41. **Export schedules have enforced owners.** Account actors see and change only
     their own schedules; the export and attachment permissions are rechecked at
     every dispatch and publication; a disabled owner or a lost permission
-    suspends the schedule with a reason; a restore suspends every schedule.
+    suspends the schedule with a reason; a restore suspends every enabled
+    schedule.
     Upgraded schedules are suspended until saved again, and one that an agent
     owned cannot be resumed. The server issues schedule IDs. Recovery of
     exported files reaches HTTP and MCP; `/api/user-backups` and

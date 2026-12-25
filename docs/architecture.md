@@ -44,7 +44,7 @@ operations decide who may call. The class decides for every run whether the
 stored owner may still export, inside an admitted phase, from the grants of that
 phase.
 
-The controller migrates a format 1 or 2 ledger when it starts, after copying it
+Outside `legacy` mode, the controller migrates a format 1 or 2 ledger when it starts, after copying it
 to `user-schedules.format-<n>.json`. Runs share the backup executor. A run's
 file is named only after the owner check is repeated. The recovery journal
 `user-export-recovery.json` keeps its format.

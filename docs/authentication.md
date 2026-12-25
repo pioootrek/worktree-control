@@ -1272,11 +1272,11 @@ The HTTP operations are `POST /api/operations/account.list`, `account.get`,
 human needs installation permission `accounts:manage` and a login less
 than ten minutes old for writes. See the [request and response fields](authorization-contract.md#account-administration-d3-1a).
 In `open` and `token`, valid account requests return `accounts_not_enabled`.
-On `/mcp/operations` in those modes, the installation sees 109 tools.
+On `/mcp/operations` in those modes, the installation sees 122 tools.
 All eight account tools return the same refusal. They are `account_list`,
 `account_get`, `account_create`, `account_disable`, `account_enroll`,
 `account_recover`, `account_token_issue` and `account_token_revoke`.
-In `better-auth`, MCP accepts agents only. Agents see 95 tools. Account
+In `better-auth`, MCP accepts agents only. Agents see 107 tools. Account
 and role administration and memory approval are unavailable to them.
 Project management tools appear in the catalogue, but the roles available
 to agents grant neither `projects:create` nor `project:manage`.
@@ -3257,12 +3257,12 @@ records account mode for the next start, which still requires the provider
 configuration, an enrolled active owner (recover its password first) and a
 matching `--public-url`; there is no fallback.
 
-The receipt adds a generation/time floor to `controllerRestoreBoundary` for
-schedules and, on the release candidate, for encrypted vault grants and receipts.
-There the Ed25519 owner proof, the `createdAt` checks and the credential binding
+The receipt changes the generation of `controllerRestoreBoundary`, which suspends
+export schedules. On the release candidate it also sets a time floor for
+schedules, encrypted vault grants and receipts. There the Ed25519 owner proof, the `createdAt` checks and the credential binding
 remain required, and recovery neither replaces that proof with a provider session
 nor revives a previous vault grant. On the integration branch the Vault keeps no
-grants or proof, so only schedules use the floor. Process cleanup continues through existing
+grants or proof and schedules keep no credential, so there is no time floor. Process cleanup continues through existing
 verified owned-process shutdown; recovery never infers ownership from an occupied
 port and never reauthorizes old pending work.
 
