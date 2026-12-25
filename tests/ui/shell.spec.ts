@@ -393,6 +393,8 @@ test("a palette action asks in the same confirmation and returns focus to where 
   await page.keyboard.press("Escape");
   await expect(confirmation).toHaveCount(0);
   await expect(origin).toBeFocused();
+  // The shell returns focus one frame and one task after the dialog left the page; a focus set before that would be taken back.
+  await page.evaluate(() => new Promise<void>(resolve => { requestAnimationFrame(() => { setTimeout(resolve); }); }));
   // With a row focused, the palette acts on its worktree.
   await page.locator("[data-worktree-row]").filter({ hasText: "feature/alternate" }).focus();
   await page.keyboard.press("Control+k");
