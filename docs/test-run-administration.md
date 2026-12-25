@@ -34,7 +34,7 @@ output of a failed run with `test_run_logs`.
 | 2 | At least one run was still pending at the timeout. |
 | 3 | At least one run could not be resolved: its ID is unknown, or the controller cannot confirm that its work and cleanup ended. |
 | 4 | Every run finished and at least one did not pass. |
-| 1 | Refused or failed: invalid arguments, a refused read or no controller. |
+| 1 | Refused or failed: invalid arguments, a refused read, or no controller for more than about a minute. |
 
 When several codes apply, 3 takes precedence over 2, and 2 over 4.
 
@@ -52,9 +52,11 @@ timeout are printed last. A line has these fields:
 
 For an unresolved run, `test_run.admin_inspect` also returns the next step.
 
-A controller restart, including its shutdown phase, is tolerated for up to one
-minute. Other failures end the command at once, for example a socket that
-belongs to another OS account.
+A controller restart, including its shutdown phase, is tolerated for about one
+minute. If the timeout ends while the controller is away, the unsettled runs are
+reported as `pending`, with null fields when no read ever succeeded. Other
+failures end the command at once, for example a socket that belongs to another
+OS account.
 
 ## Inspect and stop in released versions
 

@@ -377,7 +377,8 @@ describe("test-run wait", () => {
     for (const args of [[], many, ["run-1"], [RUN, ""], [RUN, "--reason", "x"], [RUN, "--input-stdin"], [RUN, "--timeout-seconds"], [RUN, "--data-dir", "--state-dir"],
       ...["0", "14401", "1.5", "-1", "1e3", "abc"].map(seconds => [RUN, "--timeout-seconds", seconds]),
       [RUN, "--timeout-seconds", "5", "--timeout-seconds", "6"]]) {
-      await expect(runTestRunWait(args, f.output.write), args.join(" ")).rejects.toThrow(TEST_RUN_WAIT_USAGE);
+      // The fixture's directories keep a parsing regression away from the host's own controller.
+      await expect(runTestRunWait([...args, "--data-dir", f.paths.dataDirectory, "--state-dir", f.paths.stateDirectory], f.output.write), args.join(" ")).rejects.toThrow(TEST_RUN_WAIT_USAGE);
     }
     expect(request).not.toHaveBeenCalled(); expect(f.lines).toEqual([]);
     expect(existsSync(f.paths.dataDirectory)).toBe(false); expect(existsSync(f.paths.stateDirectory)).toBe(false);
@@ -453,6 +454,13 @@ describe("test-run wait", () => {
     expect(await refusal(wait(RUN))).toMatchObject({ category: "unavailable", reason: "controller_unavailable" });
     expect(clock.ms).toBe(60_000);
     expect(existsSync(f.paths.dataDirectory)).toBe(false); expect(existsSync(f.paths.stateDirectory)).toBe(false);
+  });
+
+  it("reports a run as pending when the timeout ends during an outage", async () => {
+    const f = fixture(false), { clock, wait } = waiter(f);
+    expect(await wait(RUN, "--timeout-seconds", "30")).toBe(2);
+    expect(clock.ms).toBe(30_000);
+    expect(f.lines.map(line => JSON.parse(line))).toEqual([expect.objectContaining({ runId: RUN, phase: null, resolution: "pending", reason: null })]);
   });
 
   it("fails at once on another account's socket, a refusal and a foreign answer", async () => {

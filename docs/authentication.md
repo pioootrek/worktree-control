@@ -778,6 +778,8 @@ printf '%s' '{"runId":"RUN_ID"}' |
 ```
 
 Enqueue, cancel and administrative stop accept `--idempotency-key KEY`.
+To wait there for up to 16 runs with one command, use
+[`worktree-control test-run wait`](test-run-administration.md#wait-for-runs-in-one-command).
 
 | Retired access | Replacement |
 | --- | --- |

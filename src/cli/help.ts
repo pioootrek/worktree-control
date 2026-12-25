@@ -67,7 +67,7 @@ export const CLI_HELP = [
   "                     Use --idempotency-key KEY for enqueue, cancel or administrative stop to retry the same request.",
   "                     Without a key, repeating an uncertain enqueue can start another job. Lookup takes originalKey in JSON.",
   "    wait             RUN_ID... [--timeout-seconds N] [--data-dir PATH] [--state-dir PATH]: block until 1 to 16 runs are finalized",
-  "                     (N 1 to 14400, default 3600), read-only, one JSON line per finished run. Exit codes: 0 every run passed,",
+  "                     (N 1 to 14400, default 3600), read-only, one JSON line per run. Exit codes: 0 every run passed,",
   "                     2 still pending at the timeout, 3 a run could not be resolved, 4 all finished and at least one did not pass.",
   "  system             OPERATION --input-stdin [--data-dir PATH] [--state-dir PATH] through the running controller",
   "                     Supply one JSON object through a pipe ({} when an operation takes no input). Presents the saved session.",
