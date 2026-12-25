@@ -75,7 +75,8 @@ export function assessTaskState(task: { status: KnowledgeTaskStatus; revision: n
     if (memory?.approvedAtCurrentRevision && memory.matchesReferencedRevision) {
       approvalMethod = memory.approvalMethod;
       ownerConsent = approvalMethod && accepted.has(approvalMethod) && !memory.approvalImported ? "approved" : "approved_method_not_accepted";
-      if (ownerConsent === "approved_method_not_accepted") add("consent_method_not_accepted", "attention", ["ownerDecision"], { method: approvalMethod ?? "unknown" });
+      if (memory.approvalImported) add("consent_approval_imported", "attention", ["ownerDecision"]);
+      else if (ownerConsent === "approved_method_not_accepted") add("consent_method_not_accepted", "attention", ["ownerDecision"], { method: approvalMethod ?? "unknown" });
     } else {
       ownerConsent = memory?.everApproved ? "approval_invalidated" : "proposal_only";
       add("consent_missing", "attention", ["ownerDecision"]);

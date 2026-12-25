@@ -721,13 +721,13 @@ refused before anything is written. The controller runs one transfer at a time.
 
 | Reason | Meaning |
 | --- | --- |
-| `transfer_directory_unusable` | The directory, or for an export its parent, is missing or not a directory |
+| `transfer_directory_unusable` | The directory, or for an export its parent, is missing or not a directory, or an export would lie in the controller's own data directory |
 | `export_destination_exists` | Something already has the export's name |
 | `project_not_exportable` | A stored record would not pass the importer's checks |
 | `bundle_unsupported` | The format is unknown or comes from a newer schema |
-| `bundle_integrity` | A size or SHA-256 differs from the manifest |
+| `bundle_integrity` | A size or SHA-256 differs from the manifest, or a file changed while it was read |
 | `bundle_unexpected_entry` | The directory holds something the manifest does not declare |
-| `bundle_invalid` | Any other defect: a missing or linked file, a bad record or project ID |
+| `bundle_invalid` | Any other defect: a missing or linked file, a bad record or project ID, a record or history entry of another project, or text that is not valid Unicode |
 | `bundle_author_missing` | An author of the project does not exist here |
 | `bundle_project_mismatch` | The export belongs to another project than the one named |
 | `bundle_record_conflict` | A record exists with other content or in another project |

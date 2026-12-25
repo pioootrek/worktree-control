@@ -3536,9 +3536,12 @@ All three are admitted mutations with a declared commit point and an
 `acquire`. A bundle can hold 64 MiB of data and a gigabyte of attachments, so
 its files are read, checked and written in `acquire`, outside admission.
 Reads give the event loop a turn after about ten milliseconds, and the request's
-abort ends them. The request's deadline is extended by ten minutes for them. The
-admitted effect repeats the checks on the destination
-and calls `commit()`, which decides once more. The next step is the
+abort ends them. Some steps cannot be split and hold the loop: reading or
+parsing the whole project, and the last check with its transaction. Near the
+64 MiB limit the longest one measured 0.3 seconds with large records and
+3 seconds with 260,000 very small rows. The request's deadline is extended by
+ten minutes for a transfer. The admitted effect repeats the checks on the
+destination and calls `commit()`, which decides once more. The next step is the
 rename of a finished export or the one transaction of an import. A grant
 revoked during the copy therefore stops the transfer. An `idle` effect would
 also have allowed the wait, but it cannot keep the decision and the
@@ -3552,9 +3555,9 @@ revision advances once if anything was added, with the caller as the author.
 that ID. It publishes the change of `project.create`, and an import that of a
 Knowledge write.
 
-Imported history is attribution. No import writes an account, credential,
+Imported history is attribution. A bundle carries no account, credential,
 grant, registration, startup selection, schedule, session, claim or
-idempotency record. An imported approval is
+idempotency record, so no import writes one from it. An imported approval is
 [never the owner's consent here](architecture.md#knowledge-project-transfer-and-local-authorship).
 
 | Interrupted | What is left | The same key | A new key |
@@ -3565,6 +3568,12 @@ idempotency record. An imported approval is
 | Import or create, before the commit point | At most attachment objects that no record names | Runs again | Runs again |
 | Import or create, after it and before the transaction ends | As above | `outcome_unknown` | Runs again |
 | Import or create, after the transaction | The complete import | `outcome_unknown` | Import: everything is `present`. Create: `project_exists` |
+
+An export is refused in the data directory and among the attachment objects,
+also through a symbolic link. If another process takes the export's name between the last
+check and the rename, a file or a directory with content stays and the answer
+is `outcome_unknown` with `transfer_failed`. An empty directory is replaced,
+because Node has no rename that refuses to.
 
 A stored result replays under its key in every row that completed. Attachment
 objects are named by their content, so a later import reuses them.

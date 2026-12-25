@@ -162,6 +162,64 @@ describe("an import into an existing project", () => {
   });
 });
 
+describe("what a bundle's columns may name", () => {
+  /** One Hub source of the bundle's task, as a Hub import records it. */
+  const imported = (change: Row = {}): Row => ({ id: "source-1", project_id: PROJECT, source_id: "hub", source_repository: "/hub", source_commit: "a".repeat(40), source_path: "tasks/one.json", legacy_id: null,
+    source_sha256: "b".repeat(64), mapping_version: 2, target_kind: "task", target_id: "task-1", target_revision: 1, original_payload_json: null, created_at: T0, ...change });
+  type Change = (snapshot: Record<string, Row[]>, counts: Record<string, number>) => void;
+  const withSource = (change: Row): Change => (snapshot, counts) => { snapshot.importSources = [imported(change)]; counts.importSources = 1; };
+  const history = (project: string): Change => (snapshot, counts) => { snapshot.history!.push({ ...snapshot.history![0], ordinal: snapshot.history!.length + 1, project_id: project }); counts.history! += 1; };
+  const reid = (snapshot: Record<string, Row[]>, id: string) => {
+    snapshot.memories![0]!.id = id; for (const row of snapshot.history!) if (row.record_id === "memory-1") row.record_id = id;
+  };
+  const refused: ReadonlyArray<readonly [string, Change]> = [
+    ["history of another project here", history("elsewhere")],
+    ["history of a project nobody has", history("nope")],
+    ["a Hub source of another project's task", withSource({ target_id: "elsewhere-task" })],
+    ["a Hub source of a reply that is a thread", withSource({ target_kind: "historical_comment", target_id: "thread-1" })],
+    ["an unpaired surrogate in a title", snapshot => { snapshot.threads![0]!.title = "\ud800"; }],
+    ["an unpaired surrogate in an ID", snapshot => reid(snapshot, "memory-\udc00")],
+    ["two IDs that SQLite would store as one", (snapshot, counts) => {
+      snapshot.threads!.push({ ...snapshot.threads![0], id: "\ud800" }, { ...snapshot.threads![0], id: "\ud801" }); counts.threads! += 2;
+    }],
+    ["an unpaired surrogate escaped in nested JSON", snapshot => { snapshot.memories![0]!.tags_json = '["\\ud800"]'; }],
+    ["an unpaired surrogate in a nested key", snapshot => { snapshot.history![0]!.previous_json = '{"a":[{"\\udfff":1}]}'; }],
+  ];
+
+  it("refuses every reference out of the project and every text SQLite would change, before anything is written", async () => {
+    const from = source(), fresh = installation("Fresh"), existing = installation("Existing"); existing.project(PROJECT);
+    for (const to of [fresh, existing]) {
+      to.project("elsewhere"); to.content(WRITER, T0, "elsewhere-task").run("create_task", { projectId: "elsewhere", title: "Other", description: "Other" });
+    }
+    for (const [name, change] of refused) {
+      const directory = await from.exported(); rewrite(directory, change);
+      for (const [to, destination] of [[fresh, null], [existing, { projectId: PROJECT }]] as const) {
+        const before = to.everything();
+        await expect(prepareProjectImport(to.store, directory, to.objects, destination), name).rejects.toMatchObject({ code: "invalid_request" });
+        expect(to.everything(), name).toEqual(before);
+        expect(to.objectCount(), name).toBe(0);
+      }
+    }
+    // A pair of surrogates is a character, and a Hub source of the bundle's own record is imported.
+    const directory = await from.exported();
+    rewrite(directory, (snapshot, counts) => { withSource({})(snapshot, counts); snapshot.threads![0]!.title = "\ud83d\ude00"; snapshot.memories![0]!.tags_json = '["\\ud83d\\ude00"]'; });
+    expect((await fresh.run(directory, null)).added.importSources).toBe(1);
+    expect(fresh.rows("knowledge_threads").map(row => row.title)).toEqual(["\ud83d\ude00"]);
+    expect((await fresh.run(directory, { projectId: PROJECT })).added).toMatchObject({ threads: 0, memories: 0, importSources: 0 });
+  });
+
+  it("checks the project of every history row again in the transaction", async () => {
+    const from = source(), directory = await from.exported();
+    for (const destination of [null, { projectId: PROJECT }]) for (const project of ["elsewhere", "nope"]) {
+      const to = installation("Target"); to.project("elsewhere"); if (destination) to.project(PROJECT);
+      const { snapshot } = await prepareProjectImport(to.store, directory, to.objects, destination), before = to.everything();
+      snapshot.history.push({ ...snapshot.history[0]!, project_id: project });
+      expect(() => to.store.importKnowledgeProject(snapshot, { destination, limits: DEFAULT_ATTACHMENT_LIMITS, author: IMPORTER, at: T2 })).toThrowError(expect.objectContaining({ code: "invalid_request" }));
+      expect(to.everything()).toEqual(before);
+    }
+  });
+});
+
 describe("imported history is attribution", () => {
   it("writes to the project's record tables and the audit alone: no principal, credential, grant, registration, session, claim, schedule or key", async () => {
     const from = source(), directory = await from.exported(), to = installation("Target"), before = to.everything();
@@ -185,7 +243,8 @@ describe("imported history is attribution", () => {
         ownerDecision: { state: "recorded", decisionRef: { id: "memory-1", revision } },
         delivery: { merge: { known: false }, ci: { known: false }, review: { known: false }, evidence: { known: false }, deploy: { known: false } },
         formatVersion: 1, taskRevision: 1, statusAtWrite: "open", writtenAt: T2, writtenBy: { principalId: "writer", authenticationMethod: "agent_token" } });
-      return assessTaskState(task, recorded, i.store.taskStateFacts(PROJECT, task, recorded)).ownerConsent;
+      const { ownerConsent, findings } = assessTaskState(task, recorded, i.store.taskStateFacts(PROJECT, task, recorded));
+      return findings.some(finding => finding.code === "consent_approval_imported") ? `imported: ${ownerConsent}` : ownerConsent;
     };
     const approve = (i: Installation, at: string) => i.content(OWNER, at).run("approve_memory", { projectId: PROJECT, memoryId: "memory-1", expectedRevision: i.store.getMemory(PROJECT, "memory-1")!.revision });
     const from = source(); approve(from, T1);
@@ -196,7 +255,7 @@ describe("imported history is attribution", () => {
     const again = installation("Again"); await again.run(await created.exported(), null);
     for (const [name, i] of [["created", created], ["merged", merged], ["again", again]] as const) {
       expect(i.store.getMemory(PROJECT, "memory-1")!.approval, name).toMatchObject({ principalId: "installation" });
-      expect(consent(i), name).toBe("approved_method_not_accepted");
+      expect(consent(i), name).toBe("imported: approved_method_not_accepted");
     }
     // Local work after the import does not age into it, and a later import does not touch a local approval.
     approve(merged, T2);
@@ -206,6 +265,9 @@ describe("imported history is attribution", () => {
     rewrite(next, (snapshot, counts) => { snapshot.memories = []; counts.memories = 0; snapshot.history = snapshot.history!.filter(row => row.record_kind !== "memory"); counts.history = snapshot.history.length;
       (snapshot as unknown as { requiredPrincipals: string[] }).requiredPrincipals = ["writer"]; });
     await merged.run(next, { projectId: PROJECT });
+    expect(consent(merged)).toBe("approved");
+    // Only a number is a count: SQLite orders any text after every number.
+    merged.database.prepare("UPDATE knowledge_history SET previous_json=? WHERE id=(SELECT max(id) FROM knowledge_history WHERE record_kind='project')").run(JSON.stringify({ import: { historyRows: "0" } }));
     expect(consent(merged)).toBe("approved");
   });
 });

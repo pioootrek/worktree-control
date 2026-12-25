@@ -33,6 +33,12 @@ const TEXT_COLUMNS = {
   knowledge_history: ["previous_json"], knowledge_import_sources: ["original_payload_json"],
 } as const;
 
+/** Rows per statement. The security fence checks every statement, so a statement per row would hold the event loop for a large bundle. */
+const BATCH_ROWS = 100;
+function* batches<T>(rows: readonly T[]): Generator<readonly T[]> { for (let start = 0; start < rows.length; start += BATCH_ROWS) yield rows.slice(start, start + BATCH_ROWS); }
+const marks = (size: number) => Array.from({ length: size }, () => "?").join(",");
+const tupleMarks = (size: number, columns: number) => Array.from({ length: size }, () => `(${marks(columns)})`).join(",");
+
 const conflict = (message: string) => new ProjectTransferError("bundle_record_conflict", message);
 
 /**
@@ -130,35 +136,41 @@ export class ProjectTransferQueries {
     const stored = this.destination(projectId, destination);
     const missing = this.missingPrincipal(snapshot.requiredPrincipals);
     if (missing !== null) throw new ProjectTransferError("bundle_author_missing", `Required historical principal is missing: ${missing}`);
+    if (snapshot.history.some(entry => entry.project_id !== projectId)) throw new KnowledgeError("invalid_request", "Foreign project record in knowledge_history.");
     const added = {} as Record<RecordKey, Row[]>;
     for (const { key, table, columns, unique } of RECORDS) {
-      const rows = added[key] = [] as Row[], ids = new Set<unknown>(), tuples = new Set<string>();
-      const byId = this.database.prepare(`SELECT ${columns.join(",")} FROM ${table} WHERE id = ?`);
-      const byTuple = unique && this.database.prepare(`SELECT 1 FROM ${table} WHERE ${unique.map(column => `${column} = ?`).join(" AND ")}`);
-      for (const original of snapshot[key]) {
-        // Exports before schema 33 have no task state column; a missing state means none was recorded.
-        const row = key === "tasks" && !("current_state_json" in original) ? { ...original, current_state_json: null } : original;
-        if (Object.keys(row).sort().join("\0") !== [...columns].sort().join("\0")) throw new KnowledgeError("invalid_request", `Invalid ${table} record shape.`);
-        if (row.project_id !== projectId) throw new KnowledgeError("invalid_request", `Foreign project record in ${table}.`);
-        // The schema stores no relation of a memory; its CHECK would fail past the commit point.
-        if (key === "relations" && (row.source_kind === "memory" || row.target_kind === "memory")) throw new KnowledgeError("invalid_request", "A relation names a memory.");
-        if (ids.has(row.id)) throw conflict(`The export repeats an ID in ${table}.`);
-        ids.add(row.id);
+      const rows = added[key] = [] as Row[], ids = new Set<unknown>(), tuples = new Set<string>(), shape = [...columns].sort().join("\0");
+      const byId = this.batched(size => `SELECT ${columns.join(",")} FROM ${table} WHERE id IN (${marks(size)})`);
+      const byTuple = unique && this.batched(size => `SELECT 1 FROM ${table} WHERE (${unique.join(",")}) IN (VALUES ${tupleMarks(size, unique.length)}) LIMIT 1`);
+      for (const batch of batches(snapshot[key])) {
+        const incoming = batch.map((original): Row => {
+          // Exports before schema 33 have no task state column; a missing state means none was recorded.
+          const row = key === "tasks" && !("current_state_json" in original) ? { ...original, current_state_json: null } : original;
+          if (Object.keys(row).sort().join("\0") !== shape) throw new KnowledgeError("invalid_request", `Invalid ${table} record shape.`);
+          if (row.project_id !== projectId) throw new KnowledgeError("invalid_request", `Foreign project record in ${table}.`);
+          // The schema stores no relation of a memory; its CHECK would fail past the commit point.
+          if (key === "relations" && (row.source_kind === "memory" || row.target_kind === "memory")) throw new KnowledgeError("invalid_request", "A relation names a memory.");
+          if (ids.has(row.id)) throw conflict(`The export repeats an ID in ${table}.`);
+          ids.add(row.id);
+          return row;
+        });
+        const present = new Map((byId(incoming.length).all(...incoming.map(row => row.id)) as Row[]).map(row => [row.id, row]));
+        const missing = incoming.filter(row => {
+          const existing = present.get(row.id);
+          if (existing && columns.some(column => existing[column] !== row[column])) throw conflict(`A record of ${table} exists with other content or in another project.`);
+          return !existing;
+        });
+        rows.push(...missing);
+        if (!unique || !byTuple) continue;
         // As SQLite's UNIQUE: a row with a null in the tuple repeats nothing.
-        const tuple = unique?.map(column => row[column]);
-        const distinct = tuple === undefined || tuple.includes(null);
-        if (!distinct) {
-          const text = JSON.stringify(tuple);
-          if (tuples.has(text)) throw conflict(`The export repeats a record in ${table}.`);
-          tuples.add(text);
+        const distinct = (row: Row) => unique.every(column => row[column] !== null), values = (row: Row) => unique.map(column => row[column]);
+        for (const row of incoming.filter(distinct)) {
+          const tuple = JSON.stringify(values(row));
+          if (tuples.has(tuple)) throw conflict(`The export repeats a record in ${table}.`);
+          tuples.add(tuple);
         }
-        const present = byId.get(row.id) as Row | undefined;
-        if (present) {
-          if (columns.some(column => present[column] !== row[column])) throw conflict(`A record of ${table} exists with other content or in another project.`);
-          continue;
-        }
-        if (!distinct && byTuple!.get(...tuple)) throw conflict(`The same record of ${table} exists under another ID.`);
-        rows.push(row);
+        const compared = missing.filter(distinct);
+        if (compared.length && byTuple(compared.length).get(...compared.flatMap(values))) throw conflict(`The same record of ${table} exists under another ID.`);
       }
     }
     if (added.attachments.length) {
@@ -189,8 +201,17 @@ export class ProjectTransferQueries {
   }
 
   private insert(table: string, columns: readonly string[], rows: readonly Row[]): void {
-    if (!rows.length) return;
-    const statement = this.database.prepare(`INSERT INTO ${table} (${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`);
-    for (const row of rows) statement.run(...columns.map(column => row[column]));
+    const statement = this.batched(size => `INSERT INTO ${table} (${columns.join(",")}) VALUES ${tupleMarks(size, columns.length)}`);
+    for (const batch of batches(rows)) statement(batch.length).run(...batch.flatMap(row => columns.map(column => row[column])));
+  }
+
+  /** One prepared statement per batch size: the full one and the rest. */
+  private batched(sql: (size: number) => string): (size: number) => Database.Statement {
+    const statements = new Map<number, Database.Statement>();
+    return size => {
+      let statement = statements.get(size);
+      if (!statement) statements.set(size, statement = this.database.prepare(sql(size)));
+      return statement;
+    };
   }
 }

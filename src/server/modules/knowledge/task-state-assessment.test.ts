@@ -88,7 +88,10 @@ describe("task state assessment", () => {
     expect(changedText).toMatchObject({ ownerConsent: "approval_invalidated", approvalMethod: null });
     expect(codes(changedText)).toEqual(["attention:consent_missing"]);
     // An approval given in another installation keeps its method and never counts as the owner's here.
-    expect(assessTaskState(task, recorded, facts({ decision: { ...installation.decision!, approvalImported: true } }))).toMatchObject({ ownerConsent: "approved_method_not_accepted", approvalMethod: "installation_token" });
+    for (const approvalMethod of ["installation_token", "agent_token"] as const) {
+      expect(assessTaskState(task, recorded, facts({ decision: { ...installation.decision!, approvalMethod, approvalImported: true } }))).toMatchObject({ ownerConsent: "approved_method_not_accepted", approvalMethod,
+        findings: [{ code: "consent_approval_imported", severity: "attention", fields: ["ownerDecision"], values: {} }] });
+    }
     expect(assessTaskState(task, state({ ownerDecision: { state: "needed", question: "A or B?" } }), facts())).toMatchObject({ ownerConsent: "needed" });
   });
 

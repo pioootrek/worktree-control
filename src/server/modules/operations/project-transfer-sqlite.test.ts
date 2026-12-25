@@ -247,14 +247,16 @@ describe("a transfer whose authority or caller goes away", () => {
 });
 
 describe("a transfer that fails past its commit point", () => {
-  it("answers an export's unknown outcome with no directory, and a new key exports", async () => {
+  it.each([
+    ["a directory with something in it", (path: string) => mkdirSync(join(path, "taken"), { recursive: true }), (path: string) => readdirSync(path)[0]],
+    ["a file", (path: string) => writeFileSync(path, "taken"), (path: string) => readFileSync(path, "utf8")],
+  ])("answers an export's unknown outcome when %s takes its name after the last check, leaves that alone, and a new key exports", async (_name, take, taken) => {
     const { source } = await bundle(), directory = place(source, "bundle-late"), whole = source.operation(EXPORT);
-    // Something takes the name after the last check: the rename fails.
     const operation: Mutation = { ...whole, effect: { ...whole.effect, run: (input: object, scope: AdmittedCommitScope) =>
-      (whole.effect.run as (input: object, scope: AdmittedCommitScope) => unknown)(input, { ...scope, commit() { scope.commit(); mkdirSync(join(directory, "taken"), { recursive: true }); } }) } as Mutation["effect"] };
-    const input = { projectId: PROJECT, directory };
-    expect(await source.run(operation, input, { key: "late" })).toMatchObject({ ok: false, error: { category: "outcome_unknown" } });
-    expect(readdirSync(directory)).toEqual(["taken"]);
+      (whole.effect.run as (input: object, scope: AdmittedCommitScope) => unknown)(input, { ...scope, commit() { scope.commit(); take(directory); } }) } as Mutation["effect"] };
+    const input = { projectId: PROJECT, directory }, unknown = { ok: false, error: { category: "outcome_unknown", reason: "transfer_failed" } };
+    expect(await source.run(operation, input, { key: "late" })).toMatchObject(unknown);
+    expect(taken(directory)).toBe("taken");
     rmSync(directory, { recursive: true });
     expect(beside(source)).toEqual(["bundle"]);
     expect(await source.run(EXPORT, input, { key: "late" })).toMatchObject({ ok: false, error: { category: "outcome_unknown" } });
@@ -321,17 +323,25 @@ describe("transfer refusals", () => {
     ["an author this installation does not have", directory => rewrite(directory, project => {
       for (const row of project.threads!) row.created_by = "nobody"; (project as unknown as { requiredPrincipals: string[] }).requiredPrincipals.push("nobody");
     }), "conflict", "bundle_author_missing"],
+    ...["project-a", "nope"].map(id => [`history of the project ${id}`, (directory: string) => rewrite(directory, (project, manifest) => {
+      project.history!.push({ ...project.history![0], ordinal: project.history!.length + 1, project_id: id }); manifest.counts.history! += 1;
+    }), "invalid_request", "bundle_invalid"] as const),
+    ["an unpaired surrogate", directory => rewrite(directory, project => { project.threads![0]!.title = "\ud800"; }), "invalid_request", "bundle_invalid"],
   ];
 
   it("refuses every broken bundle with its fixed reason, before any object, row or publication", async () => {
-    const { source, directory } = await bundle(), target = await installation(), before = await target.durable();
+    const { source, directory } = await bundle(), target = await installation(), existing = await imported(directory);
+    const before = await target.durable(), kept = await existing.durable();
     for (const [index, [name, change, category, reason]] of broken.entries()) {
       const copy = place(source, `bundle-${index}`);
       expect(await source.run(EXPORT, { projectId: PROJECT, directory: copy }), name).toMatchObject({ ok: true });
       change(copy);
       expect(await target.run(CREATE, { directory: copy }, { key: `broken-${index}` }), name).toMatchObject(refused(category, reason));
+      expect(await existing.run(IMPORT, { projectId: PROJECT, directory: copy }, { key: `broken-${index}` }), name).toMatchObject(refused(category, reason));
     }
     expect(await target.durable()).toEqual(before);
+    expect(await existing.durable()).toEqual(kept);
+    expect(existing.published).toEqual([]);
     expect(target.published).toEqual([]);
     expect(target.objectFiles()).toEqual([]);
     expect(await target.run(CREATE, { directory })).toMatchObject({ ok: true });
@@ -371,6 +381,15 @@ describe("transfer refusals", () => {
     expect(beside(source)).toEqual(names);
     expect(readdirSync(closed)).toEqual([]);
     expect(readFileSync(file, "utf8")).toBe("kept");
+    // The controller's own directories, by their name, through a link and by an attachment object's future path.
+    const { dataDirectory } = source.f.paths, link = place(source, "own-data"), own = () => readdirSync(dataDirectory, { recursive: true }).filter(name => String(name).includes("bundle") || String(name).includes(".partial-"));
+    symlinkSync(dataDirectory, link);
+    mkdirSync(join(source.objects, "ab"), { recursive: true, mode: 0o700 });
+    for (const path of [join(dataDirectory, "bundle-own"), join(link, "bundle-own"), join(source.objects, "bundle-own"), join(source.objects, "ab", "ab".repeat(32))]) {
+      expect(await source.run(EXPORT, { projectId: PROJECT, directory: path }), path).toMatchObject(refused("invalid_request", "transfer_directory_unusable"));
+    }
+    expect(own()).toEqual([]);
+    expect(readdirSync(join(source.objects, "ab"))).toEqual([]);
     expect(await source.run(EXPORT, { projectId: "absent", directory: place(source, "bundle-absent") })).toMatchObject(refused("not_found", "resource_not_found"));
     // An object the store names but the directory lost: no partial export.
     for (const name of readdirSync(source.objects, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile())) rmSync(join(name.parentPath, name.name));

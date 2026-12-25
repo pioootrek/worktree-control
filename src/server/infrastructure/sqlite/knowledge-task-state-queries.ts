@@ -41,7 +41,8 @@ function memoryChangedOnlyByApproval(database: Database.Database, projectId: str
  */
 function importedHistory(database: Database.Database, projectId: string, id: number): boolean {
   return database.prepare(`SELECT 1 FROM knowledge_history WHERE project_id = @projectId AND record_kind = 'project' AND record_id = @projectId AND id > @id
-    AND CASE WHEN json_valid(previous_json) THEN json_extract(previous_json, '$.import.historyRows') END >= id - @id LIMIT 1`).get({ projectId, id }) !== undefined;
+    AND CASE WHEN json_valid(previous_json) THEN CASE json_type(previous_json, '$.import.historyRows') WHEN 'integer'
+      THEN json_extract(previous_json, '$.import.historyRows') END END >= id - @id LIMIT 1`).get({ projectId, id }) !== undefined;
 }
 
 /** Bounded reads on the controller's single connection; no write and no separate transaction. */

@@ -218,6 +218,7 @@ Deterministic findings:
 | `source_stale` / `source_inactive` | attention | A cited Knowledge source changed revision, or was archived or superseded. |
 | `consent_missing` | attention | `ownerDecision.recorded` points to a memory that is unapproved or whose approval no longer applies to its current revision. |
 | `consent_method_not_accepted` | attention | The decision memory is approved, but the approval's authentication method is not in the accepted set (see [owner consent](#owner-consent-tiers)). Under the current policy this cannot occur. |
+| `consent_approval_imported` | attention | The decision memory's approval came with a [project import](architecture.md#knowledge-project-transfer-and-local-authorship). Whatever its method, it was given in another installation. |
 | `next_step_on_done` | attention | Task status is `done` and a next step is set. |
 
 Write-time validation rejects only structural errors: bounds, malformed
@@ -247,6 +248,7 @@ export const OWNER_CONSENT_METHODS: ReadonlySet<AuthenticationMethod> =
 | Proposal only | Decision memory exists but is not approved at its current revision | **Agent proposal — owner has not approved** |
 | Approved | Approved at the current revision with a method in `OWNER_CONSENT_METHODS` | **Owner decision · approved with {method}**, with date and a link to the memory |
 | Method not accepted | Approved at the current revision with a method outside the set | **Approved with {method}, which does not confirm the owner** |
+| Method not accepted, imported | The approval came with a project import | **Approved in another installation: {method}** |
 | Invalidated | The memory changed after approval (`approve_memory` approvals are cleared on update) | **Approval no longer applies** |
 
 The approval method is always displayed next to an approved decision. Readers

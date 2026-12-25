@@ -59,6 +59,9 @@ function validateRelations(snapshot: KnowledgeProjectSnapshot): void {
     for(const source of sources) if(source.kind!=="external"&&source.kind!=="repository"&&!ids[String(source.kind)]?.has(source.id)) throw new KnowledgeError("invalid_request","Memory references a missing source.");
     if(memory.superseded_by_json){const replacement=JSON.parse(String(memory.superseded_by_json)) as {id?:unknown}; if(!ids.memory.has(replacement.id)) throw new KnowledgeError("invalid_request","Memory replacement is missing.");}
   }
+  // What a Hub import made of a source file. Other kinds name no record.
+  const targets:Record<string,Set<unknown>>={thread:ids.thread!,task:ids.task!,task_completion:ids.task!,historical_comment:ids.reply!,memory:ids.memory!,attachment:new Set(snapshot.attachments.map(row=>row.id))};
+  for(const source of snapshot.importSources) if(source.target_id!==null&&targets[String(source.target_kind)]?.has(source.target_id)===false) throw new KnowledgeError("invalid_request","Import source references a missing record.");
   for(const entry of snapshot.history){const kind=String(entry.record_kind); if(kind==="project"?entry.record_id!==snapshot.project.id:kind==="relation"?!relationIds.has(entry.record_id):!ids[kind]?.has(entry.record_id)) throw new KnowledgeError("invalid_request","History references a missing record.");}
   const required=new Set<string>(); for(const rows of [snapshot.threads,snapshot.replies,snapshot.tasks,snapshot.memories,snapshot.relations,snapshot.attachments]) for(const row of rows) if(typeof row.created_by==="string") required.add(row.created_by);
   for(const entry of snapshot.history) if(typeof entry.principal_id==="string") required.add(entry.principal_id);
@@ -379,11 +382,12 @@ export interface PreparedProjectExport {
  * Writes the export beside its destination, under a hidden name with
  * `.partial-` in it. The destination's parent must exist: an export creates
  * no other directory. Whatever fails or is aborted here removes what it wrote.
+ * The destination may not lie in `attachmentDirectory` or `options.dataDirectory`.
  */
 export async function prepareProjectExport(store: ProjectExportStore, projectId: string, destination: string, attachmentDirectory: string,
-  options: TransferOptions & { applicationVersion: string }): Promise<PreparedProjectExport> {
+  options: TransferOptions & { applicationVersion: string; dataDirectory?: string }): Promise<PreparedProjectExport> {
   const limits = attachmentLimits(options.limits ?? DEFAULT_ATTACHMENT_LIMITS), pause = pacer(options.signal);
-  const { parent, target, name } = await exportPlace(destination);
+  const { parent, target, name } = await exportPlace(destination, [attachmentDirectory, ...(options.dataDirectory === undefined ? [] : [options.dataDirectory])]);
   const [snapshot, schemaVersion] = await (options.admit ?? atOnce)(() => [store.exportKnowledgeProject(projectId), store.schemaVersion()] as const);
   if (!snapshot) throw new KnowledgeError("not_found", "Knowledge project not found.");
   // Version 2 only when the project names the reserved operator author. Every other export stays format 1, which a build
@@ -424,6 +428,7 @@ export async function prepareProjectExport(store: ProjectExportStore, projectId:
       publish(commit = () => undefined) {
         assertAbsent(target);
         commit();
+        // Node has no rename that refuses to replace: an empty directory made here since the check is replaced, anything else fails the rename.
         renameSync(staging, target);
         published = true;
         syncDirectory(parent);
@@ -447,8 +452,10 @@ export async function exportKnowledgeProject(store: ProjectExportStore, projectI
 /** The snapshot parser over a few rows at a time: the same schemas, without one long step. */
 async function parseSnapshotRows(value: unknown, version: KnowledgeExportFormatVersion, pause: Pause): Promise<KnowledgeProjectSnapshot> {
   const raw = value as Record<string, unknown>, rows = Object.fromEntries(ARRAYS.filter(key => Array.isArray(raw[key])).map(key => [key, raw[key] as unknown[]]));
-  const empty = { ...raw, ...Object.fromEntries(Object.keys(rows).map(key => [key, []])) };
+  const empty: Record<string, unknown> = { ...raw, ...Object.fromEntries(Object.keys(rows).map(key => [key, []])) };
   const snapshot = parseKnowledgeProjectSnapshot(empty, version);
+  // Read once above, not again with every piece.
+  empty.requiredPrincipals = [];
   for (const key of ARRAYS) for (let start = 0; start < (rows[key]?.length ?? 0); start += PIECE_ROWS) {
     snapshot[key].push(...parseKnowledgeProjectSnapshot({ ...empty, [key]: rows[key]!.slice(start, start + PIECE_ROWS) }, version)[key]);
     await pause();

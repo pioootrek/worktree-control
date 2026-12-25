@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { constants, lstatSync } from "node:fs";
 import { lstat, open, opendir, realpath, stat, type FileHandle } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { KnowledgeError } from "./knowledge-error";
 import { ProjectTransferError } from "./project-transfer-error";
 
@@ -45,6 +45,7 @@ export async function readRegularFile(path: string, options: { maximum: number; 
       position += bytesRead;
       await pause();
     }
+    if ((await handle.stat()).size !== data.length) throw new ProjectTransferError("bundle_integrity", "A transfer file changed while it was read.");
     return { data, sha256: hash.digest("hex") };
   } finally { await handle.close(); }
 }
@@ -66,18 +67,25 @@ export async function writePrivateFile(path: string, pieces: AsyncIterable<strin
   return { size, sha256: hash.digest("hex") };
 }
 
-/** The place of a new export: its existing parent directory and a name nothing has there. */
-export async function exportPlace(destination: string): Promise<{ parent: string; target: string; name: string }> {
+/** The place of a new export: its existing parent directory, in none of the `closed` directories, and a name nothing has there. */
+export async function exportPlace(destination: string, closed: readonly string[]): Promise<{ parent: string; target: string; name: string }> {
   const absolute = resolve(destination), name = basename(absolute);
   let parent: string;
   try {
     parent = await realpath(dirname(absolute));
     if (!(await stat(parent)).isDirectory()) throw new Error();
+    for (const directory of closed) if (`${parent}${sep}`.startsWith(`${await realDirectory(directory)}${sep}`)) throw new Error();
   } catch { throw new ProjectTransferError("transfer_directory_unusable", "The export's parent directory does not exist or cannot be used."); }
   const target = join(parent, name);
   assertAbsent(target);
   return { parent, target, name };
 }
+
+/** The real path of a directory; the given one while it does not exist, when nothing can be in it either. */
+const realDirectory = (directory: string) => realpath(directory).catch((error: unknown) => {
+  if ((error as NodeJS.ErrnoException).code === "ENOENT") return resolve(directory);
+  throw error;
+});
 
 export function assertAbsent(target: string): void {
   try { lstatSync(target); } catch (error) {

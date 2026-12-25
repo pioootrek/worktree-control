@@ -1,3 +1,4 @@
+import { dirname } from "node:path";
 import type { ProjectTransferId, ProjectTransferResult } from "@/shared/contracts/project-transfer";
 import { databaseAdmissionFailure } from "../database-admission";
 import {
@@ -74,7 +75,8 @@ export function projectTransferPorts(store: SqliteStateStore, options: ProjectTr
       };
       try {
         if (operation === "knowledge.project_export") {
-          const prepared = await prepareProjectExport(store, input.projectId, input.directory, objectDirectory, { ...transfer, applicationVersion: options.applicationVersion });
+          const prepared = await prepareProjectExport(store, input.projectId, input.directory, objectDirectory, { ...transfer, applicationVersion: options.applicationVersion,
+            dataDirectory: dirname(store.canonicalDatabasePath) });
           return {
             complete: completing(({ commit }) => { prepared.publish(commit); return result(prepared.manifest); }),
             release() {

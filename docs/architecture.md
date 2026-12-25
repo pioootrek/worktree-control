@@ -534,9 +534,17 @@ the project. The task state's own format version remains 1.
 
 The importer reads a directory only when every entry is declared in the
 manifest, a regular file and its file's only link. It follows no symbolic
-link and compares size and SHA-256 of what it read from the open file. The
-project ID must follow the
+link, compares size and SHA-256 of what it read from the open file, and
+refuses a file whose size changed meanwhile. The project ID must follow the
 [project ID grammar](../src/server/modules/identity/project-id.ts).
+
+Every row of the bundle, history included, must belong to the bundle's
+project. Replies, relations, attachments, memory sources, Hub sources and
+history entries must name records of the bundle. Text with an
+unpaired surrogate is refused, also inside nested JSON, because SQLite would
+store another character. These checks run before the commit point, and the
+transaction repeats those on projects, IDs and unique keys. A bad bundle is
+therefore a refusal without an effect.
 
 The importer checks provenance and the presence of all historical authors
 before publishing attachments. This includes task-state writers even when
@@ -557,7 +565,8 @@ Only `owner_session` and `installation_token` remain eligible methods for
 owner consent, and only for an approval given in this installation. Each
 import ends with a `project` history row in the importer's name that counts
 the history rows it wrote directly before it. An approval among those rows
-is shown with its method and never counts as the owner's here. Approving the
+is shown with its method and the finding `consent_approval_imported`, and
+never counts as the owner's here. Approving the
 memory again in this installation does. A project imported by an earlier
 version has no such row, so its old approvals are read as before. See [operator authorship](#operator-authorship-schema-step-56-integration-branch-only).
 

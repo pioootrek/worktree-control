@@ -119,7 +119,7 @@ export type TaskStateFindingCode =
   | "done_with_open_blocker" | "blocked_without_blocker" | "open_blocker_not_blocked"
   | "deploy_without_merge" | "ci_not_merged_head" | "deploy_not_merged_head"
   | "evidence_missing" | "claim_without_source" | "source_stale" | "source_inactive"
-  | "consent_missing" | "consent_method_not_accepted" | "next_step_on_done";
+  | "consent_missing" | "consent_method_not_accepted" | "consent_approval_imported" | "next_step_on_done";
 
 export interface TaskStateFinding {
   code: TaskStateFindingCode;
