@@ -63,10 +63,10 @@ again after a minute without interaction, when you switch to another browser
 tab, and when you leave the entry.
 
 **Add an entry** with **New entry**. Paste a `.env`, choose or drop a file, or
-type the variables. The browser checks the text before it is sent and names
-each problem by its line. A text with a problem is not read in, and stays
-hidden until you choose to correct it. The [format](#dotenv-format) is the same
-as for the operations.
+type the variables. The browser checks the text before it is sent and names up
+to 20 problems, each by its line where it has one. A text with a problem is not
+read in, and stays hidden until you choose to correct it. The
+[format](#dotenv-format) is the same as for the operations.
 
 **Change an entry** with **Edit**, or with **Update from .env…** in its menu. A
 variable that the `.env` leaves out stays unless you tick it for removal.

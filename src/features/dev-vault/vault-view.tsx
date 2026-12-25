@@ -146,7 +146,7 @@ function RegistrationVault({ session, registration, recovered, mayRecover, onUnr
       <EntryEditor key={mode.kind === "edit" ? mode.entry.entryId : mode.serial} session={session} registrationId={id} mappingVersion={mappingVersion} entry={entry}
         storedRevision={selected?.revision ?? null} taken={entries.map(({ name }) => name)} withDotenv={mode.kind === "edit" && mode.withDotenv} readEntry={readEntry} notify={notify}
         onSaved={entryId => { refresh(); go(readable ? { kind: "entry", entryId } : LIST); }}
-        onOpen={name => { const stored = entries.find(candidate => candidate.name === name); if (stored) openEntry(stored.entryId); }} onClose={() => (entry ? go({ kind: "entry", entryId: entry.entryId }) : back())} onStale={refresh} />
+        onOpen={name => { const stored = entries.find(candidate => candidate.name === name); if (stored) go({ kind: "entry", entryId: stored.entryId }); }} onClose={() => (entry ? go({ kind: "entry", entryId: entry.entryId }) : back())} onStale={refresh} />
     );
   } else if (mode.kind === "compare" && selected) {
     detail = <EntryCompare entry={selected} entries={entries} readEntry={readEntry} onBack={() => go({ kind: "entry", entryId: selected.entryId })} />;

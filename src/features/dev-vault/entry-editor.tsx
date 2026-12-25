@@ -11,6 +11,7 @@ import { Label } from "@/components/ui/label";
 import { Busy, FailureNotice, FormActions } from "@/features/configuration/section-parts";
 import { useLeave, useUnsavedChanges } from "@/features/navigation/unsaved-changes";
 import { useI18n } from "@/i18n/provider";
+import { cn } from "@/lib/utils";
 import { DotenvSource, readDotenv, type UnreadDotenv } from "./dotenv-source";
 import { DraftRows } from "./draft-rows";
 import type { ReadEntry } from "./entry-detail";
@@ -46,7 +47,7 @@ export function EntryEditor({ session, registrationId, mappingVersion, entry, st
   readEntry: ReadEntry;
   notify: (message: string) => void;
   onSaved: (entryId: string) => void;
-  /** Goes to the stored entry of this name. */
+  /** Goes to the stored entry of this name, without a question about the draft. */
   onOpen: (name: string) => void;
   onClose: () => void;
   /** The list may no longer be what the controller holds. */
@@ -234,7 +235,7 @@ export function EntryEditor({ session, registrationId, mappingVersion, entry, st
   const shownRows = draft.rows.filter(row => !row.removed);
   const allOpen = shownRows.length > 0 && shownRows.every(row => open.has(row.key));
   return (
-    <form aria-labelledby={`${id}-heading`} className="grid min-w-0 content-start gap-5 [&_:is(input,button,textarea)]:scroll-mt-20 [&_:is(input,button,textarea)]:scroll-mb-28" data-vault-editor={base?.entryId ?? "new"} onSubmit={submit} autoComplete="off" noValidate>
+    <form aria-labelledby={`${id}-heading`} className={cn("grid min-w-0 content-start gap-5 [&_:is(input,button,textarea)]:scroll-mt-20", whole || landed || failure ? "[&_:is(input,button,textarea)]:scroll-mb-80" : "[&_:is(input,button,textarea)]:scroll-mb-28")} data-vault-editor={base?.entryId ?? "new"} onSubmit={submit} autoComplete="off" noValidate>
       <div className="grid gap-1">
         {top(title)}
         {base === null && <p className="max-w-prose text-sm text-muted-foreground">{t("vault.newHint")}</p>}
@@ -274,19 +275,20 @@ export function EntryEditor({ session, registrationId, mappingVersion, entry, st
         <DraftRows id={`${id}-rows`} draft={draft} base={start} isNew={base === null} problems={problems} open={open} setOpen={setOpen} locked={saving} onChange={change} onDotenv={takeRow} />
       </div>
 
-      {whole && <FailureNotice message={t(FAULT_KEYS[whole], LIMITS)} />}
-      {landed === null ? <FailureNotice message={failure} /> : (
-        <Alert variant="warning" data-vault-landed><TriangleAlert aria-hidden /><AlertDescription className="grid justify-items-start gap-2">
-          <span>{t("vault.landed.text", { entry: landed })}</span>
-          <Button type="button" variant="outline" size="sm" onClick={() => onOpen(landed)}>{t("vault.landed.open", { entry: landed })}</Button>
-        </AlertDescription></Alert>
-      )}
-      {/* Stays at the edge of the window while the entry is longer; the scroll margin of the form keeps a focused control out from under it. */}
-      <div className="sticky bottom-0 z-10 border-t bg-background pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]" data-vault-actions>
+      {/* Stays at the edge of the window while the entry is longer, with the reason a save did not happen; the scroll margin of the form keeps a focused control out from under it. */}
+      <div className="sticky bottom-0 z-10 grid gap-2 border-t bg-background pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]" data-vault-actions>
+        {whole && <FailureNotice message={t(FAULT_KEYS[whole], LIMITS)} />}
+        {landed === null ? <FailureNotice message={failure} /> : (
+          <Alert variant="warning" data-vault-landed><TriangleAlert aria-hidden /><AlertDescription className="grid justify-items-start gap-2">
+            <span>{t("vault.landed.text", { entry: landed })}</span>
+            {/* The draft is what was sent, so only a text that was never read in can be lost. */}
+            <Button type="button" variant="outline" size="sm" onClick={() => { if (unread === null || unread.text === "") onOpen(landed); else leave(() => onOpen(landed)); }}>{t("vault.landed.open", { entry: landed })}</Button>
+          </AlertDescription></Alert>
+        )}
         <FormActions>
           {base !== null && patch === null && <p className="mr-auto text-sm text-muted-foreground">{t("vault.nothingChanged")}</p>}
           <Button type="button" variant="ghost" disabled={saving} onClick={() => leave(onClose)}>{t("common.cancel")}</Button>
-          <Button type="submit" disabled={saving || (base !== null && patch === null)} data-vault-save>{saving && <Busy />}{t(base === null ? "vault.saveNew" : "vault.review.open")}</Button>
+          <Button type="submit" disabled={saving || landed !== null || (base !== null && patch === null)} data-vault-save>{saving && <Busy />}{t(base === null ? "vault.saveNew" : "vault.review.open")}</Button>
         </FormActions>
       </div>
     </form>

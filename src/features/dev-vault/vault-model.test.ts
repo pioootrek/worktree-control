@@ -124,6 +124,20 @@ describe("a rename after another person's save", () => {
     expect(patchOf(rebaseDraft(addRow(startDraft(base), "TOKEN", "FAKE_MINE"), base, added), added)).toEqual({ values: { TOKEN: "FAKE_MINE" } });
   });
 
+  it("names a variable they took out, which the new name brings back", () => {
+    const { API_KEY, ...rest } = base.values;
+    const removed: VaultBase = { name: "local", values: rest };
+    const elsewhere: VaultBase = { name: "local", values: { ...rest, OTHER: API_KEY! } };
+    const draft = rename("API_KEY", "TOKEN");
+    for (const later of [removed, elsewhere]) {
+      expect(overlaps(draft, base, later)).toEqual(["API_KEY"]);
+      expect(patchOf(rebaseDraft(draft, base, later), later)).toEqual({ values: { TOKEN: "FAKE_KEY" } });
+    }
+    const same: VaultBase = { name: "local", values: { ...rest, TOKEN: API_KEY! } };
+    expect(overlaps(draft, base, same)).toEqual([]);
+    expect(patchOf(rebaseDraft(draft, base, same), same)).toBeNull();
+  });
+
   it("keeps a problem of the draft for its form", () => {
     const twice = addRow(startDraft(base), "DEBUG", "2");
     expect([...draftProblems(rebaseDraft(twice, base, theirs), theirs, [], false).rows.values()]).toEqual(["duplicate_name"]);

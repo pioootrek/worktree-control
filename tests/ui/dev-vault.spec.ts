@@ -685,8 +685,10 @@ test("a first entry whose save got no answer is found in the list, and offered",
   // The draft is still there, though the list appeared beside it.
   await expect(row(page, "TYPED")).toBeVisible();
   await expect(page.getByText(en("vault.name.taken"))).toHaveCount(0);
+  await expect(button(page, en("vault.saveNew"))).toBeDisabled();
+  // The stored entry is what the draft was, so nothing is lost and nothing is asked.
   await button(landed, en("vault.landed.open", { entry: "typed" })).click();
-  await button(page.getByRole("alertdialog"), en("shell.unsaved.discard")).click();
+  await expect(page.getByRole("alertdialog")).toHaveCount(0);
   await expect(page.locator("[data-vault-entry]")).toContainText("TYPED");
   expect(sent("vault.import")).toHaveLength(1);
   expect(errors).toEqual([]);
@@ -731,6 +733,28 @@ test("a refused save says why and keeps the draft", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
+test("the reason a long entry was not saved is in view, and never covers the focus", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 720 });
+  await mountDashboard(page, dashboardFixture(), { vault: {
+    entries: { web: [vaultEntry("entry-local", "local", { GREETING: "FAKE_hello" })] },
+    override: ({ operation }) => (operation === "vault.import" ? systemRefusal("conflict", 409, "vault_limit") : null),
+  } });
+  await button(page, en("dashboard.toggleNavigation")).click();
+  await openView(page, "dashboard.navVault");
+  await button(page, en("vault.new")).click();
+  const editor = page.locator('[data-vault-editor="new"]');
+  await paste(editor.getByLabel(en("vault.dotenv.label"), { exact: true }), Array.from({ length: 14 }, (_, index) => `VARIABLE_${index}=FAKE_long`).join("\n"));
+  await expect(row(page, "VARIABLE_13")).toHaveCount(1);
+  const name = page.getByLabel(en("vault.name.label"), { exact: true });
+  await name.fill("long");
+  await name.press("Enter");
+  const refusal = editor.getByRole("alert");
+  await expect(refusal).toContainText(en("vault.reason.limit"));
+  await expect(refusal).toBeInViewport({ ratio: 1 });
+  await expect(button(page, en("vault.saveNew"))).toBeInViewport({ ratio: 1 });
+  expect(await coveredByBar(page, name)).toEqual([]);
+});
+
 test("a file dropped beside the field does not leave the page while an entry is edited", async ({ page }) => {
   await openVault(page);
   const kept = () => page.evaluate(() => ["dragover", "drop"].map(type => {
@@ -743,18 +767,11 @@ test("a file dropped beside the field does not leave the page while an entry is 
   expect(await kept()).toEqual([true, true]);
 });
 
-test("the way to the review stays in reach of a long entry and never covers the focus", async ({ page }) => {
-  await page.setViewportSize({ width: 320, height: 720 });
-  const values = Object.fromEntries(Array.from({ length: 14 }, (_, index) => [`VARIABLE_${index}`, "FAKE_long"]));
-  await mountDashboard(page, dashboardFixture(), { vault: { entries: { web: [vaultEntry("entry-long", "long", values)] } } });
-  await button(page, en("dashboard.toggleNavigation")).click();
-  await openView(page, "dashboard.navVault");
-  await openEntry(page, "entry-long");
-  await button(page, en("vault.edit")).click();
-  await expect(button(page, en("vault.review.open"))).toBeInViewport();
+/** Tabs from `first` to the bar at the end of the editor, and gives the controls it covered while they had the focus. */
+async function coveredByBar(page: Page, first: Locator): Promise<string[]> {
   const covered: string[] = [];
   const last = button(page, en("common.cancel"));
-  await page.getByLabel(en("vault.name.label"), { exact: true }).focus();
+  await first.focus();
   for (let step = 0; step < 100 && !await last.evaluate(element => element === document.activeElement); step += 1) {
     const found = await page.evaluate(() => {
       const focused = document.activeElement!;
@@ -765,7 +782,19 @@ test("the way to the review stays in reach of a long entry and never covers the 
     await page.keyboard.press("Tab");
   }
   await expect(last).toBeFocused();
-  expect(covered).toEqual([]);
+  return covered;
+}
+
+test("the way to the review stays in reach of a long entry and never covers the focus", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 720 });
+  const values = Object.fromEntries(Array.from({ length: 14 }, (_, index) => [`VARIABLE_${index}`, "FAKE_long"]));
+  await mountDashboard(page, dashboardFixture(), { vault: { entries: { web: [vaultEntry("entry-long", "long", values)] } } });
+  await button(page, en("dashboard.toggleNavigation")).click();
+  await openView(page, "dashboard.navVault");
+  await openEntry(page, "entry-long");
+  await button(page, en("vault.edit")).click();
+  await expect(button(page, en("vault.review.open"))).toBeInViewport();
+  expect(await coveredByBar(page, page.getByLabel(en("vault.name.label"), { exact: true }))).toEqual([]);
 });
 
 test("the history names who changed what, and says that reads are not recorded", async ({ page }) => {

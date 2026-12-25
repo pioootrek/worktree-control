@@ -139,12 +139,14 @@ Read a stored secret only when the user asks to see, copy, edit or compare it,
 and keep only what is shown, in component state. Choosing the second entry of a
 comparison, or opening one with the only other entry, is such a request: it
 reads both entries and keeps which variables differ, without a value. When one
-of them changes, offer to compare again instead of reading them again. While it is hidden, its value is not on the
-page at all, not even in a field or an attribute. Hide it again on request, on
-another entry, view, project or session, when the browser tab is hidden and
-after a minute without interaction. A value never enters storage, the address,
-the title, a notice, a log or an idempotency record. `src/features/dev-vault`
-is the example.
+of them changes, offer to compare again instead of reading them again. An
+editor is the exception: until it closes, it keeps the entry it changes, its
+draft and a pasted text that was not read in. While a secret is hidden, its
+value is not on the page at all, not even in a field or an attribute. Hide it
+again on request, on another entry, view, project or session, when the browser
+tab is hidden and after a minute without interaction. A value never enters
+storage, the address, the title, a notice, a log or an idempotency record.
+`src/features/dev-vault` is the example.
 
 ## Focus, scrolling and small screens
 

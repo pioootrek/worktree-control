@@ -162,13 +162,18 @@ export function rebaseDraft(draft: VaultDraft, base: VaultBase, theirs: VaultBas
   return next;
 }
 
-/** The variables both sides changed since `base`, to different ends: applying the draft overrides them. */
+/**
+ * The variables both sides changed since `base`, to different ends: applying the draft overrides them. A variable they
+ * took out counts when the draft only renamed it, because it comes back under the new name.
+ */
 export function overlaps(draft: VaultDraft, base: VaultBase, theirs: VaultBase): string[] {
   const at = (values: VaultValues, name: string) => (has(values, name) ? values[name]! : null);
-  const moved = new Set(renamed(draft).map(({ from }) => from));
-  return Object.entries(patchOf(draft, base)?.values ?? {})
+  const moves = renamed(draft);
+  const moved = new Set(moves.map(({ from }) => from));
+  const back = moves.filter(({ from, to }) => !has(theirs.values, from) && at(theirs.values, to) !== at(base.values, from)).map(({ from }) => from);
+  return [...back, ...Object.entries(patchOf(draft, base)?.values ?? {})
     // A rename alone keeps their value, under the new name.
-    .filter(([name, value]) => !moved.has(name) && at(theirs.values, name) !== at(base.values, name) && at(theirs.values, name) !== value).map(([name]) => name).sort(byName);
+    .filter(([name, value]) => !moved.has(name) && at(theirs.values, name) !== at(base.values, name) && at(theirs.values, name) !== value).map(([name]) => name)].sort(byName);
 }
 
 // Differences ---------------------------------------------------------------------
