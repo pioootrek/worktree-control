@@ -235,8 +235,8 @@ describe("runs", () => {
     expect(f.schedules.schedules().map(value => f.schedules.attention(value))).toEqual(["policy", "policy", null]);
     expect(() => f.update(first.id, { retainCount: 1 })).toThrow("policy");
     f.update(second.id, { enabled: false });
-    expect(f.schedules.attention(f.schedules.schedule(first.id)!)).toBeNull();
     await f.run();
+    expect(f.schedules.attention(f.schedules.schedule(first.id)!)).toBeNull();
     expect(f.schedules.executions().find(value => value.configuration.id === first.id)).toMatchObject({ state: "succeeded", reason: null });
     expect(() => f.update(second.id)).toThrow("policy");
   });
