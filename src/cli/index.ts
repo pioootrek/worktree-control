@@ -8,7 +8,7 @@ import { initializeOperationRetention, type OperationRetention } from "../server
 import { activateCoordinationSessions } from "../server/bootstrap/coordination-activation";
 import { createControllerRestoreFailure, createControllerShutdown } from "../server/bootstrap/controller-shutdown";
 import { EventHub, projectMutationChange } from "../server/bootstrap/event-hub";
-import { testRunWrite, runTestRunCommand } from "./test-run-commands";
+import { testRunWrite, runTestRunCommand, runTestRunWait } from "./test-run-commands";
 import { testRunPorts } from "../server/bootstrap/test-runs";
 import { readServerCapacity, runSystemCommand, systemWrite } from "./system-commands";
 import { systemPorts } from "../server/bootstrap/system";
@@ -116,6 +116,11 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   const removed = removedCommandRefusal(process.argv.slice(2));
   if (removed !== null) throw new Error(removed);
   if (command === "test-run") {
+    if (process.argv[3] === "wait") {
+      sessionOutput = createSessionDescribeOutput();
+      process.exitCode = await runTestRunWait(process.argv.slice(4), sessionOutput.write);
+      return;
+    }
     sessionOutput = testRunWrite(process.argv[3]) ? createThreadsCreateOutput() : createSessionDescribeOutput();
     await runTestRunCommand(process.argv.slice(3), sessionOutput);
     return;
