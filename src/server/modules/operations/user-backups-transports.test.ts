@@ -185,14 +185,17 @@ const own = async (w: World, credentials: Credentials) => (await w.ok("api", "us
 describe("export schedules on the mounted transports (D3-10)", () => {
   it("lists the seven tools to full authority and to an account alike, with a key for the two writes", async () => {
     const tools = async (w: World, credentials: Credentials) => ((await w.rpc("tools/list", {}, credentials)).body as {
-      result: { tools: { name: string; inputSchema: { additionalProperties: boolean; properties: object } }[] };
-    }).result.tools.filter(tool => tool.name.startsWith("user_"));
-    const open = await world("open"), listed = await tools(open, {});
+      result: { tools: { name: string; annotations?: object; inputSchema: { additionalProperties: boolean; properties: object } }[] };
+    }).result.tools;
+    const ofExports = (tool: { name: string }) => tool.name.startsWith("user_");
+    const all = await tools(await world("open"), {}), listed = all.filter(ofExports);
     expect(listed.map(tool => tool.name)).toEqual(USER_BACKUP_TOOLS);
     expect(listed.filter(tool => "idempotencyKey" in tool.inputSchema.properties).map(tool => tool.name)).toEqual(["user_backup_save", "user_export_recovery_cleanup"]);
+    // The only destructive hints of the whole catalogue.
+    expect(all.filter(tool => tool.annotations).map(tool => [tool.name, tool.annotations])).toEqual(["storage_cache_delete", "user_export_recovery_cleanup"].map(name => [name, { destructiveHint: true }]));
     expect(listed.every(tool => tool.inputSchema.additionalProperties === false)).toBe(true);
     const w = await world("better-auth");
-    expect(await tools(w, await w.agent("rob", ["reader", "project-a"]))).toEqual(listed);
+    expect((await tools(w, await w.agent("rob", ["reader", "project-a"]))).filter(ofExports)).toEqual(listed);
   });
 
   it("better-auth: an account makes, runs and reads its own schedule; to another account it does not exist", async () => {
