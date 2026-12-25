@@ -518,7 +518,7 @@ project. Among accounts, only the human roles `maintainer` and `admin` grant
 schedules: lists leave out the others, and saving or downloading one answers as
 not found.
 
-Use the **Exports** view of the [dashboard](docs/dashboard.md#exports). It
+Use the **Exports** view of the [dashboard](https://github.com/pioootrek/worktree-control/blob/main/docs/dashboard.md#exports). It
 creates, changes, resumes and switches off schedules, and shows and downloads
 their files. In `better-auth` mode it is the usual way for a person to own a
 schedule, because the CLI acts as the operator and MCP takes agent tokens.
