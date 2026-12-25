@@ -10,16 +10,17 @@ import type { SessionEnd, WorkspaceSession } from "./workspace-session";
 
 const ACCESS_TOKEN_KEY = "token";
 /**
- * The separate Knowledge credential of earlier versions. Knowledge now reads and writes with the session's own
- * credential, so the value is never read or sent; it is only removed, on restore and whenever the session ends.
+ * The separate Knowledge and export schedule credentials of earlier versions, with the retry record of the latter. Both
+ * families now use the session's own credential, so the values are never read or sent; they are only removed, on
+ * restore and whenever the session ends.
  */
-const OBSOLETE_KNOWLEDGE_TOKEN_KEY = "knowledge-token";
-/** The User backups dialog's scoped credential; the dialog writes and reads it, the session decides when it ends. */
-const USER_SCHEDULE_TOKEN_KEY = "user-schedule-token";
+const OBSOLETE_KEYS = ["knowledge-token", "user-schedule-token", "user-schedule-request"];
 
-/** Removes the obsolete Knowledge credential under both prefixes; a refused storage keeps nothing in memory either. */
-function discardObsoleteKnowledgeCredential(): void {
-  try { removeStoredValue(window.sessionStorage, OBSOLETE_KNOWLEDGE_TOKEN_KEY); } catch { /* Storage refused; nothing reads it. */ }
+/** Removes the obsolete credentials under both prefixes; a refused storage keeps nothing in memory either. */
+function discardObsoleteCredentials(): void {
+  for (const key of OBSOLETE_KEYS) {
+    try { removeStoredValue(window.sessionStorage, key); } catch { /* Storage refused; nothing reads it. */ }
+  }
 }
 
 interface InstallationSessionState {
@@ -43,21 +44,17 @@ export function useInstallationSession() {
   const [state, setState] = useState<InstallationSessionState>({ session: null, token: "", generation: 0, accessRequired: null });
   const live = useRef<WorkspaceSession | null>(null);
   const generation = useRef(0);
-  /** Grows each time the session's User backups credential is discarded; it keys that dialog so no typed value stays. */
-  const [userBackupsSession, setUserBackupsSession] = useState(0);
   /**
    * Ends the installation session for everything this tab keeps beside the
-   * installation credential: its Knowledge drafts and the User backups
-   * credential entered during it, in storage and in memory, so neither is
-   * offered to the next session, for example as the User backups dialog's
-   * initial credential. The obsolete separate Knowledge credential is removed
-   * with them. Called on sign-out, on a refused
+   * installation credential: its Knowledge drafts, so none is offered to the
+   * next session. The obsolete separate credentials are removed with them.
+   * Called on sign-out, on a refused
    * credential (including a switch to open mode), on an explicit sign-in (typed
    * or from a link) and when the reload probe finds that the installation now
    * asks for a credential. A transient failure, an obsolete probe or a reload
    * that continues the session does not call it. The
-   * credential-bound retry records (`backup-request`, `user-schedule-request`)
-   * are kept: they are replayed only when their credential is presented again.
+   * credential-bound retry record `backup-request` is kept: it is replayed only
+   * when its credential is presented again.
    *
    * The tab's coordination session ends with it, in memory and in tab storage,
    * so no later read of this tab presents it. Only an explicit sign-out passes
@@ -67,9 +64,7 @@ export function useInstallationSession() {
   const discardKept = useCallback((options?: { close?: boolean }) => {
     endTabCoordination(options);
     endInstallationDraftSession();
-    setUserBackupsSession(current => current + 1);
-    try { removeStoredValue(window.sessionStorage, USER_SCHEDULE_TOKEN_KEY); } catch { /* Storage refused; nothing in memory keeps the credential. */ }
-    discardObsoleteKnowledgeCredential();
+    discardObsoleteCredentials();
   }, []);
 
   /** Shows the sign-in form in place of the session. */
@@ -95,7 +90,7 @@ export function useInstallationSession() {
       coordination: () => beginTabCoordination(kind === "open" ? "open" : "token"),
       end(reason: SessionEnd) {
         if (live.current !== session) return;
-        // The Knowledge drafts and the User backups credential are not offered to whoever signs in next.
+        // The Knowledge drafts are not offered to whoever signs in next.
         discardKept(reason === "signOut" ? { close: true } : undefined);
         // A rotated or mistyped token cannot recover by retrying; ask for the current one.
         ask(reason === "signOut" || kind === "open" ? "missing" : "invalid");
@@ -110,7 +105,7 @@ export function useInstallationSession() {
   /**
    * Signs in with a typed installation token. The open-mode marker is not a
    * token. An explicit sign-in ends the previous installation session (its
-   * Knowledge drafts and the User backups credential); restoring the stored
+   * Knowledge drafts); restoring the stored
    * token on reload does not.
    */
   const signIn = useCallback((value: string) => {
@@ -129,8 +124,8 @@ export function useInstallationSession() {
       const linkedToken = fragment.get("token");
       const accessToken = linkedToken ?? readStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);
       if (window.location.hash) window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
-      // No session, continued or new, gets the obsolete Knowledge credential back; the User backups dialog reads its own.
-      discardObsoleteKnowledgeCredential();
+      // No session, continued or new, gets an obsolete credential back.
+      discardObsoleteCredentials();
       // A token in the link is an explicit sign-in, like a typed one, even when it is empty or not a token:
       // the previous session ends before anything of it is restored, its stored installation token included.
       if (linkedToken !== null) {
@@ -166,5 +161,5 @@ export function useInstallationSession() {
     };
   }, [discardKept, start]);
 
-  return { ...state, userBackupsSession, signIn, signOut };
+  return { ...state, signIn, signOut };
 }

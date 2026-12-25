@@ -34,7 +34,10 @@ export const resourceKinds: readonly ResourceKind[] = Object.freeze([
  *   its holder. A released, expired, superseded or unknown claim ID is not
  *   found, and so is a claim ID presented with another registration, a
  *   sibling under the same parent project included.
- * - `schedule`: an export schedule, execution or artifact, with its durable owner.
+ * - `schedule`: an export schedule or one of its executions, with its durable
+ *   owner, or the vacant place of a new schedule in a project, whose owner is
+ *   `null` (`schedule-address.ts` encodes the three). Like an empty claim slot,
+ *   a vacant place is a resolved fact and never a missing schedule.
  * - `remote_request`: a remote verification request, with its stored submitter.
  * - `test_intent`: a saved original test-run intent, with its origin.
  */
@@ -80,7 +83,7 @@ export type ResourceRelation =
   | { kind: "test_run"; origin: CoordinationSessionRef | null }
   /** The assigned session, and the agent account it must belong to (`null`: a full-authority worker). */
   | { kind: "worker_attempt"; assignee: { accountId: AccountId | null; session: CoordinationSessionRef } | null }
-  | { kind: "schedule"; owner: StoredPrincipal }
+  | { kind: "schedule"; owner: StoredPrincipal | null }
   | { kind: "remote_request"; submitter: StoredPrincipal }
   | { kind: "test_intent"; origin: IntentOrigin };
 

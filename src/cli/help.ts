@@ -58,7 +58,7 @@ export const CLI_HELP = [
   "  admin-role         Operator installation admin role as JSON, lock-first (better-auth mode only):",
   "                     grant|revoke ACCOUNT_ID --expected-revision REV [--idempotency-key KEY]; REV is account get's adminRevision;",
   "                     offline, a key is refused before any write",
-  "  backup             Installation backups: create, restore, now, list, status, monitor, remote, export-project, import-project, user-cleanup",
+  "  backup             Installation backups: create, restore, now, list, status, monitor, remote, export-project, import-project",
   "  doctor             Check Node.js, Git and the application state",
   "  test-run           OPERATION --input-stdin [--data-dir PATH] [--state-dir PATH] through the running controller",
   "                     test_run.enqueue, test_run.cancel (session required), test_run.read, test_run.wait, test_run.logs,",
@@ -81,6 +81,11 @@ export const CLI_HELP = [
   "                     The encrypted Vault of development credentials. Supply one JSON object through a pipe ({} for vault.recover_key).",
   "                     vault.list, vault.read, vault.import, vault.update, vault.audit, vault.recover_key",
   "                     Use --idempotency-key KEY for the writes. vault.read prints secret values on standard output.",
+  "  user-backup        OPERATION --input-stdin [--data-dir PATH] [--state-dir PATH] through the running controller",
+  "                     Scheduled discussion exports and the recovery of their files. Supply one JSON object through a pipe ({} when empty).",
+  "                     user_backup.overview, user_backup.save, user_backup.status, user_backup.artifact,",
+  "                     user_export.recovery_list, user_export.recovery_preview, user_export.recovery_cleanup",
+  "                     Use --idempotency-key KEY for the writes. user_backup.artifact prints discussion content on standard output.",
   "  remote-verification  Offline provisioning as installation authority: anonymous in open mode, the installation token in token mode,",
   "                     refused in better-auth: provision --file FILE (agent callers), revoke-token --credential-id ID;",
   "                     worker recovery inspect/reconcile is unavailable without an owner session;",
@@ -138,6 +143,8 @@ export const REMOVED_PROJECT_ACTIONS: Readonly<Record<string, string>> = Object.
   "rebuild-web": "project rebuild-web was removed. Use: system godot_web.rebuild --input-stdin",
 });
 
+export const USER_CLEANUP_REMOVED = "backup user-cleanup was removed. Use: user-backup user_export.recovery_list|user_export.recovery_preview|user_export.recovery_cleanup --input-stdin";
+
 export const MCP_DIAGNOSTICS_REMOVED = "mcp diagnostics was removed. Use: system diagnostics.mcp --input-stdin";
 
 /**
@@ -148,6 +155,7 @@ export function removedCommandRefusal(args: readonly string[]): string | null {
   const [command, action = ""] = args;
   if (command === "identity") return IDENTITY_REMOVED;
   if (command === "project") return Object.prototype.hasOwnProperty.call(REMOVED_PROJECT_ACTIONS, action) ? REMOVED_PROJECT_ACTIONS[action]! : PROJECT_REMOVED;
+  if (command === "backup" && action === "user-cleanup") return USER_CLEANUP_REMOVED;
   if (command === "mcp" && action === "diagnostics") return MCP_DIAGNOSTICS_REMOVED;
   return null;
 }

@@ -14,9 +14,10 @@ import { OperationError, publicError } from "../server/modules/operations";
 import { projectRoles } from "../shared/contracts/operations";
 import { systemOperationIds } from "../shared/contracts/system-operations";
 import { testRunOperationIds } from "../shared/contracts/test-run-operations";
+import { userBackupOperationIds } from "../shared/contracts/user-backup-operations";
 import { vaultOperationIds } from "../shared/contracts/vault-operations";
 import { parseProviderArguments } from "./auth-provider-input";
-import { CLI_HELP, cliInformation, IDENTITY_REMOVED, MCP_DIAGNOSTICS_REMOVED, PROJECT_REMOVED, REMOVED_PROJECT_ACTIONS, removedCommandRefusal } from "./help";
+import { CLI_HELP, cliInformation, IDENTITY_REMOVED, MCP_DIAGNOSTICS_REMOVED, PROJECT_REMOVED, REMOVED_PROJECT_ACTIONS, removedCommandRefusal, USER_CLEANUP_REMOVED } from "./help";
 import { isProjectsMutation, parseProjectsMutationCommand } from "./project-mutations";
 import { KNOWLEDGE_USAGE } from "./knowledge-management";
 import { isKnowledgeOperationsCommand, legacyKnowledgeRefusal, parseKnowledgeOperationCommand } from "./knowledge-operations";
@@ -65,7 +66,7 @@ describe("CLI help and version", () => {
   it("lists every real top-level command once", () => {
     const commands = CLI_HELP.split("\n").filter((line) => /^ {2}\S/.test(line)).map((line) => line.trim().split(/\s{2,}/)[0]);
     expect(commands).toEqual([
-      "start", "service", "auth", "session describe", "session open|renew|close", "claim", "runtime", "configuration", "projects", "account", "role", "admin-role", "backup", "doctor", "test-run", "system", "knowledge", "vault", "remote-verification",
+      "start", "service", "auth", "session describe", "session open|renew|close", "claim", "runtime", "configuration", "projects", "account", "role", "admin-role", "backup", "doctor", "test-run", "system", "knowledge", "vault", "user-backup", "remote-verification",
       "sandbox", "upgrade", "config mcp", "config path", "help, --help, -h", "--version, -v",
     ]);
   });
@@ -124,6 +125,22 @@ describe("CLI help and version", () => {
     expect(section).toContain("--idempotency-key KEY for the writes");
     expect(section).toContain("vault.read prints secret values on standard output");
     expect(section).not.toMatch(/--endpoint|grant|approv|owner|proof/i);
+  });
+
+  it("lists the seven export schedule operations with their input and key rules, and refuses the cleanup they replace (D3-10)", () => {
+    const lines = CLI_HELP.split("\n"), start = lines.findIndex(line => line.startsWith("  user-backup "));
+    const end = lines.findIndex((line, index) => index > start && /^ {2}\S/.test(line));
+    const section = lines.slice(start, end).join("\n");
+    expect(lines[start]).toContain("OPERATION --input-stdin [--data-dir PATH] [--state-dir PATH]");
+    const listed = section.slice(0, section.indexOf("--idempotency-key"));
+    expect([...listed.matchAll(/\buser_(?:backup|export)\.[a-z_]+/g)].map(([id]) => id).sort()).toEqual([...userBackupOperationIds].sort());
+    expect(section).toContain("--idempotency-key KEY for the writes");
+    expect(section).toContain("user_backup.artifact prints discussion content on standard output");
+    // The removed command answers with its replacement before any path, lock or socket is touched.
+    expect(lines.find(line => line.startsWith("  backup "))).not.toContain("user-cleanup");
+    for (const rest of [[], ["list"], ["cleanup", "execution-id", "confirmation-id"]]) expect(removedCommandRefusal(["backup", "user-cleanup", ...rest])).toBe(USER_CLEANUP_REMOVED);
+    for (const id of ["user_export.recovery_list", "user_export.recovery_preview", "user_export.recovery_cleanup"]) expect(USER_CLEANUP_REMOVED).toContain(id);
+    expect(removedCommandRefusal(["backup", "list"])).toBeNull();
   });
 
   it("lists as removed only identity commands the CLI really refuses, before any path or lock", () => {

@@ -10,6 +10,8 @@ import type { ResolvedResource, ResourceRef } from "../requirements";
 import { copyRelation, type ResolutionTime, type ResourceResolver } from "../resolver";
 import { absorb, isThenable } from "../synchronous";
 import type { TestRunResolutionPorts } from "../test-run-ports";
+import { parseScheduleAddress } from "../schedule-address";
+import type { UserBackupResolutionPorts } from "../user-backup-ports";
 
 /**
  * The project directory of step 51, read synchronously on the controller's
@@ -110,6 +112,8 @@ export const PROJECT_VERSION = 1;
  * revision instead (see `SqliteResourceResolver`).
  */
 export const KNOWLEDGE_RECORD_VERSION = 1;
+/** An execution of a schedule never changes its project or owner, so neither does its version. */
+export const SCHEDULE_EXECUTION_VERSION = 1;
 /**
  * The most projects `listProjects` returns; a reader answering more is
  * refused (`internal`), never truncated. Equal to the SQLite reader's own
@@ -153,8 +157,11 @@ function storedProjectId(value: unknown, reason: string): ProjectId {
  * `project`, `registration` and `knowledge_record`, and with a claim reader
  * (`ClaimSlotResolution`, D3-4a) also `project_claim` and `claim`. With test
  * ports, runs (including retained summaries) follow their registration's
- * mapping, while an intent requires its original mapping version. Every other
- * kind, and both claim kinds without a claim reader, throws
+ * mapping, while an intent requires its original mapping version. With the
+ * user backup ports (D3-10), a `schedule` resolves to a schedule at its
+ * version, to one of its executions, or to the vacant place of a new schedule
+ * in an existing project. Every other kind, and both claim kinds without a
+ * claim reader, throws
  * `internal`/`resource_kind_unsupported`: it fails closed and never answers
  * `not_found`, so an operation that names such a kind cannot be mistaken for
  * one on a missing resource (the other kinds arrive with slice 4).
@@ -233,8 +240,9 @@ export class SqliteResourceResolver implements ResourceResolver {
   readonly #reader: ProjectDirectoryReader;
   readonly #claims: ClaimSlotResolution | undefined;
   readonly #tests: TestRunResolutionPorts | null | undefined;
+  readonly #schedules: UserBackupResolutionPorts | null | undefined;
 
-  constructor(reader: ProjectDirectoryReader, claims?: ClaimSlotResolution, tests?: TestRunResolutionPorts | null) {
+  constructor(reader: ProjectDirectoryReader, claims?: ClaimSlotResolution, tests?: TestRunResolutionPorts | null, schedules?: UserBackupResolutionPorts | null) {
     if (typeof reader?.registration !== "function" || typeof reader.project !== "function" || typeof reader.projects !== "function") {
       throw new TypeError("Invalid project directory reader.");
     }
@@ -244,6 +252,7 @@ export class SqliteResourceResolver implements ResourceResolver {
     this.#reader = reader;
     this.#claims = claims;
     this.#tests = tests;
+    this.#schedules = schedules;
   }
 
   resolve(ref: ResourceRef, at?: ResolutionTime): ResolvedResource | null {
@@ -258,6 +267,7 @@ export class SqliteResourceResolver implements ResourceResolver {
       case "claim": return this.#claimInstance(id, at);
       case "test_run": return this.#run(this.#testReader(), id);
       case "test_intent": return this.#intent(this.#testReader(), id, at);
+      case "schedule": return this.#schedule(id);
       default: throw new OperationError("internal", "resource_kind_unsupported");
     }
   }
@@ -267,6 +277,28 @@ export class SqliteResourceResolver implements ResourceResolver {
     if (this.#tests === undefined) throw new OperationError("internal", "resource_kind_unsupported");
     if (this.#tests === null) throw new OperationError("unavailable", "test_runs_unavailable");
     return this.#tests;
+  }
+
+  #schedule(id: string): ResolvedResource | null {
+    const schedules = this.#schedules;
+    if (schedules === undefined) throw new OperationError("internal", "resource_kind_unsupported");
+    if (schedules === null) throw new OperationError("unavailable", "user_backups_unavailable");
+    const address = parseScheduleAddress(id);
+    if (!address) throw new OperationError("internal", "invalid_resource_reference");
+    if (address.kind === "vacant") {
+      const project = this.#project(address.id);
+      return project && Object.freeze({ ref: Object.freeze({ kind: "schedule" as const, id }), projectId: project.projectId, version: project.version,
+        relation: Object.freeze({ kind: "schedule" as const, owner: null }) });
+    }
+    const row: unknown = read(() => address.kind === "schedule" ? schedules.resolveSchedule(address.id) : schedules.resolveExecution(address.id), "schedule_read_failed");
+    if (row === null) return null;
+    const invalid = () => new OperationError("internal", "invalid_stored_schedule");
+    if (typeof row !== "object") throw invalid();
+    const relation = copyRelation({ kind: "schedule", owner: own(row, "owner") }), project = own(row, "projectId");
+    // An execution keeps the project and the owner it was accepted with.
+    const version = address.kind === "schedule" ? own(row, "version") : SCHEDULE_EXECUTION_VERSION;
+    if (relation?.kind !== "schedule" || !relation.owner || !isText(project) || !isStamp(version) || version === 0) throw invalid();
+    return Object.freeze({ ref: Object.freeze({ kind: "schedule" as const, id }), projectId: project as ProjectId, version, relation });
   }
 
   #run(tests: TestRunResolutionPorts, id: string): ResolvedResource | null {

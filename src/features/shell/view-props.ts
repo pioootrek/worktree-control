@@ -9,8 +9,6 @@ import type { useWorkspaceActions, Workspace } from "./use-workspace-actions";
 export interface InstallationExtras {
   /** The session's token, or the open-mode marker. */
   token: string;
-  /** Differs after the User backups credential was discarded, so no typed value stays. */
-  userBackupsSession: number;
 }
 
 /** What only a signed-in account has. */

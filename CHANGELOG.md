@@ -47,6 +47,18 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   errors by line, and shows the history and the recovery of a changed key. See
   [Use the dashboard](docs/dev-environment-vault.md#use-the-dashboard).
 
+- **Export schedules have an owner on the authorization integration branch.**
+  A schedule belongs to an account, the installation or the operator, not to a
+  credential, and that owner's current rights are checked before every run. The
+  CLI (`user-backup`), MCP (`user_backup_*`, `user_export_recovery_*`) and
+  `/api/operations` replace `/api/user-backups` and `backup user-cleanup`. The
+  dashboard has no schedule view until a new one lands. **Upgrading keeps every
+  schedule, result and file, and suspends enabled schedules until they are saved
+  again.** A schedule that an agent owned cannot be resumed. The old ledger is
+  copied to `user-schedules.format-<n>.json`. A restore suspends every
+  enabled schedule.
+  See [export schedules](README.md#optional-user-export-schedules).
+
 - **One dashboard for every session on the authorization integration branch.**
   Accounts and installation sessions use the same views, each limited to what
   the session may do. The separate account dashboard is gone. **Configuration**

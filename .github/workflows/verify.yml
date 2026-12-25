@@ -408,6 +408,11 @@ jobs:
     needs: package-artifacts
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # Independent installations: one job for each keeps a slow runner inside the limit.
+        baseline: [public-0.1.1, fresh]
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -425,22 +430,22 @@ jobs:
         with:
           name: optional-auth-provider
           path: provider-artifact
-      - name: Upgrade public 0.1.1 and install fresh with the separate provider
+      - name: Upgrade public 0.1.1 or install fresh, with the separate provider
         shell: bash
+        env:
+          BASELINE: ${{ matrix.baseline }}
         run: |
           (cd portable-artifact && sha256sum --check SHA256SUMS)
           (cd provider-artifact && sha256sum --check worktree-control-provider-SHA256SUMS)
           TARBALL=$(node -p 'require("./portable-artifact/provenance.json").artifact.filename')
           SHA256=$(node -p 'require("./portable-artifact/provenance.json").artifact.sha256')
-          for BASELINE in public-0.1.1 fresh; do
-            node scripts/package-rbac.mjs --baseline "$BASELINE" \
-              --community "portable-artifact/$TARBALL" --community-sha256 "$SHA256" \
-              --provider-dir provider-artifact --report "rbac-acceptance-$BASELINE.json"
-          done
+          node scripts/package-rbac.mjs --baseline "$BASELINE" \
+            --community "portable-artifact/$TARBALL" --community-sha256 "$SHA256" \
+            --provider-dir provider-artifact --report "rbac-acceptance-$BASELINE.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: rbac-acceptance-reports
+          name: rbac-acceptance-reports-${{ matrix.baseline }}
           path: rbac-acceptance-*.json
           retention-days: 7
           if-no-files-found: ignore

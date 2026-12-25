@@ -464,13 +464,20 @@ corresponding `worktree-control` directory does not exist; data is never moved.
 
 ## Optional user export schedules
 
-User schedules default to off, independently of installation backups. An
-operator enables only the supported scope and allowed project/target IDs:
+A schedule writes the discussion text of one project to a private local
+directory at a fixed interval. Schedules are off by default, independently of
+installation backups. This section describes the unreleased authorization
+integration branch.
+
+### Turn schedules on
+
+The operator enables the supported scope and lists the allowed projects and
+targets:
 
 ```sh
 worktree-control start --user-backup-enabled \
   --user-backup-scopes knowledge-discussions \
-  --user-backup-projects <knowledge-project-id> \
+  --user-backup-projects <project-id> \
   --user-backup-target local=/private/user-exports \
   --user-backup-min-interval-seconds 3600 --user-backup-max-schedules 4 \
   --user-backup-max-bytes 67108864 --user-backup-timeout-seconds 30 \
@@ -485,100 +492,228 @@ disable schedules, or `--unset STARTUP_FLAG` to reset another inherited option.
 Preview changes with `service install --refresh --print`. An unreadable or
 unsupported definition is refused before changing the service; inspect and
 reconcile it first.
-Repeat `--user-backup-target`
-for up to 16 private local targets; projects are a comma-separated allowlist.
-The only supported scope is current discussion text (`knowledge-discussions`).
-It excludes history, authorship, import sources, identities, credentials,
-attachments, tasks and memories. The existing full project transfer format is
-not exposed to schedules. Export content remains user-authored project data.
 
-Scoped owner/agent credentials with current `knowledge:read` and `knowledge:export`
-grants open **System → My export schedules**. The panel accepts a separate scoped
-credential when the dashboard uses an installation token. Its session changes
-neither the installation session nor service policy. They manage only their own records
-and download only authorized complete exports. Installation/open/legacy/worker
-identities cannot own a user schedule. Expired or revoked activation credentials
-block execution; edit with a current credential to reactivate. This version uses
-the existing principal types and does not add a SaaS account provider.
+Repeat `--user-backup-target` for up to 16 private local targets. Projects are a
+comma-separated allowlist of project IDs.
+The only scope is current discussion text (`knowledge-discussions`). It excludes
+history, authorship, import sources, identities, credentials, attachments, tasks
+and memories.
 
-Limits: minimum interval 60–2,592,000 seconds, schedules per principal 1–32,
-bytes per principal 1 MiB–1 GiB, cooperative timeout 1–300 seconds, pending jobs
-per principal 1–32, retention maximum 1–100 copies and 1–365 days. Defaults are
-shown above. The shared `--backup-queue-limit` (default four) also bounds all
-pending/running service backups and user exports. Only one executes at a time;
-queued service jobs have priority. A discussion export has at most 1000 threads,
-1000 replies and a complete JSON envelope smaller than 4 MiB. Oversize content
-is refused. Synchronous bounded phases can exceed the timeout before its next
-check; no successful publication occurs after a failed deadline check.
+### Who owns a schedule
 
-Creating, enabling or editing increments the version and sets the next UTC
-instant to now plus the interval. Disabling clears that instant and keeps copies.
-An overdue schedule attempts only one slot, then advances to a future instant.
-Queued work of an old version fails. Retry a lost mutation with its original
-idempotency key; status failure for one request keeps the available panel visible.
-No HTTP operation modifies operator policy or grants restore authority.
+A schedule stores an owner, never a credential or a session:
 
-Checksummed private application records live beside the installation operation
-ledger, outside SQLite snapshots. This keeps configuration, versions, deadlines
-and receipt keys from rolling back during restore; transfer to a new host is
-outside this feature. There are at most 256 schedules, 2048 execution records
-and 1024 mutation receipts globally, also bounded by a 4 MiB record. Each schedule
-retains its last four receipts, so repeated edits cannot consume another
-schedule's history or prevent disabling at the receipt bound. Fetch
-`mutationGeneration` from the overview and construct fresh keys with
-`userScheduleMutationKey(generation, scheduleId, expectedVersion, nonce)`.
-Keep the original key for retries. Compacted keys return `expired` (410);
-durable versions prevent replay. Format-1 ledgers migrate automatically, retaining
-four receipts per schedule; unknown old opaque keys expire. Older controllers
-refuse the new format. Do not delete or reset the ledger to clear limits.
-A restore receipt changes the validation generation; even an admitted restore
-that later fails requires explicit revalidation. S4u rejects credentials issued
-before that restore boundary, including credentials resurrected by offline
-restore. Issue a fresh scoped credential and save the schedule again.
+| Who creates it | Owner | Who sees and changes it |
+| --- | --- | --- |
+| The installation token, anyone in `open` mode, or the CLI in `open` or `token` mode | `installation` | Callers with full authority |
+| The CLI in `better-auth` mode | `operator` | Full authority only; no account |
+| A person's account | That account | The account and full authority |
 
-Retention runs after success on an enabled current version. It removes only
-verified artifacts of that owner, schedule, project and target, preserves the
-newest and leaves installation/manual/pre-migration/recovery/unknown material
-untouched. Retention failure is visible. Disabled schedules perform no deletion.
+Full authority means the installation token, `open` mode or the local operator.
+An account with the `admin` role does not have it.
 
-An operator can reclaim a complete user export, including staging left before
-publication, when its execution is `failed`, `interrupted` or `succeeded`,
-through the running controller's private admin socket:
+The owner and the caller need `knowledge:export` and `attachments:read` on the
+project. Among accounts, only the human roles `maintainer` and `admin` grant
+`knowledge:export`, so agents cannot own schedules. An account sees only its own
+schedules: lists leave out the others, and saving or downloading one answers as
+not found.
 
-```bash
-worktree-control backup user-cleanup list
-worktree-control backup user-cleanup preview <execution-id>
-worktree-control backup user-cleanup cleanup <execution-id> <confirmation-id>
+The dashboard has no schedule view yet. Use the `user-backup` CLI command, the
+`user_backup_*` MCP tools or `POST /api/operations/<operation>`. Each needs the
+running controller. In `better-auth` mode the CLI acts as the operator and MCP
+takes agent tokens, so a person can own a schedule only by calling the HTTP
+operation with their own browser session.
+
+### Create a schedule
+
+`worktree-control projects list` prints project IDs.
+`user_backup.overview` returns the allowed projects and targets, the limits and
+your schedules:
+
+```sh
+echo '{}' | worktree-control user-backup user_backup.overview --input-stdin
+
+worktree-control user-backup user_backup.save --input-stdin \
+  --idempotency-key nightly-export-1 <<'JSON'
+{"projectId":"PROJECT_ID","scope":"knowledge-discussions","targetId":"local",
+ "enabled":true,"intervalSeconds":86400,"retainCount":7,"retainDays":30}
+JSON
 ```
 
-The list reads candidate metadata; preview validates one complete export and
-shows its original execution state. Cleanup may remove a successful copy,
-including the last one, only through this explicit operator confirmation.
-When retained successful copies fill an owner quota or the global execution
-history, this command releases capacity. Automatic retention still requires a
-new successful export and never discards the last copy to make space.
-Use the confirmation returned by preview. It binds the execution, configured
-target, checksum and file identity; a changed file needs inspection, not a new
-path argument. Cleanup checks the ledger and complete envelope, refuses active
-exports, unknown material, symlinks and unknown hardlinks, and removes a remaining
-staging alias only when it belongs to that same inode. A staging-only export
-requires a complete matching envelope and the same identity checks. The original execution
-outcome stays unchanged. This operation is unavailable to scoped or installation
-HTTP/MCP clients and does not open an offline database owner.
+The answer holds the `scheduleId` that the server chose and `version` 1. Give
+every write an idempotency key and reuse it when you retry. Without a key,
+repeating a save whose answer was lost can create a second schedule.
 
-A separate private recovery journal records intent before deletion. Unsettled
-cleanup remains charged to the original owner even if the file appears absent.
-After interruption or a filesystem error, repeat the same execution and
-confirmation IDs; if persistence was uncertain, restart the controller through
-its normal operator lifecycle first. Space is released only after directory
-synchronization and durable settlement. Replays never delete newly created
-material. The journal holds at most 2048 entries and 4 MiB, outside mutation
-history. Pending intents stay pinned; completed receipts follow the existing
-bounded execution history. An expired execution ID is refused and cannot start
-a second cleanup. Staging remains charged and keeps its execution record even
-when a timeout or crash occurred before publication was recorded. Final/staging
-hardlinks count once. Corrupt or unrecognized evidence requires separate
-inspection and is not deleted by this operation.
+Over MCP, on [`/mcp/operations`](docs/authentication.md#project-resources-on-mcp-integration-branch),
+the same save is this `tools/call` request:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"user_backup_save","arguments":{
+  "projectId":"PROJECT_ID","scope":"knowledge-discussions","targetId":"local","enabled":true,
+  "intervalSeconds":86400,"retainCount":7,"retainDays":30,"idempotencyKey":"nightly-export-1"}}}
+```
+
+The first run is due one interval after the save. An overdue schedule runs once,
+then moves to a future time.
+
+### Read results and download a file
+
+```sh
+echo '{"scheduleId":"SCHEDULE_ID"}' |
+  worktree-control user-backup user_backup.status --input-stdin
+echo '{"executionId":"EXECUTION_ID"}' |
+  worktree-control user-backup user_backup.artifact --input-stdin > export.json
+```
+
+`user_backup.status` lists results newest first. Pass `nextCursor` back as
+`cursor` for the next page. A result with `"available": true` has a file.
+`user_backup.artifact` returns the project's threads and replies. It needs
+schedules enabled and the run's project and target still allowed. The content is
+written by users; treat it as data.
+
+### Change, switch off or resume a schedule
+
+Send `user_backup.save` with the `scheduleId`, the `version` you read as
+`expectedVersion`, and every setting:
+
+```sh
+worktree-control user-backup user_backup.save --input-stdin \
+  --idempotency-key resume-1 <<'JSON'
+{"scheduleId":"SCHEDULE_ID","expectedVersion":2,"projectId":"PROJECT_ID",
+ "scope":"knowledge-discussions","targetId":"local","enabled":true,
+ "intervalSeconds":86400,"retainCount":7,"retainDays":30}
+JSON
+```
+
+A save clears a suspension, raises the version and sets the next run to one
+interval from now. The owner never changes. To hand an export to someone else,
+switch the schedule off and have the new owner create one. Switching off (the
+same project and target with `"enabled": false`) skips the policy and
+stored-owner checks; the caller still needs the permissions above. There is no
+delete: a switched-off schedule still counts toward the owner's limit, and so does
+one the owner no longer sees. If the operator lowers the limit, an owner with more
+enabled schedules than it allows exports nothing (`policy`) until enough of them
+are off.
+
+Before every run, and again before the file gets its name, the controller checks
+the stored owner's current rights. A refusal suspends the schedule. It never
+falls back to installation rights. `user_backup.overview` shows the reason in
+`suspended`:
+
+| `suspended` | Meaning | To resume |
+| --- | --- | --- |
+| `owner_unavailable` | The owner account is unknown or disabled, or the owner is `installation` and the mode is now `better-auth` | Return to the earlier mode and save; otherwise switch it off and create a new schedule |
+| `permission_lost` | The owner no longer has both permissions on the project | Grant the role, then save |
+| `project_unavailable` | The project is archived or missing | Restore the project, then save; or save it with another project |
+| `restored` | The database was restored or fence-recovered after the last save | Check the settings, then save |
+| `upgraded` | The schedule was made by an earlier version | See [upgrading](#upgrading-from-an-earlier-version) |
+
+Full authority may save another owner's schedule, but the stored owner is still
+checked: if that owner may not export, the save answers
+`schedule_owner_not_permitted`. An owner who lost a permission no longer sees the
+schedule; full authority does.
+
+A schedule that is not suspended can still skip or fail a run. `reason`, on the
+schedule or on its last result, says why: `policy` (outside the operator's
+limits), `limit` (space, time, queue or history), `busy` (maintenance, or the
+records cannot be written), `changed` (saved after the run was queued),
+`interrupted` or `failed`. Results from before the upgrade can also say
+`disabled` or `forbidden`.
+
+### Upgrading from an earlier version
+
+The first start after the explicit upgrade rewrites the schedule ledger to
+format 3. If the installation is still in `legacy` mode, that waits for the first
+start in another mode. Before the rewrite, the controller copies the old ledger to
+`<database>.backup-operations/user-schedules.format-<n>.json` (`<n>` is 1 or 2;
+`worktree-control config path` prints `<database>`). Settings, versions, results,
+files and the owner, now the account with the same ID, are kept. The stored
+credentials and request receipts are dropped, so do not retry a save from before
+the upgrade.
+
+Every enabled schedule is suspended as `upgraded`; a disabled one stays off. To
+resume one, its owner needs the permissions above. The
+[explicit upgrade](docs/authentication.md#the-explicit-upgrade-unreleased-integration-build)
+revokes the old grants, so grant the role first. Roles can be granted only in
+`better-auth` mode. In `open` or `token` mode, switch the schedule off and create
+a new one, which the installation owns. A schedule that an agent owned cannot be
+resumed either. A controller in `legacy`
+mode runs no schedule.
+
+To go back to the previous controller, stop the service and restore the
+pre-upgrade database backup, because earlier releases use an older schema. Then
+copy `user-schedules.format-<n>.json` over `user-schedules.json` in the same
+directory and start the previous version. Files exported after
+the upgrade are not in the old ledger; they stay in their target directory and
+the old version does not manage them.
+
+### Restore and retention
+
+The ledger is a file beside the database, so an SQLite restore does not rewind
+schedules, versions, deadlines or results. A restore suspends every enabled
+schedule as `restored`, also when the admitted restore later failed. Moving the
+ledger to another host is not supported.
+
+Retention runs after a successful export of an enabled schedule. It removes only
+verified files of the same schedule, project and target, keeps the newest, and
+leaves installation, manual, migration, recovery and unknown files alone. A
+retention failure is shown as `"retention": "failed"`. Disabled schedules delete
+nothing.
+
+Limits: minimum interval 60–2,592,000 seconds, 1–32 schedules per owner, 1 MiB–1
+GiB per owner, a cooperative timeout of 1–300 seconds, 1–32 pending jobs per
+owner, retention of at most 1–100 copies and 1–365 days. The command above shows
+the defaults. The shared `--backup-queue-limit` (default four) also bounds all
+pending and running service backups and user exports. One runs at a time, and
+queued service jobs go first. An export holds at most 1000 threads and 1000
+replies in a file just under 4 MiB; larger content is refused. A synchronous
+phase can pass the timeout before the next check, but a run that fails a deadline check is never recorded as
+succeeded. A file it already named stays for recovery. The ledger holds at most 256 schedules and 2048
+execution records in 4 MiB. Do not delete or reset it to clear a limit.
+
+### Recover files
+
+The installation, the local operator or an `admin` account (`backups:manage`)
+can delete the file of a `succeeded`,
+`failed` or `interrupted` export, including a staging file left before
+publication. This works over CLI, HTTP and MCP
+(`user_export_recovery_*`), with the controller running:
+
+```sh
+echo '{}' | worktree-control user-backup user_export.recovery_list --input-stdin
+echo '{"executionId":"EXECUTION_ID"}' |
+  worktree-control user-backup user_export.recovery_preview --input-stdin
+echo '{"executionId":"EXECUTION_ID","confirmation":"CONFIRMATION"}' |
+  worktree-control user-backup user_export.recovery_cleanup --input-stdin \
+  --idempotency-key cleanup-1
+```
+
+The list shows finished exports that still have a file, oldest first, with IDs,
+states, sizes and times, never an owner, project, path or content. The preview
+checks the file and returns `confirmation`. The confirmation binds the export,
+target, checksum and file identity; a changed file needs inspection. Cleanup is
+permanent and may delete the last successful copy. It refuses running exports,
+symlinks, unknown hardlinks and files it does not recognize, and needs the
+target still configured. The result of the export stays unchanged. Use it when
+retained copies fill an owner's quota or the execution history.
+
+The intent is recorded before any deletion, and the space stays charged until
+the deletion is durable. After an interruption or a filesystem error, repeat the
+cleanup with the same `executionId` and `confirmation` and a new idempotency key.
+If the controller answers that it is busy because a record could not be written,
+restart it first. A repeated cleanup never deletes newer files.
+
+### Removed commands and routes
+
+| Removed | Use |
+| --- | --- |
+| `backup user-cleanup list` | `user-backup user_export.recovery_list` |
+| `backup user-cleanup preview ID` | `user-backup user_export.recovery_preview` |
+| `backup user-cleanup cleanup ID CONFIRMATION` | `user-backup user_export.recovery_cleanup` |
+| `GET /api/user-backups` | `user_backup.overview` |
+| `POST /api/user-backups` | `user_backup.save`, `.status`, `.artifact` |
+| Socket command `user-export-recovery` | `POST /api/operations/user_export.recovery_*` |
+| Dashboard schedule panel and its separate credential | CLI, MCP or HTTP until the new view exists |
 
 Local exports require a surviving host and filesystem.
 

@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-12-24"
+last_reviewed: "2026-12-25"
 source_of_truth: "accepted disposition of every current operation under the unreleased authorization contract; Knowledge task 040062b4, discussion 8a2683b8, replies e06943b7, 42019833, ce8aa214 and 29cf8fa5"
 status: "active"
 ---
@@ -158,10 +158,10 @@ mounts them on the API, online unix socket and MCP listener.
 | # | Extension | Marker in `Needs` | What it adds | Status |
 | --- | --- | --- | --- | --- |
 | 1 | Kind `query` and waits as bounded one-event streams | `query`, `bounded_stream` | `query`: authorization in an admitted phase, asynchronous work outside admission, then a fresh decision with unchanged resolution before release. `project.wait` and `test_run.wait` are streams of at most one event with waiter limits and cancellation. There is no `wait` kind. Discovery, hashing and filesystem reads (`project.worktrees`, `test_preset.list`, `backup.preview`, `directory.browse`) are queries. See [section 2](#2-execution-shapes-and-expected-transitions). | `project.worktrees` uses `query` (D2a). D3-3c mounts `project.wait`. D3-7 covers `test_run.wait`. |
-| 2 | Expected transitions | `expected_transition` | An operation may declare which resource slots its effect changes or removes (`registration.move`, `registration.detach`, `claim.acquire`, `claim.release`, `claim.force_release`, `runtime.switch`, `user_backup.save`). | mounted for `registration.move` and `registration.detach` in D3-3b |
+| 2 | Expected transitions | `expected_transition` | An operation may declare which resource slots its effect changes or removes (`registration.move`, `registration.detach`, `claim.acquire`, `claim.release`, `claim.force_release`, `runtime.switch`, `user_backup.save`). | mounted for `registration.move` and `registration.detach` in D3-3b and for `user_backup.save` in D3-10 |
 | 3 | Predicate `claim_holder_if_claimed` | `claim_holder_if_claimed` | Owner decision OPEN-1 (`42019833`): with no claim anyone holding the permission may act; when a claim exists only its holder may; anyone else needs `claim.force_release` (`runtime:administer`). Needs a way to resolve an absent claim safely. | implemented, unmounted: resource kind `project_claim`, requirement `same_project` and `recheck()` between steps of an effect |
 | 4 | Requirement kind `any_project(permission)` | `any_project` | Aggregates (`capacity.read`, `test_queue.read`, controller-wide events) require `project:read` on at least one project. Installation detail is a separate operation requiring `capacity:read`. | implemented, unmounted |
-| 5 | Predicate `schedule_owner` | `schedule_owner` | Durable account ownership of an export schedule, evaluated on a server-resolved schedule resource. | implemented, unmounted: resource kind `schedule` |
+| 5 | Predicate `schedule_owner` | `schedule_owner` | Durable account ownership of an export schedule, evaluated on a server-resolved schedule resource. | mounted in D3-10: resource kind `schedule` |
 | 6 | Resource kind `remote_request`, predicate `request_submitter`, two-principal evaluation | `remote_request`, `request_submitter` | Assignment evaluates the executor's context and, separately, the stored submitter's current grants through an application authorization interface. | implemented, unmounted: `decideForPrincipal` and `PhaseScope.authorizePrincipal` |
 | 7 | Secret-safe retention and once-only token delivery | `secret_safe_retention`, `token_delivery` | Keyed-digest fingerprints; ids-and-revisions receipts for secret-bearing operations; a token is delivered once. | implemented, unmounted; the key's source and rotation (D6) are implemented by the SQLite store adapter (D1b) |
 | 8 | Separate profile structure and literal-value operations | none | Catalogue structure only; the split operations use the implemented requirement forms. | nothing to implement in the contract |
@@ -204,7 +204,7 @@ unchanged resolution. Affected operations and what each changes:
 | `claim.release` | `claim`: the instance is removed; `slot`: the slot changes to no holder and a new version |
 | `claim.force_release` | as `claim.release` |
 | `runtime.switch` | `claim`: when a claim exists, the holder's claim moves to the destination worktree in the same effect (`46672ea8`) |
-| `user_backup.save` | `schedule`: on a change of project the schedule's project binding changes; original and resulting project and owner are retained and both bindings are authorized on release and replay |
+| `user_backup.save` | `schedule`: an update raises the schedule's version and may change its project; original and resulting project and owner are retained and both bindings are authorized on release and replay. A create leaves the vacant place unchanged |
 
 Rule (`29cf8fa5` delta 2). The operation declares its changed slots. For a
 declared slot the runner authorizes release and replay against the relation
@@ -492,10 +492,10 @@ still requires an accepted method.
 | `backup.remote_retry` | mutation | none | `installation backups:manage` | - | - | declared: generation check before the retry | yes | H M C | |
 | `backup.remote_rebind` | mutation | none | `installation backups:manage` | - | - | declared: needs a completed restore, checked before the rebind | yes | C offline only; H and M excluded (OPEN-11) | Needs the exclusive controller lock: stopped-controller maintenance of the local operator. |
 | `user_backup.overview` | read | none | `allOf(collection(knowledge:export), collection(attachments:read))`, items filtered by `schedule_owner` | `schedule_owner` | - | - | no | H M C | An account sees its own schedules; items need both permissions on their project; full authority sees all. Owner filtering happens before pagination and release ([section 4.4](#44-export-schedules-ownership)). |
-| `user_backup.save` | mutation | `project`, `schedule` | `allOf(knowledge:export on project, attachments:read on project, schedule_owner on schedule)` | `schedule_owner`, `expected_transition` | - | declared: policy gate and limits before the write | yes | H M C | Durable owner plus immutable job specification. On a change of project both the old binding (resolved from `schedule`) and the new one (`project`) are authorized, at the effect and again on release and replay (declared expected transition of `schedule`). Absent `schedule` on create. A schedule created by the local operator in better-auth is owned by `operator` (`46672ea8`, owner `fb1567d5`). |
+| `user_backup.save` | mutation | `project`, `schedule` | `allOf(knowledge:export on project, attachments:read on project, knowledge:export on schedule, attachments:read on schedule, schedule_owner on schedule)` | `schedule_owner`, `expected_transition` | - | declared: policy gate and limits before the write | yes | H M C | The server issues the schedule ID. A save without `scheduleId` creates one: `schedule` is then the vacant place in `project`. A save with it needs `expectedVersion` and keeps the owner. Durable owner plus immutable job specification. On a change of project both the old binding (resolved from `schedule`) and the new one (`project`) are authorized, at the effect and again on release and replay. A schedule created by the local operator in better-auth is owned by `operator` (`46672ea8`, owner `fb1567d5`). |
 | `user_backup.status` | read | none | `allOf(collection(knowledge:export), collection(attachments:read))`, items filtered by `schedule_owner` | `schedule_owner` | - | - | no | H M C | As `user_backup.overview`. |
-| `user_backup.artifact` | read | `schedule` | `allOf(knowledge:export on schedule, attachments:read on schedule, schedule_owner on schedule)` | `schedule_owner` | - | - | no | H M C | Releases artifact content: a data release, authorized at release; the server resolves the artifact to its schedule and project. |
-| `user_export.recovery_list` | read | none | `installation backups:manage` | - | - | - | no | H M C | Today operator socket only. Field allowlist ([section 4.9](#49-sensitive-output-allowlists)). |
+| `user_backup.artifact` | read | `schedule` | `allOf(knowledge:export on schedule, attachments:read on schedule, schedule_owner on schedule)` | `schedule_owner` | - | - | no | H M C | Releases artifact content: a data release, authorized at release; the server resolves the execution to the project and owner it was accepted with. |
+| `user_export.recovery_list` | read | none | `installation backups:manage` | - | - | - | no | H M C | Files of every owner. Field allowlist ([section 4.9](#49-sensitive-output-allowlists)). |
 | `user_export.recovery_preview` | read | none | `installation backups:manage` | - | - | - | no | H M C | Field allowlist. |
 | `user_export.recovery_cleanup` | mutation | none | `installation backups:manage` | - | - | declared: confirmation id checked before the removal | yes | H M C | |
 
@@ -667,36 +667,44 @@ prints the token or writes a private file is an adapter detail.
 
 ### 4.4 Export schedules: ownership
 
-For `user_backup.*` (`ce8aa214` F3, `29cf8fa5` delta 5 and OPEN-12).
+For `user_backup.*` (`ce8aa214` F3, `29cf8fa5` delta 5 and OPEN-12). Mounted
+in D3-10 ([contract](authorization-contract.md#user-schedules-and-exports-d3-10)).
 
 - A schedule has a durable owner and an immutable job specification, never a
-  stored session. Account actors own their schedules; in open and token mode
-  the owner is recorded as `installation`. A schedule created by the local
-  operator in better-auth mode is owned by `operator`: only full-authority
-  actors can read, change or fetch it, and no account sees it, in listings,
-  errors or artifact releases (`46672ea8`, accepted by the owner in
+  stored session or credential. Account actors own their schedules; in open and
+  token mode the owner is recorded as `installation`. A schedule created by the
+  local operator in better-auth mode is owned by `operator`: only
+  full-authority actors can read, change or fetch it, and no account sees it,
+  in listings, errors or artifact releases (`46672ea8`, accepted by the owner in
   `fb1567d5`).
+- The server issues the schedule ID. On create, the `schedule` slot is the
+  resolved, versioned fact "vacant in this project" with owner `null`, as an
+  empty claim slot has holder `null`. An update names `scheduleId` and
+  `expectedVersion`, and the owner never changes.
 - Changing a schedule's project is a declared expected transition of the
   `schedule` slot ([section 2.2](#22-expected-transition-receipts-planned-extension-2)):
   original and resulting project and owner are retained, and both bindings are
   authorized on release and replay.
-- Each schedule, execution and artifact is a server-resolved resource (the
-  slot `schedule`, a resource kind the replies require and do not name) that
-  resolves to exactly one project and carries its owner as a relation. The
-  binding of an execution to its project is derived by the server, never taken
-  from input.
+- Each schedule and execution is a server-resolved resource (the slot
+  `schedule`) that resolves to exactly one project and carries its owner as a
+  relation. The binding of an execution and its artifact to a project is derived
+  by the server, never taken from input.
 - `schedule_owner` lets account actors read, change and fetch artifacts of
   their own schedules only. Full authority manages all.
 - Owner filtering applies before pagination and release; a schedule of another
   owner is `not_found`.
-- Changing a schedule's project authorizes the old binding and the new one.
-- The complete export-plus-attachment requirement (`knowledge:export` and
-  `attachments:read` on the project) is rechecked at every dispatch and at every
-  publication of an artifact. A disabled owner or a lost `knowledge:export`
-  suspends the schedule with a reason; there is no re-resolution as
-  installation.
-- A restore invalidates background authority; the next dispatch re-checks the
-  owner and the permissions.
+- At every dispatch and right before every publication the stored owner is
+  decided on its current grants for `knowledge:export` and `attachments:read` on
+  the project. A refusal suspends the schedule with a reason until somebody who
+  may save it saves it again. There is no re-resolution as installation.
+- The ledger is a file outside SQLite, format 3. A restore does not rewind it
+  and suspends every enabled schedule (`restored`).
+- A schedule of ledger format 1 or 2 keeps its settings, history and files and
+  is owned by the account of the same ID. An enabled one is suspended as
+  `upgraded`. Nothing it stored is accepted as an authorization.
+- `user_export.recovery_*` administers the files of these schedules. It belongs
+  to the schedule family, not to installation backups, and needs installation
+  `backups:manage`.
 - Agents cannot own an export schedule under the six roles: `knowledge:export`
   is held by `maintainer` and `admin`, which are human-only. Whether this
   stays (owner decision `17802524`): the role table is not changed, and a
@@ -832,7 +840,7 @@ DTO to fill it.
 | `godot_web.status` | export state and counts, the previewed worktree (as in `project.status`) | error text: `logs:read`; configured paths and commands: `config:read` |
 | `remote_verification.get`, `get_logs` | request, attempt, flags, bounded latest report; last uploaded output | authentication material and assignment secrets: never |
 | `diagnostics.mcp` | counts and states | tokens, session secrets, grants: never |
-| `user_export.recovery_list`, `recovery_preview` | recovery item ids, sizes, ages | paths and contents |
+| `user_export.recovery_list`, `recovery_preview` | execution ids, states, sizes, times; the confirmation in `recovery_preview` | owner, project, paths and contents |
 | `vault.audit` | who, when, what kind of action, entry id | values, ciphertext, key material: never |
 | `capacity.read`, `test_queue.read` | counts | holder identities: `claims:manage` per project |
 
@@ -1110,13 +1118,13 @@ matrix's order; `7.38` to `7.41` are its four CLI-only items.
 
 | Row | Current operation | Disposition | Target and behaviour change |
 | --- | --- | --- | --- |
-| 10.1 | user_backup.overview: HTTP | REPLACED BY `user_backup.overview` | Needs export and attachment read per project and `schedule_owner` filtering. The installation token is accepted (rejected today). Agent-owned schedules are unavailable under the six roles (owner decision `17802524`). |
-| 10.2 | user_backup.save: HTTP | REPLACED BY `user_backup.save` | Durable owner; both bindings authorized on a project change; recheck at dispatch. Expected transition on a change of project; a local operator's schedule is owned by `operator` (`46672ea8`). |
+| 10.1 | user_backup.overview: HTTP | REPLACED BY `user_backup.overview` | Needs export and attachment read per project and `schedule_owner` filtering. The installation token is accepted. Agent-owned schedules are unavailable under the six roles (owner decision `17802524`). `/api/user-backups` retired in D3-10. |
+| 10.2 | user_backup.save: HTTP | REPLACED BY `user_backup.save` | Server-issued ID and durable owner; both bindings authorized on a project change; recheck at dispatch and publication. A local operator's schedule is owned by `operator` (`46672ea8`). |
 | 10.3 | user_backup.status: HTTP | REPLACED BY `user_backup.status` | As 10.1. |
 | 10.4 | user_backup.artifact: HTTP | REPLACED BY `user_backup.artifact` | Owner-checked; publication rechecked. |
-| 10.5 | user_export.recovery_list: socket; CLI | REPLACED BY `user_export.recovery_list` | Needs `backups:manage`; now on HTTP and MCP. |
-| 10.6 | user_export.recovery_preview: socket; CLI | REPLACED BY `user_export.recovery_preview` | |
-| 10.7 | user_export.recovery_cleanup: socket; CLI | REPLACED BY `user_export.recovery_cleanup` | |
+| 10.5 | user_export.recovery_list: socket; CLI | REPLACED BY `user_export.recovery_list` | Needs `backups:manage`; now on HTTP and MCP. Socket command `user-export-recovery` and CLI `backup user-cleanup` retired in D3-10 for CLI `user-backup`. |
+| 10.6 | user_export.recovery_preview: socket; CLI | REPLACED BY `user_export.recovery_preview` | As 10.5. |
+| 10.7 | user_export.recovery_cleanup: socket; CLI | REPLACED BY `user_export.recovery_cleanup` | As 10.5. |
 
 ### 5.11 Family 11: identity, accounts and roles
 
@@ -1569,8 +1577,12 @@ up are added.
 41. **Export schedules have enforced owners.** Account actors see and change only
     their own schedules; the export and attachment permissions are rechecked at
     every dispatch and publication; a disabled owner or a lost permission
-    suspends the schedule with a reason; a restore invalidates background
-    authority. Rows 10.1 to 10.4.
+    suspends the schedule with a reason; a restore suspends every enabled
+    schedule.
+    Upgraded schedules are suspended until saved again, and one that an agent
+    owned cannot be resumed. The server issues schedule IDs. Recovery of
+    exported files reaches HTTP and MCP; `/api/user-backups` and
+    `backup user-cleanup` are gone. Rows 10.1 to 10.7.
 42. **Last-admin protection and lost-admin recovery.** The last active `admin`
     cannot be disabled or have its role revoked except by the operator; lost-admin
     recovery is operator account creation, enrollment and `admin_role.grant`, with

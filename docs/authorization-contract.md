@@ -1,13 +1,13 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-12-24"
+last_reviewed: "2026-12-25"
 source_of_truth: "shared operations and authorization for the unreleased breaking auth unification, Knowledge task 040062b4"
 status: "active"
 ---
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains 121 operations.
+**Unreleased breaking change.** The registry contains 128 operations.
 The original four reads now run alongside [thread creation](#knowledge-thread-write-d2b-2),
 26 other [Knowledge content operations](#knowledge-content-and-approvals-d3-2a),
 five [attachment operations](#knowledge-attachments-d3-2c),
@@ -21,10 +21,12 @@ three [coordination operations](#coordination-authority-d1c-1),
 [four claim and six runtime operations](#claims-and-runtime-d3-4-and-d3-5)
 [19 configuration and preset operations](#configuration-and-presets-d3-6),
 [14 test run and queue operations](#local-test-runs-and-the-queue-d3-7),
-[12 system operations](#storage-capacity-logs-diagnostics-and-godot-web-d3-8) and
+[12 system operations](#storage-capacity-logs-diagnostics-and-godot-web-d3-8),
+six [DEV Vault operations](#dev-vault-d3-9),
+seven [export schedule operations](#user-schedules-and-exports-d3-10) and
 one [event stream](#event-stream-d3-8b), which only the API listener serves.
 The coordination operations serve the API, the online unix socket and MCP protocol
-messages. The MCP catalogue contains 109 tool descriptors for a full-authority caller.
+messages. The MCP catalogue contains 122 tool descriptors for a full-authority caller.
 Only `session.describe` reaches the worker listener. It
 is served through `POST /api/operations/session.describe` on the API listener,
 private unix socket and configured HTTPS worker listener, through the MCP
@@ -916,15 +918,16 @@ means 80. Host is not used to approve an Origin. Duplicate credentials remain vi
 transport singleton fields, including Accept and MCP protocol version, fail.
 Batches fail before SDK dispatch. GET returns 405 with `Allow: POST, DELETE`.
 
-The adapter declares 109 tool descriptors. Three additional operations
+The adapter declares 122 tool descriptors. Three additional operations
 in the MCP registry serve protocol messages. Initialize calls
 `coordination.open`, a bound ping calls `coordination.renew`, and DELETE
 calls `coordination.close`. They have no tool descriptors.
-Agents in account mode see 95 tools. These cover session description, three
+Agents in account mode see 107 tools. These cover session description, three
 project reads, one project wait, six project and registration writes,
 31 Knowledge operations, three claim operations, five runtime operations,
-19 configuration and preset operations, 14 test run and queue operations
-and 12 system operations.
+19 configuration and preset operations, 14 test run and queue operations,
+12 system operations, five Vault operations and seven export schedule
+operations.
 The six writes require permissions held by humans or full authority under
 the current role table. Seeing a tool grants no permission. Calling a hidden account or role
 tool or `knowledge_approve_memory` gives the same answer as calling an unknown
@@ -1244,6 +1247,8 @@ API, worker and unix session description.
   leaves out a project whose stored Knowledge ID the contract grammar cannot
   carry. A direct lookup of such a project gives `internal` for that project
   alone.
+- With the user backup ports, `SqliteResourceResolver` also resolves
+  `schedule` (see [User schedules and exports](#user-schedules-and-exports-d3-10)).
 - A Knowledge record reference encodes the project ID, kind and record ID as
   a canonical JSON array in the reference's ID field. This keeps all three
   values in the retained resource snapshot. The resolver selects a fixed
@@ -3457,6 +3462,55 @@ The authenticated data of both encryption layers is unchanged and contains the
 registration ID, never the parent project's. Moving a registration therefore
 needs no new encryption and moves access with it.
 
+### User schedules and exports (D3-10)
+
+The API, operator socket and MCP mount the seven operations of
+[section 3.10](authorization-operation-dispositions.md#310-backups-and-exports).
+The worker and offline CLI exclude them. The
+[input schemas](../src/shared/contracts/user-backup-operations.ts) and
+[result schemas](../src/shared/contracts/user-backup-results.ts) are strict.
+No input names an owner, a credential or a path. The
+[README](../README.md#optional-user-export-schedules) describes use.
+
+| Operation | Requirement | Releases |
+| --- | --- | --- |
+| `user_backup.overview` | `knowledge:export` and `attachments:read` per item, `schedule_owner` filtering | Policy, allowed projects, target IDs, schedules with their last result |
+| `user_backup.status` | As `user_backup.overview` | At most 100 results, newest first |
+| `user_backup.save` | Both permissions on the new project and on the schedule's project, `schedule_owner` | Schedule ID, project, version |
+| `user_backup.artifact` | Both permissions on the run's project, `schedule_owner` of the run | The project's threads and replies |
+| `user_export.recovery_list`, `recovery_preview` | installation `backups:manage` | Execution IDs, states, sizes, times and the confirmation; no owner, project, path or content |
+| `user_export.recovery_cleanup` | installation `backups:manage` | Execution ID and bytes |
+
+**Addresses.** A `schedule` resource is a schedule at its version, one
+execution, or the vacant place of a new schedule in an existing project. An
+execution keeps the project and owner it was accepted with, so its file is
+authorized against them whatever the schedule does later. The vacant place
+resolves with owner `null`, as an empty claim slot has holder `null`:
+`schedule_owner` does not mask it.
+
+**Writes.** The server issues the schedule ID. A save without `scheduleId`
+creates a schedule owned by the caller's durable principal. A save with it
+needs `expectedVersion` and never changes the owner. `schedule` is a declared
+transition: an update reports the new version and project, a create reports the
+vacant place unchanged. Both writes are retained and declare their commit
+point. Neither takes a claim or a coordination session.
+
+**Stored owner.** The ledger keeps a stored principal and no credential,
+session or grant. It is a file beside the database, so an SQLite restore never
+rewinds it. At every dispatch and right before every publication, the
+controller decides the stored owner on the current grants of that admitted
+phase, for `knowledge:export` and `attachments:read` on an active project. A
+refusal suspends the schedule with `owner_unavailable`, `permission_lost` or
+`project_unavailable`. It never falls back to installation authority. A
+suspension lasts until somebody who may save the schedule saves it again. A
+save also checks the stored owner, unless it only switches the schedule off.
+
+**Earlier ledgers and restore.** A format 1 or 2 schedule keeps its settings,
+history and files and belongs to the account of the same ID. An enabled one is
+suspended as `upgraded`; a disabled one stays off. Nothing it stored is
+accepted as an authorization. A restore suspends every enabled schedule as
+`restored`.
+
 ### Commit point
 
 Decision N. The operation definition fixes the commit point through
@@ -4085,7 +4139,8 @@ records the owner: the account of a human or agent, `operator` for the
 operator in better-auth mode, and `installation` otherwise (in open and token
 mode the operator and the installation are one principal).
 
-- Resource kind `schedule` carries its owner (relation `schedule`).
+- Resource kind `schedule` carries its owner (relation `schedule`). The vacant
+  place of a new schedule carries `null`.
 - `schedule_owner` lets an account act only on schedules it owns. Any other
   owner, including `installation` and `operator`, is masked as `not_found`
   before the rest of the requirement, so a foreign schedule looks exactly like
@@ -4384,8 +4439,9 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   [Claims and multi-step effects](#claims-and-multi-step-effects)). The
   composition that mounts the claim operations must pass the store's claim
   reader and the runtime's own clock, the clock the runner reads as the
-  phase's `now`. `schedule`, `remote_request` and `test_intent` carry their
-  stored principal or origin and still have no adapter.
+  phase's `now`. `schedule` has an adapter since D3-10, over the export
+  schedule ledger. `remote_request` carries its stored submitter and still has
+  no adapter.
 - **Store adapter for transitions and receipts.** Done in D1b: a `completed`
   record keeps its confirmed transitions (a removed slot as a JSON `null`), and
   the fingerprint key file and its rotation (D6) are the adapter's.
@@ -4405,7 +4461,7 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   also apply the pre-effect policy at the admitted `commit()` recheck.
 - **Background authorization specifications.** Queued or scheduled work keeps
   an immutable authorization specification and an owner reference, never a
-  closure over a request.
+  closure over a request. Export schedules meet this since D3-10.
 - **The I1 original-intent lookup.** Met by D3-7:
   [`test_run.lookup_intent`](#local-test-runs-and-the-queue-d3-7) reads the
   origin stored in [schema step 62](architecture.md#test-run-origins-schema-step-62-integration-branch-only).
@@ -4432,9 +4488,10 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
 - Store adapters. Two SQLite adapters exist (see
   [SQLite adapters](#sqlite-adapters)): the grants snapshot, and a resolver for
   the `registration`, `project` and `knowledge_record` kinds. The store exposes their read
-  ports for the mounted operations. Every other resource kind has
-  no resolver and answers `internal`. The controller supplies the reader for
-  `project_claim` and `claim`. The SQLite idempotency store (D1b) is
+  ports for the mounted operations. Over readers and ports that the controller
+  supplies, the resolver also answers `project_claim`, `claim`, test runs,
+  intents and export schedules. Every other resource kind has no resolver and
+  answers `internal`. The SQLite idempotency store (D1b) is
   composed by the controller only. All three mounted mutations declare
   `retain`. The offline CLI has no idempotency store. The installation-token, anonymous,
   agent-token and provider-session verifiers exist, with a composite that

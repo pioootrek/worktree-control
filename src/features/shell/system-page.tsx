@@ -8,7 +8,7 @@ import { SystemView } from "@/features/system/system-view";
 import type { TestQueueView } from "@/features/verification/test-activity";
 import { TestQueueDialog } from "@/features/verification/test-queue-dialog";
 import { useI18n } from "@/i18n/provider";
-import { BackupsSection, UserSchedulesSection } from "./lazy-parts";
+import { BackupsSection } from "./lazy-parts";
 import { REFRESH_FAILURE_TEXT } from "./refresh-failure";
 import type { ViewProps } from "./view-props";
 
@@ -33,8 +33,7 @@ export function SystemPage({ installation, workspace, actions }: ViewProps) {
           {offered(access.installation("settings:write")) ? <TestQueueDialog queue={data.testQueue} session={actions.testRunSession} /> : <QueueUsage queue={data.testQueue} />}
         </Part>}
         {installation?.token.startsWith("wsi_") && <Part title={t("backups.title")} description={t("backups.description")}><BackupsSection token={installation.token} /></Part>}
-        {/* It has a credential and a storage of its own and restores only what it saved itself. */}
-        {installation && <Part title={t("userBackups.title")} description={t("userBackups.description")}><UserSchedulesSection key={installation.userBackupsSession} restore={!workspace.loading} /></Part>}
+        {installation && <Part title={t("userBackups.title")} description={t("userBackups.description")}><p className="text-sm">{t("userBackups.notInDashboard")}</p></Part>}
       </>}
     />
   );

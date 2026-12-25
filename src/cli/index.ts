@@ -14,6 +14,8 @@ import { readServerCapacity, runSystemCommand, systemWrite } from "./system-comm
 import { systemPorts } from "../server/bootstrap/system";
 import { createDevVault, vaultPorts } from "../server/bootstrap/vault";
 import { runVaultCommand, vaultWrite } from "./vault-commands";
+import { scheduleOwnerRefusal, userBackupPorts } from "../server/bootstrap/user-backups";
+import { runUserBackupCommand, userBackupWrite } from "./user-backup-commands";
 import { loadRemoteVerificationConfig, runRemoteVerificationCommand } from "./remote-verification";
 import { LinuxWorkerRecoveryHost } from "../server/infrastructure/git";
 import { hasUnconfirmedRemoteExecution, WorkerRecoveryService } from "../server/modules/remote-verification";
@@ -133,6 +135,11 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   if (command === "vault") {
     sessionOutput = vaultWrite(process.argv[3]) ? createThreadsCreateOutput() : createSessionDescribeOutput();
     await runVaultCommand(process.argv.slice(3), sessionOutput);
+    return;
+  }
+  if (command === "user-backup") {
+    sessionOutput = userBackupWrite(process.argv[3]) ? createThreadsCreateOutput() : createSessionDescribeOutput();
+    await runUserBackupCommand(process.argv.slice(3), sessionOutput);
     return;
   }
   if (command === "configuration") {
@@ -417,18 +424,11 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   }
   try {
     const restoreBoundary = controllerRestoreBoundary(paths.databasePath);
-    userSchedules = new UserSchedules(userBackupPolicy, backups, {
+    // An upgraded installation still in `legacy` mode has no operations to save a schedule with: its ledger stays as
+    // it is until a mode is chosen.
+    if (authentication.mode() !== "legacy") userSchedules = new UserSchedules(userBackupPolicy, backups, {
       restoreGeneration: () => restoreBoundary.generation,
-      authorize: (actor, projectId) => {
-        identity.describeIdentity(actor);
-        if (actor.authenticationMethod === "provider_session") throw new Error("Schedule credential is unavailable.");
-        if (restoreBoundary.createdAt && (store.getCredentialForAuthentication(actor.credentialId)?.createdAt ?? "") <= restoreBoundary.createdAt) throw new Error("Schedule credential requires post-restore renewal.");
-        if (projectId) {
-          identity.authorizeKnowledge(actor, projectId, "knowledge:read");
-          identity.authorizeKnowledge(actor, projectId, "knowledge:export");
-        }
-      },
-      projectName: projectId => store.getKnowledgeProject(projectId)?.name ?? null,
+      refusal: scheduleOwnerRefusal(store, () => authentication.mode()),
       exportDiscussions: (projectId, maxBytes) => store.exportUserDiscussions(projectId, maxBytes),
     });
   } catch (error) { userSchedules?.close(); await backups.close(); await providerAdministration.dispose(); await logs.close(); store.close(); controllerLock.release(); throw error; }
@@ -538,6 +538,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
       mcp: { diagnostics: readMcpDiagnostics, server: mcpStatus, listen: `${host}:${port}` },
       changed: events.publish }),
     vault: vaultPorts(store, devVault, events.publish),
+    userBackups: userSchedules && userBackupPorts(store, userSchedules),
     events,
     configuration: {
       vaultEntries: registrationId => devVault.configurationEntries(registrationId),
@@ -575,7 +576,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     authentication,
     browserAuthentication,
     publicOrigin,
-    backups, restores, userSchedules, maintenance: () => maintenance,
+    backups, restores, maintenance: () => maintenance,
     admission: store.admission,
     operations,
     operationsCookieBoundary: publicOrigin ? { origin: publicOrigin, cookieBytes: CONTROLLER_AUTHENTICATION_POLICY.limits.cookieBytes } : undefined,
@@ -635,10 +636,10 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
         logs.controller("authentication.policy_changed", { command, mode: authentication.mode() });
       },
     });
-    const backupHandler = backupAdminHandler(backups, restores, userSchedules);
+    const backupHandler = backupAdminHandler(backups, restores);
     adminSocket = await listenAdminSocket(paths.adminSocketPath, body => {
       if (body && typeof body === "object" && "command" in body && body.command === "auth-provider") return providerAdministration.execute(body);
-      if (body && typeof body === "object" && "command" in body && (body.command === "backup" || body.command === "backup-remote" || body.command === "backup-monitor" || body.command === "user-export-recovery")) return backupHandler(body);
+      if (body && typeof body === "object" && "command" in body && (body.command === "backup" || body.command === "backup-remote" || body.command === "backup-monitor")) return backupHandler(body);
       if (maintenance) throw new Error("Controller is in maintenance.");
       return store.admission.run(() => authenticationHandler(body));
     }, operations);
@@ -675,7 +676,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
 
   if (!process.argv.includes("--no-open") && !serviceMode) openBrowser(interactiveAddress);
   backups.start();
-  userSchedules.start();
+  userSchedules?.start();
   const shutdown = createControllerShutdown({
     service: { closeAdmission: () => { maintenance = true; events.close(); service.closeAdmission(); }, shutdown: () => service.shutdown() },
     userSchedules, backups, remoteVerification, mcp, controller, adminSocket, controllerLock,

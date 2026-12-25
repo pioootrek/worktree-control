@@ -110,11 +110,11 @@ it("requires explicit whole-installation confirmation and gates new writes durin
   const accepted = await response.json();
   expect((await (await f.request("POST", input)).json()).operationId).toBe(accepted.operationId);
   expect((await f.request("POST", { action: "create", idempotencyKey: "blocked" })).status).toBe(503);
-  // Every other path the legacy router answers is gated; the retired Knowledge envelope (D3-3b) and DEV Vault (D3-9) stay a terminal 404, with no fallback.
+  // Every other path the legacy router answers is gated; the retired Knowledge envelope (D3-3b), DEV Vault (D3-9) and export schedules (D3-10) stay a terminal 404, with no fallback.
   const write = await fetch(`${f.base}/api/unlisted`, { method: "POST", body: "{}" });
   expect(write.status).toBe(503);
   expect(await write.json()).toEqual({ code: "backup_busy", error: "backup_busy" });
-  for (const path of ["/api/knowledge", "/api/dev-vault"]) {
+  for (const path of ["/api/knowledge", "/api/dev-vault", "/api/user-backups"]) {
     const retired = await fetch(`${f.base}${path}`, { method: "POST", body: "{}" });
     expect(retired.status, path).toBe(404);
     expect(await retired.json(), path).toEqual({ code: "not_found" });

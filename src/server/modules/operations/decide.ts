@@ -171,7 +171,7 @@ function ownershipMasked(requirement: Requirement, input: PermittedDecisionInput
     const resource = slot(resources, name);
     const relation = resource?.relation;
     if (!resource || !relation) continue;
-    if (predicate === "schedule_owner" && relation.kind === "schedule" && !full && !samePrincipal(relation.owner, durablePrincipal(authority))) return true;
+    if (predicate === "schedule_owner" && relation.kind === "schedule" && !full && relation.owner && !samePrincipal(relation.owner, durablePrincipal(authority))) return true;
     if (predicate === "intent_origin" && relation.kind === "test_intent") {
       // Strict project equality: a parentless origin (`null`) matches only a parentless resolution, a project only the same project.
       // An origin project that is neither (a missing value included) is masked before it can reach the digest.

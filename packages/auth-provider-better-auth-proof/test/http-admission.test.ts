@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createControllerServer } from "@/server/http-server";
-import type { BackupOperations, RestoreOperations, UserSchedules } from "@/server/modules/backups";
+import type { BackupOperations, RestoreOperations } from "@/server/modules/backups";
 import type { ProofFaultInjection } from "../src/index";
 import { cleanupStrictRoots, closeStrictProof, pauseProvisioning, sleep, strictProof, type StrictProof } from "./strict-fixture";
 
@@ -11,20 +11,20 @@ import { legacyStatusWrite, RETIRED_KNOWLEDGE_ROUTE, retiredContentWrite } from 
 afterEach(cleanupStrictRoots);
 
 /**
- * The bearer route these proofs hold in admission is `/api/user-backups`, whose handler authenticates the actor
- * inside core admission and then reads the body. The legacy `/api/knowledge` envelope they held before was retired
- * in D3-3b; its own proof below shows it answers before admission and never reaches a handler.
+ * The bearer route these proofs hold in admission is `/api/backups`, whose handler authenticates the actor inside
+ * core admission and then reads the body. The routes they held before were retired: the `/api/knowledge` envelope in
+ * D3-3b, whose own proof below shows it answers before admission and never reaches a handler, and
+ * `/api/user-backups` in D3-10.
  */
 const STATUS = JSON.stringify({ action: "status", idempotencyKey: "http-once" });
 function web(f: StrictProof) {
-  const backupCreate = vi.fn(), scheduleCommand = vi.fn((_actor: unknown, _command: unknown) => ({ status: "fixture" }));
+  const backupCreate = vi.fn(), backupStatus = vi.fn((_actor: unknown, _key: unknown) => ({ status: "fixture" }));
   const controller = createControllerServer({ identity: f.identity, admission: f.store.admission,
     // Admits every caller: these proofs pin admission and body-read classification, not backup authority.
-    backups: { authorize: () => undefined, create: backupCreate } as unknown as BackupOperations,
+    backups: { authorize: () => undefined, create: backupCreate, status: backupStatus } as unknown as BackupOperations,
     restores: {} as RestoreOperations,
-    userSchedules: { command: scheduleCommand } as unknown as UserSchedules,
     webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture-pairing" });
-  return { ...controller, backupCreate, scheduleCommand };
+  return { ...controller, backupCreate, backupStatus };
 }
 
 describe("strict HTTP admission with a real paused provider", () => {
@@ -34,15 +34,15 @@ describe("strict HTTP admission with a real paused provider", () => {
     const hold = pauseProvisioning(f, faults, outcome);
     try {
       await hold.paused;
-      const call = request(http.server, "/api/user-backups", machine.token, STATUS);
+      const call = request(http.server, "/api/backups", machine.token, STATUS);
       await sleep(20);
-      expect(call.ended).toBe(false); expect(http.scheduleCommand).not.toHaveBeenCalled();
+      expect(call.ended).toBe(false); expect(http.backupStatus).not.toHaveBeenCalled();
       hold.resume(); await hold.pending;
       expect(await call.completed).toMatchObject({ status: 200, body: { status: "fixture" } });
-      expect(http.scheduleCommand).toHaveBeenCalledOnce();
-      expect(http.scheduleCommand).toHaveBeenCalledWith(expect.objectContaining({ principalId: machine.agentId }), JSON.parse(STATUS));
-      expect(await request(http.server, "/api/user-backups", "invalid-fixture", STATUS).completed).toMatchObject({ status: 403, body: { code: "forbidden" } });
-      expect(http.scheduleCommand).toHaveBeenCalledOnce();
+      expect(http.backupStatus).toHaveBeenCalledOnce();
+      expect(http.backupStatus).toHaveBeenCalledWith(expect.objectContaining({ principalId: machine.agentId }), "http-once");
+      expect(await request(http.server, "/api/backups", "invalid-fixture", STATUS).completed).toMatchObject({ status: 403, body: { code: "backup_forbidden" } });
+      expect(http.backupStatus).toHaveBeenCalledOnce();
     } finally { hold.resume(); await hold.pending; await http.close(); await closeStrictProof(f); }
   });
 
@@ -79,10 +79,10 @@ describe("strict HTTP admission with a real paused provider", () => {
       await hold.paused;
       const revoke = f.run(() => revokeSeededToken(f.store, credential.credential.id));
       // The request is queued behind the revocation: it authenticates against the current credential, which is gone.
-      const call = request(http.server, "/api/user-backups", credential.token, STATUS);
+      const call = request(http.server, "/api/backups", credential.token, STATUS);
       hold.resume(); await hold.pending; await revoke;
-      expect(await call.completed).toMatchObject({ status: 403, body: { code: "forbidden" } });
-      expect(http.scheduleCommand).not.toHaveBeenCalled();
+      expect(await call.completed).toMatchObject({ status: 403, body: { code: "backup_forbidden" } });
+      expect(http.backupStatus).not.toHaveBeenCalled();
     } finally { hold.resume(); await hold.pending; await http.close(); await closeStrictProof(f); }
   });
 
@@ -92,18 +92,18 @@ describe("strict HTTP admission with a real paused provider", () => {
     const hold = pauseProvisioning(f, faults, "rollback");
     try {
       await hold.paused;
-      const result = await request(http.server, "/api/user-backups", machine.token, STATUS).completed;
+      const result = await request(http.server, "/api/backups", machine.token, STATUS).completed;
       expect(result).toMatchObject({ status: 503, body: { code: "database_busy", error: "database_busy" } });
-      expect(result.headers.get("retry-after")).toBe("1"); expect(http.scheduleCommand).not.toHaveBeenCalled();
+      expect(result.headers.get("retry-after")).toBe("1"); expect(http.backupStatus).not.toHaveBeenCalled();
       expect(JSON.stringify(result.body)).not.toContain(machine.token);
     } finally { hold.resume(); await hold.pending; await http.close(); await closeStrictProof(f); }
   });
 
-  it.each(["/api/backups", "/api/user-backups"])("preserves the 503 classification when %s body-read re-admission times out", async path => {
+  it("preserves the 503 classification when body-read re-admission times out", async () => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults, { admissionTimeoutMs: 80 }), http = web(f);
     // The real handler enters, authenticates where applicable, and idles waiting for body bytes.
     const machine = await f.run(() => seedAgentWithToken(f.store, "HTTP fixture"));
-    const call = request(http.server, path, machine.token);
+    const call = request(http.server, "/api/backups", machine.token);
     await vi.waitFor(() => expect(f.store.admissionSnapshot().coreActive).toBe(0));
     const hold = pauseProvisioning(f, faults, "rollback");
     try {
@@ -113,7 +113,7 @@ describe("strict HTTP admission with a real paused provider", () => {
       expect.soft(result.body.code).toBe("database_busy");
       expect.soft(result.headers.get("retry-after")).toBe("1");
       expect(http.backupCreate).not.toHaveBeenCalled();
-      expect(http.scheduleCommand).not.toHaveBeenCalled();
+      expect(http.backupStatus).not.toHaveBeenCalled();
     } finally { hold.resume(); await hold.pending; await http.close(); await closeStrictProof(f); }
   });
 });

@@ -35,14 +35,6 @@ export async function runBackupCommand(args: string[], paths: AppPaths, applicat
     const result = await requestAdminSocket(paths.adminSocketPath, { command: "backup-remote", action, ...(backupId ? { backupId } : {}), ...(action === "retry" ? { generation: Number(generation) } : {}) });
     write(JSON.stringify(result, null, 2)); return;
   }
-  if (args[0] === "user-cleanup") {
-    const [, action, executionId, confirmation, ...extra] = args;
-    const valid = (action === "list" && !executionId) || (action === "preview" && executionId && !confirmation) || (action === "cleanup" && executionId && confirmation);
-    if (!valid || extra.length) throw new Error("Usage: backup user-cleanup list | preview <execution-id> | cleanup <execution-id> <confirmation-id>");
-    // Recovery requires the running controller's target policy and existing singleton owner.
-    const result = await requestAdminSocket(paths.adminSocketPath, { command: "user-export-recovery", action, ...(executionId ? { executionId } : {}), ...(confirmation ? { confirmation } : {}) });
-    write(JSON.stringify(result, null, 2)); return;
-  }
   const keyIndex = args.indexOf("--idempotency-key");
   const key = keyIndex >= 0 ? args[keyIndex + 1] : randomUUID();
   if (!key || key.startsWith("--") || key.length > 256 || args.filter(value => value === "--idempotency-key").length > 1) throw new Error("Invalid backup idempotency key.");

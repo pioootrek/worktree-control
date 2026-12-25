@@ -43,6 +43,8 @@ const TEST_RUN_TRANSPORTS_FIXTURE = "src/server/transports/test-run-transports-f
 const SYSTEM_PORTS = "src/server/bootstrap/system.ts";
 /** D3-9 ports of the six Vault operations. The composition receives them from controller start and never imports them. */
 const VAULT_PORTS = "src/server/bootstrap/vault.ts";
+/** D3-10 ports of the seven export schedule operations. The composition receives them from controller start and never imports them. */
+const USER_BACKUP_PORTS = "src/server/bootstrap/user-backups.ts";
 /** Untracked build and dependency trees; never scanned, so the inventory does not depend on local builds. */
 const SKIPPED_DIRECTORIES = new Set(["node_modules", ".git", ".next", "dist", "out", "build", "coverage", ".turbo", "test-results", "playwright-report"]);
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".mjs", ".cjs", ".mts", ".cts", ".jsx"]);
@@ -319,7 +321,9 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/server/verification-only.test.ts": "D3-7 verification-only test enqueues through the mounted operations over the module's store fixture; not a production importer",
   [SYSTEM_PORTS]: "D3-8a ports of the system operations over the storage manager, the process manager, Godot Web and the lifecycle hold, passed to the composition by controller start and never constructing the operations: the module's public index and the shared contract's projectId brand only",
   [VAULT_PORTS]: "D3-9 ports of the Vault operations over the encrypted Vault and its key files, passed to the composition by controller start and never constructing the operations: the module's public index only",
+  [USER_BACKUP_PORTS]: "D3-10 ports of the export schedule operations over the schedules, their files and the decision about a stored owner, passed to the composition by controller start and never constructing the operations: the module's public index and the shared contract's types only",
   "src/server/directory-browser.ts": "D3-8a directory browser raises its refusals through the module's public OperationError only",
+  "src/server/bootstrap/user-backups.test.ts": "D3-10 export schedule ports test checks refusals with the module's public OperationError and names stored owners; not a production importer",
   "src/server/bootstrap/system.test.ts": "D3-8a system ports test checks refusals with the module's public OperationError and builds release contexts with the shared contract's ID brands; not a production importer",
   "tests/ui/system-fixture.ts": "D3-8a UI fixture of the system operations types its session description by the shared contract only; test support, not a production importer",
   "tests/ui/shots-world.ts": "D3-8c screenshot fixture types its sample worktrees and failures by the shared contract only; test support, not a production importer",
@@ -409,6 +413,7 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
  * D3-8b adds the event hub and the SSE adapter, which reach the public index
  * and, for the adapter, the contract, and their tests.
  * D3-9 adds the Vault ports, which reach the public index alone.
+ * D3-10 adds the export schedule ports, which reach the public index and the shared contract.
  */
 const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/account-lifecycle.test.ts": ["src/server/modules/operations/http-boundary-driver.ts", "src/shared/contracts/operations.ts"],
@@ -473,7 +478,9 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "src/server/verification-only.test.ts": ["src/server/modules/operations/knowledge-writes-fixture.ts"],
   [SYSTEM_PORTS]: ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   [VAULT_PORTS]: ["src/server/modules/operations/index.ts"],
+  [USER_BACKUP_PORTS]: ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   "src/server/directory-browser.ts": ["src/server/modules/operations/index.ts"],
+  "src/server/bootstrap/user-backups.test.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   "src/server/bootstrap/system.test.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   "tests/ui/system-fixture.ts": ["src/shared/contracts/operations.ts"],
   "tests/ui/shots-world.ts": ["src/shared/contracts/operations.ts"],
@@ -1296,6 +1303,26 @@ describe("authorization contract stays unmounted", () => {
     for (const line of textScan) {
       const name = line.slice(0, line.indexOf(":"));
       expect(readFileSync(join(repository, name), "utf8").includes("bootstrap/vault"), name).toBe(false);
+    }
+    expect(guard.invalidImporters(importers)).toEqual([]);
+  }, 30_000);
+
+  it("mounts the export schedule factory only once in the operations composition, over ports that only controller start builds", () => {
+    expect(factoryMentions(repository, {
+      factory: "createUserBackupOperations", definition: "src/server/modules/operations/user-backups.ts", from: "./user-backups", composed: true,
+    })).toEqual([]);
+    const importers = {
+      "src/cli/index.ts": "controller start builds the ports over the one store and its export schedules and passes them to the composition",
+      [RUNTIME_OPERATIONS_FIXTURE]: "D3-10 provider fixture builds the ports over its isolated store and export schedules; test support, not a production importer",
+    };
+    const guard = createGuard(repository, false, USER_BACKUP_PORTS);
+    // The allowlist scan is textual and matches "user-backups" in files that never name the ports' path.
+    const found = guard.violations(ALLOWLIST, importers);
+    const textScan = found.filter(line => line.endsWith(": target name in allowlisted text scan"));
+    expect(found.filter(line => !textScan.includes(line))).toEqual([]);
+    for (const line of textScan) {
+      const name = line.slice(0, line.indexOf(":"));
+      expect(readFileSync(join(repository, name), "utf8").includes("bootstrap/user-backups"), name).toBe(false);
     }
     expect(guard.invalidImporters(importers)).toEqual([]);
   }, 30_000);

@@ -153,16 +153,16 @@ separate temporary prefixes and drives only installed executables:
 Both package scripts test the exact `dist/provider-release/` directory. Pass
 `--community <tgz> --community-sha256 <hex> --provider-dir <directory>` to test
 exact CI artifacts instead of packing the checkout; the CI job
-`package-rbac-acceptance` does this for both baselines. Each run writes
+`package-rbac-acceptance` does this once for each baseline. Each run writes
 `dist/rbac-artifacts/acceptance-<baseline>.json` unless `--report` is given. A
 schema-43 result does not prove an upgrade from the public `0.1.1` release.
 
 On the integration branch, `evidence.accounts` records the owner conversion,
 account operations and refusals. Check both the private socket and offline
 CLI. A connected keyed request can replay. Offline use of a key must fail
-before a write. In token and open modes the installation sees 109 tools on
+before a write. In token and open modes the installation sees 122 tools on
 `/mcp/operations`. The eight account and five role tools return
-`accounts_not_enabled`. In account mode the agent sees 95 tools. Calling a
+`accounts_not_enabled`. In account mode the agent sees 107 tools. Calling a
 hidden account or role tool or `knowledge_approve_memory` must give the same
 answer as calling an unknown one.
 

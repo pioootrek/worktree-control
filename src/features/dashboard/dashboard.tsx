@@ -9,12 +9,12 @@ import { useInstallationSession } from "./use-installation-session";
 /** The dashboard of the installation's own credential, or of an installation in open mode. */
 export function Dashboard() {
   const { t } = useI18n();
-  const { session, token, accessRequired, userBackupsSession, signIn, signOut } = useInstallationSession();
-  if (!session) return <SignInScreen required={accessRequired} onSubmit={signIn} userBackupsSession={userBackupsSession} />;
+  const { session, token, accessRequired, signIn, signOut } = useInstallationSession();
+  if (!session) return <SignInScreen required={accessRequired} onSubmit={signIn} />;
   const open = session.kind === "open";
   return (
     <CommandsProvider key={session.key}>
-      <WorkspaceShell session={session} installation={{ token, userBackupsSession }} account={null} who={t(open ? "shell.session.open" : "shell.session.installation")} onSignOut={open ? undefined : signOut} />
+      <WorkspaceShell session={session} installation={{ token }} account={null} who={t(open ? "shell.session.open" : "shell.session.installation")} onSignOut={open ? undefined : signOut} />
     </CommandsProvider>
   );
 }

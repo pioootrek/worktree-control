@@ -1008,13 +1008,13 @@ drafts created before the dashboard began tracking their session. If the
 controller requires sign-in when you reload an open dashboard, the 401
 ends that draft session. A temporary connection failure preserves it.
 
-When the installation session ends, the dashboard closes its dialogs,
-discards unsent form edits and forgets the separate credential for
-user backup schedules. Enter the schedule credential again
-to reconnect. A submitted backup or schedule request can outlive the
+When the installation session ends, the dashboard closes its dialogs and
+discards unsent form edits. A submitted backup request can outlive the
 session. The tab keeps its retry information so you can check the outcome
 and retry with the same request key after reconnecting with the same
-credential. Close the tab to discard its session storage.
+credential. Close the tab to discard its session storage. The dashboard has no
+export schedule view and no separate schedule credential. It removes the one an
+earlier version stored.
 
 An account sees the same [dashboard](dashboard.md) as the installation. The
 project list contains the projects where your role grants `project:read`. A
@@ -1272,11 +1272,11 @@ The HTTP operations are `POST /api/operations/account.list`, `account.get`,
 human needs installation permission `accounts:manage` and a login less
 than ten minutes old for writes. See the [request and response fields](authorization-contract.md#account-administration-d3-1a).
 In `open` and `token`, valid account requests return `accounts_not_enabled`.
-On `/mcp/operations` in those modes, the installation sees 109 tools.
+On `/mcp/operations` in those modes, the installation sees 122 tools.
 All eight account tools return the same refusal. They are `account_list`,
 `account_get`, `account_create`, `account_disable`, `account_enroll`,
 `account_recover`, `account_token_issue` and `account_token_revoke`.
-In `better-auth`, MCP accepts agents only. Agents see 95 tools. Account
+In `better-auth`, MCP accepts agents only. Agents see 107 tools. Account
 and role administration and memory approval are unavailable to them.
 Project management tools appear in the catalogue, but the roles available
 to agents grant neither `projects:create` nor `project:manage`.
@@ -3015,8 +3015,9 @@ branch the dashboard follows changes with `events.subscribe` on the same
 session cookie. Accounts can also use storage, logs, configuration, project
 management, the Godot Web preview and the
 [DEV vault](dev-environment-vault.md#use-the-dashboard), as far as their
-permissions allow. Installation backups and export schedules are not offered to
-accounts.
+permissions allow. Installation backups are not offered to accounts. The
+dashboard has no export schedule view yet; see
+[export schedules](../README.md#optional-user-export-schedules).
 Account mode of the release candidate excludes runtime downloads, ENV and DEV vault administration, backups,
 schedules, project registration and settings, Godot Web preview, and the broad
 token-mode dashboard views. They are shown as unavailable or hidden, never
@@ -3256,12 +3257,12 @@ records account mode for the next start, which still requires the provider
 configuration, an enrolled active owner (recover its password first) and a
 matching `--public-url`; there is no fallback.
 
-The receipt adds a generation/time floor to `controllerRestoreBoundary` for
-schedules and, on the release candidate, for encrypted vault grants and receipts.
-There the Ed25519 owner proof, the `createdAt` checks and the credential binding
+The receipt changes the generation of `controllerRestoreBoundary`, which suspends
+export schedules. On the release candidate it also sets a time floor for
+schedules, encrypted vault grants and receipts. There the Ed25519 owner proof, the `createdAt` checks and the credential binding
 remain required, and recovery neither replaces that proof with a provider session
 nor revives a previous vault grant. On the integration branch the Vault keeps no
-grants or proof, so only schedules use the floor. Process cleanup continues through existing
+grants or proof and schedules keep no credential, so there is no time floor. Process cleanup continues through existing
 verified owned-process shutdown; recovery never infers ownership from an occupied
 port and never reauthorizes old pending work.
 

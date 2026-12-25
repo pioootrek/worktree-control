@@ -476,8 +476,8 @@ test("a registry refusal that arrives after a failed read of the installation's 
 
 // A refused open session ends its installation draft session and the separate credentials stored with it (#68).
 // The markers are synthetic session-storage values of the shapes the dashboard writes: the opaque draft scope with
-// one of its entries, and the scoped schedule and Knowledge credentials under the current and the pre-rename prefix.
-// An account-principal draft and a credential-bound schedule retry record are not part of that session and stay.
+// one of its entries, and what earlier versions kept of the separate schedule and Knowledge credentials under the
+// current and the pre-rename prefix. An account-principal draft is not part of that session and stays.
 // Each step waits on a rendered state or on the stored values themselves, never on a delay.
 
 const DRAFT_SCOPE = "0123456789abcdef0123456789abcdef";
@@ -489,20 +489,23 @@ const sessionMarkers = (access: "open" | "installation"): Record<string, string>
   [`knowledge:installation-draft:v1:${DRAFT_SCOPE}:${access}:record:installation:shared:task:new`]: JSON.stringify({ title: "Session draft", idempotencyKey: "session-draft" }),
   "worktree-control-user-schedule-token": SCHEDULE_CREDENTIAL,
   "worktree-switcher-user-schedule-token": `wts_00000000-0000-4000-8000-000000000005_${"e".repeat(64)}`,
+  "worktree-control-user-schedule-request": JSON.stringify({ credential: SCHEDULE_CREDENTIAL.slice(0, 40), input: null }),
   "worktree-control-knowledge-token": "fixture-scoped-knowledge",
   "worktree-switcher-knowledge-token": "fixture-legacy-knowledge",
 });
-/** Values outside the installation draft session: an account draft and a schedule retry bound to its own credential. */
+/** A value outside the installation draft session: an account draft. */
 const keptMarkers: Record<string, string> = {
   "knowledge:draft:account-1:shared:task:new": JSON.stringify({ title: "Account draft", idempotencyKey: "account-draft" }),
-  "worktree-control-user-schedule-request": JSON.stringify({ credential: SCHEDULE_CREDENTIAL.slice(0, 40), input: null }),
 };
 const seedMarkers = (page: Page, values: Record<string, string>) => page.evaluate(values => {
   for (const [key, value] of Object.entries(values)) sessionStorage.setItem(key, value);
 }, values);
 const readMarkers = (page: Page, keys: string[]) => page.evaluate(keys => Object.fromEntries(keys.map(key => [key, sessionStorage.getItem(key)])), keys);
-/** The obsolete separate Knowledge credential under both prefixes: every start of the dashboard removes it, whatever happens next. */
-const OBSOLETE_KNOWLEDGE_CREDENTIALS = { "worktree-control-knowledge-token": null, "worktree-switcher-knowledge-token": null };
+/** The obsolete separate credentials: every start of the dashboard removes them, whatever happens next. */
+const OBSOLETE_CREDENTIALS = {
+  "worktree-control-user-schedule-token": null, "worktree-switcher-user-schedule-token": null, "worktree-control-user-schedule-request": null,
+  "worktree-control-knowledge-token": null, "worktree-switcher-knowledge-token": null,
+};
 /** The session's markers removed, every kept marker unchanged. */
 const endedMarkers = (access: "open" | "installation") => ({
   ...Object.fromEntries(Object.keys(sessionMarkers(access)).map(key => [key, null])),
@@ -524,12 +527,12 @@ test("an open reload keeps the session through a 503 and ends it on a 401, and a
   const keys = Object.keys(seeded);
   await seedMarkers(page, seeded);
 
-  // A temporary failure of the initial description proves nothing about the credential: the session's drafts and
-  // schedule credentials stay. The obsolete Knowledge credential is gone all the same; no session uses it any more.
+  // A temporary failure of the initial description proves nothing about the credential: the session's drafts
+  // stay. The obsolete credentials are gone all the same; no session uses them any more.
   describe = "unavailable";
   await page.reload();
   await expect(page.getByRole("heading", { name: SIGN_IN })).toBeVisible();
-  expect(await readMarkers(page, keys)).toEqual({ ...seeded, ...OBSOLETE_KNOWLEDGE_CREDENTIALS });
+  expect(await readMarkers(page, keys)).toEqual({ ...seeded, ...OBSOLETE_CREDENTIALS });
 
   // The controller now requires sign-in: the open session's drafts and separate credentials end, under both prefixes.
   describe = "refused";

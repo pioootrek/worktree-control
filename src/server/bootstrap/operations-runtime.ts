@@ -6,12 +6,12 @@ import { AuthenticationProviderError, type VerifiedProviderSession } from "../mo
 import {
   AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createAccountProviderOperations, createAccountTokenOperations,
   createConfigurationOperations, createCoordinationOperations, createEventsSubscribe, createKnowledgeAttachmentOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectMutations, createProjectReads, createProjectWait,
-  createRoleOperations, createRuntimeOperations, createSystemOperations, createTestRunOperations, createVaultOperations, InstallationVerifier, OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
+  createRoleOperations, createRuntimeOperations, createSystemOperations, createTestRunOperations, createUserBackupOperations, createVaultOperations, InstallationVerifier, OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
   sqliteGrants, SqliteResourceResolver, admissionFailureOf, classify, coordinationFacts, currentAuthorityWithCredential, mintOfflineContext, publicError,
   resolveAcceptance,
   type AccountProviderPort, type Actor, type AuthenticationContext, type CoordinationKind, type CoordinationPresentation, type CoordinationPurpose,
   type CoordinationRow, type EventSource, type ListenerBoundary, type OperationRuntime, type PresentedCredentials,
-  type ProviderDecisionPhase, type RegistrationPlacementReader, type SystemOperationPorts, type TestRunOperationPorts, type VaultOperationPorts, type WorktreeGit,
+  type ProviderDecisionPhase, type RegistrationPlacementReader, type SystemOperationPorts, type TestRunOperationPorts, type UserBackupOperationPorts, type VaultOperationPorts, type WorktreeGit,
 } from "../modules/operations";
 import { StatusWaitPool } from "../modules/status";
 import { authenticationModes, type AuthenticationMode, type ListenerKind, type PublicOperationError } from "../../shared/contracts/operations";
@@ -182,6 +182,8 @@ export interface OperationsRuntimeOptions {
   system?: SystemOperationPorts;
   /** The online controller's encrypted DEV Vault (D3-9). Partial compositions fail closed. */
   vault?: VaultOperationPorts;
+  /** The online controller's export schedules, their files and the recovery of those files (D3-10). Partial compositions fail closed. */
+  userBackups?: UserBackupOperationPorts;
   /** The online controller's event hub (D3-8b). Absent: `events.subscribe` stays registered and refuses as `stream_closed`. */
   events?: EventSource;
 }
@@ -327,7 +329,7 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   };
   const runtime: OperationRuntime = Object.freeze({
     admission: store.admission,
-    resolver: new SqliteResourceResolver(store.projectDirectoryReader(), claimSlotResolution(store, now), options.testRuns ?? null),
+    resolver: new SqliteResourceResolver(store.projectDirectoryReader(), claimSlotResolution(store, now), options.testRuns ?? null, options.userBackups ?? null),
     // sqliteGrants returns a FACTORY, not a snapshot. The runner calls it in each phase.
     grants: sqliteGrants(store.accountGrantsReader()),
     now,
@@ -362,6 +364,7 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   for (const operation of Object.values(tests)) registry.register(operation);
   for (const operation of Object.values(createSystemOperations(options.system))) registry.register(operation);
   for (const operation of Object.values(createVaultOperations(options.vault))) registry.register(operation);
+  for (const operation of Object.values(createUserBackupOperations(options.userBackups))) registry.register(operation);
   registry.register(createEventsSubscribe({ source: options.events ?? { subscribe: () => "closed" }, resolver: runtime.resolver }));
   // The project and registration mutations (D3-3b): the six D3-3a definitions over bootstrap's ports, in every supported
   // mode; each excludes the worker listener. Without configured options they stay registered and refuse unavailable.

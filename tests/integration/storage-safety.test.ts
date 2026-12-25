@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -119,6 +120,10 @@ describe("built SQLite safety CLI",()=>{
     const applied=JSON.parse((await run(f,["upgrade","apply","--expect",upgrade.planHash,"--backup-dir",maintenance])).stdout) as {backup:string};
     expect(applied).toMatchObject({state:"current",planHash:upgrade.planHash});
     expect(readdirSync(maintenance).sort()).toEqual([expect.stringMatching(/^pre-establishment-v12-/),expect.stringMatching(new RegExp(`^pre-upgrade-v${SUPPORTED_SCHEMA_VERSION}-`))].sort());
+    // The schedule ledger of an earlier release waits for a mode: its rewrite is that of the first start outside `legacy`.
+    const records=`${f.database}.backup-operations`,ledger=join(records,"user-schedules.json"),payload={executions:[],format:2,mutationGeneration:"0".repeat(32),mutations:[],schedules:[]};
+    const released=JSON.stringify({payload,sha256:createHash("sha256").update(JSON.stringify(payload)).digest("hex")});
+    mkdirSync(records,{recursive:true,mode:0o700});writeFileSync(ledger,released,{mode:0o600});
     const httpPort=await port();
     const child=spawn(process.execPath,[cli,"start","--service-mode","--no-open","--no-mcp","--host","127.0.0.1","--port",String(httpPort),...flags,...f.args],{env:f.env,stdio:"ignore"});
     try {
@@ -129,6 +134,7 @@ describe("built SQLite safety CLI",()=>{
       const access=JSON.parse(readFileSync(join(f.state,"service-access.json"),"utf8"));expect(access.authenticationMode).toBe("legacy");
       expect(existsSync(f.backup)).toBe(false);
     } finally {await stop(child);}
+    expect(readFileSync(ledger,"utf8")).toBe(released);expect(existsSync(join(records,"user-schedules.format-2.json"))).toBe(false);
     expect(schemaVersion()).toBe(SUPPORTED_SCHEMA_VERSION);
     expect(existsSync(join(f.state,"controller.lock"))).toBe(false);expect(existsSync(`${f.database}.owner.lock`)).toBe(false);
   });

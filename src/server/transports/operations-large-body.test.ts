@@ -40,6 +40,7 @@ describe("large operations", () => {
       "knowledge.attachment", "knowledge.attachments", "knowledge.check_attachment_batch", "knowledge.create_attachment",
       "profile.list", "profile.values_read", "profile.values_set", "runtime.metrics",
       "test_profile.list", "test_profile.values_read", "test_profile.values_set", "test_run.history_list",
+      "user_backup.artifact", "user_backup.overview",
     ]);
     expect(Object.isFrozen(OPERATIONS_LARGE_OPERATIONS)).toBe(true);
   });

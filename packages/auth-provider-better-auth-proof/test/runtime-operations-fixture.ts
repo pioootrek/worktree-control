@@ -12,6 +12,7 @@ import { activateCoordinationSessions } from "@/server/bootstrap/coordination-ac
 import { initializeOperationRetention } from "@/server/bootstrap/operation-retention";
 import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import { testRunPorts } from "@/server/bootstrap/test-runs";
+import { scheduleOwnerRefusal, userBackupPorts } from "@/server/bootstrap/user-backups";
 import { createDevVault, vaultPorts } from "@/server/bootstrap/vault";
 import { configurationFixture } from "@/server/configuration-fixture";
 import { ControlService } from "@/server/control-service";
@@ -21,6 +22,7 @@ import { createControllerServer } from "@/server/http-server";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { nullLogWriter } from "@/server/log-writer";
 import { AuthenticationService } from "@/server/modules/authentication";
+import { BackupOperations, backupPolicySchema, UserSchedules, userBackupPolicySchema } from "@/server/modules/backups";
 import { createBoundaryDriver, type Reply } from "@/server/modules/operations/http-boundary-driver";
 import type { LaunchCommandResolver } from "@/server/launch-command";
 import { resolveAppPaths } from "@/server/paths";
@@ -49,6 +51,9 @@ export type { Reply };
  *
  * With `vault`, the controller has the DEV Vault of controller start over a
  * synthetic key file outside its data directory.
+ *
+ * With `exports`, it has the export schedules of controller start over one
+ * target directory. `runExports` lets their interval pass.
  */
 let peers = 80;
 const closes: Array<() => Promise<unknown> | unknown> = [];
@@ -81,7 +86,7 @@ function unwinder() {
   };
 }
 
-export async function runtimeFixture(options: { tests?: boolean; vault?: boolean } = {}) {
+export async function runtimeFixture(options: { tests?: boolean; vault?: boolean; exports?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "provider-runtime-mutate-")); closes.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolveAppPaths(join(root, "data"), join(root, "data", "state"), { environment: {}, homeDirectory: root });
   const worktree = options.tests ? join(root, "runtime") : WORKTREE, blockerPath = join(root, "blocker"), marker = join(root, "spawned");
@@ -167,6 +172,8 @@ export async function runtimeFixture(options: { tests?: boolean; vault?: boolean
   let running: ReturnType<typeof unwinder> | null = null;
   let jobs: TestJobManager | undefined;
   let service: ControlService | undefined;
+  let exports: { schedules: UserSchedules; backups: BackupOperations } | undefined;
+  let elapsed = 0;
   let administration: ReturnType<typeof createControllerAuthentication> | undefined;
 
   /** One controller start on the configured better-auth mode, in the production order. */
@@ -201,11 +208,22 @@ export async function runtimeFixture(options: { tests?: boolean; vault?: boolean
       jobs = queue; service = control;
       undo.push(() => control.shutdown());
       const privateSocket: { current?: AdminSocketServer } = {};
+      if (options.exports) {
+        const clock = () => Date.now() + elapsed;
+        const backups = new BackupOperations(backupPolicySchema.parse({ directory: join(root, "copies") }), { source: owned, databasePath: paths.databasePath, attachmentDirectory: paths.knowledgeAttachmentDirectory,
+          applicationVersion: "test", estimateBytes: () => owned.backupEstimateBytes(), authorize: () => false, maintenance: () => false, manageSchedule: false, clock, admission: owned.admission });
+        undo.push(() => backups.close());
+        const policy = userBackupPolicySchema.parse({ enabled: true, scopes: ["knowledge-discussions"], projects: [projectId], targets: [{ id: "local", directory: join(root, "exports") }], minIntervalSeconds: 60 });
+        const schedules = await owned.admission.run(() => new UserSchedules(policy, backups, { refusal: scheduleOwnerRefusal(owned, () => authentication.mode()), exportDiscussions: (id, bytes) => owned.exportUserDiscussions(id, bytes), clock }));
+        undo.push(() => schedules.close());
+        exports = { schedules, backups };
+      }
       const built = buildOperationsRuntime({ store: owned, activeMode: authentication.mode(), now: Date.now, logs, retention,
         eligibility: lifetime, provider: lifetime.operationSessionAuthority(), accountProvider: lifetime.accountProviderPort(), requestBudget: lifetime.requestBudget,
         projectReads: { placement: processes, git, waitPool: control.statusWaitPool() },
         ...(queue ? { testRuns: testRunPorts(owned, { jobs: queue, service: control, git, logs, commands: testCommands as unknown as ProjectTestCommandResolver }) } : {}),
         ...(options.vault ? { vault: vaultPorts(owned, createDevVault(owned.devVault, paths, { WORKTREE_CONTROL_DEV_VAULT_KEY_FILE: vaultKey }), changed) } : {}),
+        ...(exports ? { userBackups: userBackupPorts(owned, exports.schedules) } : {}),
         configuration: {
           changed, commands,
           testCommands: { discover: () => [preset] },
@@ -368,10 +386,12 @@ export async function runtimeFixture(options: { tests?: boolean; vault?: boolean
     await vi.waitFor(async () => expect((await core(() => jobs!.status())).running).toBe(1));
     return barrier.open;
   };
+  /** One interval passes, and every due export runs to its end. */
+  const runExports = async () => { elapsed += 60_000; await core(() => exports!.schedules.tick()); await exports!.backups.drain(); };
   /** Processes started by the fixture preset. */
   const spawns = () => existsSync(marker) ? readFileSync(marker, "utf8").split("\n").length - 1 : 0;
   return { root, projectId, databasePath: paths.databasePath, startController, stopController, offline, humans, browser, grant, revoke, account, recover, slot, phase, hooks, start, stop,
-    changed, seen, listTrees: vi.mocked(git.listTrees), worktree, core, sql, terminal, held, holdProvider, block, spawns, setDelay: (ms: number) => { delay = ms; },
+    changed, seen, listTrees: vi.mocked(git.listTrees), worktree, core, sql, terminal, held, holdProvider, block, runExports, spawns, setDelay: (ms: number) => { delay = ms; },
     waiters: () => service!.statusWaitPool().diagnostics().waiters, admission: () => store!.admissionSnapshot(),
     provider: () => administration! };
 }

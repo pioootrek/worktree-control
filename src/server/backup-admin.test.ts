@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { acquireControllerLock } from "./controller-lock";
-import { listenAdminSocket } from "./admin-socket";
+import { listenAdminSocket, requestAdminSocket } from "./admin-socket";
 import { resolveAppPaths } from "./paths";
 import { SqliteStateStore } from "./sqlite-store";
 import { BackupOperations, RestoreOperations, backupPolicySchema } from "./modules/backups";
@@ -36,4 +36,16 @@ it("routes active CLI backup through the private admin socket using the existing
     await expect(runBackupCommand(["now", "--idempotency-key", "no-channel"], paths, "test", () => {})).rejects.toThrow();
     expect(store.listProjects()).toEqual([]);
   } finally { await admin.close(); await operations.close(); store.close(); lock.release(); rmSync(root, { recursive: true, force: true }); }
+});
+it("refuses the retired export recovery command on the private admin socket (D3-10)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "backup-admin-")), paths = resolveAppPaths(join(root, "data"), join(root, "state"));
+  // No handler of the socket reaches the exports: the operations are the one way to their files.
+  const reached = vi.fn(), untouched = <T extends object>() => new Proxy({} as T, { get(_target, name) { reached(name); return undefined; } });
+  const admin = await listenAdminSocket(paths.adminSocketPath, backupAdminHandler(untouched<BackupOperations>(), untouched<RestoreOperations>()));
+  try {
+    for (const body of [{ action: "list" }, { action: "preview", executionId: "execution-id" }, { action: "cleanup", executionId: "execution-id", confirmation: "confirmation-id" }]) {
+      await expect(requestAdminSocket(paths.adminSocketPath, { command: "user-export-recovery", ...body }), body.action).rejects.toThrow();
+    }
+    expect(reached).not.toHaveBeenCalled();
+  } finally { await admin.close(); rmSync(root, { recursive: true, force: true }); }
 });
