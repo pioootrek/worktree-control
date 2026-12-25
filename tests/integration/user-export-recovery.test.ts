@@ -1,7 +1,9 @@
-import { createHash, randomUUID } from "node:crypto";
-import { readFile, writeFile, stat, unlink } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { userScheduleMutationKey, type UserSchedule, type UserScheduleOverview } from "../../src/shared/contracts/user-backups";
+import type { UserBackupOperationId } from "../../src/shared/contracts/user-backup-operations";
+import type { UserBackupResult } from "../../src/shared/contracts/user-backup-results";
 import { startControllerFixture, waitFor, type ControllerFixture } from "../support/controller-fixture";
 
 function canonical(value: unknown): unknown {
@@ -9,66 +11,54 @@ function canonical(value: unknown): unknown {
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, canonical(item)]));
   return value;
 }
-/**
- * Boot headroom of the export deadline set while the controller is stopped. In token mode the restarted controller
- * authorizes the owner actor stored in the ledger only after the owner presented its token to that process (OPEN-19);
- * an overdue start is denied (tests/integration/user-backups.test.ts). Restarts of this fixture took 1 to 2 s in the
- * integration runs; 6 s leaves margin under load. The export budget, 10 s, is counted from the deadline.
- */
-const BOOT_HEADROOM_MS = 6_000;
-const EXPORT_BUDGET_MS = 10_000;
 let fixture: ControllerFixture | undefined;
 afterEach(async () => { await fixture?.close(); fixture = undefined; });
-it("built CLI reclaims an expired publication through the active private admin channel and preserves replay after restart", async () => {
-  // The schedule owner's historical token is written before the start, in the seeding pass, by the current
-  // installation actor (the token administration was removed in D3-1c).
+it("reclaims an expired publication through the private socket of the running controller, and answers the same cleanup after a restart", async () => {
   fixture = await startControllerFixture(0, [], { userBackups: true, agents: 1, agentTokenLabels: ["cleanup fixture"] });
-  const f = fixture, projectId = f.userBackupProjectId!, [principalId] = f.agentPrincipalIds, { token } = f.agentTokens[0]!;
-  // The grant administration was removed (D3-1b): the schedule owner's legacy grant is written offline by the
-  // current installation actor through the store writer, while the fixture controller is stopped.
-  await f.stop();
-  await f.writeLegacyKnowledgeGrants([{ principalId, projectId, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"] }]);
-  await f.restart();
-  const api = <T>(input?: unknown) => f.request<T>("/api/user-backups", { headers: { Authorization: `Bearer ${token}` }, ...(input ? { method: "POST", body: JSON.stringify(input) } : {}) });
-  const id = randomUUID(), overview = await api<UserScheduleOverview>();
-  const command = { action: "save", id, version: 0, idempotencyKey: userScheduleMutationKey(overview.mutationGeneration, id, 0, randomUUID()), configuration: { projectId, scope: "knowledge-discussions", targetId: "local", enabled: true, intervalSeconds: 60, retainCount: 2, retainDays: 30 } };
-  await api<UserSchedule>(command);
-  const databasePath = (await f.cli(["config", "path"])).trim(), path = `${databasePath}.backup-operations/user-schedules.json`;
-  const rewrite = async (mutate: (payload: { schedules: Array<{ nextAt: number }>; executions: Array<{ executionId: string; state: string; reason: string | null; finishedAt: string | null; destination: string; deadline: number; hash: string | null; bytes: number }> }) => void) => {
+  const f = fixture, projectId = f.userBackupProjectId!, records = join(f.paths.data, "state.sqlite3.backup-operations"), path = join(records, "user-schedules.json");
+  const command = (operation: UserBackupOperationId, input: unknown, key?: string) => f.cliResult(["user-backup", operation, "--input-stdin", ...(key ? ["--idempotency-key", key] : [])], input);
+  const cli = async <N extends UserBackupOperationId>(operation: N, input: unknown, key?: string) => {
+    const result = await command(operation, input, key);
+    expect(result, `${operation}: ${result.stderr}`).toMatchObject({ code: 0 });
+    return JSON.parse(result.stdout) as UserBackupResult<N>;
+  };
+  const rewrite = async (mutate: (payload: { schedules: Array<{ nextAt: number }>; executions: Array<Record<string, unknown>> }) => void) => {
     const envelope = JSON.parse(await readFile(path, "utf8")); mutate(envelope.payload);
     envelope.sha256 = createHash("sha256").update(JSON.stringify(canonical(envelope.payload))).digest("hex"); await writeFile(path, JSON.stringify(envelope), { mode: 0o600 });
   };
+  const saved = await f.operation("user_backup.save", { projectId, scope: "knowledge-discussions", targetId: "local", enabled: true, intervalSeconds: 60, retainCount: 2, retainDays: 30 }, { key: "create" });
+  expect(saved).toMatchObject({ status: 200, body: { projectId, version: 1 } });
   await f.stop();
-  const dueAt = Date.now() + BOOT_HEADROOM_MS;
-  await rewrite(payload => { payload.schedules[0]!.nextAt = dueAt; }); await f.restart();
-  // The owner's first request to the restarted controller comes before the deadline, and its stored actor passes.
-  const before = await api<UserScheduleOverview>(), answeredAt = Date.now();
-  if (answeredAt >= dueAt) throw new Error(`The owner first authenticated ${answeredAt - dueAt} ms after the export deadline: the ${BOOT_HEADROOM_MS} ms boot headroom was exhausted.`);
-  expect(before.artifacts).toEqual([]);
-  expect(before.schedules[0]).toMatchObject({ id, nextAt: new Date(dueAt).toISOString(), reason: null });
+  await rewrite(payload => { payload.schedules[0]!.nextAt = Date.now() - 86_400_000; }); await f.restart();
   let last = "no execution";
   const exported = await waitFor(async () => {
-    const data = await api<UserScheduleOverview>(), latest = data.artifacts[0];
+    const latest = (await f.operation<UserBackupResult<"user_backup.status">>("user_backup.status", {})).body.results[0];
     last = latest ? `${latest.state} (${latest.reason ?? "no reason"})` : "no execution";
     if (!latest || latest.state === "queued" || latest.state === "running") return null;
     if (latest.state === "succeeded") return latest;
-    throw new Error(`Fixture export ended ${last}; schedule reason ${data.schedules[0]?.reason ?? "none"}.`);
-  }, dueAt - Date.now() + EXPORT_BUDGET_MS, () => `Fixture export did not finish; last observed ${last}.`);
+    throw new Error(`Fixture export ended ${last}.`);
+  }, 10_000, () => `Fixture export did not finish; last observed ${last}.`);
   await f.stop();
   // Model a historical publication without an inode stamp and downtime beyond its deadline.
-  await rewrite(payload => { const execution = payload.executions[0]!; execution.state = "running"; execution.reason = null; execution.finishedAt = null; execution.deadline = Date.now() - 600_000; execution.hash = null; execution.bytes = 0; });
-  await unlink(`${databasePath}.backup-operations/user-export-recovery.json`);
-  await expect(f.cli(["backup", "user-cleanup", "list"])).rejects.toThrow(); // No offline owner fallback.
+  await rewrite(payload => { Object.assign(payload.executions[0]!, { state: "running", reason: null, finishedAt: null, deadline: Date.now() - 600_000, hash: null, bytes: 0 }); });
+  await unlink(join(records, "user-export-recovery.json"));
+  expect((await command("user_export.recovery_list", {})).code).not.toBe(0); // Nothing recovers files offline.
   await f.restart();
-  const candidates = JSON.parse(await f.cli(["backup", "user-cleanup", "list"])) as Array<{ executionId: string; requiresPreview: boolean }>;
-  expect(candidates.filter(value => value.requiresPreview).map(value => value.executionId)).toEqual([exported.executionId]);
-  const view = JSON.parse(await f.cli(["backup", "user-cleanup", "preview", exported.executionId])) as { confirmation: string };
-  const envelope = JSON.parse(await readFile(path, "utf8")), execution = envelope.payload.executions[0];
-  for (const credential of [token, f.installationToken]) expect((await f.requestResult("/api/user-backups", { method: "POST", headers: { Authorization: `Bearer ${credential}` }, body: JSON.stringify({ action: "cleanup", executionId: exported.executionId, confirmation: view.confirmation }) })).ok).toBe(false);
-  await expect(f.cli(["backup", "user-cleanup", "cleanup", exported.executionId, "0".repeat(64)])).rejects.toThrow("changed");
-  const args = ["backup", "user-cleanup", "cleanup", exported.executionId, view.confirmation];
-  const done = JSON.parse(await f.cli(args)); expect(done).toMatchObject({ state: "completed", executionState: "interrupted" });
+  const { executionId } = exported;
+  expect((await cli("user_export.recovery_list", {})).items).toEqual([expect.objectContaining({ executionId, state: "interrupted", recoveryState: null })]);
+  const { confirmation } = await cli("user_export.recovery_preview", { executionId });
+  const execution = JSON.parse(await readFile(path, "utf8")).payload.executions[0] as { destination: string };
+  // An agent's credential recovers nothing; a wrong confirmation keeps the file.
+  expect((await f.operation("user_export.recovery_cleanup", { executionId, confirmation }, { token: f.agentTokens[0]!.token, key: "agent" })).ok).toBe(false);
+  const refused = await command("user_export.recovery_cleanup", { executionId, confirmation: "0".repeat(64) }, "wrong");
+  expect(refused.code).not.toBe(0); expect(`${refused.stdout}${refused.stderr}`).toContain("user_backup_changed"); expect(`${refused.stdout}${refused.stderr}`).not.toContain(f.paths.base);
+  await stat(execution.destination);
+  const done = await cli("user_export.recovery_cleanup", { executionId, confirmation }, "cleanup");
+  expect(done).toEqual({ executionId, bytes: expect.any(Number) });
   await expect(stat(execution.destination)).rejects.toMatchObject({ code: "ENOENT" });
-  expect(JSON.parse(await f.cli(args))).toEqual(done); await f.restart(); expect(JSON.parse(await f.cli(args))).toEqual(done);
-  const after = JSON.parse(await readFile(path, "utf8")); expect(after.payload.executions[0]).toEqual(execution); expect(after.payload.mutations).toEqual(envelope.payload.mutations);
+  expect(await cli("user_export.recovery_cleanup", { executionId, confirmation }, "cleanup")).toEqual(done);
+  await f.restart();
+  for (const key of ["cleanup", "another-key"]) expect(await cli("user_export.recovery_cleanup", { executionId, confirmation }, key)).toEqual(done);
+  expect((await cli("user_export.recovery_list", {})).items).toEqual([]);
+  expect(JSON.parse(await readFile(path, "utf8")).payload.executions[0]).toEqual(execution);
 });
