@@ -44,7 +44,7 @@ function fixture(userOptions: Record<string, unknown> = {}, serviceOptions: Reco
     root, store, identity, installation, project, knowledge, backups, policy, deps, alice, bob, settings, path, advance,
     get schedules() { return schedules; },
     ledger: () => readRecord(path, z.any())!,
-    create: (patch: Partial<UserScheduleSettings> = {}, owner = alice) => schedules.saveSchedule(settings(patch), { owner }, noCommit),
+    create: (patch: Partial<UserScheduleSettings> = {}, owner: ScheduleOwner = alice) => schedules.saveSchedule(settings(patch), { owner }, noCommit),
     update: (id: string, patch: Partial<UserScheduleSettings> = {}, expectedVersion = schedules.schedule(id)!.version) => schedules.saveSchedule(settings(patch), { id, expectedVersion }, noCommit),
     /** One due tick, with everything it queued. */
     async run() { advance(); schedules.tick(); await backups.drain(); return schedules.executions()[0]!; },
