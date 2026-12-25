@@ -306,8 +306,7 @@ isolated directories for this build.
 This build runs schema 62. It never migrates an existing database at an
 ordinary start: every ordinary opening of the store (`start`, the service,
 `service install`, `auth`, `identity`, `knowledge`, `project`, `doctor`,
-`config mcp`, `remote-verification`, `backup export-project` and
-`import-project`) admits only a database that is current, and refuses any
+`config mcp`, `remote-verification`, `transfer`) admits only a database that is current, and refuses any
 other one before it writes anything:
 
 | State | Recognised by | Refusal | Next step |

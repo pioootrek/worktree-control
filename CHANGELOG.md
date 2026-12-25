@@ -34,6 +34,13 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ### Changed
 
+- **One project moves with `worktree-control transfer` on the authorization
+  integration branch.** `transfer export`, `transfer create` and
+  `transfer import` replace `backup export-project` and `backup import-project`.
+  They also work while the controller runs. `transfer import` adds what an
+  existing project lacks and never overwrites. An approval that came with an
+  import no longer counts as the owner's decision. See
+  [Move a project](docs/authentication.md#move-a-project-between-installations-integration-branch).
 - **The DEV Vault follows roles on the authorization integration branch.** The
   `secrets` role on a project lets people and agents list, read, import and
   update entries, which now have names. Access requests, approvals, one-time

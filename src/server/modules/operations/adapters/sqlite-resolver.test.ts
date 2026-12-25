@@ -230,6 +230,9 @@ describe("SQLite resolver: projects", () => {
       // and reads ids, count and status for its refusals; it never deletes, replaces or renames a project.
       "src/server/infrastructure/sqlite/project-creation-queries.ts",
       "src/server/infrastructure/sqlite/project-directory-queries.ts",
+      // D3-10b: an import creates a project with one plain INSERT of a new ID (refused when any project, registration or remote identity
+      // holds it) or advances the revision of the active one it adds to; it never deletes, replaces or renames a project.
+      "src/server/infrastructure/sqlite/project-transfer-queries.ts",
       // D3-3a: reads the destination project's status (`SELECT status`) before a move; it writes only registrations, the mapping clock,
       // runtime links and audit events, and detach goes through the store's existing registration removal.
       "src/server/infrastructure/sqlite/registration-transition-queries.ts",

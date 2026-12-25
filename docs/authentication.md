@@ -690,6 +690,62 @@ and the CLI take the same input:
 | Requests, approvals and grants of the Vault | The `secrets` role. Grants given earlier have no effect |
 | `WORKTREE_CONTROL_DEV_VAULT_OWNER_PUBLIC_KEY_FILE` | Remove it. Nothing is signed any more |
 
+### Move a project between installations (integration branch)
+
+`transfer` writes one Knowledge project to a new directory on the controller's
+host, or reads it back. The commands act as the local operator, through the
+running controller or offline. The API and MCP do not have these operations,
+because their input is a host path.
+
+```bash
+worktree-control transfer export PROJECT_ID /private/exports/example
+worktree-control transfer create /private/exports/example
+worktree-control transfer import PROJECT_ID /private/exports/example
+```
+
+- **`export`** needs a directory that does not exist yet. The directory gets
+  mode 0700 and its files 0600.
+- **`create`** adds a project this installation does not have, under the ID
+  and name in the export. Every author in it must already exist here. Import
+  creates no account and grants no role, so
+  [assign roles](#manage-roles-integration-branch) afterwards.
+- **`import`** adds what the project of the same ID lacks. A record that is
+  already there with the same content stays as it is and is counted under
+  `present`. A record with the same ID and other content, or in another
+  project, stops the whole import. The project keeps its name.
+
+A relative directory is resolved where you run the command. The answer holds
+the project ID, format, record counts and bytes. An online command can take up
+to about ten minutes and accepts `--idempotency-key KEY`. Offline a key is
+refused before anything is written. The controller runs one transfer at a time.
+
+| Reason | Meaning |
+| --- | --- |
+| `transfer_directory_unusable` | The directory, or for an export its parent, is missing or not a directory |
+| `export_destination_exists` | Something already has the export's name |
+| `project_not_exportable` | A stored record would not pass the importer's checks |
+| `bundle_unsupported` | The format is unknown or comes from a newer schema |
+| `bundle_integrity` | A size or SHA-256 differs from the manifest |
+| `bundle_unexpected_entry` | The directory holds something the manifest does not declare |
+| `bundle_invalid` | Any other defect: a missing or linked file, a bad record or project ID |
+| `bundle_author_missing` | An author of the project does not exist here |
+| `bundle_project_mismatch` | The export belongs to another project than the one named |
+| `bundle_record_conflict` | A record exists with other content or in another project |
+| `project_exists`, `project_archived`, `project_limit`, `revision_exhausted` | The state of the destination, or of the exported project, rules it out |
+| `transfer_limit_exceeded` | More than 64 MiB of project data, or more attachments than this installation allows |
+| `transfer_in_progress` | Another transfer runs. Try again later |
+| `transfer_failed`, `transfer_unavailable`, `request_cancelled` | The controller could not finish. Its log has the system's error code |
+
+After an uncertain answer, look before you repeat. A finished export has its
+directory, and `import` is safe to repeat: it counts what is already present.
+The [contract](authorization-contract.md#project-transfer-d3-10b) lists what
+an interruption leaves.
+
+| Retired command | Replacement |
+| --- | --- |
+| `backup export-project PROJECT_ID DIRECTORY` | `transfer export PROJECT_ID DIRECTORY` |
+| `backup import-project DIRECTORY` | `transfer create DIRECTORY`, or `transfer import PROJECT_ID DIRECTORY` |
+
 ### Wait for a project change (integration branch)
 
 Use `project_wait` on `/mcp/operations` or send a POST request to
@@ -1764,6 +1820,8 @@ Knowledge CLI and identity administration omit the `Authorization` header.
 The controller applies the active mode. Offline identity administration, Hub
 `knowledge execute-import` and logical `backup export-project` /
 `import-project` read the persisted mode after acquiring the singleton lock.
+(The integration branch replaces the last two with
+[`transfer`](#move-a-project-between-installations-integration-branch).)
 Every such caller acts as the anonymous installation authority. Knowledge
 history records `authenticationMethod: none`. Hub import batches from this
 release record the `installation` principal in open mode.

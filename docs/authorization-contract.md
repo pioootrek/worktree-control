@@ -7,7 +7,7 @@ status: "active"
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains 128 operations.
+**Unreleased breaking change.** The registry contains 131 operations.
 The original four reads now run alongside [thread creation](#knowledge-thread-write-d2b-2),
 26 other [Knowledge content operations](#knowledge-content-and-approvals-d3-2a),
 five [attachment operations](#knowledge-attachments-d3-2c),
@@ -23,7 +23,9 @@ three [coordination operations](#coordination-authority-d1c-1),
 [14 test run and queue operations](#local-test-runs-and-the-queue-d3-7),
 [12 system operations](#storage-capacity-logs-diagnostics-and-godot-web-d3-8),
 six [DEV Vault operations](#dev-vault-d3-9),
-seven [export schedule operations](#user-schedules-and-exports-d3-10) and
+seven [export schedule operations](#user-schedules-and-exports-d3-10),
+three [project transfers](#project-transfer-d3-10b), which only the unix socket
+and the offline CLI serve, and
 one [event stream](#event-stream-d3-8b), which only the API listener serves.
 The coordination operations serve the API, the online unix socket and MCP protocol
 messages. The MCP catalogue contains 122 tool descriptors for a full-authority caller.
@@ -1698,7 +1700,9 @@ with or without `transitions` and `secret`. It also accepts the declared
 [`provider` effect](#human-enrollment-and-recovery-d3-1d) without `acquire`.
 The [project mutations](#project-and-registration-writes-d3-3) introduce
 one exception for preparation. Only `project.create`, `registration.attach`,
-`registration.move` and `registration.detach` may use `acquire`, and only
+`registration.move` and `registration.detach`, and later the operations that
+`ACQUIRING_MUTATIONS` in the runner names (the
+[project transfers](#project-transfer-d3-10b) among them), may use `acquire`, and only
 with an admitted effect and a declared commit point. Any other use of
 `acquire` and every `idle` effect give `internal`/`invalid_operation` before
 any reservation, parse or handler call.
@@ -3511,6 +3515,60 @@ suspended as `upgraded`; a disabled one stays off. Nothing it stored is
 accepted as an authorization. A restore suspends every enabled schedule as
 `restored`.
 
+### Project transfer (D3-10b)
+
+The operator socket and the offline CLI mount the three operations of
+[section 4.5](authorization-operation-dispositions.md#45-project-transfer-and-import).
+The API, MCP and worker listeners exclude them, because the input is an
+absolute path on the controller's host. The
+[schemas](../src/shared/contracts/project-transfer.ts) are strict. The path
+and the bundle's content appear in no result, error, retained record, log or
+audit row. [Authentication](authentication.md#move-a-project-between-installations-integration-branch)
+lists the commands and the refusal reasons.
+
+| Operation | Input | Requirement | Releases |
+| --- | --- | --- | --- |
+| `knowledge.project_export` | `projectId`, `directory` | `knowledge:export` and `attachments:read` on the project | Project ID, format, record counts, bytes |
+| `knowledge.project_import` | `projectId`, `directory` | `knowledge:import` on the destination | The same, and what was added and already present |
+| `project.create_from_import` | `directory` | installation `projects:create` | As the export |
+
+All three are admitted mutations with a declared commit point and an
+`acquire`. A bundle can hold 64 MiB of data and a gigabyte of attachments, so
+its files are read, checked and written in `acquire`, outside admission.
+Reads give the event loop a turn after about ten milliseconds, and the request's
+abort ends them. The request's deadline is extended by ten minutes for them. The
+admitted effect repeats the checks on the destination
+and calls `commit()`, which decides once more. The next step is the
+rename of a finished export or the one transaction of an import. A grant
+revoked during the copy therefore stops the transfer. An `idle` effect would
+also have allowed the wait, but it cannot keep the decision and the
+transaction in one admitted phase.
+
+`knowledge.project_import` requires the bundle's own project ID to be the
+destination, and an active destination. It adds records that are missing and
+overwrites nothing. History comes only with added records. The project's
+revision advances once if anything was added, with the caller as the author.
+`project.create_from_import` requires that no project or registration has
+that ID. It publishes the change of `project.create`, and an import that of a
+Knowledge write.
+
+Imported history is attribution. No import writes an account, credential,
+grant, registration, startup selection, schedule, session, claim or
+idempotency record. An imported approval is
+[never the owner's consent here](architecture.md#knowledge-project-transfer-and-local-authorship).
+
+| Interrupted | What is left | The same key | A new key |
+| --- | --- | --- | --- |
+| Export, before the commit point | Nothing. After a killed process, a hidden `.NAME.partial-*` directory beside the destination, which can be deleted | Runs again | Runs again |
+| Export, after it and before the rename | As above | `outcome_unknown` | Runs again |
+| Export, after the rename | The complete directory | `outcome_unknown` | `export_destination_exists` |
+| Import or create, before the commit point | At most attachment objects that no record names | Runs again | Runs again |
+| Import or create, after it and before the transaction ends | As above | `outcome_unknown` | Runs again |
+| Import or create, after the transaction | The complete import | `outcome_unknown` | Import: everything is `present`. Create: `project_exists` |
+
+A stored result replays under its key in every row that completed. Attachment
+objects are named by their content, so a later import reuses them.
+
 ### Commit point
 
 Decision N. The operation definition fixes the commit point through
@@ -4255,7 +4313,8 @@ The claim and runtime definitions also exclude `worker` and `offline`:
 `claim.acquire`, `claim.renew` and `claim.release` exclude exactly those
 two, as their live-session requirement demands, and `claim.force_release`
 excludes `mcp`, `worker` and `offline`, so it is online only.
-`events.subscribe` excludes every listener but `api`.
+`events.subscribe` excludes every listener but `api`. The three
+[project transfers](#project-transfer-d3-10b) exclude `api`, `mcp` and `worker`.
 
 The human-only rule for `claim.force_release` is enforced in two ways,
 depending on the mode. This applies the existing decision `fb1567d5` and is
@@ -4604,8 +4663,8 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   project at all. `upgrade inspect` now names such IDs, active and archived
   alike, in "upgrade needed" and in "current" (see
   [the explicit upgrade](authentication.md#the-explicit-upgrade-unreleased-integration-build));
-  `upgrade apply` neither refuses on them nor changes them. D3-10 owns
-  enforcement on logical project transfer. Repair still needs approval.
+  `upgrade apply` neither refuses on them nor changes them. The
+  [project transfer](#project-transfer-d3-10b) refuses such an ID in a bundle. Repair still needs approval.
   There is no supported way to rename a project ID. The
   owner decided on 2026-11-19 that hand migration is due before the release,
   not before the grants snapshot is mounted, and the release stays blocked on

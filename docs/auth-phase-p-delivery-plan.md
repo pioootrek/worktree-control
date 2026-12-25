@@ -188,7 +188,7 @@ operations and five attachment operations. The work has three steps.
 | `knowledge-client.ts`, editors, memory, task, export and attachment views in both dashboards | Operation calls under the current installation, open or account session. No separate bearer or automatic retry of an uncertain write. |
 | Package smoke and authorization checks, proxy trial, provider proofs, browser fixtures and integration clients | Exercise the replacement routes and retain explicit refusal probes on the retired paths. |
 | Project archive, restore and runtime links (7.30–7.32) | D3-3 replaces archive and restore and removes linking. Until then only these cases may remain on the old routers after D3-2. |
-| Offline project transfer (7.38–7.39) | D3-2b covers the local approval provenance change above. D3-10 owns the transport switch and destination validation, including project IDs on import. |
+| Offline project transfer (7.38–7.39) | D3-2b covers the local approval provenance change above. D3-10b moved the transport and validates the destination, including project IDs on import. |
 
 Legacy idempotency records cannot answer a retry through the operations
 registry. Reconcile any uncertain legacy write before switching clients.
@@ -560,7 +560,7 @@ and rows 7.38, 7.39 and 10.1 to 10.7 apply. The work is three pull requests:
 | PR | Content | State |
 | --- | --- | --- |
 | 10a | The [seven schedule, artifact and recovery operations](authorization-contract.md#user-schedules-and-exports-d3-10), registry 121 to 128, ledger format 3 | done |
-| 10b | `knowledge.project_export`, `knowledge.project_import` and `project.create_from_import`, registry 128 to 131 | open |
+| 10b | The [three project transfers](authorization-contract.md#project-transfer-d3-10b), registry 128 to 131 | done |
 | 10c | The new dashboard view | open |
 
 | Retired with D3-10a | Replacement |
@@ -569,6 +569,17 @@ and rows 7.38, 7.39 and 10.1 to 10.7 apply. The work is three pull requests:
 | Socket command `user-export-recovery` and CLI `backup user-cleanup` | `user_export.recovery_*`; CLI `user-backup` |
 | The dashboard schedule panel and its separate credential | The view of 10c |
 | `UserSchedules.authorize` and the stored actor | The stored principal, decided on current grants |
+
+| Retired with D3-10b | Replacement |
+| --- | --- |
+| CLI `backup export-project` | `transfer export` |
+| CLI `backup import-project`, for new projects alone | `transfer create`, and `transfer import` into the existing project |
+| Offline use alone | The controller's private socket, or offline |
+
+For 10b, review the file handling, the merge into an existing project and the reading
+of imported approvals separately. The step
+`project-transfer-between-two-installations` of the installed acceptance moves
+a project between two installations.
 
 ## Explicit deferrals and exclusions
 

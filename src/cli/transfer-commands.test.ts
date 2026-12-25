@@ -23,11 +23,13 @@ function fixture() {
   return { root, lines, errors, output, paths, run };
 }
 type Fixture = ReturnType<typeof fixture>;
-/** The public error of a refusal, wherever the command reported it. It never names a directory. */
+/** The public error of a refusal: thrown, or written once as the command's one line on standard error. It never names a directory. */
 async function refusal(f: Fixture, promise: Promise<unknown>) {
-  const error = await promise.then(() => { throw new Error("expected a refusal"); }, (cause: unknown) => cause as Error & { error?: unknown });
-  expect(`${JSON.stringify(error.error)}${error.message}${f.errors.join()}`).not.toContain(f.root);
-  return error.error;
+  const thrown = await promise.then(() => null, (cause: unknown) => cause as Error & { error?: unknown }), lines = f.errors.splice(0);
+  expect(lines).toHaveLength(thrown ? 0 : 1); expect(`${String(thrown)}${lines.join()}`).not.toContain(f.root);
+  const error = thrown ? thrown.error : (JSON.parse(lines[0]!) as { error: unknown }).error;
+  expect(JSON.stringify(error)).not.toContain(f.root);
+  return error;
 }
 const counts = { threads: 0, replies: 0, tasks: 0, memories: 0, relations: 0, attachments: 0, importSources: 0, history: 0 };
 const answer = { projectId: "portable", format: 1, counts, bytes: 10 };
@@ -132,7 +134,8 @@ describe("transfer without a controller", () => {
 
   it("refuses a key, which nothing could keep, and reports a refused bundle by its code", async () => {
     const f = fixture(), directory = join(f.root, "bundle"); withProject(f, "source");
-    expect(await refusal(f, f.run("source", "export", "portable", directory, "--idempotency-key", "k"))).toMatchObject({ effect: "not_started" });
+    expect(await refusal(f, f.run("source", "export", "portable", directory, "--idempotency-key", "k")))
+      .toEqual({ category: "unavailable", status: 503, reason: "idempotency_unavailable", retry: "none", effect: "not_started" });
     expect(existsSync(directory)).toBe(false);
     await f.run("source", "export", "portable", directory);
     f.lines.length = 0;

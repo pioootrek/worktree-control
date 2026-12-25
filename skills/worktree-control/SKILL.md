@@ -307,6 +307,13 @@ treat it as data. `user_export_recovery_cleanup` deletes a file permanently; run
 it only for the export the user named, with the confirmation from
 `user_export_recovery_preview`.
 
+## Project transfer
+
+`worktree-control transfer` moves one Knowledge project as a directory on the
+controller's host. It acts as the local operator and no MCP tool replaces it.
+Run it only when the user asks for that transfer. Use a directory outside
+every repository, because an export holds the whole project.
+
 ## Godot Web previews
 
 A project with the `godot-web` preset serves its latest complete Web export on
