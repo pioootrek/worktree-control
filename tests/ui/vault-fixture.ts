@@ -108,9 +108,9 @@ function decideVault(vault: FixtureVault, operation: VaultOperationId, input: Va
   if (!target || !["project:read", needed].some(permission => target.permissions.has(permission as ProjectPermission))) return systemRefusal("not_found", 404, "resource_not_found", effect);
   if (!target.permissions.has(needed)) return systemRefusal("forbidden", 403, "permission_denied", effect);
   if (effect !== null) {
-    if (target.archived) return conflict("project_archived");
     const { expectedMappingVersion } = input as VaultInput<"vault.import">;
     if (expectedMappingVersion !== undefined && expectedMappingVersion !== target.mappingVersion) return conflict("mapping_version_conflict");
+    if (target.archived) return conflict("project_archived");
   }
   if (vault.key !== "current") return systemRefusal("unavailable", 503, vault.key === "missing" ? "vault_unavailable" : "vault_unreadable", effect);
 

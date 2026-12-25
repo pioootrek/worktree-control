@@ -8,6 +8,7 @@ import { useI18n } from "@/i18n/provider";
 import type { VaultAuditEventDto, VaultEntryDto } from "@/shared/contracts/vault-results";
 import type { VaultSession } from "./use-vault-session";
 import { useVaultList } from "./use-vault-list";
+import { LIMITS } from "./vault-model";
 
 /** An event from before the role-based operations has an operation without the prefix; its other operations no longer exist. */
 const OPERATIONS: Readonly<Record<string, { key: TranslationKey; icon: typeof Pencil }>> = {
@@ -33,7 +34,7 @@ export function VaultHistory({ session, registrationId, entries, revision }: {
   return (
     <div className="grid min-w-0 gap-3" data-vault-history>
       {failure && <ViewStale at={receivedAt} onRefresh={refresh} />}
-      <p className="max-w-prose text-sm text-muted-foreground">{t("vault.history.note")}</p>
+      <p className="max-w-prose text-sm text-muted-foreground">{t("vault.history.note", LIMITS)}</p>
       {value.events.length === 0 ? <ViewEmpty title={t("vault.history.none")} /> : (
         <ol className="min-w-0 divide-y rounded-lg border text-sm" aria-label={t("vault.history.title")}>
           {value.events.map((event, index) => {

@@ -7,7 +7,6 @@ import { CopyButton } from "@/components/copy-button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Value } from "@/components/value";
 import { ViewEmpty, ViewFailed, ViewLoading, ViewStale } from "@/components/view-state";
 import { useCommands, ViewSearch, type Command } from "@/features/commands";
 import { offered } from "@/features/configuration/configuration-model";
@@ -24,7 +23,7 @@ import { EntryCompare } from "./entry-compare";
 import { EntryDetail, type ReadEntry } from "./entry-detail";
 import { EntryEditor, type EditedEntry } from "./entry-editor";
 import { EntryList } from "./entry-list";
-import { KeyRecovery } from "./key-recovery";
+import { KeyRecovery, SettingName } from "./key-recovery";
 import { useVaultList } from "./use-vault-list";
 import { useVaultSession, VaultFailure, type VaultSession } from "./use-vault-session";
 import { VaultHistory } from "./vault-history";
@@ -146,7 +145,8 @@ function RegistrationVault({ session, registration, recovered, mayRecover, onUnr
     detail = (
       <EntryEditor key={mode.kind === "edit" ? mode.entry.entryId : mode.serial} session={session} registrationId={id} mappingVersion={mappingVersion} entry={entry}
         storedRevision={selected?.revision ?? null} taken={entries.map(({ name }) => name)} withDotenv={mode.kind === "edit" && mode.withDotenv} readEntry={readEntry} notify={notify}
-        onSaved={entryId => { refresh(); go(readable ? { kind: "entry", entryId } : LIST); }} onClose={() => (entry ? go({ kind: "entry", entryId: entry.entryId }) : back())} onStale={refresh} />
+        onSaved={entryId => { refresh(); go(readable ? { kind: "entry", entryId } : LIST); }}
+        onOpen={name => { const stored = entries.find(candidate => candidate.name === name); if (stored) openEntry(stored.entryId); }} onClose={() => (entry ? go({ kind: "entry", entryId: entry.entryId }) : back())} onStale={refresh} />
     );
   } else if (mode.kind === "compare" && selected) {
     detail = <EntryCompare entry={selected} entries={entries} readEntry={readEntry} onBack={() => go({ kind: "entry", entryId: selected.entryId })} />;
@@ -171,13 +171,15 @@ function RegistrationVault({ session, registration, recovered, mayRecover, onUnr
     content = <div className="grid gap-4">{detail ?? <ViewEmpty title={t("vault.writeOnly")} description={t("vault.writeOnlyHint")} action={newButton} />}</div>;
   } else if (!list.value) {
     content = list.failure ? <Unopened failure={list.failure} mayRecover={mayRecover} onRetry={list.refresh} /> : <ViewLoading shape="table" />;
-  } else if (entries.length === 0) {
-    content = detail ?? <ViewEmpty title={t("vault.none")} description={t(writable ? "vault.noneHint" : "vault.noneReadOnly")} action={newButton} />;
+  } else if (entries.length === 0 && !detail) {
+    content = <ViewEmpty title={t("vault.none")} description={t(writable ? "vault.noneHint" : "vault.noneReadOnly")} action={newButton} />;
   } else {
+    // An open editor keeps its place, and with it the draft, when the first entry appears beside it.
+    const listed = entries.length > 0;
     content = (
       <div className="grid min-w-0 gap-4">
         {list.failure && <div className="grid gap-1"><ViewStale at={list.receivedAt} onRefresh={list.refresh} /><p className="text-xs text-muted-foreground">{list.failure.message}</p></div>}
-        <div className={cn("flex flex-wrap items-center justify-between gap-3", detail && "max-lg:hidden")}>
+        {listed && <div className={cn("flex flex-wrap items-center justify-between gap-3", detail && "max-lg:hidden")}>
           <ViewSearch className="min-w-48 flex-1 sm:max-w-sm" value={query} onChange={event => setQuery(event.target.value)} placeholder={t("vault.search")} aria-label={t("vault.search")}
             onKeyDown={event => {
               if (event.key !== "ArrowDown") return;
@@ -185,12 +187,12 @@ function RegistrationVault({ session, registration, recovered, mayRecover, onUnr
               document.querySelector<HTMLElement>("[data-vault-open]")?.focus();
             }} />
           {newButton}
-        </div>
-        <div className={cn("grid min-w-0 gap-6", detail && "lg:grid-cols-[17rem_minmax(0,1fr)]")}>
-          <div className={cn("min-w-0", detail && "max-lg:hidden")}>
+        </div>}
+        <div className={cn("grid min-w-0 gap-6", listed && detail && "lg:grid-cols-[17rem_minmax(0,1fr)]")}>
+          {listed && <div className={cn("min-w-0", detail && "max-lg:hidden")}>
             {found.length === 0 ? <ViewEmpty title={t("vault.noEntryFound", { query: query.trim() })} action={<Button type="button" variant="outline" size="sm" onClick={() => setQuery("")}>{t("vault.clearSearch")}</Button>} />
               : <EntryList found={found} selected={selectedId} compact={detail !== null} now={now} onOpen={openEntry} />}
-          </div>
+          </div>}
           {detail}
         </div>
       </div>
@@ -240,7 +242,7 @@ function Unopened({ failure, mayRecover, onRetry }: { failure: VaultFailure; may
         <li>{t("vault.setup.file")}
           <span className="mt-1 flex min-w-0 items-start gap-1 rounded-md bg-muted px-2 py-1.5"><code className="min-w-0 text-xs break-all">{MAKE_KEY}</code><CopyButton value={MAKE_KEY} label={t("vault.setup.copyCommand")} /></span>
         </li>
-        <li>{t("vault.setup.variable")}<Value kind="id" hideLabel label={t("vault.variable")} value="WORKTREE_CONTROL_DEV_VAULT_KEY_FILE" className="mt-1" /></li>
+        <li>{t("vault.setup.variable")}<SettingName name="WORKTREE_CONTROL_DEV_VAULT_KEY_FILE" /></li>
         <li>{t("vault.setup.restart")}</li>
       </ol>
       <p className="max-w-prose text-sm text-muted-foreground">{t("vault.setup.keep")}</p>

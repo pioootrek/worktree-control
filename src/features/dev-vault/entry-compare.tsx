@@ -49,7 +49,7 @@ export function EntryCompare({ entry, entries, readEntry, onBack }: {
         <Combobox label={t("vault.compare.with")} placeholder={t("vault.compare.choose")} value={otherId} onValueChange={setOtherId}
           items={others.map(({ entryId, name, variableNames }) => ({ value: entryId, label: name, state: t("vault.variablesCount", { count: variableNames.length }) }))} />
       </div>
-      {other ? <Comparison key={`${other.entryId} ${other.revision} ${entry.revision}`} left={entry} right={other} readEntry={readEntry} />
+      {other ? <Comparison key={other.entryId} left={entry} right={other} readEntry={readEntry} />
         : <ViewEmpty title={t("vault.compare.choose")} description={t("vault.compare.hint")} />}
     </section>
   );
@@ -57,12 +57,19 @@ export function EntryCompare({ entry, entries, readEntry, onBack }: {
 
 function Comparison({ left, right, readEntry }: { left: VaultEntryDto; right: VaultEntryDto; readEntry: ReadEntry }) {
   const { t } = useI18n();
-  const [variables, setVariables] = useState<readonly ComparedVariable[] | null>(null);
+  const [compared, setCompared] = useState<{ variables: readonly ComparedVariable[]; left: number; right: number } | null>(null);
+  /** An entry changed after it was compared: reading it again is up to the user. */
+  const [outdated, setOutdated] = useState(false);
   const [values, setValues] = useState<{ left: VaultValues; right: VaultValues } | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [filter, setFilter] = useState<Filter>("different");
   const epoch = useRef(0);
+  if (compared && (left.revision > compared.left || right.revision > compared.right)) {
+    setCompared(null);
+    setValues(null);
+    setOutdated(true);
+  }
   const conceal = useCallback(() => { epoch.current += 1; setValues(null); }, []);
   useConceal(values !== null || pending, conceal);
   useEffect(() => () => { epoch.current += 1; }, []);
@@ -71,10 +78,12 @@ function Comparison({ left, right, readEntry }: { left: VaultEntryDto; right: Va
     const from = ++epoch.current;
     setPending(show);
     setFailure(null);
+    setOutdated(false);
     try {
       const [one, two] = await Promise.all([readEntry(left.entryId), readEntry(right.entryId)]);
       if (epoch.current !== from) return;
-      setVariables(compareValues(one.values, two.values));
+      setOutdated(false);
+      setCompared({ variables: compareValues(one.values, two.values), left: one.revision, right: two.revision });
       if (show) setValues({ left: one.values, right: two.values });
     } catch (cause) {
       if (epoch.current === from) setFailure(cause instanceof VaultFailure ? cause.message : t("vault.read.failed"));
@@ -86,7 +95,12 @@ function Comparison({ left, right, readEntry }: { left: VaultEntryDto; right: Va
   useEffect(() => { void first.current(false); }, []);
 
   if (failure !== null) return <ViewFailed title={t("vault.compare.failed")} detail={failure} onRetry={() => void read(false)} />;
-  if (variables === null) return <ViewLoading shape="table" />;
+  if (outdated) return (
+    <ViewEmpty title={t("vault.compare.outdated")} description={t("vault.compare.outdatedHint")} action={
+      <Button type="button" variant="outline" size="sm" onClick={() => { document.getElementById("vault-compare-heading")?.focus(); void read(false); }}>{t("vault.compare.again")}</Button>} />
+  );
+  if (compared === null) return <ViewLoading shape="table" />;
+  const { variables } = compared;
 
   const texts: Record<ComparedKind, string> = {
     same: t("vault.compare.same"), changed: t("vault.compare.changed"), removed: t("vault.compare.only", { entry: left.name }), added: t("vault.compare.only", { entry: right.name }),

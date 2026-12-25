@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 
+import { name as entryNameField } from "@/shared/contracts/configuration-fields";
 import type { VaultEntryDto } from "@/shared/contracts/vault-results";
 import {
-  addRow, changeRow, compareValues, differing, draftProblems, draftValues, maySave, mergeValues, overlaps, patchOf, rebaseDraft, removeRow, renamed,
+  addRow, changeRow, compareValues, differing, draftProblems, draftValues, ENTRY_NAME_LENGTH, maySave, mergeValues, overlaps, patchOf, rebaseDraft, removeRow, renamed,
   restoreRow, searchEntries, startDraft, suggestedName, vaultReadFailureText, vaultWriteFailureText, type VaultBase, type VaultDraft,
 } from "./vault-model";
 
@@ -94,6 +95,41 @@ describe("a draft after another person's save", () => {
   });
 });
 
+describe("a rename after another person's save", () => {
+  const rename = (from: string, to: string, draft = startDraft(base)) => changeRow(draft, draft.rows.find(row => row.origin === from)!.key, { name: to });
+  const theirs: VaultBase = { name: "local", values: { ...base.values, API_KEY: "FAKE_NEWER" } };
+
+  it("takes their new value along, and overrides nothing", () => {
+    const draft = rename("API_KEY", "TOKEN");
+    expect(overlaps(draft, base, theirs)).toEqual([]);
+    expect(patchOf(rebaseDraft(draft, base, theirs), theirs)).toEqual({ values: { API_KEY: null, TOKEN: "FAKE_NEWER" } });
+    const swapped = rename("API_KEY", "DEBUG", rename("DEBUG", "API_KEY"));
+    expect(overlaps(swapped, base, theirs)).toEqual([]);
+    expect(draftValues(rebaseDraft(swapped, base, theirs), theirs)).toMatchObject({ API_KEY: "1", DEBUG: "FAKE_NEWER" });
+  });
+
+  it("keeps the draft's value where the draft gave one too", () => {
+    const draft = rename("API_KEY", "TOKEN", edit(startDraft(base), "API_KEY", "FAKE_MINE"));
+    expect(overlaps(draft, base, theirs)).toEqual(["API_KEY"]);
+    expect(patchOf(rebaseDraft(draft, base, theirs), theirs)).toEqual({ values: { API_KEY: null, TOKEN: "FAKE_MINE" } });
+  });
+
+  it("replaces a variable they added under the same name", () => {
+    const added: VaultBase = { name: "local", values: { ...base.values, TOKEN: "FAKE_THEIRS" } };
+    const renamedToo = rename("API_KEY", "TOKEN");
+    expect(overlaps(renamedToo, base, added)).toEqual(["TOKEN"]);
+    const next = rebaseDraft(renamedToo, base, added);
+    expect(patchOf(next, added)).toEqual({ values: { API_KEY: null, TOKEN: "FAKE_KEY" } });
+    expect(maySave(draftProblems(next, added, [], false))).toBe(true);
+    expect(patchOf(rebaseDraft(addRow(startDraft(base), "TOKEN", "FAKE_MINE"), base, added), added)).toEqual({ values: { TOKEN: "FAKE_MINE" } });
+  });
+
+  it("keeps a problem of the draft for its form", () => {
+    const twice = addRow(startDraft(base), "DEBUG", "2");
+    expect([...draftProblems(rebaseDraft(twice, base, theirs), theirs, [], false).rows.values()]).toEqual(["duplicate_name"]);
+  });
+});
+
 describe("two entries", () => {
   it("are compared name by name", () => {
     const other = { API_KEY: "FAKE_KEY", DEBUG: "0", EXTRA: "" };
@@ -124,6 +160,10 @@ describe("the list of entries", () => {
     expect([".env", ".env.local", "web.env", "żółw plik.txt", "---"].map(name => suggestedName(name, []))).toEqual(["env", "local", "web", "w-plik", "env"]);
     expect(suggestedName(".env.local", ["local", "local-2"])).toBe("local-3");
   });
+});
+
+it("the name field takes exactly what the contract does", () => {
+  expect(["a".repeat(ENTRY_NAME_LENGTH), "a".repeat(ENTRY_NAME_LENGTH + 1)].map(name => entryNameField.safeParse(name).success)).toEqual([true, false]);
 });
 
 describe("failures", () => {

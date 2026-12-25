@@ -73,7 +73,7 @@ for (const session of SESSIONS) for (const { width, theme, locale } of PASSES) {
 
     await page.setViewportSize({ width, height: width > 700 ? 1000 : 720 });
     await dress(page, theme, locale);
-    const errors = await mountWorld(page, session);
+    const { errors, vault } = await mountWorld(page, session);
 
     for (const { name, search, title, only } of VIEWS) {
       if (only && only !== session) continue;
@@ -100,7 +100,7 @@ for (const session of SESSIONS) for (const { width, theme, locale } of PASSES) {
         await shoot("run-test");
         await close();
       }
-      // A maintainer has the history alone, which the picture of the view shows.
+      // The installation session has every part of the Vault. A maintainer has the history alone, and its picture is taken above.
       if (name === "vault" && session === "installation") {
         const button = (key: TranslationKey) => page.getByRole("button", { name: t(key), exact: true });
         await page.locator('[data-vault-open="vault-local"]').click();
@@ -120,6 +120,13 @@ for (const session of SESSIONS) for (const { width, theme, locale } of PASSES) {
         await page.locator('[data-vault-draft-row="FEATURE_FLAGS"]').getByRole("textbox").last().fill("FAKE_checkout");
         await button("vault.review.open").click();
         await shoot("vault-review", true);
+        const stored = vault.entries[WEB]!.find(({ entryId }) => entryId === "vault-local")!;
+        Object.assign(stored, { revision: 8, values: { ...stored.values, DATABASE_URL: "FAKE_postgres://localhost:5432/other", CACHE_TTL: "60" } });
+        await button("vault.review.save").click();
+        await expect(page.locator("[data-vault-conflict]")).toBeVisible();
+        await settled(page);
+        await shoot("vault-conflict", true);
+        await button("vault.conflict.apply").click();
         await button("vault.review.back").click();
         await button("common.cancel").click();
         await button("shell.unsaved.discard").click();
@@ -188,7 +195,7 @@ test("shows the README's pictures", { tag: "@shots" }, async ({ page }) => {
   };
   await page.setViewportSize({ width: 1440, height: 900 });
   await dress(page, "dark", "en");
-  const errors = await mountWorld(page, "installation");
+  const { errors } = await mountWorld(page, "installation");
   await open(page, `?project=${WEB}`, t("dashboard.navWorktrees"));
   await shoot("dashboard");
   await open(page, `?view=tests&project=${WEB}`, t("dashboard.navTests"));

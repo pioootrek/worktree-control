@@ -38,7 +38,19 @@ describe("FieldDiffView", () => {
       label: "Environment", before: { TOKEN: "old-secret", HOST: "a" }, after: { TOKEN: "new-secret", HOST: "" }, masked: ["TOKEN"],
     }));
     expect(markup).toContain("Hidden value changed");
+    expect(markup).toContain("(hidden)");
     expect(markup).toContain("(empty)");
     expect(markup).not.toContain("secret");
+  });
+
+  it("puts a hidden value only on the side that has it", () => {
+    const side = (before: Record<string, string>, after: Record<string, string>) => {
+      const markup = render(createElement(FieldDiffView, { label: "Environment", before, after, masked: ["TOKEN"] }));
+      return [markup.indexOf("bg-muted/50"), markup.indexOf("Hidden value")].map(at => at >= 0 ? at : null);
+    };
+    const [emptyBefore, added] = side({}, { TOKEN: "a" });
+    expect(emptyBefore).toBeLessThan(added!);
+    const [emptyAfter, removed] = side({ TOKEN: "a" }, {});
+    expect(emptyAfter).toBeGreaterThan(removed!);
   });
 });

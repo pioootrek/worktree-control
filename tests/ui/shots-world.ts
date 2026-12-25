@@ -289,7 +289,10 @@ const vaultWorld = (): Pick<FixtureVault, "entries" | "events"> => ({
   ] },
 });
 
-async function mountInstallation(page: Page): Promise<string[]> {
+/** What a picture may change afterwards, and what the fixture found wrong with the page's requests. */
+interface World { errors: string[]; vault: FixtureVault }
+
+async function mountInstallation(page: Page): Promise<World> {
   const all = places();
   const operations = createKnowledgeOperations();
   operations.handle(({ name, input }) => {
@@ -309,10 +312,10 @@ async function mountInstallation(page: Page): Promise<string[]> {
   fixture.system.diagnostics = mcpDiagnosticsFixture;
   Object.assign(fixture.vault, vaultWorld());
   operations.report(fixture.errors);
-  return fixture.errors;
+  return fixture;
 }
 
-async function mountMaintainer(page: Page): Promise<string[]> {
+async function mountMaintainer(page: Page): Promise<World> {
   const all = places();
   const projects = PROJECTS.map(({ projectId, name }): FixtureProject => ({
     projectId, name, status: "active",
@@ -349,8 +352,8 @@ async function mountMaintainer(page: Page): Promise<string[]> {
   fixture.serverCapacity = CAPACITY;
   fixture.system.diagnostics = mcpDiagnosticsFixture;
   Object.assign(fixture.vault, vaultWorld());
-  return fixture.errors;
+  return fixture;
 }
 
-/** Mounts the invented installation for one session and answers what the fixture found wrong with the page's requests. */
-export const mountWorld = (page: Page, session: SessionName): Promise<string[]> => (session === "installation" ? mountInstallation(page) : mountMaintainer(page));
+/** Mounts the invented installation for one session. */
+export const mountWorld = (page: Page, session: SessionName): Promise<World> => (session === "installation" ? mountInstallation(page) : mountMaintainer(page));

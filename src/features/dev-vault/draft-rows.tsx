@@ -7,10 +7,10 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useI18n } from "@/i18n/provider";
-import { parseVaultDotenv, VAULT_MAX_VARIABLES } from "@/shared/contracts/vault-dotenv";
+import { VAULT_MAX_VARIABLES } from "@/shared/contracts/vault-dotenv";
 import { DOTS } from "./secret-text";
 import {
-  addRow, changeRow, PROBLEM_KEYS, removeRow, restoreRow, rowMark, rowValue, type DraftRow, type DraftProblems, type VaultBase, type VaultDraft, type VaultValues,
+  addRow, changeRow, LIMITS, PROBLEM_KEYS, removeRow, restoreRow, rowMark, rowValue, type DraftRow, type DraftProblems, type VaultBase, type VaultDraft,
 } from "./vault-model";
 
 const MARKS = {
@@ -20,7 +20,7 @@ const MARKS = {
 } as const;
 
 /** The variables of a draft. A value is in its field only while the row is open; a hidden one is a button that opens it. */
-export function DraftRows({ id, draft, base, isNew, problems, open, setOpen, locked, onChange, onValues }: {
+export function DraftRows({ id, draft, base, isNew, problems, open, setOpen, locked, onChange, onDotenv }: {
   id: string;
   draft: VaultDraft;
   base: VaultBase;
@@ -31,8 +31,8 @@ export function DraftRows({ id, draft, base, isNew, problems, open, setOpen, loc
   setOpen: (open: ReadonlySet<number>) => void;
   locked: boolean;
   onChange: (draft: VaultDraft) => void;
-  /** Several variables were pasted at once. */
-  onValues: (values: VaultValues) => void;
+  /** A line or a whole .env was pasted into a name, with or without problems. */
+  onDotenv: (text: string) => void;
 }) {
   const { t } = useI18n();
   /** The field that takes the focus once it is on the page. */
@@ -67,7 +67,9 @@ export function DraftRows({ id, draft, base, isNew, problems, open, setOpen, loc
   return (
     <div className="grid min-w-0 gap-2">
       {draft.rows.length > 0 && (
-        <ul aria-label={t("vault.variables")} className="min-w-0 divide-y rounded-lg border" data-vault-draft>
+        <ul aria-label={t("vault.variables")} className="min-w-0 divide-y rounded-lg border" data-vault-draft
+          // A new entry is saved without a review, so Enter in one of its variables does not save it.
+          onKeyDown={event => { if (isNew && event.key === "Enter" && event.target instanceof HTMLInputElement) event.preventDefault(); }}>
           {draft.rows.map(row => {
             const mark = isNew ? null : rowMark(row, base);
             const problem = multiline === row.key ? "invalid_value" : problems.rows.get(row.key) ?? null;
@@ -88,11 +90,11 @@ export function DraftRows({ id, draft, base, isNew, problems, open, setOpen, loc
                       aria-label={t("vault.nameOf", { variable: label })} {...invalid(ofName)}
                       onChange={event => onChange(changeRow(draft, row.key, { name: event.target.value.trim() }))}
                       onPaste={event => {
-                        // A line or a whole .env pasted into a name fills the rows.
-                        const parsed = parseVaultDotenv(event.clipboardData.getData("text/plain"));
-                        if (!parsed.ok || locked) return;
+                        // An assignment may hold a value, so it never goes into the name, which is always visible.
+                        const text = event.clipboardData.getData("text/plain");
+                        if (locked || !/[=\r\n]/.test(text.trim())) return;
                         event.preventDefault();
-                        onValues(parsed.values);
+                        onDotenv(text);
                       }} />
                     <div className="min-w-0 max-sm:col-span-2 max-sm:row-start-2">
                       {visible ? (
@@ -139,7 +141,7 @@ export function DraftRows({ id, draft, base, isNew, problems, open, setOpen, loc
                       }}><Trash2 aria-hidden /></Button>
                   )}
                 </div>
-                {problem !== null && <p id={problemId} className="col-span-full text-xs text-destructive max-sm:row-start-4">{t(PROBLEM_KEYS[problem])}</p>}
+                {problem !== null && <p id={problemId} className="col-span-full text-xs text-destructive max-sm:row-start-4">{t(PROBLEM_KEYS[problem], LIMITS)}</p>}
               </li>
             );
           })}

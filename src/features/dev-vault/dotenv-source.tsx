@@ -9,15 +9,30 @@ import { Textarea } from "@/components/ui/textarea";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import { parseVaultDotenv, VAULT_DOTENV_BYTES, type VaultDotenvProblem } from "@/shared/contracts/vault-dotenv";
-import { PROBLEM_KEYS, type VaultValues } from "./vault-model";
+import { LIMITS, PROBLEM_KEYS, type VaultValues } from "./vault-model";
+
+/** A .env text that is not read in yet: its problems were found, or the user is typing it. */
+export interface UnreadDotenv {
+  readonly text: string;
+  readonly fileName: string | null;
+  readonly problems: readonly VaultDotenvProblem[];
+  /** The text is in its field; otherwise the page only says that there is one. */
+  readonly shown: boolean;
+}
+
+/** Reads a text in, or gives it back as unread with its problems. */
+export function readDotenv(text: string, fileName: string | null, shown: boolean): { values: VaultValues } | { unread: UnreadDotenv } {
+  const parsed = parseVaultDotenv(text);
+  return parsed.ok ? { values: parsed.values } : { unread: { text: text.replace(/\r\n/g, "\n"), fileName, problems: parsed.problems, shown } };
+}
 
 /**
  * Takes a .env as pasted text, a chosen file or a dropped one. Pasted or read text never appears by itself: a text
  * without problems goes straight to `onValues`, and one with problems is shown only when the user asks to correct it.
  */
-export function DotenvSource({ concealed, disabled, onValues }: {
-  /** Grows when values must leave the page. */
-  concealed: number;
+export function DotenvSource({ unread, onUnread, disabled, onValues }: {
+  unread: UnreadDotenv | null;
+  onUnread: (unread: UnreadDotenv | null) => void;
   disabled: boolean;
   onValues: (values: VaultValues, fileName: string | null) => void;
 }) {
@@ -25,18 +40,10 @@ export function DotenvSource({ concealed, disabled, onValues }: {
   const id = useId();
   const field = useRef<HTMLTextAreaElement>(null);
   const file = useRef<HTMLInputElement>(null);
-  /** The text with problems, and what the field shows of it. */
-  const [refused, setRefused] = useState<{ text: string; fileName: string | null; problems: readonly VaultDotenvProblem[] } | null>(null);
-  const [text, setText] = useState("");
+  const text = unread?.shown ? unread.text : "";
   const [dragged, setDragged] = useState(false);
   /** The line to select once the text is in the field. */
   const [target, setTarget] = useState<number | null>(null);
-  const [seen, setSeen] = useState(concealed);
-  if (seen !== concealed) {
-    setSeen(concealed);
-    if (text !== "") setRefused({ fileName: null, problems: [], ...refused, text });
-    setText("");
-  }
 
   useEffect(() => {
     const area = field.current;
@@ -48,20 +55,18 @@ export function DotenvSource({ concealed, disabled, onValues }: {
     setTarget(null);
   }, [target]);
 
-  const take = (next: string, fileName: string | null) => {
-    const parsed = parseVaultDotenv(next);
-    if (parsed.ok) {
-      setRefused(null);
-      setText("");
-      onValues(parsed.values, fileName);
-    } else setRefused({ text: next.replace(/\r\n/g, "\n"), fileName, problems: parsed.problems });
-    return parsed.ok;
+  const take = (next: string, fileName: string | null, shown = false) => {
+    const read = readDotenv(next, fileName, shown);
+    if ("unread" in read) onUnread(read.unread);
+    else {
+      onUnread(null);
+      onValues(read.values, fileName);
+    }
   };
   const takeFile = async (chosen: File | undefined) => {
     if (!chosen) return;
-    setText("");
     // A larger file is not a .env of this Vault, so it is not read at all.
-    if (chosen.size > VAULT_DOTENV_BYTES) setRefused({ text: "", fileName: chosen.name, problems: [{ line: 0, reason: "text_too_long" }] });
+    if (chosen.size > VAULT_DOTENV_BYTES) onUnread({ text: "", fileName: chosen.name, problems: [{ line: 0, reason: "text_too_long" }], shown: false });
     // A dropped folder cannot be read, and holds no variable either.
     else take(await chosen.text().catch(() => ""), chosen.name);
   };
@@ -77,7 +82,7 @@ export function DotenvSource({ concealed, disabled, onValues }: {
     }
   };
   const correct = (line: number | null) => {
-    if (refused && text === "") setText(refused.text);
+    if (unread) onUnread({ ...unread, shown: true });
     setTarget(line === null || line === 0 ? 1 : line);
   };
 
@@ -93,32 +98,35 @@ export function DotenvSource({ concealed, disabled, onValues }: {
         </div>
         <Textarea id={`${id}-text`} ref={field} value={text} disabled={disabled} autoFocus autoComplete="off" spellCheck={false} rows={text === "" ? 2 : 8}
           placeholder={t("vault.dotenv.placeholder")} aria-describedby={`${id}-hint`} className="max-h-80 resize-y font-mono text-xs"
-          onChange={event => setText(event.target.value)}
+          onChange={event => {
+            const next = event.target.value;
+            onUnread(next === "" ? null : { fileName: null, problems: [], ...unread, text: next, shown: true });
+          }}
           onPaste={event => {
             if (text !== "") return;
             event.preventDefault();
             take(event.clipboardData.getData("text/plain"), null);
           }} />
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <p id={`${id}-hint`} className="min-w-0 grow basis-60 text-xs text-muted-foreground">{t("vault.dotenv.hint")}</p>
-          {text !== "" && <Button type="button" variant="secondary" size="sm" disabled={disabled} onClick={() => take(text, refused?.fileName ?? null)}>{t("vault.dotenv.read")}</Button>}
+          <p id={`${id}-hint`} className="min-w-0 grow basis-60 text-xs text-muted-foreground">{t("vault.dotenv.hint", LIMITS)}</p>
+          {text !== "" && <Button type="button" variant="secondary" size="sm" disabled={disabled} onClick={() => take(text, unread?.fileName ?? null, true)}>{t("vault.dotenv.read")}</Button>}
         </div>
       </div>
-      {refused && (
+      {unread && (unread.problems.length > 0 || !unread.shown) && (
         <div role="alert" className="grid gap-2 rounded-lg border border-destructive/30 p-3 text-sm" data-vault-dotenv-problems>
           <p className="flex items-start gap-2 font-medium"><TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0 text-destructive" />
-            <span className="min-w-0 break-words">{refused.problems.length === 0 ? t("vault.dotenv.hidden") : refused.fileName === null ? t("vault.dotenv.refused") : t("vault.dotenv.refusedFile", { file: refused.fileName })}</span></p>
+            <span className="min-w-0 break-words">{unread.problems.length === 0 ? t("vault.dotenv.hidden") : unread.fileName === null ? t("vault.dotenv.refused") : t("vault.dotenv.refusedFile", { file: unread.fileName })}</span></p>
           <ul className="grid gap-1.5 sm:pl-6">
-            {refused.problems.map(({ line, reason }, index) => (
+            {unread.problems.map(({ line, reason }, index) => (
               <li key={index} className="grid gap-x-2 sm:grid-cols-[5.5rem_minmax(0,1fr)]">
                 {line === 0 ? <span className="text-muted-foreground">{t("vault.dotenv.whole")}</span>
                   : <button type="button" className="w-fit rounded-sm font-medium underline underline-offset-3 outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => correct(line)}>{t("vault.dotenv.line", { line })}</button>}
-                <span className="min-w-0 text-muted-foreground">{t(PROBLEM_KEYS[reason])}</span>
+                <span className="min-w-0 text-muted-foreground">{t(PROBLEM_KEYS[reason], LIMITS)}</span>
               </li>
             ))}
           </ul>
-          {refused.text !== "" && text === "" && (
-            <Button type="button" variant="outline" size="sm" className="w-fit sm:ml-6" onClick={() => correct(refused.problems[0]?.line ?? null)}>{t("vault.dotenv.correct")}</Button>
+          {unread.text !== "" && text === "" && (
+            <Button type="button" variant="outline" size="sm" className="w-fit sm:ml-6" onClick={() => correct(unread.problems[0]?.line ?? null)}>{t("vault.dotenv.correct")}</Button>
           )}
         </div>
       )}

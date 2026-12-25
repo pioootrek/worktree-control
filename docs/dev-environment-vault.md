@@ -1,6 +1,6 @@
 ---
 audience: "owner, backend contributors, and coding agents"
-last_reviewed: "2026-12-24"
+last_reviewed: "2026-12-25"
 source_of_truth: "implemented DEV Vault operations, keys, storage and limits"
 status: "active"
 ---
@@ -9,8 +9,8 @@ status: "active"
 
 The Vault keeps development credentials encrypted, one Vault per registration.
 Each Vault holds up to 16 named entries, and an entry is a set of variables.
-Whoever holds the `secrets` role on the project can read and change them over
-HTTP or MCP. The CLI on the controller host needs no role. It acts as the local
+Whoever holds the `secrets` role on the project can read and change them in the
+dashboard, over HTTP or over MCP. The CLI on the controller host needs no role. It acts as the local
 operator, with full authority.
 
 **Integration branch.** This page describes the next breaking release. Released
@@ -47,6 +47,43 @@ registration that has one. Everything else works.
 **Back the key up separately.** A controller backup contains the encrypted
 Vaults and never the key. Without the key the values are gone, and
 no operation can bring them back.
+
+## Use the dashboard
+
+**DEV vault** in the sidebar shows the Vault of the registration chosen at the
+top. What you see there follows your permissions, listed under
+[Use the Vault](#use-the-vault). With `secrets:read` alone you may not see the
+project in the list. Then type the registration's ID to open its Vault.
+
+**Values stay hidden until you ask.** The list shows entry and variable names,
+and the search covers only those. Open an entry to show one value or all of
+them, or to copy a name, a value or the whole entry as `.env`. A value that a
+`.env` cannot carry is left out, and the notice names it. Shown values hide
+again after a minute without interaction, when you switch to another browser
+tab, and when you leave the entry.
+
+**Add an entry** with **New entry**. Paste a `.env`, choose or drop a file, or
+type the variables. The browser checks the text before it is sent and names
+each problem by its line. A text with a problem is not read in, and stays
+hidden until you choose to correct it. The [format](#dotenv-format) is the same
+as for the operations.
+
+**Change an entry** with **Edit**, or with **Update from .env…** in its menu. A
+variable that the `.env` leaves out stays unless you tick it for removal.
+**Review changes** shows what will change, and only that is sent. If someone
+saved the entry meanwhile, your draft stays. You see their changes and can put
+yours on top. You cannot delete an entry, only empty it.
+
+**Compare entries** from the menu of an entry. This reads both and shows which
+variables are the same, differ or are missing. Their values stay hidden until
+you show them. If one of them changes, choose **Compare again**.
+
+**History** lists the last changes, for whoever has `roles:manage`. See
+[what is recorded](#what-is-recorded).
+
+**Recovery after a key change** stands below the Vault for whoever has
+`vault:recover`. It explains the two settings, moves every Vault to the new key
+and shows the three counts. See [change the key](#change-the-key).
 
 ## Use the Vault
 
@@ -102,7 +139,8 @@ evaluated. Names that control the runtime, such as `PATH`, `PORT`, `NODE_ENV`,
 loader and shell startup variables and the controller's own, are reserved.
 
 The controller answers a refused text with `invalid_vault_dotenv` and does not
-say where the problem is, because the text holds secrets.
+say where the problem is, because the text holds secrets. The dashboard finds
+the lines itself, before it sends anything.
 
 ## Change the key
 
@@ -111,7 +149,8 @@ say where the problem is, because the text holds secrets.
    `WORKTREE_CONTROL_DEV_VAULT_RECOVERY_KEY_FILE` to the old one.
 3. Restart the controller. Vaults under the old key answer `vault_unreadable`.
 4. Run `printf '{}' | worktree-control vault vault.recover_key --input-stdin`.
-   This runs as the local operator. Over HTTP an account needs the
+   This runs as the local operator. You can also use **Recovery after a key
+   change** in the dashboard. There, and over HTTP, an account needs the
    installation `admin` role and a fresh login. Agents cannot run it.
 5. Check the counts, remove the recovery variable, and restart.
 

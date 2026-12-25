@@ -111,6 +111,7 @@ async function mountSession(page: Page, { kind, project, installation }: Session
 }
 
 const readsAnything: Allowed = ({ may, mayAll }) => may("project:read") || mayAll("capacity:read") || mayAll("diagnostics:read");
+const usesEntries: Allowed = ({ may }) => may("secrets:read") || may("secrets:write");
 const usesVault: Allowed = ({ may, mayAll }) => may("secrets:read") || may("secrets:write") || may("roles:manage") || mayAll("vault:recover");
 /** The views in the order of the sidebar; `denied` is the permission a link to a view left out names. */
 const VIEWS: ReadonlyArray<{ id: string; label: TranslationKey; allowed: Allowed; denied?: string }> = [
@@ -226,8 +227,8 @@ const CONTROLS: readonly ControlGroup[] = [
     rows: [
       ["the entries", needs("secrets:read"), page => page.locator('[data-vault-open="web-local"]')],
       ["add an entry", needs("secrets:write"), page => button(page, "vault.new")],
-      // A tab beside the entries, or a heading where the history is all the session may see.
-      ["the history", needs("roles:manage"), page => page.getByRole("tab", { name: en("vault.history.title"), exact: true }).or(page.getByRole("heading", { name: en("vault.history.title"), exact: true }))],
+      ["the history beside the entries", both(needs("roles:manage"), usesEntries), page => page.getByRole("tab", { name: en("vault.history.title"), exact: true })],
+      ["the history alone", both(needs("roles:manage"), not(usesEntries)), page => page.getByRole("heading", { name: en("vault.history.title"), exact: true })],
       ["the recovery of the key", needsAll("vault:recover"), page => button(page, "vault.recovery.title")],
       ["the vault by registration ID", () => false, page => page.locator("[data-vault-by-id]")],
     ],

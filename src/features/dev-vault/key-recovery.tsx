@@ -3,15 +3,21 @@
 import { KeyRound, LogOut } from "lucide-react";
 import { useRef, useState } from "react";
 
+import { CopyButton } from "@/components/copy-button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Value } from "@/components/value";
 import { Busy, FailureNotice } from "@/features/configuration/section-parts";
 import { useLeave } from "@/features/navigation/unsaved-changes";
 import { Disclosure, Figures } from "@/features/system/disclosure";
 import { useI18n } from "@/i18n/provider";
 import type { VaultResult } from "@/shared/contracts/vault-results";
 import { nextAttempt, VaultFailure, type VaultSession } from "./use-vault-session";
+
+/** The name of a setting of the controller, whole at every width, with its copy button. */
+export function SettingName({ name }: { name: string }) {
+  const { t } = useI18n();
+  return <span className="mt-1 flex min-w-0 items-start gap-1"><code className="min-w-0 text-xs leading-6 break-all">{name}</code><CopyButton value={name} label={t("vault.copyName", { variable: name })} /></span>;
+}
 
 /** Moves the Vaults of the whole installation from a replaced key to the current one. Repeating it is safe. */
 export function KeyRecovery({ session, needed, onReauthenticate, onRecovered }: {
@@ -53,8 +59,8 @@ export function KeyRecovery({ session, needed, onReauthenticate, onRecovered }: 
     <Disclosure key={String(open)} defaultOpen={open} title={t("vault.recovery.title")} data-vault-recovery className="border-b">
       <p className="max-w-prose text-sm text-muted-foreground">{t("vault.recovery.explain")}</p>
       <ol className="grid min-w-0 max-w-prose list-decimal grid-cols-1 gap-3 pl-5 text-sm">
-        <li>{t("vault.recovery.newKey")}<Value kind="id" hideLabel label={t("vault.variable")} value="WORKTREE_CONTROL_DEV_VAULT_KEY_FILE" className="mt-1" /></li>
-        <li>{t("vault.recovery.oldKey")}<Value kind="id" hideLabel label={t("vault.variable")} value="WORKTREE_CONTROL_DEV_VAULT_RECOVERY_KEY_FILE" className="mt-1" /></li>
+        <li>{t("vault.recovery.newKey")}<SettingName name="WORKTREE_CONTROL_DEV_VAULT_KEY_FILE" /></li>
+        <li>{t("vault.recovery.oldKey")}<SettingName name="WORKTREE_CONTROL_DEV_VAULT_RECOVERY_KEY_FILE" /></li>
         <li>{t("vault.recovery.restart")}</li>
       </ol>
       <p className="max-w-prose text-sm text-muted-foreground">{t("vault.recovery.lost")}</p>

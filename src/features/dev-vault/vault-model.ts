@@ -1,10 +1,11 @@
 import { FAILURE_KEYS, reasonKey, type FailureKind, type ReadFailure } from "@/features/projects/project-management-model";
 import type { TranslationKey } from "@/i18n/messages";
 import { name as entryNameField } from "@/shared/contracts/configuration-fields";
+import { VAULT_MAX_ENTRIES } from "@/shared/contracts/vault-operations";
 import {
-  VAULT_ENVIRONMENT_BYTES, VAULT_MAX_VARIABLES, vaultVariableProblem, type VaultDotenvReason, type VaultVariableProblem,
+  VAULT_DOTENV_BYTES, VAULT_ENVIRONMENT_BYTES, VAULT_MAX_VARIABLES, VAULT_VALUE_BYTES, vaultVariableProblem, type VaultDotenvReason, type VaultVariableProblem,
 } from "@/shared/contracts/vault-dotenv";
-import type { VaultEntryDto } from "@/shared/contracts/vault-results";
+import { VAULT_AUDIT_MAX_EVENTS, type VaultEntryDto } from "@/shared/contracts/vault-results";
 
 /**
  * The DEV Vault view without React: what a draft changes, how it survives another person's save, and what two entries
@@ -138,15 +139,25 @@ export function mergeValues(draft: VaultDraft, base: VaultBase, values: VaultVal
   return { draft: next, missing: next.rows.filter(row => !row.removed && !has(values, row.name)).map(row => row.name) };
 }
 
-/** The draft's changes on top of `theirs`, a later state of the entry it started from. */
+/** The draft's changes on top of `theirs`, a later state of the entry it started from. A rename alone takes their value along. */
 export function rebaseDraft(draft: VaultDraft, base: VaultBase, theirs: VaultBase): VaultDraft {
-  const patch = patchOf(draft, base);
-  let next = startDraft({ ...theirs, name: patch?.name ?? theirs.name });
-  for (const [name, value] of Object.entries(patch?.values ?? {})) {
-    const row = next.rows.find(candidate => candidate.origin === name);
-    if (value === null) { if (row) next = removeRow(next, row.key); }
-    else if (!row) next = addRow(next, name, value);
-    else if (theirs.values[name] !== value) next = changeRow(next, row.key, { value });
+  const name = draft.name.trim();
+  let next = startDraft({ ...theirs, name: name === base.name ? theirs.name : draft.name });
+  for (const row of draft.rows) {
+    if (blank(row) || rowMark(row, base) === null) continue;
+    const stored = next.rows.find(({ origin }) => origin !== null && origin === row.origin);
+    if (row.removed) {
+      if (stored) next = removeRow(next, stored.key);
+      continue;
+    }
+    const value = rowValue(row, base);
+    /** A variable they added under the name this row takes: the draft wins. */
+    const late = has(base.values, row.name) ? undefined : next.rows.find(({ origin }) => origin === row.name);
+    if (stored) {
+      if (late) next = removeRow(next, late.key);
+      const edited = value !== base.values[row.origin!] && value !== theirs.values[row.origin!];
+      next = changeRow(next, stored.key, { name: row.name, ...(edited ? { value } : {}) });
+    } else next = late ? changeRow(next, late.key, { value }) : addRow(next, row.name, value);
   }
   return next;
 }
@@ -154,8 +165,10 @@ export function rebaseDraft(draft: VaultDraft, base: VaultBase, theirs: VaultBas
 /** The variables both sides changed since `base`, to different ends: applying the draft overrides them. */
 export function overlaps(draft: VaultDraft, base: VaultBase, theirs: VaultBase): string[] {
   const at = (values: VaultValues, name: string) => (has(values, name) ? values[name]! : null);
+  const moved = new Set(renamed(draft).map(({ from }) => from));
   return Object.entries(patchOf(draft, base)?.values ?? {})
-    .filter(([name, value]) => at(theirs.values, name) !== at(base.values, name) && at(theirs.values, name) !== value).map(([name]) => name).sort(byName);
+    // A rename alone keeps their value, under the new name.
+    .filter(([name, value]) => !moved.has(name) && at(theirs.values, name) !== at(base.values, name) && at(theirs.values, name) !== value).map(([name]) => name).sort(byName);
 }
 
 // Differences ---------------------------------------------------------------------
@@ -205,6 +218,15 @@ export function suggestedName(fileName: string, taken: readonly string[]): strin
 
 // Texts ---------------------------------------------------------------------------
 
+/** The most characters `entryNameField` accepts. */
+export const ENTRY_NAME_LENGTH = 40;
+
+/** The limits of the contract, for every text of this view that names one. */
+export const LIMITS = Object.freeze({
+  entries: VAULT_MAX_ENTRIES, variables: VAULT_MAX_VARIABLES, events: VAULT_AUDIT_MAX_EVENTS, nameLength: ENTRY_NAME_LENGTH,
+  valueKib: VAULT_VALUE_BYTES / 1024, textKib: VAULT_DOTENV_BYTES / 1024, entryKib: VAULT_ENVIRONMENT_BYTES / 1024,
+});
+
 export const PROBLEM_KEYS = Object.freeze({
   invalid_name: "vault.problem.invalidName",
   reserved_name: "vault.problem.reservedName",
@@ -245,20 +267,21 @@ const REASON_KEYS: Readonly<Record<string, TranslationKey>> = Object.freeze({
   invalid_vault_input: "vault.reason.invalidInput",
   invalid_vault_dotenv: "vault.reason.invalidInput",
 });
+type Translate = (key: TranslationKey, values?: Readonly<Record<string, string | number>>) => string;
 const explained = (reason: string | null) => (reason !== null && has(REASON_KEYS, reason) ? REASON_KEYS[reason]! : null);
 
 /** What a refused write says: the Vault's own reason alone where there is one, otherwise its kind and reason. */
-export function vaultWriteFailureText(kind: Exclude<FailureKind, "session">, reason: string | null, t: (key: TranslationKey) => string): string {
+export function vaultWriteFailureText(kind: Exclude<FailureKind, "session">, reason: string | null, t: Translate): string {
   const own = explained(reason);
-  if (own !== null && kind !== "unknown" && kind !== "committed") return t(own);
+  if (own !== null && kind !== "unknown" && kind !== "committed") return t(own, LIMITS);
   const other = own ?? reasonKey(reason);
-  return other === null ? t(FAILURE_KEYS[kind]) : `${t(FAILURE_KEYS[kind])} ${t(other)}`;
+  return other === null ? t(FAILURE_KEYS[kind]) : `${t(FAILURE_KEYS[kind])} ${t(other, LIMITS)}`;
 }
 
 const READ_KEYS = Object.freeze({
   access: "vault.read.access", busy: "vault.read.busy", unavailable: "vault.read.unavailable", failed: "vault.read.failed",
 } as const satisfies Record<ReadFailure, TranslationKey>);
 
-export function vaultReadFailureText(failure: ReadFailure, reason: string | null, t: (key: TranslationKey) => string): string {
-  return t(explained(reason) ?? READ_KEYS[failure]);
+export function vaultReadFailureText(failure: ReadFailure, reason: string | null, t: Translate): string {
+  return t(explained(reason) ?? READ_KEYS[failure], LIMITS);
 }

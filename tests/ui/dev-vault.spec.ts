@@ -1,8 +1,10 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { translate, type Locale, type TranslationKey } from "../../src/i18n/messages";
+import { LIMITS } from "../../src/features/dev-vault/vault-model";
 import { storageKey } from "../../src/lib/browser-storage";
 import { VAULT_MAX_ENTRIES, type VaultOperationId } from "../../src/shared/contracts/vault-operations";
-import { mountAccount } from "./account-fixture";
+import { FIXTURE_PROJECT_ID, fixtureRegistration, mountAccount, rolePermissions } from "./account-fixture";
+import { signOut } from "./account-support";
 import { dashboardFixture, emitChange, mountDashboard, quiet } from "./dashboard-fixture";
 import { mainNavigation, openView, shellNotice } from "./shell-actions";
 import { systemRefusal } from "./system-fixture";
@@ -14,7 +16,7 @@ import { vaultEntry, type FixtureVault, type FixtureVaultEntry } from "./vault-f
  */
 
 type Values = Record<string, string | number>;
-const en = (key: TranslationKey, values?: Values) => translate("en", key, values);
+const en = (key: TranslationKey, values?: Values) => translate("en", key, { ...LIMITS, ...values });
 
 const LOCAL = {
   API_TOKEN: "FAKE_token_local", DATABASE_URL: "FAKE_postgres_local", EMPTY: "", GREETING: "FAKE it's \"$HOME\"", SESSION_SECRET: "FAKE_shared_secret",
@@ -25,8 +27,8 @@ const SECRETS = [...new Set([...Object.values(LOCAL), ...Object.values(CI)])].fi
 const ORIGIN = "http://127.0.0.1:3410";
 const seeded = (): FixtureVaultEntry[] => [vaultEntry("entry-local", "local", { ...LOCAL }, { revision: 3 }), vaultEntry("entry-ci", "ci", { ...CI })];
 
-async function openVault(page: Page, { locale = "en", vault = {}, entries = seeded(), clock = false, status = "active" }: {
-  locale?: Locale; vault?: Partial<FixtureVault>; entries?: FixtureVaultEntry[]; clock?: boolean; status?: "active" | "archived";
+async function openVault(page: Page, { locale = "en", vault = {}, entries = seeded(), clock = false, status = "active", ids = ["web"] }: {
+  locale?: Locale; vault?: Partial<FixtureVault>; entries?: FixtureVaultEntry[]; clock?: boolean; status?: "active" | "archived"; ids?: string[];
 } = {}) {
   await page.addInitScript(([key, value]) => localStorage.setItem(key!, value!), [storageKey("locale"), locale]);
   await page.addInitScript(() => {
@@ -34,10 +36,16 @@ async function openVault(page: Page, { locale = "en", vault = {}, entries = seed
     record.copied = [];
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: (text: string) => { record.copied.push(text); return Promise.resolve(); } } });
   });
-  const shell = await mountDashboard(page, dashboardFixture(), {
+  const data = dashboardFixture();
+  data.projects = ids.map(id => {
+    const snapshot = structuredClone(data.projects[0]!);
+    if (id !== "web") Object.assign(snapshot.project, { id, name: `Fixture ${id}`, repositoryPath: `/fixture/${id}` });
+    return snapshot;
+  });
+  const shell = await mountDashboard(page, data, {
     origin: ORIGIN,
     vault: { entries: { web: entries }, ...vault },
-    registry: { projects: [{ projectId: "project-web", name: "Fixture Web", status, registrationIds: ["web"] }] },
+    registry: { projects: [{ projectId: "project-web", name: "Fixture Web", status, registrationIds: ids }] },
     beforeGoto: async () => { if (clock) await page.clock.install(); },
   });
   await openView(page, "dashboard.navVault", locale);
@@ -471,7 +479,7 @@ test("updates an entry from a .env and removes a left out variable only on reque
 });
 
 test("compares two entries, first without their values", async ({ page }) => {
-  const { errors } = await openVault(page);
+  const { vault, sent, errors } = await openVault(page);
   await openEntry(page);
   await button(page, en("vault.more", { entry: "local" })).click();
   await page.getByRole("menuitem", { name: en("vault.compare"), exact: true }).click();
@@ -481,6 +489,8 @@ test("compares two entries, first without their values", async ({ page }) => {
   await expect(compare.locator('[data-vault-compared="CI_ONLY"]')).toHaveAttribute("data-kind", "added");
   await expect(compare.locator('[data-vault-compared="SESSION_SECRET"]')).toHaveCount(0);
   expect(await exposed(page)).toEqual([]);
+  // Choosing to compare is what reads both.
+  expect(sent("vault.read").map(call => (call.body as { entryId: string }).entryId).sort()).toEqual(["entry-ci", "entry-local"]);
 
   await button(compare, en("vault.showAll")).click();
   await expect(compare.locator('[data-vault-compared="API_TOKEN"]')).toContainText(CI.API_TOKEN);
@@ -488,9 +498,274 @@ test("compares two entries, first without their values", async ({ page }) => {
   await hideTab(page);
   await expect(compare.locator("[data-secret-value]")).toHaveCount(0);
   expect(await exposed(page)).toEqual([]);
+
+  // A live change takes the values and the result away, and reads nothing until the user asks.
+  await button(compare, en("vault.showAll")).click();
+  await expect(compare.locator("[data-secret-value]").first()).toBeVisible();
+  const before = sent("vault.read").length;
+  const stored = vault.entries.web![1]!;
+  Object.assign(stored, { revision: 2, values: { ...stored.values, API_TOKEN: LOCAL.API_TOKEN } });
+  await emitChange(page, ["metadata"], ["web"]);
+  await expect(compare).toContainText(en("vault.compare.outdated"));
+  expect(await exposed(page)).toEqual([]);
+  expect(sent("vault.read")).toHaveLength(before);
+  await button(compare, en("vault.compare.again")).click();
+  await expect(compare.locator("[data-vault-compare-result]")).toHaveText(en("vault.compare.result", { changed: 0, left: "local", removed: 3, right: "ci", added: 1, same: 2 }));
+  await expect(compare.getByRole("heading", { name: en("vault.compare.title", { entry: "local" }) })).toBeFocused();
+  expect(sent("vault.read")).toHaveLength(before + 2);
   await button(compare, en("vault.compare.back", { entry: "local" })).click();
   await expect(page.locator('[data-vault-entry="entry-local"]')).toBeVisible();
   expect(errors).toEqual([]);
+});
+
+test("project and session changes take shown values off the page", async ({ page }) => {
+  const { errors } = await openVault(page, { ids: ["web", "api"] });
+  const choose = async (name: RegExp) => {
+    await page.getByRole("combobox", { name: en("projectSwitcher.label") }).click();
+    await page.getByRole("option", { name }).click();
+  };
+  await choose(/^Fixture Web/);
+  await openEntry(page);
+  await button(page, en("vault.showAll")).click();
+  await expect(page.locator("[data-secret-value]")).toHaveCount(4);
+  await choose(/^Fixture api/);
+  await expect(page.getByText(en("vault.none"), { exact: true })).toBeVisible();
+  expect(await exposed(page)).toEqual([]);
+  await choose(/^Fixture Web/);
+  await openEntry(page);
+  await expect(page.locator("[data-secret-value]")).toHaveCount(0);
+  expect(await exposed(page)).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test("signing out takes shown values off the page", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, projects: [{
+    projectId: FIXTURE_PROJECT_ID, name: "Fixture Web", status: "active", permissions: rolePermissions("reader", "secrets"), registrations: [fixtureRegistration("web")],
+  }] });
+  fixture.vault.entries.web = seeded();
+  await openView(page, "dashboard.navVault");
+  await openEntry(page);
+  await button(page, en("vault.showAll")).click();
+  await expect(page.locator("[data-secret-value]")).toHaveCount(4);
+  await signOut(page);
+  await expect(page.locator("[data-vault-view]")).toHaveCount(0);
+  expect(await exposed(page)).toEqual([]);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("the difference to copy by hand leaves with the shown values", async ({ page }) => {
+  await openVault(page);
+  await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined }));
+  await openEntry(page);
+  await button(page, en("vault.edit")).click();
+  await button(row(page, "API_TOKEN"), en("vault.openValue", { variable: "API_TOKEN" })).click();
+  await page.keyboard.type("FAKE_mine");
+  await button(page, en("vault.review.open")).click();
+  const review = page.locator("[data-vault-review]");
+  await button(review, en("vault.showAll")).click();
+  await button(review, en("diff.copySide", { side: en("vault.review.after") })).click();
+  await expect(page.getByLabel(en("copy.manualText"))).toHaveValue("API_TOKEN: FAKE_mine");
+  await hideTab(page);
+  await expect(page.getByLabel(en("copy.manualText"))).toHaveCount(0);
+  expect(await exposed(page, [...SECRETS, "FAKE_mine"])).toEqual([]);
+});
+
+test("a .env that is not read in yet is an unsaved change, and survives the review", async ({ page }) => {
+  const { errors } = await openVault(page);
+  await openEntry(page);
+  await button(page, en("vault.more", { entry: "local" })).click();
+  await page.getByRole("menuitem", { name: en("vault.updateFrom"), exact: true }).click();
+  const editor = page.locator('[data-vault-editor="entry-local"]');
+  const field = editor.getByLabel(en("vault.dotenv.label"), { exact: true });
+  const dialog = page.getByRole("alertdialog", { name: en("shell.unsaved.title") });
+  await field.fill("HALF_TYPED=FAKE_half");
+  await page.locator('[data-vault-open="entry-ci"]').click();
+  await button(dialog, en("common.cancel")).click();
+  await expect(field).toHaveValue("HALF_TYPED=FAKE_half");
+  // An emptied field holds nothing to lose.
+  await field.fill("");
+  await openEntry(page, "entry-ci");
+
+  await openEntry(page);
+  await button(page, en("vault.edit")).click();
+  await editor.getByLabel(en("vault.name.label"), { exact: true }).fill("renamed");
+  await button(editor, en("vault.updateFrom")).click();
+  await paste(field, "BROKEN=FAKE a b");
+  await button(editor, en("vault.review.open")).click();
+  await button(page, en("vault.review.back")).click();
+  await button(editor, en("vault.dotenv.line", { line: 1 })).click();
+  await expect(field).toHaveValue("BROKEN=FAKE a b");
+  expect(errors).toEqual([]);
+});
+
+test("a refused line pasted into a name goes to the .env field and stays hidden", async ({ page }) => {
+  const { errors } = await openVault(page);
+  await openEntry(page);
+  await button(page, en("vault.edit")).click();
+  await button(page, en("vault.addVariable")).click();
+  const editor = page.locator("[data-vault-editor]");
+  const name = editor.getByLabel(en("vault.nameOf", { variable: en("vault.newVariable") }), { exact: true });
+  await paste(name, "PASTED=FAKE a b");
+  await expect(name).toHaveValue("");
+  await expect(editor.locator("[data-vault-dotenv-problems]")).toContainText(en("vault.problem.needsQuotes"));
+  expect(await exposed(page, ["FAKE a b"])).toEqual([]);
+  // A line without problems fills a row.
+  await paste(name, "PASTED='FAKE a b'");
+  await expect(row(page, "PASTED")).toHaveAttribute("data-mark", "added");
+  expect(await exposed(page, ["FAKE a b"])).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test("a draft with a problem comes back to its form when it is put on a newer revision", async ({ page }) => {
+  const { vault, sent, errors } = await openVault(page);
+  await openEntry(page);
+  await button(page, en("vault.edit")).click();
+  await button(page, en("vault.addVariable")).click();
+  await page.keyboard.type("1INVALID");
+  vault.entries.web![0]!.revision = 4;
+  await emitChange(page, ["metadata"], ["web"]);
+  await button(page, en("vault.conflict.look")).click();
+  await button(page, en("vault.conflict.apply")).click();
+  await expect(page.locator("[data-vault-review]")).toHaveCount(0);
+  await expect(row(page, "1INVALID")).toContainText(en("vault.problem.invalidName"));
+  expect(sent("vault.update")).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test("a draft discarded while it is being saved does not call the user back", async ({ page }) => {
+  let release = () => {};
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const { sent, errors } = await openVault(page, { vault: { override: async ({ operation }) => { if (operation === "vault.update") await held; return null; } } });
+  await openEntry(page);
+  await button(page, en("vault.edit")).click();
+  await page.getByLabel(en("vault.name.label"), { exact: true }).fill("renamed");
+  await button(page, en("vault.review.open")).click();
+  await button(page, en("vault.review.save")).click();
+  await expect.poll(() => sent("vault.update").length).toBe(1);
+  await page.locator('[data-vault-open="entry-ci"]').click();
+  await button(page.getByRole("alertdialog"), en("shell.unsaved.discard")).click();
+  await expect(page.locator('[data-vault-entry="entry-ci"]')).toBeVisible();
+  release();
+  await expect(shellNotice(page)).toContainText(en("vault.saved.changed", { entry: "renamed", revision: 4 }));
+  await expect(page.locator('[data-vault-open="entry-local"]')).toContainText("renamed");
+  await expect(page.locator('[data-vault-entry="entry-ci"]')).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+/** Starts a new entry with one typed variable. */
+async function typeEntry(page: Page, name: string, value: string) {
+  await button(page, en("vault.new")).click();
+  await page.getByLabel(en("vault.name.label"), { exact: true }).fill(name);
+  await button(page, en("vault.addVariable")).click();
+  await page.keyboard.type("TYPED");
+  await page.keyboard.press("Tab");
+  await page.keyboard.type(value);
+}
+
+test("Enter in a variable of a new entry does not save it, and in its name does", async ({ page }) => {
+  const { sent, errors } = await openVault(page);
+  await typeEntry(page, "typed", "FAKE_typed");
+  await page.keyboard.press("Enter");
+  await page.getByLabel(en("vault.nameOf", { variable: "TYPED" }), { exact: true }).press("Enter");
+  await quiet(page);
+  await expect(page.locator('[data-vault-editor="new"]')).toBeVisible();
+  expect(sent("vault.import")).toEqual([]);
+  await page.getByLabel(en("vault.name.label"), { exact: true }).press("Enter");
+  await expect(shellNotice(page)).toContainText(en("vault.saved.new", { entry: "typed" }));
+  expect(sent("vault.import")).toHaveLength(1);
+  expect(errors).toEqual([]);
+});
+
+test("a first entry whose save got no answer is found in the list, and offered", async ({ page }) => {
+  const { sent, errors } = await openVault(page, { entries: [], vault: { override: ({ operation }) => (operation === "vault.import" ? { commit: true, deliver: "abort" } : null) } });
+  await typeEntry(page, "typed", "FAKE_typed");
+  await button(page, en("vault.saveNew")).click();
+  const landed = page.locator("[data-vault-landed]");
+  await expect(landed).toContainText(en("vault.landed.text", { entry: "typed" }));
+  // The draft is still there, though the list appeared beside it.
+  await expect(row(page, "TYPED")).toBeVisible();
+  await expect(page.getByText(en("vault.name.taken"))).toHaveCount(0);
+  await button(landed, en("vault.landed.open", { entry: "typed" })).click();
+  await button(page.getByRole("alertdialog"), en("shell.unsaved.discard")).click();
+  await expect(page.locator("[data-vault-entry]")).toContainText("TYPED");
+  expect(sent("vault.import")).toHaveLength(1);
+  expect(errors).toEqual([]);
+});
+
+test("the same draft keeps its idempotency key, and a changed one gets another", async ({ page }) => {
+  let left = 2;
+  const { sent, errors } = await openVault(page, { vault: { override: ({ operation }) => (operation === "vault.import" && left-- > 0 ? "abort" : null) } });
+  await typeEntry(page, "typed", "FAKE_typed");
+  const save = button(page, en("vault.saveNew"));
+  for (const count of [1, 2]) {
+    await save.click();
+    await expect.poll(() => sent("vault.import").length).toBe(count);
+    await expect(save).toBeEnabled();
+    await expect(page.locator("[data-vault-editor]").getByRole("alert")).toBeVisible();
+  }
+  await button(row(page, "TYPED"), en("vault.openValue", { variable: "TYPED" })).click();
+  await page.keyboard.type("FAKE_other");
+  await save.click();
+  await expect(shellNotice(page)).toContainText(en("vault.saved.new", { entry: "typed" }));
+  const keys = sent("vault.import").map(({ idempotencyKey }) => idempotencyKey);
+  expect(keys).toHaveLength(3);
+  expect(keys[1]).toBe(keys[0]);
+  expect(keys[2]).not.toBe(keys[0]);
+  expect(keys.join()).not.toContain("FAKE");
+  expect(errors).toEqual([]);
+});
+
+test("a refused save says why and keeps the draft", async ({ page }) => {
+  let reason = "";
+  const { errors } = await openVault(page, { vault: { override: ({ operation }) => (operation === "vault.import" ? systemRefusal("conflict", 409, reason) : null) } });
+  await typeEntry(page, "typed", "FAKE_typed");
+  for (const [code, text] of [
+    ["vault_name_taken", en("vault.name.taken")], ["vault_limit", en("vault.reason.limit")], ["project_archived", en("projectManage.reason.projectArchived")],
+  ] as const) {
+    reason = code;
+    await button(page, en("vault.saveNew")).click();
+    await expect(page.locator("[data-vault-editor]").getByRole("alert")).toContainText(text);
+    await expect(row(page, "TYPED")).toBeVisible();
+    expect(await exposed(page, ["FAKE_typed"])).toEqual([]);
+  }
+  expect(errors).toEqual([]);
+});
+
+test("a file dropped beside the field does not leave the page while an entry is edited", async ({ page }) => {
+  await openVault(page);
+  const kept = () => page.evaluate(() => ["dragover", "drop"].map(type => {
+    const dataTransfer = new DataTransfer();
+    dataTransfer.items.add(new File(["FROM_DROP=FAKE_drop"], ".env"));
+    return !document.querySelector("h1")!.dispatchEvent(new DragEvent(type, { dataTransfer, bubbles: true, cancelable: true }));
+  }));
+  expect(await kept()).toEqual([false, false]);
+  await button(page, en("vault.new")).click();
+  expect(await kept()).toEqual([true, true]);
+});
+
+test("the way to the review stays in reach of a long entry and never covers the focus", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 720 });
+  const values = Object.fromEntries(Array.from({ length: 14 }, (_, index) => [`VARIABLE_${index}`, "FAKE_long"]));
+  await mountDashboard(page, dashboardFixture(), { vault: { entries: { web: [vaultEntry("entry-long", "long", values)] } } });
+  await button(page, en("dashboard.toggleNavigation")).click();
+  await openView(page, "dashboard.navVault");
+  await openEntry(page, "entry-long");
+  await button(page, en("vault.edit")).click();
+  await expect(button(page, en("vault.review.open"))).toBeInViewport();
+  const covered: string[] = [];
+  const last = button(page, en("common.cancel"));
+  await page.getByLabel(en("vault.name.label"), { exact: true }).focus();
+  for (let step = 0; step < 100 && !await last.evaluate(element => element === document.activeElement); step += 1) {
+    const found = await page.evaluate(() => {
+      const focused = document.activeElement!;
+      const [control, bar] = [focused, document.querySelector("[data-vault-actions]")!].map(element => element.getBoundingClientRect());
+      return control!.bottom > bar!.top + 1 && !focused.closest("[data-vault-actions]") ? focused.getAttribute("aria-label") ?? focused.outerHTML.slice(0, 80) : null;
+    });
+    if (found) covered.push(found);
+    await page.keyboard.press("Tab");
+  }
+  await expect(last).toBeFocused();
+  expect(covered).toEqual([]);
 });
 
 test("the history names who changed what, and says that reads are not recorded", async ({ page }) => {
@@ -591,14 +866,19 @@ test("asks before a draft is lost to another entry, view, tab or step back", asy
   await button(page, en("vault.edit")).click();
   await editor.getByLabel(en("vault.name.label"), { exact: true }).fill("renamed");
   const dialog = page.getByRole("alertdialog", { name: en("shell.unsaved.title") });
-  const stay = async () => {
+  const stay = async (by: "button" | "Escape" = "button") => {
     await expect(dialog).toBeVisible();
-    await button(dialog, en("common.cancel")).click();
+    if (by === "Escape") await page.keyboard.press("Escape");
+    else await button(dialog, en("common.cancel")).click();
     await expect(dialog).toHaveCount(0);
     await expect(editor.getByLabel(en("vault.name.label"), { exact: true })).toHaveValue("renamed");
   };
-  await page.locator('[data-vault-open="entry-ci"]').click();
-  await stay();
+  // The question gives the focus back to what asked it.
+  for (const by of ["button", "Escape"] as const) {
+    await page.locator('[data-vault-open="entry-ci"]').press("Enter");
+    await stay(by);
+    await expect(page.locator('[data-vault-open="entry-ci"]')).toBeFocused();
+  }
   await page.getByRole("tab", { name: en("vault.history.title"), exact: true }).click();
   await stay();
   await openView(page, "layout.system");
@@ -622,7 +902,7 @@ for (const locale of ["en", "pl"] as const) {
     await page.setViewportSize({ width: 320, height: 720 });
     await page.addInitScript(([key, value]) => localStorage.setItem(key!, value!), [storageKey("locale"), locale]);
     const t = (key: TranslationKey, values?: Values) => translate(locale, key, values);
-    await mountDashboard(page, dashboardFixture(), { vault: { entries: { web: seeded() } } });
+    const { vault } = await mountDashboard(page, dashboardFixture(), { vault: { entries: { web: seeded() } } });
     await button(page, t("dashboard.toggleNavigation")).click();
     await mainNavigation(page, locale).getByRole("button", { name: t("dashboard.navVault"), exact: true }).click();
     const view = page.locator("[data-vault-view]");
@@ -633,9 +913,12 @@ for (const locale of ["en", "pl"] as const) {
         const wrong: string[] = [];
         const ids = [...document.querySelectorAll("[id]")].map(({ id }) => id);
         for (const id of ids) if (ids.indexOf(id) !== ids.lastIndexOf(id)) wrong.push(`duplicate id ${id}`);
-        for (const element of root.querySelectorAll<HTMLElement>("button, input:not([type=file]), textarea, [role=checkbox], [role=combobox]")) {
+        const controls = "button, input:not([type=file]), textarea, [role=checkbox], [role=combobox], [role=menuitem], [role=tab]";
+        const places = [root, ...document.querySelectorAll("[role=menu], [role=dialog], [role=alertdialog]")];
+        for (const element of places.flatMap(place => [...place.querySelectorAll<HTMLElement>(`${controls}, [aria-labelledby]`)])) {
           const labels = (element as HTMLInputElement).labels;
-          const name = element.getAttribute("aria-label") ?? element.getAttribute("aria-labelledby") ?? (labels?.length ? labels[0]!.textContent : element.textContent);
+          const labelled = element.getAttribute("aria-labelledby")?.split(/\s+/).map(id => { const target = document.getElementById(id); return target?.getAttribute("aria-label") ?? target?.textContent ?? ""; }).join(" ");
+          const name = labelled ?? element.getAttribute("aria-label") ?? (labels?.length ? labels[0]!.textContent : element.textContent);
           if (!name?.trim()) wrong.push(`unnamed ${element.outerHTML.slice(0, 120)}`);
           for (const attribute of ["aria-describedby", "aria-labelledby"]) {
             for (const id of (element.getAttribute(attribute) ?? "").split(/\s+/).filter(Boolean)) if (!document.getElementById(id)) wrong.push(`${attribute} without target on ${element.outerHTML.slice(0, 120)}`);
@@ -656,8 +939,31 @@ for (const locale of ["en", "pl"] as const) {
     await button(page, t("vault.addVariable")).click();
     await page.keyboard.type("1INVALID");
     await sound();
-    await button(page, t("common.cancel")).click();
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.type("NEW_FLAG");
+    await button(page, t("vault.review.open")).click();
+    await expect(page.locator("[data-vault-review]")).toBeVisible();
+    await sound();
+    Object.assign(vault.entries.web![0]!, { revision: 4 });
+    vault.entries.web![0]!.values.THEIRS = "FAKE_theirs";
+    await button(page, t("vault.review.save")).click();
+    await expect(page.locator("[data-vault-conflict]")).toBeVisible();
+    await sound();
+    await button(page, t("vault.conflict.discard")).click();
+    await expect(page.getByRole("alertdialog")).toBeVisible();
+    await sound();
     await button(page.getByRole("alertdialog"), t("shell.unsaved.discard")).click();
+    await button(page, t("vault.more", { entry: "local" })).click();
+    await expect(page.getByRole("menu")).toBeVisible();
+    await sound();
+    await page.getByRole("menuitem", { name: t("vault.compare"), exact: true }).click();
+    await expect(page.locator("[data-vault-compare-result]")).toBeVisible();
+    await sound();
+    await button(page, t("vault.compare.back", { entry: "local" })).click();
+    await page.getByRole("tab", { name: t("vault.history.title"), exact: true }).click();
+    await expect(page.locator("[data-vault-history]")).toBeVisible();
+    await sound();
+    await page.getByRole("tab", { name: t("vault.entries"), exact: true }).click();
     await button(page, t("vault.back")).click();
     await expect(page.locator('[data-vault-open="entry-local"]')).toBeFocused();
     await button(page, t("vault.new")).click();
