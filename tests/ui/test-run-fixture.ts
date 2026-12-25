@@ -38,7 +38,7 @@ export interface FixtureTestRun extends TelemetrySummary {
   origin: string | null;
 }
 
-export type FixtureTestQueue = Pick<TestRunQueue, "limit" | "running" | "queued"> & { /** Absent means the queue takes work. */ admissionAvailable?: boolean };
+export type FixtureTestQueue = Pick<TestRunQueue, "limit" | "running" | "queued"> & Partial<Pick<TestRunQueue, "shortRunSlot" | "shortRunning">> & { /** Absent means the queue takes work. */ admissionAvailable?: boolean };
 
 const WORKTREE = "/fixture/web";
 /** The start of the minute an hour before this module loaded: what every stored run's times count from. */
@@ -247,12 +247,15 @@ function decide(operation: TestRunOperationId, input: TestRunInput<TestRunOperat
     const runs = context.snapshots.flatMap(snapshot => snapshot.testRuns);
     const running = Math.max(context.queue.running, runs.filter(run => run.phase === "running").length);
     const queued = Math.max(context.queue.queued, runs.filter(run => run.phase === "queued").length);
-    return { limit: context.queue.limit, running, queued, available: Math.max(0, context.queue.limit - running), admissionAvailable: context.queue.admissionAvailable ?? true };
+    const { limit, shortRunSlot = false, shortRunning = 0 } = context.queue;
+    return { limit, shortRunSlot, running, shortRunning, queued, available: Math.max(0, limit - (running - shortRunning)), admissionAvailable: context.queue.admissionAvailable ?? true };
   };
   switch (operation) {
     case "test_queue.read": return ok(queue());
     case "test_queue.set": {
-      context.queue.limit = (input as TestRunInput<"test_queue.set">).limit;
+      const { limit, shortRunSlot } = input as TestRunInput<"test_queue.set">;
+      context.queue.limit = limit;
+      if (shortRunSlot !== undefined) context.queue.shortRunSlot = shortRunSlot;
       return ok(queue());
     }
     case "test_run.read": {

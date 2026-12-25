@@ -356,7 +356,7 @@ describe("queue refusals", () => {
     expect(await f.call("test_run.enqueue", f.input, await f.open(), "blocked")).toMatchObject(refusal("unavailable", "test_queue_blocked"));
     // The queue says that it takes nothing, without the reason, although slots are free.
     const queue = await f.value<TestRunResult<"test_queue.read">>(f.call("test_queue.read", {}));
-    expect(queue).toEqual({ limit: queue.limit, running: 0, queued: 0, available: queue.limit, admissionAvailable: false });
+    expect(queue).toEqual({ limit: queue.limit, shortRunSlot: false, running: 0, shortRunning: 0, queued: 0, available: queue.limit, admissionAvailable: false });
   });
 });
 
@@ -564,10 +564,20 @@ describe("cancel, stop and reads", () => {
     expect(await f.call("test_run.admin_stop", { runId, reason: "stuck run" })).toMatchObject(refusal("not_found", "resource_not_found"));
   });
 
-  it("sets the limit through the queue and logs it", async () => {
+  it("sets the limit and the short-run slot through the queue and logs them", async () => {
     const f = await fixture();
-    expect(await f.value(f.call("test_queue.set", { limit: 3 }))).toEqual({ limit: 3, running: 0, queued: 0, available: 3, admissionAvailable: true });
+    expect(await f.value(f.call("test_queue.set", { limit: 3 }))).toEqual({ limit: 3, shortRunSlot: false, running: 0, shortRunning: 0, queued: 0, available: 3, admissionAvailable: true });
     expect(await f.store.admission.run(() => f.jobs.status().limit)).toBe(3);
-    expect(f.logs.controller).toHaveBeenCalledWith("test_queue.updated", { limit: 3 });
+    expect(f.logs.controller).toHaveBeenCalledWith("test_queue.updated", { limit: 3, shortRunSlot: false });
+    const stored = () => f.store.admission.run(() => f.store.getTestQueueSettings());
+    expect(await f.value(f.call("test_queue.set", { limit: 2, shortRunSlot: true }))).toMatchObject({ limit: 2, shortRunSlot: true });
+    expect(await stored()).toEqual({ limit: 2, shortRunSlot: true });
+    // A client that knows only the limit keeps the slot.
+    expect(await f.value(f.call("test_queue.set", { limit: 1 }))).toMatchObject({ limit: 1, shortRunSlot: true });
+    expect(await stored()).toEqual({ limit: 1, shortRunSlot: true });
+    expect(await f.value(f.call("test_queue.read", {}))).toMatchObject({ limit: 1, shortRunSlot: true });
+    expect(f.logs.controller).toHaveBeenLastCalledWith("test_queue.updated", { limit: 1, shortRunSlot: true });
+    expect(await f.value(f.call("test_queue.set", { limit: 1, shortRunSlot: false }))).toMatchObject({ shortRunSlot: false });
+    expect(await stored()).toEqual({ limit: 1 });
   });
 });

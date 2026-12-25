@@ -582,6 +582,26 @@ describe("configuration on the private operator socket", () => {
     assertNoSecret(f);
   });
 
+  it("lists the presets of one worktree and refuses an answer about any other", async () => {
+    const f = fixture();
+    const lock = acquireControllerLock(f.paths.controllerLockPath);
+    cleanup.push(() => lock.release());
+    const tree = (worktreePath: string) => ({ worktreePath, presets: [{ id: "node:test", timeoutMs: 1000, enqueueable: true }] });
+    let worktrees = [tree("/repo/a")];
+    const seen = await controller(f.paths, () => ({ status: 200, body: { registrationId: "reg", worktrees } }));
+    const input = { registrationId: "reg", worktreePath: "/repo/a" };
+    await invoke(f, "test_preset.list", input);
+    expect(seen[0].url).toBe("/api/operations/test_preset.list");
+    expect(JSON.parse(seen[0].body)).toEqual(input);
+    expect(JSON.parse(f.lines[0])).toEqual({ registrationId: "reg", worktrees });
+    for (const wrong of [[], [tree("/repo/b")], [tree("/repo/a"), tree("/repo/b")]]) {
+      worktrees = wrong;
+      await rejection(invoke(f, "test_preset.list", input));
+    }
+    expect(f.lines).toHaveLength(1);
+    expect(await rejection(invoke(f, "test_preset.list", { ...input, worktreePath: "repo/a" }))).toMatchObject({ error: { category: "invalid_request" } });
+  });
+
   it("rejects duplicate JSON keys, extra flags, legacy fields and read keys before delivery", async () => {
     const f = fixture();
     for (const promise of [

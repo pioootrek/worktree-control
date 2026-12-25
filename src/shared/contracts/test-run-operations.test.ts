@@ -94,6 +94,9 @@ describe("test-run operation inputs", () => {
     refused("test_run.admin_stop", { runId, reason: "stuck run", waitMs: 120_001 });
     refused("test_queue.set", { limit: 0 });
     refused("test_queue.set", { limit: 17 });
+    for (const shortRunSlot of ["yes", 1, null]) refused("test_queue.set", { limit: 1, shortRunSlot });
+    refused("test_queue.set", { shortRunSlot: true });
+    expect(parseTestRunInput("test_queue.set", { limit: 1, shortRunSlot: false })).toStrictEqual({ limit: 1, shortRunSlot: false });
   });
 
   it("reads only own data properties and never runs caller code", () => {

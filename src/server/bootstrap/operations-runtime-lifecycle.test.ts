@@ -434,6 +434,32 @@ describe("configuration on the registration lifecycle", () => {
     expect(JSON.stringify(unavailable)).not.toContain("private manifest diagnostic");
   });
 
+  it("reads one exact worktree past the page's limits and never answers an unknown path with an empty list", async () => {
+    const discover = vi.fn((path: string) => {
+      if (path === "/work/69") throw new Error("private manifest diagnostic");
+      return [sample];
+    });
+    const f = await fixture(true, { testCommands: { discover } });
+    f.list.mockResolvedValue(Array.from({ length: 70 }, (_, n) => ({
+      path: `/work/${n}`, head: "0".repeat(40), shortHead: "0000000", branch: null, detached: true, locked: false, prunable: n === 0,
+    })));
+    const one = (worktreePath: string) => f.call("test_preset.list", { ...registration, worktreePath });
+    // The 68th usable tree: the page of the whole registration ends at the 64th.
+    expect(await one("/work/68")).toEqual({ ok: true, replayed: false, value: { ...registration, worktrees: [
+      { worktreePath: "/work/68", presets: [{ id: sample.id, timeoutMs: sample.timeoutMs, enqueueable: true }] },
+    ] } });
+    expect(discover).toHaveBeenCalledExactlyOnceWith("/work/68");
+    // Neither a prefix, another spelling nor a prunable tree is a discovered worktree.
+    for (const path of ["/work", "/work/068", "/work/68/", "/work/0"]) {
+      expect(await one(path), path).toMatchObject({ ok: false, error: { category: "conflict", reason: "worktree_unavailable" } });
+    }
+    expect(await one("/work/69")).toMatchObject({ ok: false, error: { category: "unavailable", reason: "preset_discovery_unavailable" } });
+    f.list.mockRejectedValue(new Error("private git diagnostic"));
+    const failed = await one("/work/68");
+    expect(failed).toMatchObject({ ok: false, error: { category: "unavailable", reason: "worktree_discovery_failed", retry: "retry" } });
+    expect(JSON.stringify(failed)).not.toContain("private git diagnostic");
+  });
+
   it("caps discovery across trees, drops prunable paths and refuses an oversized page", async () => {
     const discover = vi.fn(() => Array.from({ length: 10 }, (_, n) => ({ ...sample, id: `node:test:${n}` })));
     const f = await fixture(true, { testCommands: { discover } });

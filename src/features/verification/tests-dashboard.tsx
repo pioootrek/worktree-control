@@ -22,7 +22,7 @@ import type { EnqueueControls } from "./enqueue-test";
 import { FailureExcerpt } from "./run-output";
 import { RunSheet } from "./run-sheet";
 import { RunTable, type TestRow } from "./run-table";
-import type { TestQueueView } from "./test-activity";
+import { testQueueSlots, type TestQueueView } from "./test-activity";
 import { TestRunDialog } from "./test-run-dialog";
 import { testReadFailureText } from "./test-run-model";
 import { testRunFailureMessage, type TestRunSession } from "./test-run-session";
@@ -199,7 +199,7 @@ export function TestsDashboard({ snapshots: shown, access, aggregate, configurat
       })}</div>
       <section aria-labelledby="tests-active" className="space-y-2" data-tests-active>
         <div className="flex min-h-7 flex-wrap items-center justify-between gap-x-3 gap-y-1">
-          <h3 id="tests-active" className="text-sm font-medium">{t("testView.active")}{queue?.status ? <span className="ml-2 font-mono text-xs font-normal text-muted-foreground">{queue.status.running}/{queue.status.limit}</span> : null}</h3>
+          <h3 id="tests-active" className="text-sm font-medium">{t("testView.active")}{queue?.status ? <span className="ml-2 font-mono text-xs font-normal text-muted-foreground">{queue.status.running}/{testQueueSlots(queue.status)}</span> : null}</h3>
           {active.length > 5 ? <Button variant="ghost" size="sm" onClick={() => show("history", { result: "active" })}>{t("testView.showQueue")} ({active.length})</Button> : null}
         </div>
         {queue?.status && !queue.status.admissionAvailable ? <Alert variant="warning" data-tests-queue-blocked><AlertTriangle aria-hidden /><AlertDescription>{t("tests.queueBlocked")}</AlertDescription></Alert> : null}

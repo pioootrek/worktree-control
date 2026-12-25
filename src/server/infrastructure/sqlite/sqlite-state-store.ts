@@ -707,7 +707,10 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       .get() as { value_json: string } | undefined;
     if (!row) return { limit: 1 };
     const value = JSON.parse(row.value_json) as Partial<TestQueueSettings>;
-    return { limit: Number.isInteger(value.limit) && value.limit! >= 1 && value.limit! <= 16 ? value.limit! : 1 };
+    return {
+      limit: Number.isInteger(value.limit) && value.limit! >= 1 && value.limit! <= 16 ? value.limit! : 1,
+      ...(value.shortRunSlot === true ? { shortRunSlot: true } : {}),
+    };
   }
 
   setTestQueueSettings(settings: TestQueueSettings): void {

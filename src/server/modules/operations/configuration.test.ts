@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { configurationMutationIds, configurationOperationIds, type ConfigurationMutationId, type ConfigurationOperationId } from "@/shared/contracts/configuration-operations";
 import { claimSlotRef } from "./claim-address";
 import { createConfigurationOperations, type ConfigurationOperationPorts } from "./configuration";
+import { OperationError } from "./errors";
 import { OperationRegistry } from "./operation";
 import { createWorld, MemoryIdempotency, P } from "./operations-fixture";
 import { OperationRunner } from "./runner";
@@ -31,7 +32,7 @@ function fixture() {
   const release = vi.fn(), effect = vi.fn();
   const precommit = vi.fn();
   const repositoryPath = "/repo";
-  const discover = vi.fn(async () => [{ worktreePath: repositoryPath, presets: [sample] }]);
+  const discover = vi.fn<ConfigurationOperationPorts["discover"]>(async () => [{ worktreePath: repositoryPath, presets: [sample] }]);
   const ports: ConfigurationOperationPorts = {
     read: request => ({ ...input, revision: 1, ...("name" in request.input ? { name: request.input.name } : {}), values: { _KEY: secret } }),
     prepare: async () => ({
@@ -177,5 +178,35 @@ describe("configuration decisions", () => {
     expect(await first).toEqual(answer(true));
     expect(await second).toEqual(answer(false));
     expect(f.discover).toHaveBeenCalledOnce();
+  });
+
+  it("never shares the discovery of one worktree with that of another or of the whole registration", async () => {
+    const f = fixture(), gate = deferred();
+    f.discover.mockImplementation(async (_repository, _signal, path) => {
+      await gate.promise;
+      return [{ worktreePath: path ?? "/repo", presets: [sample] }];
+    });
+    const list = f.ops["test_preset.list"];
+    const answers = [undefined, "/repo/a", "/repo/b", "/repo/a"].map(path =>
+      f.runner.run(list, f.reader.context, path === undefined ? input : { ...input, worktreePath: path }));
+    await tick();
+    gate.resolve();
+    const paths = (await Promise.all(answers)).map(answer => answer.ok && answer.value.worktrees.map(tree => tree.worktreePath));
+    expect(paths).toEqual([["/repo"], ["/repo/a"], ["/repo/b"], ["/repo/a"]]);
+    expect(f.discover).toHaveBeenCalledTimes(3);
+  });
+
+  it("says nothing about a path to a caller without tests:read, also when access ends during discovery", async () => {
+    const f = fixture(), list = f.ops["test_preset.list"], stranger = f.world.agent("stranger");
+    const hidden = refused("not_found", "resource_not_found", null);
+    expect(await f.runner.run(list, stranger.context, { ...input, worktreePath: "/nowhere" })).toMatchObject(hidden);
+    expect(f.discover).not.toHaveBeenCalled();
+    f.discover.mockImplementation(async () => { throw new OperationError("conflict", "worktree_unavailable"); });
+    expect(await f.runner.run(list, f.reader.context, { ...input, worktreePath: "/nowhere" })).toMatchObject(refused("conflict", "worktree_unavailable", null));
+    f.discover.mockImplementation(async () => {
+      f.world.grants.revokeAll(f.reader.id);
+      throw new OperationError("conflict", "worktree_unavailable");
+    });
+    expect(await f.runner.run(list, f.reader.context, { ...input, worktreePath: "/nowhere" })).toMatchObject(hidden);
   });
 });

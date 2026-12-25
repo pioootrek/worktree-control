@@ -353,7 +353,7 @@ const configurationDescriptions: Record<ConfigurationOperationId, string> = {
   "test_profile.values_set": "Patch existing test profile variables. Null clears a value. Requires secrets:write.",
   "test_profile.delete": "Delete an unassigned custom test profile.",
   "test_preset.assign_profile": "Assign a test profile to a preset. Null clears the assignment.",
-  "test_preset.list": "Discover presets for this registration. The enqueueable flag describes current eligibility only.",
+  "test_preset.list": "Discover presets for this registration. Pass an exact worktreePath to read one worktree; a registration with many worktrees otherwise returns a large or truncated page. The enqueueable flag describes current eligibility only.",
 };
 const CONFIGURATION_TOOLS = configurationOperationIds.map(id => lifecycleTool(id, configurationDescriptions[id]
   + (configurationMutationIds.some(write => write === id) ? " When claimed, only the holding session can write." : "")));
@@ -370,8 +370,8 @@ const testRunDescriptions: Record<TestRunOperationId, string> = {
   "test_run.lookup_intent": "Look up a previous enqueue by originalKey, worktree, preset and args under the same credential. Requires tests:run. An unavailable or ambiguous answer does not prove cleanup.",
   "test_run.admin_inspect": "Inspect run ownership, persistence and resolution. Requires tests:read. Additional permissions control command, log, holder and audit fields.",
   "test_run.admin_stop": "Request an audited administrative stop. Requires runtime:administer. Give a reason without secrets. Optional idempotencyKey is the request ID. Wait up to 120 seconds (default 30).",
-  "test_queue.read": "Read queue limit and counts. Requires project:read on at least one project.",
-  "test_queue.set": "Set the parallel test limit. Requires installation settings:write. No idempotency key.",
+  "test_queue.read": "Read queue limit and counts. running includes a run in the short-run slot (shortRunning). Requires project:read on at least one project.",
+  "test_queue.set": "Set the parallel test limit. shortRunSlot turns on one extra slot for a run with a timeout of 2 minutes or less while the limit is full; omit it to keep the setting. Requires installation settings:write. No idempotency key.",
 };
 const TEST_RUN_TOOLS = testRunOperationIds.map(id => lifecycleTool(id, testRunDescriptions[id]));
 const systemDescriptions: Record<SystemOperationId, string> = {

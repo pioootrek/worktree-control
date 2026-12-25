@@ -39,7 +39,7 @@ interface StoredRun {
   intent: { origin: NonNullable<TestRunIdentity["origin"]>; mappingVersion: number } | null; identity: TestRunIdentity | null;
 }
 
-const queue = { limit: 2, running: 1, queued: 0, available: 1, admissionAvailable: true };
+const queue = { limit: 2, shortRunSlot: false, running: 1, shortRunning: 0, queued: 0, available: 1, admissionAvailable: true };
 const nothing = Object.freeze({ holder: false, config: false, logs: false, audit: false });
 
 const durations = <T>(value: T) => ({ queueMs: value, prepareMs: value, processMs: value, cleanupMs: value, finalizationMs: value, totalMs: value });
@@ -251,7 +251,7 @@ function fixture(options: { configured?: boolean; pool?: StatusWaitPool } = {}) 
       };
       return hooks.stopped ? hooks.stopped(value) : value;
     },
-    setLimit(limit) { calls.push(`limit ${limit}`); return { ...queue, limit }; },
+    setLimit({ limit, shortRunSlot = queue.shortRunSlot }) { calls.push(`limit ${limit} ${shortRunSlot}`); return { ...queue, limit, shortRunSlot }; },
     read(request, grants) {
       calls.push(request.operation);
       grantsSeen.push(grants);
@@ -993,7 +993,8 @@ describe("the test queue", () => {
     for (const limit of [0, 17, 1.5]) expect(await f.call("test_queue.set", admin.context, { limit })).toMatchObject(refusal("invalid_request", "invalid_test_run_input"));
     expect(f.calls).toEqual([]);
     expect(await f.call("test_queue.set", admin.context, { limit: 4 })).toMatchObject({ ok: true, value: { limit: 4 } });
-    expect(f.calls).toEqual(["limit 4"]);
+    expect(await f.call("test_queue.set", admin.context, { limit: 4, shortRunSlot: true })).toMatchObject({ ok: true, value: { limit: 4, shortRunSlot: true } });
+    expect(f.calls).toEqual(["limit 4 false", "limit 4 true"]);
   });
 });
 

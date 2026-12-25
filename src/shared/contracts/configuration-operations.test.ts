@@ -83,9 +83,13 @@ describe("configuration inputs", () => {
     refused("preset.timeout_set", { ...target, worktreePath: "/repo", presetId: "node:test", timeoutMs: 1 });
   });
 
-  it("requires an exact path only for the timeout, and validates the preset, timeout and profile grammar", () => {
+  it("takes an exact path for the timeout and optionally for preset discovery, and validates the preset, timeout and profile grammar", () => {
     refused("config.read", { ...target, worktreePath: "/repo" });
-    for (const worktreePath of ["relative", "/bad\n", "/" + "a".repeat(2048), null]) refused("preset.timeout_set", { ...timeout, worktreePath });
+    for (const worktreePath of ["relative", "/bad\n", "/" + "a".repeat(2048), null]) {
+      refused("preset.timeout_set", { ...timeout, worktreePath });
+      refused("test_preset.list", { ...target, worktreePath });
+    }
+    expect(parseConfigurationInput("test_preset.list", { ...target, worktreePath: "/repo/main" })).toStrictEqual({ ...target, worktreePath: "/repo/main" });
     for (const presetId of [" node:test", "node:", "other:test", "node:run task", "node:" + "x".repeat(156)]) {
       refused("preset.timeout_set", { ...timeout, presetId });
       refused("test_preset.assign_profile", { ...target, presetId, name: "unit" });

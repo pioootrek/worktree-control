@@ -12,6 +12,11 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   command replaces repeated 20-second status waits. On the authorization
   integration branch it repeats the shared `test_run.admin_inspect` read. See
   [test run administration](docs/test-run-administration.md).
+- **Test presets of one worktree.** Preset discovery accepts an exact
+  `worktreePath`. Without it, a project with many worktrees returns every preset
+  of each, which can exceed the size a client accepts. On the authorization
+  integration branch this is an input of `test_preset.list` on HTTP, MCP and the
+  CLI. See [reservations and MCP](docs/reservations-and-mcp.md).
 - **Node.js presets from the repository manifest, with allowlisted arguments.**
   `scripts/worktree-control-presets.json` accepts an optional `node` section
   that adds `package.json` scripts outside the default names (for example
@@ -20,6 +25,12 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   scoped and account verification requests take an optional `args` list. The
   arguments are separate argv elements, never a shell string. Presets without
   an allowlist refuse them. See [supported projects](README.md#supported-projects).
+- **A short-run slot for the test queue.** When turned on in the test-queue
+  dialog, one run with a timeout of 2 minutes or less can start while the
+  parallel limit is full, so a quick lint no longer waits for long suites. Off
+  by default; one run per worktree still applies. On the authorization
+  integration branch, `test_queue.set` and `test_queue.read` carry the setting. See
+  [short-run slot](docs/reservations-and-mcp.md#short-run-slot).
 
 ### Changed
 

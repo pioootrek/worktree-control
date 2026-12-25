@@ -23,6 +23,9 @@ export interface TestQueueView {
   failure: ReadFailure | null;
 }
 
+/** Regular slots plus the short-run slot when it is on. */
+export const testQueueSlots = (status: Pick<TestRunQueue, "limit" | "shortRunSlot">) => status.limit + (status.shortRunSlot ? 1 : 0);
+
 export const UNKNOWN_TEST_QUEUE: TestQueueView = Object.freeze({ status: null, failure: null });
 
 export const activeRun = (entry: Pick<TestRunEntry, "phase">) => entry.phase === "queued" || entry.phase === "running";

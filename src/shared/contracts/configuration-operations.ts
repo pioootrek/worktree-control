@@ -18,8 +18,8 @@ const namedPatch = z.strictObject({ ...mutation, name, values: valuesPatch });
 /**
  * D3-6, dispositions 3.5 excluding Godot Web, plus the 3.6 discovery query.
  * The runner supplies idempotency and resolves the registration's claim slot.
- * Configuration reads use only stored fields. Only a timeout write needs the
- * exact worktree in which the caller discovered its preset.
+ * Configuration reads use only stored fields. A timeout write needs the exact
+ * worktree in which the caller discovered its preset; discovery may name one.
  */
 export const configurationSchemas = Object.freeze({
   "config.read": read,
@@ -46,7 +46,7 @@ export const configurationSchemas = Object.freeze({
   "test_profile.delete": namedMutation,
   "test_preset.assign_profile": z.strictObject({ ...mutation, presetId: storedPresetId, name: name.nullable() })
     .refine(input => input.name === null || presetId.safeParse(input.presetId).success),
-  "test_preset.list": read,
+  "test_preset.list": z.strictObject({ registrationId, worktreePath: worktreePath.optional() }),
 });
 
 export type ConfigurationOperationId = keyof typeof configurationSchemas;

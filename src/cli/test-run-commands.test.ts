@@ -23,7 +23,7 @@ const base = { runId: RUN, registrationId: "reg", worktreePath: "/tree", presetI
 const full = { view: "full", ...base, signal: null, source: { queuedHead: "abcdef1", preflightHead: null, finishHead: null, attribution: "pending",
   queueComparison: "unknown", executionComparison: "unknown", processOutcome: null, reasonCodes: [] } };
 const compact = { view: "compact", ...base, source: { attribution: "pending", processOutcome: null } };
-const queue = { limit: 2, running: 1, queued: 0, available: 1, admissionAvailable: true };
+const queue = { limit: 2, shortRunSlot: false, running: 1, shortRunning: 0, queued: 0, available: 1, admissionAvailable: true };
 const each = <T>(keys: readonly string[], value: T) => Object.fromEntries(keys.map(key => [key, value]));
 const durations = ["queueMs", "prepareMs", "processMs", "cleanupMs", "finalizationMs", "totalMs"];
 const populations = ["completed_execution", "cancelled", "timed_out", "interrupted", "in_progress", "rejected", "other_incomplete"];
@@ -85,7 +85,7 @@ const cases: Record<TestRunOperationId, Case> = {
   "test_run.admin_inspect": { input: { runId: RUN }, answer: inspect(), wrong: [["another run", inspect(OTHER_RUN)]] },
   "test_run.admin_stop": { input: { runId: RUN, reason: "stuck run" }, answer: stopped(), wrong: [["another run", stopped(KEY, OTHER_RUN)], ["another request", stopped("retry-2")]] },
   "test_queue.read": { input: {}, answer: queue, wrong: [["an unknown field", { ...queue, owner: "x" }]] },
-  "test_queue.set": { input: { limit: 2 }, answer: queue, wrong: [["another limit", { ...queue, limit: 3 }]] },
+  "test_queue.set": { input: { limit: 2, shortRunSlot: false }, answer: queue, wrong: [["another limit", { ...queue, limit: 3 }], ["another short-run slot", { ...queue, shortRunSlot: true }]] },
 };
 const ids = testRunOperationIds;
 const keyed = testRunMutationIds.filter(id => id !== "test_queue.set");

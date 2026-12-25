@@ -25,7 +25,9 @@ export async function parseConfigurationCommand(args: readonly string[], stdin: 
     try {
       const result = decodeConfigurationResult(operation, raw);
       return result.registrationId === input.registrationId
-        && (!("name" in input && "name" in result) || input.name === result.name);
+        && (!("name" in input && "name" in result) || input.name === result.name)
+        && (!("worktreePath" in input && "worktrees" in result)
+          || (result.worktrees.length === 1 && result.worktrees[0]!.worktreePath === input.worktreePath));
     } catch { return false; }
   };
   return { operation, success, ...parsed };

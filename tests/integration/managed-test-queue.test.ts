@@ -34,6 +34,9 @@ describe("managed test queue through a real controller", () => {
         expect(page.worktrees.find(tree => tree.worktreePath === project.main)?.presets)
           .toContainEqual(expect.objectContaining({ id, enqueueable: true }));
       }
+      const alternate = await mcp.call<ConfigurationResult<"test_preset.list">>("test_preset_list", { registrationId: node!.id, worktreePath: node!.alternate });
+      expect(alternate.worktrees.map(tree => tree.worktreePath)).toEqual([node!.alternate]);
+      await expect(mcp.call("test_preset_list", { registrationId: node!.id, worktreePath: `${node!.alternate}-missing` })).rejects.toThrow(/worktree_unavailable/);
 
       const nodeRun = await enqueue(mcp, node!, node!.main, "node:test", "portable-node");
       const completedNode = await waitForPhase(mcp, nodeRun.runId, "passed");
@@ -78,6 +81,31 @@ describe("managed test queue through a real controller", () => {
       const sameStarted = events.findIndex(({ event, identity, mode }) => event === "start" && identity === "project-a:main" && mode === "pass");
       expect(firstFinished).toBeGreaterThanOrEqual(0);
       expect(sameStarted).toBeGreaterThan(firstFinished);
+    } finally { await mcp.close(); }
+  });
+
+  it("starts one run with a short timeout beside a full queue once the short-run slot is on", async () => {
+    fixture = await startControllerFixture(2);
+    const mcp = await fixture.mcp(undefined, "/mcp/operations");
+    try {
+      const [a, b] = fixture.projects;
+      expect(await mcp.call<TestRunQueue>("test_queue_set", { limit: 1, shortRunSlot: true })).toMatchObject({ limit: 1, shortRunSlot: true });
+      const heavy = await enqueue(mcp, a!, a!.main, "node:test:hold", "slot-heavy");
+      await waitForPhase(mcp, heavy.runId, "running");
+      // The default timeout of 15 minutes keeps a run out of the slot; a preset override of 2 minutes lets it in.
+      const long = await enqueue(mcp, a!, a!.alternate, "node:test", "slot-long");
+      const { revision } = await mcp.call<{ revision: number }>("config_read", { registrationId: b!.id });
+      await mcp.call("preset_timeout_set", { registrationId: b!.id, worktreePath: b!.main, presetId: "node:test:hold", timeoutMs: 120_000, expectedRevision: revision });
+      const short = await enqueue(mcp, b!, b!.main, "node:test:hold", "slot-short");
+      await waitForPhase(mcp, short.runId, "running");
+      expect(await mcp.call<TestRunQueue>("test_queue_read")).toMatchObject({ limit: 1, shortRunSlot: true, running: 2, shortRunning: 1, queued: 1, available: 0 });
+      expect((await read(mcp, long.runId)).phase).toBe("queued");
+
+      await fixture.releaseTestGate(b!, b!.main);
+      await waitForPhase(mcp, short.runId, "passed");
+      expect((await read(mcp, long.runId)).phase).toBe("queued");
+      await fixture.releaseTestGate(a!, a!.main);
+      await Promise.all([waitForPhase(mcp, heavy.runId, "passed"), waitForPhase(mcp, long.runId, "passed")]);
     } finally { await mcp.close(); }
   });
 
