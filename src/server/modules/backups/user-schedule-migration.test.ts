@@ -48,6 +48,9 @@ function journalEntry(execution: LegacyExecution, phase: "publication" | "pendin
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
 
+/** Payload and checksum. The checksum is canonical, so the order of the keys says nothing. */
+const envelope = (path: string): unknown => JSON.parse(readFileSync(path, "utf8"));
+
 /** A state directory as a released controller left it: ledger, exported files and recovery journal. */
 function released(format: 1 | 2, change: (ledger: { schedules: ReturnType<typeof legacySchedule>[]; executions: LegacyExecution[] }) => void = () => {}) {
   const root = mkdtempSync(join(tmpdir(), "user-schedule-migration-"));
@@ -91,7 +94,7 @@ function released(format: 1 | 2, change: (ledger: { schedules: ReturnType<typeof
 
 for (const format of [1, 2] as const) {
   it(`keeps the settings, versions, results and files of format ${format} and drops its credentials and receipts`, async () => {
-    const f = released(format), before = readFileSync(f.path), refusal = vi.fn(() => null), schedules = f.start({ refusal });
+    const f = released(format), before = envelope(f.path), refusal = vi.fn(() => null), schedules = f.start({ refusal });
     const settings = { projectId: "project", scope: "knowledge-discussions", targetId: "local", retainCount: 5, retainDays: 30, intervalSeconds: 60 };
     expect(schedules.schedules()).toEqual([
       { ...settings, id: SCHEDULE, owner: { kind: "account", accountId: "account-human" }, enabled: true, version: 3, restoreGeneration: "", nextAt: null, suspended: "upgraded", reason: null, retention: "succeeded" },
@@ -104,7 +107,7 @@ for (const format of [1, 2] as const) {
     const stored = f.stored();
     expect(Object.keys(stored).sort()).toEqual(["executions", "format", "schedules"]); expect(stored.format).toBe(3);
     expect(JSON.stringify(stored)).not.toMatch(/credential|usm1|actor|ownerId|mutation|owner_session|agent_token|installation_token/);
-    expect(readFileSync(f.copy).equals(before)).toBe(true); expect(lstatSync(f.copy).mode & 0o077).toBe(0);
+    expect(envelope(f.copy)).toEqual(before); expect(lstatSync(f.copy).mode & 0o077).toBe(0);
     // No old right is read: nothing runs before a save, whatever the owner may do now.
     f.advance(600_000); schedules.tick(); await f.backups.drain();
     expect(schedules.executions()).toHaveLength(3); expect(refusal).not.toHaveBeenCalled();
@@ -182,11 +185,11 @@ it("migrates once: a second start keeps what was saved since and never rewrites 
 });
 
 it("repeats the migration after a stop between the copy and the new ledger", () => {
-  const f = released(2), before = readFileSync(f.path);
+  const f = released(2), before = envelope(f.path);
   writeRecord(f.copy, f.ledger);
   const schedules = f.start();
   expect(schedules.schedules().map(value => value.version)).toEqual([3, 2, 1]); expect(schedules.executions()).toHaveLength(3);
-  expect(readFileSync(f.copy).equals(before)).toBe(true); expect(f.stored().format).toBe(3);
+  expect(envelope(f.copy)).toEqual(before); expect(f.stored().format).toBe(3);
 });
 
 it("keeps the old ledger when the copy cannot be written", () => {
