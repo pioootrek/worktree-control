@@ -518,11 +518,14 @@ project. Among accounts, only the human roles `maintainer` and `admin` grant
 schedules: lists leave out the others, and saving or downloading one answers as
 not found.
 
-The dashboard has no schedule view yet. Use the `user-backup` CLI command, the
-`user_backup_*` MCP tools or `POST /api/operations/<operation>`. Each needs the
-running controller. In `better-auth` mode the CLI acts as the operator and MCP
-takes agent tokens, so a person can own a schedule only by calling the HTTP
-operation with their own browser session.
+Use the **Exports** view of the [dashboard](docs/dashboard.md#exports). It
+creates, changes, resumes and switches off schedules, and shows and downloads
+their files. In `better-auth` mode it is the usual way for a person to own a
+schedule, because the CLI acts as the operator and MCP takes agent tokens.
+
+For scripts, use the `user-backup` CLI command, the `user_backup_*` MCP tools or
+`POST /api/operations/<operation>`, as shown below. Each needs the running
+controller.
 
 ### Create a schedule
 
@@ -692,7 +695,8 @@ The installation, the local operator or an `admin` account (`backups:manage`)
 can delete the file of a `succeeded`,
 `failed` or `interrupted` export, including a staging file left before
 publication. This works over CLI, HTTP and MCP
-(`user_export_recovery_*`), with the controller running:
+(`user_export_recovery_*`), with the controller running, and under **Clean up
+export files** in the **Exports** view:
 
 ```sh
 echo '{}' | worktree-control user-backup user_export.recovery_list --input-stdin
@@ -728,7 +732,7 @@ restart it first. A repeated cleanup never deletes newer files.
 | `GET /api/user-backups` | `user_backup.overview` |
 | `POST /api/user-backups` | `user_backup.save`, `.status`, `.artifact` |
 | Socket command `user-export-recovery` | `POST /api/operations/user_export.recovery_*` |
-| Dashboard schedule panel and its separate credential | CLI, MCP or HTTP until the new view exists |
+| Dashboard schedule panel and its separate credential | The **Exports** view of the dashboard |
 
 Local exports require a surviving host and filesystem.
 

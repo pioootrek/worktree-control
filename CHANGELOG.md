@@ -59,7 +59,8 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   credential, and that owner's current rights are checked before every run. The
   CLI (`user-backup`), MCP (`user_backup_*`, `user_export_recovery_*`) and
   `/api/operations` replace `/api/user-backups` and `backup user-cleanup`. The
-  dashboard has no schedule view until a new one lands. **Upgrading keeps every
+  new **Exports** view manages schedules, and reads, downloads and cleans up
+  their files. **Upgrading keeps every
   schedule, result and file, and suspends enabled schedules until they are saved
   again.** A schedule that an agent owned cannot be resumed. The old ledger is
   copied to `user-schedules.format-<n>.json`. A restore suspends every
