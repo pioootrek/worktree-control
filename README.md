@@ -622,9 +622,9 @@ records cannot be written), `changed` (saved after the run was queued),
 
 ### Upgrading from an earlier version
 
-A start in `legacy` mode leaves the schedule ledger as it is. The first start after
-the explicit upgrade rewrites it to format 3.
-Before that it copies the old ledger to
+The first start after the explicit upgrade rewrites the schedule ledger to
+format 3. If the installation is still in `legacy` mode, that waits for the first
+start in another mode. Before the rewrite, the controller copies the old ledger to
 `<database>.backup-operations/user-schedules.format-<n>.json` (`<n>` is 1 or 2;
 `worktree-control config path` prints `<database>`). Settings, versions, results,
 files and the owner, now the account with the same ID, are kept. The stored

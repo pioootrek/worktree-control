@@ -179,6 +179,7 @@ describe("who may export", () => {
       const overview = await f.ok("user_backup.overview", caller.context, {}), status = await f.ok("user_backup.status", caller.context, {});
       expect(overview.schedules.map(each => each.scheduleId), name).toEqual(allowed ? [scheduleId, uuid(1, 2)] : []);
       expect(overview.projects.map(each => each.projectId), name).toEqual(role === "admin" ? [PROJECT_A, PROJECT_B] : allowed ? [PROJECT_A] : []);
+      expect(overview.targets, name).toEqual(allowed ? ["local"] : []);
       expect(status, name).toEqual({ results: allowed ? [expect.objectContaining({ executionId })] : [], nextCursor: null });
     }
   });
@@ -204,6 +205,17 @@ describe("who may export", () => {
     const list = await f.ok("user_export.recovery_list", admin.context, {});
     expect(list.items).toEqual([{ executionId: one.executionId, state: "succeeded", recoveryState: "publication", dueAt: AT, finishedAt: AT, bytes: 10 }]);
     expect(JSON.stringify(list)).not.toMatch(/project-a|mia|schedule/);
+  });
+
+  it("an overview names no target to who may export no project, and no last result of a project the caller has lost", async () => {
+    const f = fixture(), nobody = f.caller("nel", "human", null), mia = f.maintainer("mia", PROJECT_A, PROJECT_B), { scheduleId, executionId } = f.stored(f.account(mia));
+    // The schedule has left the other project, whose run is still its last one.
+    const lastResult: UserExportResultDto = { executionId, scheduleId, projectId: PROJECT_B, version: 1, dueAt: AT, finishedAt: AT, state: "succeeded", reason: null, available: true };
+    f.hooks.answer = raw => ({ ...raw as object, schedules: (raw as { schedules: object[] }).schedules.map(each => ({ ...each, lastResult })) });
+    expect(await f.ok("user_backup.overview", nobody.context, {})).toMatchObject({ projects: [], targets: [], schedules: [] });
+    expect(await f.ok("user_backup.overview", mia.context, {})).toMatchObject({ targets: ["local"], schedules: [{ scheduleId, lastResult }] });
+    f.revoke(mia.id, PROJECT_B);
+    expect(await f.ok("user_backup.overview", mia.context, {})).toMatchObject({ projects: [{ projectId: PROJECT_A }], targets: ["local"], schedules: [{ scheduleId, projectId: PROJECT_A, lastResult: null }] });
   });
 
   it("full authority uses every operation on every owner's schedule and keeps the owner", async () => {
@@ -285,6 +297,9 @@ describe("a schedule of someone else", () => {
     expect((await f.ok("user_backup.status", mia.context, { limit: 3 })).nextCursor).toBeNull();
     const all = await f.ok("user_backup.status", f.world.operator(), { limit: 100 });
     expect(all.results).toHaveLength(8);
+    // One schedule's results are its own alone, though the account has others.
+    const { scheduleId } = first.results[0]!;
+    expect((await f.ok("user_backup.status", mia.context, { scheduleId })).results.map(each => each.executionId)).toEqual([mine[0]]);
   });
 
   it("pages the recoverable files by execution", async () => {

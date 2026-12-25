@@ -3180,12 +3180,13 @@ async function userBackupRoles({ admin, reader }, projectId) {
   try {
     assert.deepEqual(await human("user_backup.save", input), hiddenWrite, `${label}: no role, no schedule`);
     await change("role.grant");
-    const created = testRunValue(await human("user_backup.save", input, key), `${label}: create`), { scheduleId } = created;
+    const asked = Date.now(), created = testRunValue(await human("user_backup.save", input, key), `${label}: create`), { scheduleId } = created;
     assert.deepEqual(created, { scheduleId, projectId, version: 1 }, `${label}: the receipt`);
     assert.deepEqual(testRunValue(await human("user_backup.save", input, key), `${label}: replay`), created, `${label}: the key returns its first receipt`);
     const latest = async () => testRunValue(await human("user_backup.status", { limit: 1 }), `${label}: status`).results[0];
     const exported = await wait(async () => { const result = await latest(); return result?.finishedAt ? result : null; }, 90_000);
     assert.deepEqual([exported.scheduleId, exported.state, exported.available], [scheduleId, "succeeded", true], `${label}: the export succeeded`);
+    assert(Date.parse(exported.dueAt) >= asked + 60_000, `${label}: the first export is due one interval after the save`);
     const { executionId } = exported, artifact = testRunValue(await human("user_backup.artifact", { executionId }), `${label}: the owner reads the file`);
     assert.deepEqual([artifact.executionId, artifact.data.project.id], [executionId, projectId], `${label}: the file is that of the project`);
 

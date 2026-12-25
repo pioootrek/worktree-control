@@ -424,8 +424,8 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   }
   try {
     const restoreBoundary = controllerRestoreBoundary(paths.databasePath);
-    // An installation before its upgrade has no operations and no grants to decide an owner with, and may still
-    // return to the previous release: its schedule ledger stays as it is.
+    // An upgraded installation still in `legacy` mode has no operations to save a schedule with: its ledger stays as
+    // it is until a mode is chosen.
     if (authentication.mode() !== "legacy") userSchedules = new UserSchedules(userBackupPolicy, backups, {
       restoreGeneration: () => restoreBoundary.generation,
       refusal: scheduleOwnerRefusal(store, () => authentication.mode()),

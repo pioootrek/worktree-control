@@ -342,7 +342,7 @@ describe("export schedules on the mounted transports (D3-10)", () => {
     await w.f.revoke("mia"); await w.f.grant("mia", "maintainer", "project-b");
     expect(await move()).toEqual(masked("user_backup.save"));
     expect(await w.call("api", "user_backup.artifact", { executionId }, mia)).toEqual(masked("user_backup.artifact"));
-    expect(await own(w, mia)).toMatchObject([{ scheduleId, projectId: "project-b", version: 2 }]);
+    expect(await own(w, mia)).toMatchObject([{ scheduleId, projectId: "project-b", version: 2, lastResult: null }]);
     await w.nothingLeaked();
   }, 30_000);
 

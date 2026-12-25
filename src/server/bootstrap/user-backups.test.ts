@@ -194,6 +194,8 @@ describe("the ports of the export operations", () => {
     expect(commit).toHaveBeenCalledOnce();
     expect(refused(() => f.ports.artifact(executionId)).reason).toBe("user_export_not_found");
     for (const text of [f.root, f.project.id, "alice", "Private", "local", "Fixture project"]) expect(JSON.stringify(answers)).not.toContain(text);
+    // Maintenance stops the change alone: what there is to recover stays readable.
     f.maintain(); expect(refused(() => f.ports.recoveryCleanup({ executionId, confirmation: preview.confirmation }, commit)).reason).toBe("user_backups_busy");
+    expect(() => f.ports.recoverable()).not.toThrow();
   });
 });
