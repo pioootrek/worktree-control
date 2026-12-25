@@ -7,14 +7,16 @@ import { executionId, scheduleId } from "./user-backup-fixture";
 import { FAILED_RUN, MEMORY, mountWorld, STOREFRONT, TASK, WEB, type SessionName } from "./shots-world";
 
 /**
- * Pictures of every view for a person to look at: both kinds of session, two widths, both themes, and Polish once.
+ * Pictures of every view for a person to look at: both kinds of session, a wide and a narrow screen, both themes, and Polish once.
  * Run by `pnpm test:ui:shots` alone. Beside the pictures it checks only that no view is wider than the screen and that
  * the page asked for nothing the fixture refuses.
  */
 
-const PASSES: readonly { width: number; theme: "light" | "dark"; locale: Locale }[] = [
+const PASSES: readonly { width: number; theme: "light" | "dark"; locale: Locale; view?: string }[] = [
   { width: 1440, theme: "light", locale: "en" }, { width: 1440, theme: "dark", locale: "en" }, { width: 320, theme: "light", locale: "en" }, { width: 320, theme: "dark", locale: "en" },
   { width: 1440, theme: "light", locale: "pl" }, { width: 320, theme: "light", locale: "pl" },
+  // The usual width of a phone, for the view with the most states.
+  { width: 390, theme: "light", locale: "en", view: "exports" }, { width: 390, theme: "dark", locale: "en", view: "exports" },
 ];
 const SESSIONS: readonly SessionName[] = ["installation", "maintainer"];
 
@@ -58,7 +60,7 @@ async function dress(page: Page, theme: "light" | "dark", locale: Locale) {
   ] as [string, string][]);
 }
 
-for (const session of SESSIONS) for (const { width, theme, locale } of PASSES) {
+for (const session of SESSIONS) for (const { width, theme, locale, view } of PASSES) {
   const pass = `${session}-${width}-${theme}-${locale}`;
   test(`shows ${pass}`, { tag: "@shots" }, async ({ page }) => {
     const t = (key: TranslationKey) => translate(locale, key);
@@ -78,7 +80,7 @@ for (const session of SESSIONS) for (const { width, theme, locale } of PASSES) {
     const { errors, vault, userBackups } = await mountWorld(page, session);
 
     for (const { name, search, title, only } of VIEWS) {
-      if (only && only !== session) continue;
+      if ((only && only !== session) || (view && view !== name)) continue;
       await open(page, search, t(title));
       await shoot(name, true);
 
@@ -213,6 +215,8 @@ for (const session of SESSIONS) for (const { width, theme, locale } of PASSES) {
         await shoot("comparison", true);
       }
     }
+    expect.soft(errors, "requests the fixture refused").toEqual([]);
+    if (view) return;
 
     await open(page, `?view=knowledge&knowledgeProject=${STOREFRONT}&knowledgeTab=memory&record=${MEMORY}`, t("knowledge.title"));
     await page.getByText(t("knowledge.history"), { exact: true }).click();

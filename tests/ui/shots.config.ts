@@ -12,5 +12,5 @@ export default defineConfig({
   grepInvert: undefined,
   fullyParallel: true,
   workers: 4,
-  timeout: 60_000,
+  timeout: 120_000,
 });

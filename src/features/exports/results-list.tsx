@@ -7,13 +7,12 @@ import { FilterSelect } from "@/components/filter-select";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { ViewEmpty, ViewFailed, ViewLoading, ViewStale } from "@/components/view-state";
-import { formatInterval } from "@/features/backups/backup-model";
 import { Busy } from "@/features/configuration/section-parts";
 import { useI18n } from "@/i18n/provider";
 import type { UserExportResultDto, UserScheduleDto } from "@/shared/contracts/user-backup-results";
 import { downloadExport } from "./download-export";
 import { ExportPreview } from "./export-preview";
-import { RESULT_REASON_KEYS } from "./exports-model";
+import { cadence, RESULT_REASON_KEYS } from "./exports-model";
 import { ResultState } from "./result-state";
 import { ExportsFailure, type ExportsSession } from "./use-exports-session";
 import { useResults } from "./use-results";
@@ -35,7 +34,7 @@ export function ResultsList({ session, schedules, scheduleId, onSchedule, revisi
 }) {
   const { t, locale } = useI18n();
   const options = schedules.map(schedule => [
-    schedule.scheduleId, `${projectName(schedule.projectId)} · ${formatInterval(locale, schedule.intervalSeconds)}`,
+    schedule.scheduleId, `${projectName(schedule.projectId)} · ${cadence(schedule.intervalSeconds, t, locale)}`,
   ] as const);
   return (
     <div className="grid min-w-0 gap-3" data-export-results>

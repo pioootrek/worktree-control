@@ -18,7 +18,7 @@ import { cn } from "@/lib/utils";
 import { USER_BACKUP_MAX_INTERVAL_SECONDS } from "@/shared/contracts/user-backup-operations";
 import type { UserScheduleDto } from "@/shared/contracts/user-backup-results";
 import {
-  changedFields, draftInterval, draftOf, draftProblems, draftSettings, FIELD_KEYS, INTERVAL_PRESETS, INTERVAL_UNITS, minimumInterval, newDraft, overlaps, rebaseDraft, retentionLimits, settingsRecord,
+  cadence, changedFields, draftInterval, draftOf, draftProblems, draftSettings, FIELD_KEYS, INTERVAL_PRESETS, INTERVAL_UNITS, minimumInterval, newDraft, overlaps, rebaseDraft, retentionLimits, settingsRecord,
   type DraftProblem, type ExportsOverview, type IntervalPreset, type IntervalUnit, type ScheduleDraft, type ScheduleSave,
 } from "./exports-model";
 import { ExportsFailure, unsettled, type ExportsSession } from "./use-exports-session";
@@ -188,8 +188,8 @@ export function ScheduleEditor({ session, overview, schedule, now, projectName, 
               </Select>
             </div>
           )}
-          <Note id={`${id}-interval-note`} problem={intervalProblem === null ? null : t(intervalProblem === "interval" ? "exports.problem.interval" : intervalProblem === "intervalShort" ? "exports.problem.intervalShort" : "exports.problem.intervalLong", { least: formatInterval(locale, least), most: formatInterval(locale, USER_BACKUP_MAX_INTERVAL_SECONDS) })}>
-            {t("exports.intervalHint", { least: formatInterval(locale, least) })}
+          <Note id={`${id}-interval-note`} problem={intervalProblem === null ? null : t(intervalProblem === "interval" ? "exports.problem.interval" : intervalProblem === "intervalShort" ? "exports.problem.intervalShort" : "exports.problem.intervalLong", { least: cadence(least, t, locale), most: formatInterval(locale, USER_BACKUP_MAX_INTERVAL_SECONDS, "long") })}>
+            {t("exports.intervalHint", { least: cadence(least, t, locale) })}
           </Note>
         </fieldset>
 
@@ -218,7 +218,7 @@ export function ScheduleEditor({ session, overview, schedule, now, projectName, 
       {moved && <Alert role="note" data-export-moved><TriangleAlert aria-hidden /><AlertDescription className="max-w-prose">{t("exports.moved", { project: projectName(base.projectId), target: base.targetId })}</AlertDescription></Alert>}
       <p className="flex max-w-prose items-start gap-2 text-sm" data-export-summary>
         <CalendarClock aria-hidden className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-        <span>{!enabled ? t("exports.summary.off") : first === null || problems.length > 0 ? t("exports.summary.incomplete") : `${resumes ? `${t("exports.summary.resumes")} ` : ""}${t("exports.summary.first", { time: first, interval: formatInterval(locale, seconds!) })}`}</span>
+        <span>{!enabled ? t("exports.summary.off") : first === null || problems.length > 0 ? t("exports.summary.incomplete") : `${resumes ? `${t("exports.summary.resumes")} ` : ""}${t("exports.summary.first", { time: first, interval: cadence(seconds!, t, locale) })}`}</span>
       </p>
       <FailureNotice message={failure} />
       {busy && !saving && <p className="text-sm text-muted-foreground">{t("exports.reason.busy")}</p>}

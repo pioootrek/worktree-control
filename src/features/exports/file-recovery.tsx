@@ -34,16 +34,23 @@ export function FileRecovery({ session, notify, onDeleted }: { session: ExportsS
   );
 }
 
+/** Focuses the last action of a file, or once the file is gone the next file, or the title of the part. */
+function focusFile(executionId: string) {
+  const part = document.querySelector("[data-export-recovery]");
+  const actions = [...(part?.querySelectorAll<HTMLElement>(`[data-export-file="${CSS.escape(executionId)}"] button`) ?? [])];
+  (actions.at(-1) ?? part?.querySelector<HTMLElement>("[data-export-file] button") ?? part?.querySelector("button"))?.focus();
+}
+
 function RecoverableFiles({ session, notify, onDeleted }: Parameters<typeof FileRecovery>[0]) {
   const { t, locale } = useI18n();
   const [files, setFiles] = useState<Files | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [pending, setPending] = useState<string | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
+  const [confirming, setConfirming] = useState(false);
   /** What a file's preview or deletion was refused with, and the deletion whose outcome is open. */
   const [refused, setRefused] = useState<{ executionId: string; message: string; again: Cleanup | null } | null>(null);
   const alive = useRef<AbortController | null>(null);
-  const list = useRef<HTMLUListElement>(null);
 
   const read = useCallback(async (cursor: string | null) => {
     const signal = alive.current?.signal;
@@ -71,6 +78,7 @@ function RecoverableFiles({ session, notify, onDeleted }: Parameters<typeof File
     setRefused(null);
     try {
       setPreview(await session.read("user_export.recovery_preview", { executionId }));
+      setConfirming(true);
     } catch (cause) {
       if (!(cause instanceof ExportsFailure)) throw cause;
       setRefused({ executionId, message: cause.message, again: null });
@@ -86,12 +94,12 @@ function RecoverableFiles({ session, notify, onDeleted }: Parameters<typeof File
       notify(t("exports.recovery.deleted", { size: formatBytes(bytes) ?? "" }));
       setFiles(current => current && { ...current, items: current.items.filter(({ executionId }) => executionId !== input.executionId) });
       onDeleted();
-      requestAnimationFrame(() => list.current?.querySelector<HTMLElement>("button")?.focus());
     } catch (cause) {
       if (!(cause instanceof ExportsFailure)) throw cause;
       setRefused({ executionId: input.executionId, message: cause.message, again: unsettled(cause) ? input : null });
     } finally {
       setPending(null);
+      requestAnimationFrame(() => { if (document.activeElement === document.body) focusFile(input.executionId); });
     }
   };
 
@@ -100,7 +108,7 @@ function RecoverableFiles({ session, notify, onDeleted }: Parameters<typeof File
   if (files.items.length === 0 && files.nextCursor === null) return <ViewEmpty title={t("exports.recovery.none")} />;
   return (
     <div className="grid min-w-0 gap-3">
-      <ul ref={list} className="min-w-0 divide-y rounded-lg border text-sm" aria-label={t("exports.recovery.files")}>
+      <ul className="min-w-0 divide-y rounded-lg border text-sm" aria-label={t("exports.recovery.files")}>
         {files.items.map(({ executionId, state, dueAt, bytes }) => (
           <li key={executionId} className="grid min-w-0 gap-2 px-3 py-2.5 sm:px-4" data-export-file={executionId}>
             <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2">
@@ -119,9 +127,9 @@ function RecoverableFiles({ session, notify, onDeleted }: Parameters<typeof File
       </ul>
       {failure !== null && <Alert variant="destructive"><AlertDescription>{failure}</AlertDescription></Alert>}
       {files.nextCursor !== null && <Button type="button" variant="outline" size="sm" className="justify-self-center" disabled={pending !== null} onClick={() => void read(files.nextCursor)}>{t("exports.recovery.more")}</Button>}
-      <ConfirmDialog open={preview !== null} onOpenChange={open => { if (!open) setPreview(null); }} title={t("exports.recovery.confirm")}
+      <ConfirmDialog open={confirming} onOpenChange={setConfirming} title={t("exports.recovery.confirm")}
         description={t(preview?.eligible === false ? "exports.recovery.already" : "exports.recovery.confirmText")} confirmLabel={t("exports.recovery.delete")} disabled={preview?.eligible !== true}
-        onCloseAutoFocus={event => { event.preventDefault(); if (preview) document.querySelector<HTMLElement>(`[data-export-file="${CSS.escape(preview.executionId)}"] button`)?.focus(); }}
+        onCloseAutoFocus={event => { event.preventDefault(); if (preview) focusFile(preview.executionId); }}
         onConfirm={() => { if (preview) void remove({ executionId: preview.executionId, confirmation: preview.confirmation }); }}>
         {preview && (
           <div className="grid gap-3" data-export-file-preview>

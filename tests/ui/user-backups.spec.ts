@@ -163,7 +163,7 @@ test("the operator's limits stand beside each field, and a wrong value never lea
   const { sent, userBackups } = await openExports(page, { state: { targets: ["local", "archive"], policy: { enabled: true, minIntervalSeconds: 7_200, maxSchedules: 4, maxBytes: 1, timeoutSeconds: 1, queueLimit: 1, retainCount: 20, retainDays: 14 } } });
   await page.locator("[data-export-new]").click();
   const form = editor(page);
-  await expect(form).toContainText(en("exports.intervalHint", { least: "2 hours" }));
+  await expect(form).toContainText(en("exports.intervalHint", { least: "every 2 hours" }));
   await expect(form.getByRole("radio", { name: en("exports.every.hourly"), exact: true })).toBeDisabled();
   await expect(form.getByLabel(en("exports.field.retainDays"), { exact: true })).toHaveValue("14");
   await form.getByRole("radio", { name: en("exports.every.custom"), exact: true }).check();
@@ -171,7 +171,7 @@ test("the operator's limits stand beside each field, and a wrong value never lea
   await amount.fill("30");
   await form.getByRole("combobox", { name: en("exports.custom.unit") }).click();
   await page.getByRole("option", { name: en("exports.unit.minutes"), exact: true }).click();
-  await expect(form).toContainText(en("exports.problem.intervalShort", { least: "2 hours" }));
+  await expect(form).toContainText(en("exports.problem.intervalShort", { least: "every 2 hours" }));
   await form.getByLabel(en("exports.field.retainCount"), { exact: true }).fill("21");
   await expect(form).toContainText(en("exports.problem.range", { most: 20 }));
   await page.locator("[data-export-save]").click();
@@ -222,7 +222,7 @@ for (const locale of ["en", "pl"] as const) {
 test("a schedule the operator's rules no longer allow can only be switched off or changed", async ({ page }) => {
   await openExports(page, { state: { schedules: [own(1, { targetId: "gone", reason: "policy" }), own(2, { enabled: false, intervalSeconds: 60, nextAt: null })] } });
   await expect(row(page, 1).locator("[data-export-faults]")).toContainText(en("exports.fault.target", { target: "gone" }));
-  await expect(row(page, 2).locator("[data-export-faults]")).toContainText(en("exports.fault.interval", { interval: "1 hour" }));
+  await expect(row(page, 2).locator("[data-export-faults]")).toContainText(en("exports.fault.interval", { interval: "every hour" }));
   await expect(row(page, 1).getByRole("switch")).toBeEnabled();
   await expect(row(page, 2).getByRole("switch")).toBeDisabled();
   await page.locator(`[data-export-edit="${scheduleId(1)}"]`).click();
@@ -392,6 +392,7 @@ test("the recovery is read only when opened, names nobody, and deletes a file af
   await button(file, en("exports.sendAgain")).click();
   await expect(file).toHaveCount(0);
   await expect(part.locator("[data-export-file]")).toHaveCount(1);
+  await expect(part.locator("[data-export-file]").getByRole("button")).toBeFocused();
   const [first, second] = sent("user_export.recovery_cleanup");
   expect([second!.idempotencyKey, second!.body]).toEqual([first!.idempotencyKey, first!.body]);
   expect(errors).toEqual([]);
@@ -428,7 +429,7 @@ test("says what is missing before there can be a schedule", async ({ page }) => 
 
 test("a refused read says why, and a failed one keeps what was read", async ({ page }) => {
   const { userBackups } = await openExports(page, { state: { schedules: [own(1)], override: () => systemRefusal("unavailable", 503, "user_backups_failed", null) } });
-  await expect(page.getByRole("heading", { name: en("exports.unread"), exact: true })).toBeVisible();
+  await expect(page.getByText(en("exports.unread"), { exact: true })).toBeVisible();
   await expect(page.locator("[data-exports-view]")).toContainText(en("exports.reason.failed"));
   userBackups.override = null;
   await button(page, en("viewState.retry")).click();
@@ -448,10 +449,12 @@ test("follows a running export at a slowing pace, and stops once it is over", as
   const before = reads();
   await page.clock.runFor(6_000);
   await expect.poll(reads).toBe(before + 1);
+  // The next pause starts once the answer is drawn.
+  await expect(page.locator("[data-exports-view] [aria-busy]")).toHaveCount(0);
   await page.clock.runFor(6_000);
   expect(reads()).toBe(before + 1);
   userBackups.schedules[0]!.lastResult = exportResult(1, schedule, { dueAt: from(-1_000) });
-  await page.clock.runFor(5_000);
+  await page.clock.runFor(6_000);
   await expect(row(page, 1)).toHaveAttribute("data-state", "onTime");
   const after = reads();
   await page.clock.runFor(10 * 60_000);
@@ -461,7 +464,7 @@ test("follows a running export at a slowing pace, and stops once it is over", as
 test("a controller without a free large slot leaves the schedules on screen, and is asked again by itself", async ({ page }) => {
   const { sent, userBackups } = await openExports(page, { clock: true, state: { schedules: [own(1)], override: () => systemRefusal("busy", 503, "listener_capacity", null) } });
   // Nothing was read yet, so there is only the reason; the next try comes without a click.
-  await expect(page.getByRole("heading", { name: en("exports.unread"), exact: true })).toBeVisible();
+  await expect(page.getByText(en("exports.unread"), { exact: true })).toBeVisible();
   userBackups.override = null;
   await page.clock.runFor(5_000);
   await expect(row(page, 1)).toBeVisible();

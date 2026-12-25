@@ -7,14 +7,13 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
-import { formatInterval } from "@/features/backups/backup-model";
 import { Busy } from "@/features/configuration/section-parts";
 import type { TranslationKey } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import type { UserScheduleDto } from "@/shared/contracts/user-backup-results";
 import {
-  FAULT_KEYS, policyFaults, RESULT_REASON_KEYS, scheduleState, sortSchedules, SUSPENSION_KEYS, switched, tooManyOn, type ExportsOverview, type ScheduleSave, type ScheduleState,
+  cadence, FAULT_KEYS, policyFaults, RESULT_REASON_KEYS, scheduleState, sortSchedules, SUSPENSION_KEYS, switched, tooManyOn, type ExportsOverview, type ScheduleSave, type ScheduleState,
 } from "./exports-model";
 import { ResultState } from "./result-state";
 import { ExportsFailure, unsettled, type ExportsSession } from "./use-exports-session";
@@ -97,7 +96,6 @@ function ScheduleRow({ schedule, overview, now, projectName, pending, locked, fa
   /** Switching off is always allowed; anything else needs the operator's policy. */
   const startable = policy.enabled && faults.length === 0 && !busy;
   const ownerName = owner.kind === "account" ? owner.accountId : t(`exports.owner.${owner.kind}`);
-  const every = t("exports.every", { interval: formatInterval(locale, intervalSeconds) });
 
   return (
     <li className="@container grid min-w-0 gap-3 px-3 py-3 sm:px-4" data-export-schedule={scheduleId} data-state={state.kind}>
@@ -105,8 +103,8 @@ function ScheduleRow({ schedule, overview, now, projectName, pending, locked, fa
         <div className="min-w-0">
           <h3 className="font-medium wrap-anywhere">{name}</h3>
           <p className={cn("mt-0.5 flex items-center gap-1.5 text-sm font-medium", colour)}><Icon aria-hidden className="size-4 shrink-0" />{t(key)}</p>
-          <p className="mt-1 text-xs text-muted-foreground">
-            {every}{(targets.length > 1 || !targets.includes(targetId)) && ` · ${t("exports.to", { target: targetId })}`} · {t("exports.keeps", { count: retainCount, days: retainDays })}
+          <p className="mt-1 text-xs text-muted-foreground first-letter:uppercase">
+            {cadence(intervalSeconds, t, locale)}{(targets.length > 1 || !targets.includes(targetId)) && ` · ${t("exports.to", { target: targetId })}`} · {t("exports.keeps", { count: retainCount, days: retainDays })}
           </p>
           {!own && <Badge variant="outline" className="mt-1.5 max-w-full" title={ownerName}><UserRound aria-hidden /><span className="truncate">{t("exports.ownerIs", { owner: ownerName })}</span></Badge>}
         </div>
@@ -151,7 +149,7 @@ function ScheduleRow({ schedule, overview, now, projectName, pending, locked, fa
         <div id={`${id}-faults`} className="grid gap-1 text-sm" data-export-faults>
           <p className="font-medium">{t("exports.faults")}</p>
           <ul className="grid max-w-prose list-disc gap-0.5 pl-5 text-muted-foreground">
-            {faults.map(fault => <li key={fault}>{t(FAULT_KEYS[fault], { target: targetId, interval: formatInterval(locale, policy.minIntervalSeconds), count: policy.retainCount, days: policy.retainDays })}</li>)}
+            {faults.map(fault => <li key={fault}>{t(FAULT_KEYS[fault], { target: targetId, interval: cadence(policy.minIntervalSeconds, t, locale), count: policy.retainCount, days: policy.retainDays })}</li>)}
           </ul>
         </div>
       )}

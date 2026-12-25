@@ -1,7 +1,7 @@
 "use client";
 
 import { CalendarPlus, History, Info, RefreshCw } from "lucide-react";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { CopyButton } from "@/components/copy-button";
 import { Button } from "@/components/ui/button";
@@ -14,7 +14,7 @@ import { useLeave } from "@/features/navigation/unsaved-changes";
 import type { ProjectReadCredential } from "@/features/projects/project-reads-client";
 import { useI18n } from "@/i18n/provider";
 import type { UserScheduleDto } from "@/shared/contracts/user-backup-results";
-import { exportsVerdict, formatUntil, newScheduleBlocker, nextExport, type ExportsOverview } from "./exports-model";
+import { cadence, exportsVerdict, formatUntil, newScheduleBlocker, nextExport, type ExportsOverview } from "./exports-model";
 import { FileRecovery } from "./file-recovery";
 import { ResultsList } from "./results-list";
 import { ScheduleEditor } from "./schedule-editor";
@@ -76,12 +76,21 @@ function Schedules({ session, projects, notify, deleted }: { session: ExportsSes
     const scheduleId = editing?.schedule?.scheduleId;
     setEditing(null);
     setTab("schedules");
-    requestAnimationFrame(() => {
+    const focus = () => {
       const row = scheduleId === undefined ? null : document.querySelector<HTMLElement>(`[data-export-edit="${CSS.escape(scheduleId)}"]`);
       (row ?? document.querySelector<HTMLElement>("[data-export-new]:not(:disabled)"))?.focus();
-    });
+    };
+    requestAnimationFrame(focus);
+    return focus;
   }, [editing]);
-  const saved = useCallback(() => { close(); refresh(); }, [close, refresh]);
+  /** The first schedule replaces the empty view, and the focused button with it, once it is read. */
+  const refocus = useRef<(() => void) | null>(null);
+  const saved = useCallback(() => { refocus.current = close(); refresh(); }, [close, refresh]);
+  useEffect(() => {
+    const focus = refocus.current;
+    refocus.current = null;
+    if (document.activeElement === document.body) focus?.();
+  }, [overview]);
 
   useCommands("view", useMemo<Command[]>(() => [
     ...(creatable ? [{ id: "exports.new", title: t("exports.new"), icon: CalendarPlus, shortcut: "n", run: create, ...(blocked === null ? {} : { disabled: blocked }) }] : []),
@@ -145,7 +154,7 @@ const OPTIONS = "--user-backup-enabled --user-backup-scopes knowledge-discussion
 
 /** The operator has not turned the export schedules on: what that takes, and that nothing is lost. */
 function SwitchedOff({ overview, alone = false }: { overview: ExportsOverview; alone?: boolean }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   return (
     <section aria-labelledby="exports-off" className="grid min-w-0 gap-3 rounded-lg border p-4 sm:p-5" data-exports-off>
       <div className="grid gap-1">
@@ -154,7 +163,7 @@ function SwitchedOff({ overview, alone = false }: { overview: ExportsOverview; a
       </div>
       <p className="max-w-prose text-sm">{t("exports.off.options")}</p>
       <div className="flex min-w-0 max-w-prose items-start gap-1 rounded-md bg-muted px-3 py-2"><code className="min-w-0 flex-1 text-xs leading-6 wrap-anywhere">{OPTIONS}</code><CopyButton value={OPTIONS} label={t("exports.off.copy")} /></div>
-      <p className="max-w-prose text-xs text-muted-foreground">{t("exports.off.optional", { least: Math.round(overview.policy.minIntervalSeconds / 60), schedules: overview.policy.maxSchedules })}</p>
+      <p className="max-w-prose text-xs text-muted-foreground">{t("exports.off.optional", { least: cadence(overview.policy.minIntervalSeconds, t, locale), schedules: overview.policy.maxSchedules })}</p>
     </section>
   );
 }

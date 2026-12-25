@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { translate, type TranslationKey } from "@/i18n/messages";
+import { translate, type Locale, type TranslationKey } from "@/i18n/messages";
 import { parseUserBackupInput } from "@/shared/contracts/user-backup-operations";
 import type { UserExportResultDto, UserScheduleDto } from "@/shared/contracts/user-backup-results";
 import {
-  appendResults, changedFields, draftInterval, draftOf, draftProblems, draftSettings, exportFileName, exportsVerdict, formatUntil, markWords, mergeResults, newDraft, newScheduleBlocker, nextExport,
+  appendResults, cadence, changedFields, draftInterval, draftOf, draftProblems, draftSettings, exportFileName, exportsVerdict, formatUntil, markWords, mergeResults, newDraft, newScheduleBlocker, nextExport,
   nextReadIn, overlaps, policyFaults, POLL_FIRST_MS, POLL_MAX_MS, rebaseDraft, scheduleState, searchContent, searchWords, sortSchedules, switched, tooManyOn, writeFailureText,
   type ExportContent, type ExportsOverview,
 } from "./exports-model";
@@ -188,6 +188,12 @@ describe("the content of an export", () => {
 describe("texts", () => {
   it("says the time left in one unit", () => {
     expect([-1, 0.5, 45, 90, 47 * 60, 72 * 60].map(minutes => formatUntil("en", NOW + minutes * 60_000, NOW))).toEqual([null, "in 1 minute", "in 45 minutes", "in 2 hours", "in 47 hours", "in 3 days"]);
+  });
+
+  it("says how often as a sentence does, in both languages", () => {
+    const said = (locale: Locale) => [60, 5_400, 3_600, 7_200, 86_400, 604_800].map(seconds => cadence(seconds, (key, values) => translate(locale, key, values), locale).replace(/\s/g, " "));
+    expect(said("en")).toEqual(["every minute", "every 90 minutes", "every hour", "every 2 hours", "every day", "every week"]);
+    expect(said("pl")).toEqual(["co minutę", "co 90 minut", "co godzinę", "co 2 godziny", "co dzień", "co tydzień"]);
   });
 
   it("explains a known reason alone, and an open outcome always", () => {

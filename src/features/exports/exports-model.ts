@@ -252,7 +252,7 @@ export const FIELD_KEYS = Object.freeze({
 /** The settings as named, readable fields, for a difference. */
 export function settingsRecord(settings: Omit<UserScheduleSettings, "scope">, projectName: (projectId: string) => string, t: Translate, locale: Locale): DiffRecord {
   return {
-    projectId: projectName(settings.projectId), targetId: settings.targetId, interval: formatInterval(locale, settings.intervalSeconds),
+    projectId: projectName(settings.projectId), targetId: settings.targetId, interval: cadence(settings.intervalSeconds, t, locale),
     retainCount: settings.retainCount, retainDays: settings.retainDays, enabled: t(settings.enabled ? "exports.on" : "exports.off"),
   };
 }
@@ -321,6 +321,12 @@ export function exportFileName(projectName: string, dueAt: string): string {
 }
 
 // Texts -----------------------------------------------------------------------------
+
+const ONE_UNIT: Readonly<Record<number, TranslationKey>> = Object.freeze({ 60: "exports.cadence.minute", [HOUR]: "exports.cadence.hour", [DAY]: "exports.cadence.day", [7 * DAY]: "exports.cadence.week" });
+
+/** How often, as a sentence says it: "every day", "every 90 minutes". */
+export const cadence = (seconds: number, t: Translate, locale: Locale): string =>
+  t(ONE_UNIT[seconds] ?? "exports.cadence.other", { interval: formatInterval(locale, seconds, "long") });
 
 /** The time left until `at`, in the largest unit that says enough; null once it passed. */
 export function formatUntil(locale: Locale, at: number, now: number): string | null {
