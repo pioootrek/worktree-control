@@ -116,7 +116,7 @@ describe("project transfers for their two surfaces", () => {
     const bytes = () => statSync(join(directory, "project.json")).size + Buffer.byteLength(`${MARK} bytes`);
 
     const exported = await source.run(EXPORT, { projectId: PROJECT, directory }, { context: await context(source) });
-    expect(exported).toEqual({ ok: true, value: { projectId: PROJECT, format: 1, counts, bytes: bytes() } });
+    expect(exported).toEqual({ ok: true, replayed: false, value: { projectId: PROJECT, format: 1, counts, bytes: bytes() } });
     expect(source.published).toEqual([]);
     expect(beside(source)).toEqual(["bundle"]);
     for (const entry of readdirSync(directory, { recursive: true, withFileTypes: true })) {
@@ -129,7 +129,7 @@ describe("project transfers for their two surfaces", () => {
     const before = await target.durable();
     const again = await target.run(IMPORT, { projectId: PROJECT, directory }, { context: await context(target) });
     const { history: _history, ...records } = counts; void _history;
-    expect(again).toEqual({ ok: true, value: { projectId: PROJECT, format: 1, counts, bytes: bytes(), added: none, present: records } });
+    expect(again).toEqual({ ok: true, replayed: false, value: { projectId: PROJECT, format: 1, counts, bytes: bytes(), added: none, present: records } });
     expect(target.published.slice(1)).toEqual([{ changed: PROJECT }]);
     expect(await target.durable()).toEqual(before);
   });
@@ -155,7 +155,7 @@ describe("project transfers for their two surfaces", () => {
     };
     for (const [id, role, projectId, outcome] of [
       ["stranger", undefined, PROJECT, refused("not_found", "resource_not_found")], ["neighbour", "maintainer", "project-a", refused("not_found", "resource_not_found")],
-      ["reader", "reader", PROJECT, refused("forbidden", "permission_denied")], ["operator", "operator", PROJECT, refused("forbidden", "permission_denied")],
+      ["reader", "reader", PROJECT, refused("forbidden", "permission_denied")], ["runner", "operator", PROJECT, refused("forbidden", "permission_denied")],
       ["maintainer", "maintainer", PROJECT, { ok: true }], ["admin", "admin", "*", { ok: true }],
     ] as const) {
       const context = await as(target, id, role, projectId);
@@ -177,7 +177,7 @@ describe("project transfers for their two surfaces", () => {
   it("gives the installation token full authority in token mode and an agent without a grant none", async () => {
     const { directory } = await bundle(), target = await installation("token");
     const installationToken = await target.mint("api", presentedBearer(target.f.installationSecret));
-    const agent = await target.mint("api", await target.f.agent("bot"));
+    const agent = await target.mint("mcp", await target.f.agent("bot"));
     expect(await target.run(target.lifted(CREATE), { directory }, { context: agent })).toMatchObject(refused("forbidden", "permission_denied"));
     expect(await target.run(target.lifted(CREATE), { directory }, { context: installationToken })).toMatchObject({ ok: true });
     expect(await target.run(target.lifted(IMPORT), { projectId: PROJECT, directory }, { context: agent })).toMatchObject(refused("not_found", "resource_not_found"));
@@ -217,7 +217,7 @@ describe("a transfer whose authority or caller goes away", () => {
     const first = await target.run(target.lifted(EXPORT), input, { context, key: "once" });
     expect(first).toMatchObject({ ok: true });
     // The destination exists now, so only the kept result can answer.
-    expect(await target.run(target.lifted(EXPORT), input, { context, key: "once" })).toEqual(first);
+    expect(await target.run(target.lifted(EXPORT), input, { context, key: "once" })).toEqual({ ...first, replayed: true });
     expect(await target.run(target.lifted(EXPORT), input, { context, key: "twice" })).toMatchObject(refused("conflict", "export_destination_exists"));
     await target.f.revoke("mover");
     expect(await target.run(target.lifted(EXPORT), input, { context, key: "once" })).toMatchObject(refused("not_found", "resource_not_found"));
@@ -349,15 +349,19 @@ describe("transfer refusals", () => {
 
   it("holds the project ID to its grammar and each import to its destination", async () => {
     const { source, directory } = await bundle(), target = await installation(), before = await target.durable();
-    for (const [index, id] of ["Portable", "a b", "../up", "", "x".repeat(200), "operator\u0000"].entries()) {
-      const copy = place(source, `bundle-id-${index}`);
+    const renamed = async (name: string, id: string) => {
+      const copy = place(source, name);
       await source.run(EXPORT, { projectId: PROJECT, directory: copy });
       rewrite(copy, (project, manifest) => {
         manifest.projectId = id; project.project.id = id;
         for (const rows of Object.values(project)) if (Array.isArray(rows)) for (const row of rows) if (row && typeof row === "object") { if ("project_id" in row) row.project_id = id; }
       });
-      expect(await target.run(CREATE, { directory: copy }), JSON.stringify(id)).toMatchObject(refused("invalid_request", "bundle_invalid"));
+      return copy;
+    };
+    for (const [index, id] of ["-portable", "a b", "../up", "", "x".repeat(200), "operator\u0000"].entries()) {
+      expect(await target.run(CREATE, { directory: await renamed(`bundle-id-${index}`, id) }), JSON.stringify(id)).toMatchObject(refused("invalid_request", "bundle_invalid"));
     }
+    expect(await (await installation()).run(CREATE, { directory: await renamed("bundle-id-upper", "Portable") })).toMatchObject({ ok: true, value: { projectId: "Portable" } });
     expect(await target.run(IMPORT, { projectId: "project-a", directory })).toMatchObject(refused("conflict", "bundle_project_mismatch"));
     expect(await target.run(IMPORT, { projectId: PROJECT, directory })).toMatchObject(refused("not_found", "resource_not_found"));
     expect(await target.durable()).toEqual(before);
@@ -415,12 +419,14 @@ describe("transfer refusals", () => {
     await note(target.run(CREATE, { directory }, { key: "k3" }));
     await note(target.run(CREATE, { directory }, { key: "k4" }));
     await note(target.run(IMPORT, { projectId: PROJECT, directory }, { key: "k5" }));
-    // A filesystem failure whose message names a path.
+    // A filesystem failure whose message names a path: the object is missing and its directory is closed.
     const unreadable = place(source, "bundle-unreadable");
     await source.run(EXPORT, { projectId: PROJECT, directory: unreadable });
-    chmodSync(target.objects, 0o500); chmodSync(join(target.objects, readdirSync(target.objects)[0]!), 0o500);
-    await note(target.run(IMPORT, { projectId: PROJECT, directory: unreadable }, { key: "k6" }));
-    chmodSync(target.objects, 0o700);
+    const shard = join(target.objects, readdirSync(target.objects)[0]!);
+    for (const name of readdirSync(shard)) rmSync(join(shard, name));
+    chmodSync(shard, 0o500); chmodSync(target.objects, 0o500);
+    try { await note(target.run(IMPORT, { projectId: PROJECT, directory: unreadable }, { key: "k6" })); } finally { chmodSync(target.objects, 0o700); chmodSync(shard, 0o700); }
+    expect(answers.at(-1)).toMatchObject(refused("unavailable", "transfer_failed"));
     appendFileSync(join(directory, "project.json"), MARK);
     await note(target.run(IMPORT, { projectId: PROJECT, directory }, { key: "k7" }));
     expect(answers).toHaveLength(7);

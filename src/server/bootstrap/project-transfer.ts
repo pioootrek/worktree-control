@@ -1,4 +1,5 @@
 import { dirname } from "node:path";
+import type { KnowledgeAttachmentLimits } from "@/shared/contracts/knowledge-attachments";
 import type { ProjectTransferId, ProjectTransferResult } from "@/shared/contracts/project-transfer";
 import { databaseAdmissionFailure } from "../database-admission";
 import {
@@ -8,10 +9,10 @@ import {
 import { OperationError, type PreparedProjectTransfer, type ProjectTransferPorts } from "../modules/operations";
 import type { LogWriter } from "../log-writer";
 import type { SqliteStateStore } from "../sqlite-store";
-import type { KnowledgeAttachmentConfiguration } from "./knowledge-content";
 
 export interface ProjectTransferOptions {
-  storage: KnowledgeAttachmentConfiguration;
+  /** The object directory and the installed policy of the attachment family. */
+  storage: { objectDirectory: string; limits: KnowledgeAttachmentLimits };
   /** Recorded in the manifest of an export. */
   applicationVersion: string;
   /** The controller's state directory. An export is refused in it, as in the data directory. */

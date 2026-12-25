@@ -225,7 +225,9 @@ describe("imported history is attribution", () => {
     const from = source(), directory = await from.exported(), to = installation("Target"), before = to.everything();
     await to.run(directory, null);
     const after = to.everything(), written = to.tables.filter(table => JSON.stringify(after[table]) !== JSON.stringify(before[table]) && !table.includes("_fts"));
-    expect(written).toEqual(["controller_audit_events", "knowledge_attachments", "knowledge_history", "knowledge_memories", "knowledge_projects", "knowledge_relations", "knowledge_replies", "knowledge_tasks", "knowledge_threads"]);
+    expect(written).toEqual(["controller_audit_events", "knowledge_attachments", "knowledge_history", "knowledge_memories", "knowledge_projects", "knowledge_relations", "knowledge_replies", "knowledge_tasks", "knowledge_threads",
+      // The fence's epoch: a new project row moves it, as every project creation does.
+      "security_checkpoint"]);
     // The tables that would carry authority exist and are part of the comparison.
     expect(to.tables).toEqual(expect.arrayContaining(["account_grants", "remote_principals", "projects", "operation_idempotency", "knowledge_idempotency"]));
     expect(after.controller_audit_events!.slice(before.controller_audit_events!.length).map(row => [row.event_type, row.actor, JSON.parse(String(row.details_json))]))
