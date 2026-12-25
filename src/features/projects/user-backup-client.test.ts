@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { USER_BACKUP_OVERVIEW_BYTES, USER_EXPORT_ARTIFACT_BYTES } from "@/shared/contracts/user-backup-results";
+import { pageLargeRequests } from "./large-request-gate";
 import { isUserBackupMutationId, ProjectReadError, userBackupOperation, type ProjectReadCredential } from "./project-reads-client";
 
 // The export schedules (D3-10) on `/api/operations/<id>`: keys, single sending and the checked answer. Every text is synthetic.
@@ -87,12 +88,56 @@ describe("userBackupOperation", () => {
     expect((await userBackupOperation(installation, "user_backup.status", {})).results).toHaveLength(2);
   });
 
-  it("takes an export of the largest size, and no overview as long", async () => {
+  it("takes an export of the largest size, and an overview up to its own bound", async () => {
     const body = "x".repeat(USER_EXPORT_ARTIFACT_BYTES - 1_024);
     stub(() => json(200, artifact(body)));
     expect((await userBackupOperation(installation, "user_backup.artifact", { executionId: EXECUTION })).data.threads[0]!.body).toHaveLength(body.length);
-    stub(() => json(200, { policy: "x".repeat(USER_BACKUP_OVERVIEW_BYTES) }));
-    expect((await failureOf(userBackupOperation(installation, "user_backup.overview", {}))).status).toBe(200);
+    const overview = JSON.stringify({
+      policy: { enabled: true, minIntervalSeconds: 60, maxSchedules: 1, maxBytes: 1, timeoutSeconds: 1, queueLimit: 1, retainCount: 1, retainDays: 1 },
+      projects: [], targets: [], schedules: [], remainingSchedules: 0, busy: false,
+    });
+    const padded = (bytes: number) => stub(() => new Response(overview.padEnd(bytes), { headers: { "Content-Type": "application/json" } }));
+    padded(USER_BACKUP_OVERVIEW_BYTES);
+    expect((await userBackupOperation(installation, "user_backup.overview", {})).schedules).toEqual([]);
+    padded(USER_BACKUP_OVERVIEW_BYTES + 1);
+    expect((await failureOf(userBackupOperation(installation, "user_backup.overview", {}))).reason).toBe("malformed_response");
+  });
+
+  it("holds a large slot for the overview and for content alone, a background overview behind what the user asked for", async () => {
+    const sent: string[] = [];
+    const answers: Array<() => void> = [];
+    vi.stubGlobal("fetch", vi.fn((path: string) => new Promise<Response>(resolve => {
+      sent.push(path.slice("/api/operations/".length));
+      answers.push(() => resolve(json(503, { error: { category: "busy", status: 503, reason: "listener_capacity", retry: "retry", effect: null } })));
+    })));
+    const free: Array<() => void> = [];
+    const holders = [0, 1].map(() => pageLargeRequests.run("high", undefined, () => new Promise<void>(resolve => { free.push(resolve); })));
+    await vi.waitFor(() => expect(free).toHaveLength(2));
+
+    const small = ([
+      ["user_backup.status", {}], ["user_backup.save", settings], ["user_export.recovery_list", {}], ["user_export.recovery_preview", { executionId: EXECUTION }],
+      ["user_export.recovery_cleanup", { executionId: EXECUTION, confirmation: "a".repeat(64) }],
+    ] as const).map(([operation, input]) => failureOf(userBackupOperation(installation, operation, input)));
+    const large = [
+      userBackupOperation(installation, "user_backup.overview", {}, { priority: "low" }), userBackupOperation(installation, "user_backup.artifact", { executionId: EXECUTION }),
+      userBackupOperation(installation, "user_backup.overview", {}),
+    ].map(failureOf);
+    await vi.waitFor(() => expect(sent).toHaveLength(5));
+    expect(pageLargeRequests.state).toEqual({ held: 2, waiting: 3 });
+    expect(sent).not.toContain("user_backup.overview");
+
+    sent.length = 0;
+    free[0]!();
+    for (const count of [1, 2, 3]) {
+      await vi.waitFor(() => expect(sent).toHaveLength(count));
+      answers.at(-1)!();
+    }
+    expect(sent).toEqual(["user_backup.artifact", "user_backup.overview", "user_backup.overview"]);
+    for (const answer of answers) answer();
+    free[1]!();
+    expect((await Promise.all(large)).map(({ category, reason }) => [category, reason])).toEqual(Array(3).fill(["busy", "listener_capacity"]));
+    await Promise.all([...small, ...holders]);
+    expect(pageLargeRequests.state).toEqual({ held: 0, waiting: 0 });
   });
 
   it("never puts content into an error", async () => {

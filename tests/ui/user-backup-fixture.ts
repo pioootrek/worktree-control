@@ -143,11 +143,14 @@ function decideUserBackups(state: FixtureUserBackups, operation: UserBackupOpera
   const scheduleOf = (id: string) => state.schedules.find(schedule => schedule.scheduleId === id && sees(schedule));
   const remaining = Math.max(0, state.policy.maxSchedules - state.schedules.filter(isOwn).length);
   switch (operation) {
-    case "user_backup.overview":
+    case "user_backup.overview": {
+      const projects = state.policy.enabled ? state.projects.filter(({ projectId }) => may(projectId)) : [];
       return ok({
-        policy: state.policy, projects: state.policy.enabled ? state.projects.filter(({ projectId }) => may(projectId)) : [], targets: state.policy.enabled ? state.targets : [],
-        schedules: state.schedules.filter(sees).map(schedule => ({ ...schedule, own: isOwn(schedule) })), remainingSchedules: remaining, busy: state.busy,
+        policy: state.policy, projects, targets: projects.length > 0 ? state.targets : [], remainingSchedules: remaining, busy: state.busy,
+        schedules: state.schedules.filter(sees)
+          .map(schedule => ({ ...schedule, own: isOwn(schedule), lastResult: schedule.lastResult && may(schedule.lastResult.projectId) ? schedule.lastResult : null })),
       });
+    }
     case "user_backup.status": {
       const { scheduleId: only, ...asked } = input as UserBackupInput<"user_backup.status">;
       const found = pageAfter(state.results.filter(result => may(result.projectId) && scheduleOf(result.scheduleId) !== undefined && (only === undefined || result.scheduleId === only)), asked);

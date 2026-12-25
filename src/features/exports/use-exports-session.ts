@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
+import type { LargeRequestPriority } from "@/features/projects/large-request-gate";
 import { classifyMutationFailure, classifyReadFailure, IntentKeys, type FailureKind, type ReadFailure } from "@/features/projects/project-management-model";
 import { ProjectReadError, userBackupOperation, type ProjectReadCredential, type UserBackupReadId } from "@/features/projects/project-reads-client";
 import { useI18n } from "@/i18n/provider";
@@ -36,7 +37,8 @@ export const unsettled = (failure: ExportsFailure): boolean => failure.write ===
  * reported to the owner.
  */
 export interface ExportsSession {
-  read<N extends UserBackupReadId>(operation: N, input: object, signal?: AbortSignal): Promise<UserBackupResult<N>>;
+  /** `priority` orders the large reads of the page: `low` for one the user did not ask for. */
+  read<N extends UserBackupReadId>(operation: N, input: object, signal?: AbortSignal, priority?: LargeRequestPriority): Promise<UserBackupResult<N>>;
   write<N extends UserBackupMutationId>(operation: N, input: UserBackupInput<N>): Promise<UserBackupResult<N>>;
 }
 
@@ -66,9 +68,9 @@ export function useExportsSession({ credential, tab, onSessionLost }: {
   }, []);
 
   return useMemo<ExportsSession>(() => ({
-    async read(operation, input, signal) {
+    async read(operation, input, signal, priority) {
       try {
-        return await userBackupOperation(scope.credential, operation, input, { tab: scope.tab, ...(signal ? { signal } : {}) });
+        return await userBackupOperation(scope.credential, operation, input, { tab: scope.tab, ...(signal ? { signal } : {}), ...(priority ? { priority } : {}) });
       } catch (error) {
         if (signal?.aborted) throw error;
         const read = classifyReadFailure(error);

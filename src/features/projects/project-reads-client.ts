@@ -1992,15 +1992,17 @@ const USER_BACKUP_RESPONSE_BYTES: Partial<Record<UserBackupOperationId, number>>
  * `idempotencyKey`.
  *
  * A read never carries a key. A write takes at most one, is sent at most once and reports an unclassified failure after
- * sending with the effect `unknown`. An answer is delivered only as the checked copy `userBackupAnswer` gives.
+ * sending with the effect `unknown`. The overview and the content of an export take one of the controller's large slots,
+ * so they wait for one of the page's (`large-request-gate.ts`) in the order of `priority`. An answer is delivered only
+ * as the checked copy `userBackupAnswer` gives.
  */
 export async function userBackupOperation<N extends UserBackupOperationId>(credential: ProjectReadCredential, operation: N, input: object,
-  options: { idempotencyKey?: string; signal?: AbortSignal; tab?: TabCoordination } = {}): Promise<UserBackupResult<N>> {
+  options: { idempotencyKey?: string; signal?: AbortSignal; tab?: TabCoordination; priority?: LargeRequestPriority } = {}): Promise<UserBackupResult<N>> {
   const prepared = prepare(credential);
   if (!isUserBackupOperationId(operation)) throw localError("unknown_operation");
   const raw = plainInput(input);
   if (Object.prototype.hasOwnProperty.call(raw, "idempotencyKey")) throw localError("invalid_input");
-  const { idempotencyKey: key, signal, tab } = options;
+  const { idempotencyKey: key, signal, tab, priority = "high" } = options;
   const write = isUserBackupMutationId(operation);
   if (key !== undefined && (!write || typeof key !== "string" || !IDEMPOTENCY_KEY.test(key))) throw localError("invalid_idempotency_key");
   let serialized: string;
@@ -2008,7 +2010,7 @@ export async function userBackupOperation<N extends UserBackupOperationId>(crede
   let request: UserBackupInput<N>;
   try { serialized = JSON.stringify(raw); request = parseUserBackupInput(operation, JSON.parse(serialized)); } catch { throw localError("invalid_input"); }
   const responseBytes = USER_BACKUP_RESPONSE_BYTES[operation];
-  return coordinated(prepared, tab, signal, async presentation => {
+  const send = () => coordinated(prepared, tab, signal, async presentation => {
     try {
       const answer = await post(prepared, operation, raw, signal, {
         ...(presentation === undefined ? {} : { presentation }), ...(write ? { mutation: true } : {}),
@@ -2019,6 +2021,8 @@ export async function userBackupOperation<N extends UserBackupOperationId>(crede
       throw write ? sentWriteFailure(error) : error;
     }
   }, write);
+  // The two answers with a bound of their own are the large ones.
+  return responseBytes === undefined ? send() : pageLargeRequests.run(priority, signal, send);
 }
 
 /**

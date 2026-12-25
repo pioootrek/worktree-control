@@ -5,7 +5,7 @@ import { parseUserBackupInput } from "@/shared/contracts/user-backup-operations"
 import type { UserExportResultDto, UserScheduleDto } from "@/shared/contracts/user-backup-results";
 import {
   appendResults, changedFields, draftInterval, draftOf, draftProblems, draftSettings, exportFileName, exportsVerdict, formatUntil, markWords, mergeResults, newDraft, newScheduleBlocker, nextExport,
-  nextReadIn, overlaps, policyFaults, POLL_FIRST_MS, POLL_MAX_MS, rebaseDraft, scheduleState, searchContent, searchWords, sortSchedules, switched, writeFailureText,
+  nextReadIn, overlaps, policyFaults, POLL_FIRST_MS, POLL_MAX_MS, rebaseDraft, scheduleState, searchContent, searchWords, sortSchedules, switched, tooManyOn, writeFailureText,
   type ExportContent, type ExportsOverview,
 } from "./exports-model";
 
@@ -50,6 +50,13 @@ describe("the state of a schedule", () => {
     const strict = overview({ targets: ["archive"], policy: { ...overview().policy, minIntervalSeconds: 172_800, retainCount: 5, retainDays: 7 } });
     expect(policyFaults(schedule(1, { projectId: "gone" }), strict)).toEqual(["project", "target", "interval", "retainCount", "retainDays"]);
     expect(policyFaults(schedule(1), overview())).toEqual([]);
+  });
+
+  it("tells too many schedules of one owner from any other rule", () => {
+    const waiting = [1, 2, 3].map(n => schedule(n, { reason: "policy" }));
+    const theirs = schedule(4, { owner: { kind: "account", accountId: "other" }, reason: "policy" });
+    const strict = overview({ policy: { ...overview().policy, maxSchedules: 2 }, schedules: [...waiting, theirs] });
+    expect([tooManyOn(waiting[0]!, strict), tooManyOn(theirs, strict), tooManyOn(waiting[0]!, { ...strict, schedules: waiting.slice(1) })]).toEqual([true, false, false]);
   });
 
   it("sums them up", () => {

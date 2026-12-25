@@ -458,6 +458,36 @@ test("follows a running export at a slowing pace, and stops once it is over", as
   expect(reads()).toBe(after);
 });
 
+test("a controller without a free large slot leaves the schedules on screen, and is asked again by itself", async ({ page }) => {
+  const { sent, userBackups } = await openExports(page, { clock: true, state: { schedules: [own(1)], override: () => systemRefusal("busy", 503, "listener_capacity", null) } });
+  // Nothing was read yet, so there is only the reason; the next try comes without a click.
+  await expect(page.getByRole("heading", { name: en("exports.unread"), exact: true })).toBeVisible();
+  userBackups.override = null;
+  await page.clock.runFor(5_000);
+  await expect(row(page, 1)).toBeVisible();
+  userBackups.override = () => systemRefusal("busy", 503, "listener_capacity", null);
+  await button(page, en("exports.refresh")).click();
+  await expect(page.locator("[data-exports-view]")).toContainText(en("exports.read.busy"));
+  await expect(row(page, 1)).toBeVisible();
+  const before = sent("user_backup.overview").length;
+  userBackups.override = null;
+  await page.clock.runFor(11_000);
+  await expect(page.getByText(en("exports.read.busy"), { exact: true })).toHaveCount(0);
+  await expect(row(page, 1)).toBeVisible();
+  expect(sent("user_backup.overview")).toHaveLength(before + 1);
+});
+
+test("with more schedules on than a lowered limit allows, each says so and is switched off in place", async ({ page }) => {
+  const policy = { enabled: true, minIntervalSeconds: 3_600, maxSchedules: 1, maxBytes: 1, timeoutSeconds: 1, queueLimit: 1, retainCount: 100, retainDays: 365 };
+  const { userBackups } = await openExports(page, { as: "account", state: { policy, schedules: [own(1, { reason: "policy" }), own(2, { projectId: API, reason: "policy" })] } });
+  for (const n of [1, 2]) await expect(row(page, n)).toContainText(en("exports.tooManyOn", { limit: 1 }));
+  // The controller lets the other one run once enough are off.
+  userBackups.override = call => { if (call.operation === "user_backup.save") userBackups.schedules[0]!.reason = null; return null; };
+  await row(page, 2).getByRole("switch").click();
+  await expect(row(page, 2)).toHaveAttribute("data-state", "off");
+  await expect(row(page, 1)).toHaveAttribute("data-state", "onTime");
+});
+
 for (const locale of ["en", "pl"] as const) {
   test(`fits a narrow screen and gives every control a name (${locale})`, async ({ page }) => {
     await page.setViewportSize({ width: 320, height: 720 });

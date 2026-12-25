@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { inMotion, nextReadIn, POLL_MAX_MS, type ExportsOverview } from "./exports-model";
+import type { LargeRequestPriority } from "@/features/projects/large-request-gate";
+import { inMotion, nextReadIn, slowing, type ExportsOverview } from "./exports-model";
 import { ExportsFailure, type ExportsSession } from "./use-exports-session";
 
 interface State { value: ExportsOverview | null; receivedAt: number; failure: ExportsFailure | null }
@@ -19,30 +20,32 @@ const FOCUS_REST_MS = 2_000;
 /**
  * The schedules, their policy and their last results. No event tells of a schedule, so they are read when the view
  * opens, on `refresh`, when the window comes back, right after the next export is due and at a slowing pace while one
- * runs; never while the page is hidden. A failure keeps what was read, as stale, unless access itself was refused.
+ * runs; never while the page is hidden. A failure keeps what was read, as stale, unless access itself was refused; a
+ * busy or unavailable controller is asked again at the same slowing pace. Only what the user asked for goes ahead of the
+ * page's other large reads.
  */
 export function useOverview(session: ExportsSession): OverviewRead {
   const [state, setState] = useState<State>({ value: null, receivedAt: 0, failure: null });
   const [loading, setLoading] = useState(true);
-  const reader = useRef<(() => void) | null>(null);
-  /** Reads in a row that no one asked for, while something is going on. */
+  const reader = useRef<((priority: LargeRequestPriority) => void) | null>(null);
+  /** Reads in a row that no one asked for, while something is going on or the controller refuses. */
   const attempt = useRef(0);
 
   useEffect(() => {
     const controller = new AbortController();
     let busy = false;
-    let again = false;
+    let again: LargeRequestPriority | null = null;
     let startedAt = 0;
-    const read = async () => {
-      again = busy;
-      if (busy) return;
+    const read = async (asked: LargeRequestPriority) => {
+      if (busy) { if (again !== "high") again = asked; return; }
       busy = true;
       setLoading(true);
-      do {
-        again = false;
+      let next: LargeRequestPriority | null = asked;
+      while (next !== null) {
+        again = null;
         startedAt = Date.now();
         try {
-          const value = await session.read("user_backup.overview", {}, controller.signal);
+          const value = await session.read("user_backup.overview", {}, controller.signal, next);
           if (controller.signal.aborted) return;
           setState({ value, receivedAt: Date.now(), failure: null });
         } catch (cause) {
@@ -50,13 +53,14 @@ export function useOverview(session: ExportsSession): OverviewRead {
           if (!(cause instanceof ExportsFailure)) throw cause;
           setState(current => ({ value: cause.read === "access" ? null : current.value, receivedAt: current.receivedAt, failure: cause }));
         }
-      } while (again);
+        next = again;
+      }
       busy = false;
       setLoading(false);
     };
-    const returned = () => { if (!document.hidden && Date.now() - startedAt > FOCUS_REST_MS) void read(); };
-    reader.current = () => void read();
-    void read();
+    const returned = () => { if (!document.hidden && Date.now() - startedAt > FOCUS_REST_MS) void read("low"); };
+    reader.current = priority => void read(priority);
+    void read("high");
     window.addEventListener("focus", returned);
     document.addEventListener("visibilitychange", returned);
     return () => {
@@ -69,18 +73,17 @@ export function useOverview(session: ExportsSession): OverviewRead {
 
   useEffect(() => {
     const { value, failure } = state;
-    if (value === null) return;
     const now = Date.now();
     const passing = failure?.read === "busy" || failure?.read === "unavailable";
-    const wait = failure === null ? nextReadIn(value, now, attempt.current) : passing ? POLL_MAX_MS : null;
+    const wait = passing ? slowing(attempt.current) : failure === null && value !== null ? nextReadIn(value, now, attempt.current) : null;
     if (wait === null) return;
     const timer = window.setTimeout(() => {
-      attempt.current = inMotion(value, now) ? attempt.current + 1 : 0;
-      if (!document.hidden) reader.current?.();
+      attempt.current = passing || (value !== null && inMotion(value, now)) ? attempt.current + 1 : 0;
+      if (!document.hidden) reader.current?.("low");
     }, wait);
     return () => window.clearTimeout(timer);
   }, [state]);
 
-  const refresh = useCallback(() => { attempt.current = 0; reader.current?.(); }, []);
+  const refresh = useCallback(() => { attempt.current = 0; reader.current?.("high"); }, []);
   return { ...state, loading, refresh };
 }

@@ -14,7 +14,7 @@ import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import type { UserScheduleDto } from "@/shared/contracts/user-backup-results";
 import {
-  FAULT_KEYS, policyFaults, RESULT_REASON_KEYS, scheduleState, sortSchedules, SUSPENSION_KEYS, switched, type ExportsOverview, type ScheduleSave, type ScheduleState,
+  FAULT_KEYS, policyFaults, RESULT_REASON_KEYS, scheduleState, sortSchedules, SUSPENSION_KEYS, switched, tooManyOn, type ExportsOverview, type ScheduleSave, type ScheduleState,
 } from "./exports-model";
 import { ResultState } from "./result-state";
 import { ExportsFailure, unsettled, type ExportsSession } from "./use-exports-session";
@@ -143,7 +143,8 @@ function ScheduleRow({ schedule, overview, now, projectName, pending, locked, fa
       )}
       {state.kind === "attention" && policy.enabled && faults.length === 0 && (
         <p className="flex max-w-prose items-start gap-2 text-sm" data-export-attention={state.reason}>
-          <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0 text-warning-foreground" />{t(state.reason === "retention" ? "exports.why.retention" : RESULT_REASON_KEYS[state.reason])}
+          <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0 text-warning-foreground" />
+          {tooManyOn(schedule, overview) ? t("exports.tooManyOn", { limit: policy.maxSchedules }) : t(state.reason === "retention" ? "exports.why.retention" : RESULT_REASON_KEYS[state.reason])}
         </p>
       )}
       {faults.length > 0 && (

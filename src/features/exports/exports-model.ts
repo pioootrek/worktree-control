@@ -33,6 +33,13 @@ export function policyFaults(settings: Omit<UserScheduleSettings, "enabled" | "s
   ];
 }
 
+const sameOwner = (a: UserScheduleDto["owner"], b: UserScheduleDto["owner"]) =>
+  (a.kind === "account" ? b.kind === "account" && a.accountId === b.accountId : a.kind === b.kind);
+
+/** The owner has more schedules on than the operator allows now: they wait until enough are switched off. */
+export const tooManyOn = ({ enabled, reason, owner }: UserScheduleDto, { policy, schedules }: ExportsOverview): boolean =>
+  enabled && reason === "policy" && schedules.filter(other => other.enabled && sameOwner(other.owner, owner)).length > policy.maxSchedules;
+
 const active = (result: UserExportResultDto | null) => result?.state === "queued" || result?.state === "running";
 
 export type ScheduleState =
@@ -109,6 +116,9 @@ export const POLL_MAX_MS = 60_000;
 /** Beyond it a timer is not worth keeping: the regained focus reads again. */
 const TIMER_MAX_MS = DAY * 1_000;
 
+/** The pause before the next of a row of reads nobody asked for. */
+export const slowing = (attempt: number): number => Math.min(POLL_FIRST_MS * 2 ** attempt, POLL_MAX_MS);
+
 /** An export runs or is due, or the controller takes no work now: this changes by itself soon. */
 export function inMotion(overview: ExportsOverview, now: number): boolean {
   const next = nextExport(overview);
@@ -120,7 +130,7 @@ export function inMotion(overview: ExportsOverview, now: number): boolean {
  * (`attempt` counts these reads), right after the next export otherwise, and not at all when nothing will run.
  */
 export function nextReadIn(overview: ExportsOverview, now: number, attempt: number): number | null {
-  if (inMotion(overview, now)) return Math.min(POLL_FIRST_MS * 2 ** attempt, POLL_MAX_MS);
+  if (inMotion(overview, now)) return slowing(attempt);
   const next = nextExport(overview);
   if (next === null) return null;
   const wait = Date.parse(next.nextAt) - now + 2_000;
