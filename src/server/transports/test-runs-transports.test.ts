@@ -419,7 +419,7 @@ describe.each(TRANSPORTS)("test runs over %s", transport => {
     const elsewhere = one(join(w.f.root, "elsewhere"));
     expect(released(await reader.invoke("test_preset.list", one(w.repository)))).toMatchObject({ registrationId: w.registrationId, worktrees: [{ worktreePath: w.repository }] });
     refusal(w, await reader.invoke("test_preset.list", elsewhere), "conflict", 409, "worktree_unavailable");
-    refusal(w, await reader.invoke("test_preset.list", one("relative")), "invalid_request", 400, "invalid_configuration_input");
+    refusal(w, await reader.invoke("test_preset.list", one("relative")), "invalid_request", 400, "invalid_input");
     for (const input of [one(w.repository), elsewhere]) refusal(w, await stranger.invoke("test_preset.list", input), "not_found", 404, "resource_not_found");
     renameSync(join(w.repository, ".git"), join(w.repository, ".git-gone"));
     refusal(w, await reader.invoke("test_preset.list", one(w.repository)), "unavailable", 503, "worktree_discovery_failed", "retry");
