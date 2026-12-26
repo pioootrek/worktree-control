@@ -1,32 +1,28 @@
 import { expect, test, type Page } from "@playwright/test";
 import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard, openedStreams } from "./dashboard-fixture";
 import { mainNavigation, openView, selectLanguage } from "./shell-actions";
-import type { BackupOverview } from "../../src/shared/contracts/backups";
+import { backupCopy, backupId, type FixtureBackups } from "./backup-fixture";
+import { systemRefusal } from "./system-fixture";
+import type { BackupCopyDto } from "../../src/shared/contracts/backup-results";
 import { translate, type Locale } from "../../src/i18n/messages";
 const token = `wsi_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}`;
-const id = "backup-00000000-0000-4000-8000-000000000002";
-function overview(): BackupOverview { return {
-  policy: { destinationConfigured: true, intervalSeconds: null, retainCount: 30, retainDays: 30, maxBytes: 1024 ** 3, timeoutSeconds: 300, queueLimit: 4, uiActions: ["create", "restore"] },
-  schedule: { nextAt: null, lastOperation: null, error: null, retention: "idle" }, maintenance: false, operations: [],
-  copies: [{ id, createdAt: "2026-10-01T00:00:00Z", sizeBytes: 100000, compatibility: "supported", verification: "verified", protected: true }],
-}; }
-async function mount(page: Page, copies = overview().copies) {
+const id = backupId(2);
+const forbidden = systemRefusal("forbidden", 403, "permission_denied", null);
+/** One verified copy, both actions allowed; `backups.override` decides single requests otherwise. */
+async function mount(page: Page, copies: BackupCopyDto[] = [backupCopy(2)]) {
   const fixture = await mountDashboard(page, undefined, { accessToken: token });
-  let denied = false, loseConnection = false, rejectCreate = false, missingReceipt = false, statusDenial = false;
-  const requests: Array<Record<string, unknown>> = [];
-  await page.route("**/api/backups", route => {
-    if (denied) return route.fulfill({ status: 403, json: { code: "backup_forbidden" } });
-    if (route.request().method() === "GET") return route.fulfill({ json: { ...overview(), copies } });
-    const input = route.request().postDataJSON(); requests.push(input);
-    if (input.action === "status" && statusDenial) return route.fulfill({ status: 403, json: { code: "backup_invalid" } });
-    if (input.action === "status" && missingReceipt) return route.fulfill({ status: 404, json: { code: "backup_invalid" } });
-    if (input.action === "create" && rejectCreate) { rejectCreate = false; missingReceipt = true; return route.fulfill({ status: 409, json: { code: "backup_limit" } }); }
-    if (input.action === "preview") return route.fulfill({ json: { backup: overview().copies[0], scope: "entire-installation", invalidatesScopedCredentials: true, stopsManagedProcessesAndTests: true } });
-    if (loseConnection && input.action !== "status") { loseConnection = false; missingReceipt = true; return route.abort("connectionreset"); }
-    if (input.action === "create") missingReceipt = false;
-    return route.fulfill({ status: 202, json: { operationId: "request-one", backupId: id, state: input.action === "status" ? "verified" : "requested", createdAt: "2026-10-01T00:00:00Z" } });
-  });
-  return { ...fixture, requests, deny: () => { denied = true; }, denyStatus: () => { statusDenial = true; }, disconnect: () => { loseConnection = true; }, rejectCreate: () => { rejectCreate = true; } };
+  fixture.backups.copies = copies;
+  return fixture;
+}
+/** The requests of one operation, in the order they arrived. */
+const sent = ({ calls }: FixtureBackups, operation: string) => calls.filter(call => call.operation === operation);
+/** Decides the next request of `operation` alone. */
+function once(backups: FixtureBackups, operation: string, outcome: Awaited<ReturnType<NonNullable<FixtureBackups["override"]>>>) {
+  backups.override = call => {
+    if (call.operation !== operation) return null;
+    backups.override = null;
+    return outcome;
+  };
 }
 /** The backups' own part of the System view. */
 const backupsPart = (page: Page, locale: Locale = "en") => page.getByRole("region", { name: translate(locale, "backups.title"), exact: true });
@@ -42,10 +38,10 @@ for (const locale of ["en", "pl"] as const) for (const failure of ["limit", "dis
   const part = await openBackups(page, locale);
   const createName = locale === "pl" ? "Utwórz teraz" : "Create now";
   const retryName = locale === "pl" ? "Ponów to samo zlecenie" : "Retry the same request";
-  if (failure === "limit") f.rejectCreate(); else f.disconnect();
+  once(f.backups, "backup.create", failure === "limit" ? systemRefusal("conflict", 409, "backup_limit_queue") : "abort");
   await part.getByRole("button", { name: createName, exact: true }).click();
   await expect(part.getByRole("alert")).toBeVisible();
-  const original = f.requests.find(input => input.action === "create")!;
+  const [original] = sent(f.backups, "backup.create");
   for (const reload of [false, true]) {
     if (reload) await page.reload();
     else await openView(page, "dashboard.navWorktrees", locale);
@@ -57,17 +53,20 @@ for (const locale of ["en", "pl"] as const) for (const failure of ["limit", "dis
     await expect(part.getByRole("alert")).toBeVisible();
     await part.getByRole("button", { name: locale === "pl" ? "Odśwież status" : "Refresh status", exact: true }).click();
     await expect(part.getByText(id, { exact: true })).toBeVisible();
-    expect(f.requests.filter(input => input.action === "create")).toHaveLength(1);
+    expect(sent(f.backups, "backup.create")).toHaveLength(1);
   }
   await part.getByRole("button", { name: retryName, exact: true }).click();
   await expect(part.getByRole("status")).toBeVisible();
-  expect(f.requests.filter(input => input.action === "create").map(input => input.idempotencyKey)).toEqual([original.idempotencyKey, original.idempotencyKey]);
+  expect(sent(f.backups, "backup.create").map(call => call.idempotencyKey)).toEqual([original!.idempotencyKey, original!.idempotencyKey]);
+  // The page asked for the request by its key, never with a key of the read's own.
+  expect(sent(f.backups, "backup.status")[0]).toMatchObject({ body: { request: "create", idempotencyKey: original!.idempotencyKey }, idempotencyKey: null });
+  expect(f.errors).toEqual([]);
 });
-test("status authorization loss clears catalog even when its error code matches a missing receipt", async ({ page }) => {
+test("status authorization loss clears the catalog", async ({ page }) => {
   const f = await mount(page); const part = await openBackups(page);
-  f.rejectCreate(); await part.getByRole("button", { name: "Create now", exact: true }).click();
+  once(f.backups, "backup.create", systemRefusal("conflict", 409, "backup_limit_queue")); await part.getByRole("button", { name: "Create now", exact: true }).click();
   await expect(part.getByRole("alert")).toBeVisible();
-  f.denyStatus(); await part.getByRole("button", { name: "Refresh status", exact: true }).click();
+  once(f.backups, "backup.status", forbidden); await part.getByRole("button", { name: "Refresh status", exact: true }).click();
   await expect(part.getByRole("alert")).toContainText("operator authority");
   await expect(part.getByText(id, { exact: true })).toHaveCount(0);
   await expect(part.getByRole("button", { name: "Create now", exact: true })).toHaveCount(0);
@@ -75,8 +74,8 @@ test("status authorization loss clears catalog even when its error code matches 
 });
 for (const locale of ["en", "pl"] as const) {
   test(`migration backup verification states are distinct in ${locale}`, async ({ page }) => {
-    const migration = { ...overview().copies[0], id: "pre-migration-v1-00000000-0000-4000-8000-000000000003", verification: "unverified" as const };
-    const failed = { ...overview().copies[0], id: "backup-00000000-0000-4000-8000-000000000004", verification: "failed" as const };
+    const migration = backupCopy(3, { id: "pre-migration-v1-00000000-0000-4000-8000-000000000003", verification: "unverified" });
+    const failed = backupCopy(4, { verification: "failed" });
     await mount(page, [migration, failed]);
     if (locale === "pl") await selectLanguage(page);
     const part = await openBackups(page, locale);
@@ -96,8 +95,8 @@ for (const locale of ["en", "pl"] as const) {
     await part.getByRole("checkbox").focus(); await page.keyboard.press("Space");
     await expect(confirm).toBeEnabled(); await confirm.focus(); await page.keyboard.press("Enter");
     await expect(part.getByRole("status")).toContainText(locale === "pl" ? "Przyjęta" : "Accepted");
-    const restore = f.requests.find(input => input.action === "restore")!;
-    expect(Object.keys(restore).sort()).toEqual(["action", "backupId", "confirmation", "idempotencyKey"]);
+    const [restore] = sent(f.backups, "backup.restore");
+    expect(restore).toMatchObject({ body: { backupId: id, confirmation: "replace-entire-installation" }, idempotencyKey: expect.stringMatching(/^[a-f0-9]{48}$/) });
     // The preview is gone; the focus returns to the button that opened it.
     await expect(part.getByRole("button", { name: `${locale === "pl" ? "Odtwórz" : "Restore"} ${id}`, exact: true })).toBeFocused();
     expect(f.errors).toEqual([]);
@@ -105,16 +104,19 @@ for (const locale of ["en", "pl"] as const) {
 }
 test("lost response and reload retain the same request key, refresh reauthorizes and clears forbidden data", async ({ page }) => {
   const f = await mount(page); const part = await openBackups(page);
-  f.disconnect(); await part.getByRole("button", { name: "Create now", exact: true }).click();
+  // The controller accepted the copy; only its answer was lost.
+  once(f.backups, "backup.create", { commit: true, deliver: "abort" }); await part.getByRole("button", { name: "Create now", exact: true }).click();
   await expect(part.getByRole("alert")).toContainText("Connection lost");
   await part.getByRole("button", { name: "Retry the same request", exact: true }).click();
   await expect(part.getByRole("status")).toBeVisible();
-  const keys = f.requests.filter(request => request.action === "create").map(request => request.idempotencyKey);
+  const keys = sent(f.backups, "backup.create").map(call => call.idempotencyKey);
   expect(keys).toHaveLength(2); expect(keys[0]).toBe(keys[1]);
+  expect(f.backups.jobs).toHaveLength(1);
+  Object.assign(f.backups.jobs[0]!, { state: "succeeded", finishedAt: "2026-10-01T00:01:00.000Z" });
   await openView(page, "dashboard.navWorktrees"); await openBackups(page);
-  await expect(part.getByRole("status")).toContainText("Restored and verified");
-  expect(f.requests.find(request => request.action === "status")?.idempotencyKey).toBe(keys[0]);
-  f.deny(); await part.getByRole("button", { name: "Refresh status", exact: true }).click();
+  await expect(part.getByRole("status")).toContainText("Succeeded");
+  expect(sent(f.backups, "backup.status").at(-1)?.body).toEqual({ request: "create", idempotencyKey: keys[0] });
+  f.backups.override = () => forbidden; await part.getByRole("button", { name: "Refresh status", exact: true }).click();
   await expect(part.getByRole("alert")).toContainText("operator authority");
   await expect(page.getByText(id, { exact: true })).toHaveCount(0);
 });
@@ -129,29 +131,35 @@ test("operator backup list fits mobile", async ({ page }) => {
 /** Another part of the view, which every installation session has. */
 const queuePart = (page: Page) => page.getByRole("region", { name: translate("en", "tests.queueTitle"), exact: true });
 test("an installation token session offers the installation backups in the System view", async ({ page }) => {
-  await mountDashboard(page);
+  const { backups, errors } = await mountDashboard(page);
   await expect(page.locator('[data-project-id="web"]')).toBeVisible();
+  expect(backups.calls).toEqual([]);
   await openView(page, "layout.system");
   await expect(queuePart(page)).toBeVisible();
   await expect(backupsPart(page)).toHaveCount(1);
+  // The bearer alone authenticates the read.
+  await expect.poll(() => backups.calls.map(({ operation, body, authorization, productToken }) => ({ operation, body, authorization, productToken })))
+    .toEqual([{ operation: "backup.overview", body: {}, authorization: `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, productToken: null }]);
+  expect(errors).toEqual([]);
 });
 test("open session has no installation backups, even after a linked installation token was discarded", async ({ page }) => {
   const data = dashboardFixture();
   data.listen = "127.0.0.1:47831";
-  await mountDashboard(page, data, { openMode: true });
+  const { backups } = await mountDashboard(page, data, { openMode: true });
   await expect(page.locator('[data-project-id="web"]')).toBeVisible();
   await openView(page, "layout.system");
   // The view is there with its other parts, so a missing backups part is an absence, not a closed view.
   await expect(queuePart(page)).toBeVisible();
   await expect(backupsPart(page)).toHaveCount(0);
+  expect(backups.calls).toEqual([]);
 });
 test("a legacy pairing credential is refused before it is sent: sign-in, and no installation backups, dialog or request", async ({ page }) => {
   const legacy = "ui-fixture-token";
-  const sent: string[] = [];
+  const requested: string[] = [];
   const carried: string[] = [];
   page.on("request", request => {
     const { pathname, search } = new URL(request.url());
-    if (pathname.startsWith("/api/") && pathname !== "/api/auth/status") sent.push(pathname);
+    if (pathname.startsWith("/api/") && pathname !== "/api/auth/status") requested.push(pathname);
     const transmitted = [pathname, search, request.postData() ?? "", ...Object.values(request.headers())];
     if (transmitted.some(part => part.includes(legacy))) carried.push(pathname);
   });
@@ -169,7 +177,7 @@ test("a legacy pairing credential is refused before it is sent: sign-in, and no 
   expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBeNull();
   expect(await openedStreams(page)).toBe(0);
   expect(operations).toEqual([]);
-  expect(sent).toEqual([]);
+  expect(requested).toEqual([]);
   expect(carried).toEqual([]);
   expect(errors).toEqual([]);
 });
@@ -192,7 +200,7 @@ test("the backups remain usable across widths, short screens and both themes", a
 const row = (page: Page, copyId: string) => page.locator(`[data-backup-row="${copyId}"]`);
 test("the verdict names the age of the last good backup, never an unverified or damaged copy", async ({ page }) => {
   const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
-  const good = { ...overview().copies[0]!, createdAt: hoursAgo(5) };
+  const good = backupCopy(2, { createdAt: hoursAgo(5) });
   const unverified = { ...good, id: "pre-migration-v1-00000000-0000-4000-8000-000000000003", createdAt: hoursAgo(1), verification: "unverified" as const };
   const damaged = { ...good, id: "backup-00000000-0000-4000-8000-000000000004", createdAt: hoursAgo(2), compatibility: "unsupported" as const };
   await mount(page, [unverified, damaged, good]);
@@ -210,8 +218,7 @@ test("the verdict names the age of the last good backup, never an unverified or 
   await expect(part.getByText(translate("en", "backups.verdict.good", { age: "5 hours ago" }))).toBeVisible();
 });
 test("clearing a filter that shows nothing brings the copies back and puts the focus on the filter", async ({ page }) => {
-  const second = { ...overview().copies[0]!, id: "backup-00000000-0000-4000-8000-000000000005" };
-  await mount(page, [overview().copies[0]!, second]);
+  await mount(page, [backupCopy(2), backupCopy(5)]);
   const part = await openBackups(page);
   const filter = part.getByRole("combobox", { name: translate("en", "backups.filter"), exact: true });
   await filter.click();
@@ -245,6 +252,6 @@ test("a backup ID is copied whole, and Cancel in the preview returns the focus t
   for (const effect of ["replaces", "stops", "revokes", "keeps"] as const) await expect(preview).toContainText(translate("en", `backups.restoreEffect.${effect}.what`));
   await preview.getByRole("button", { name: translate("en", "common.cancel"), exact: true }).click();
   await expect(restore).toBeFocused();
-  expect(f.requests.filter(request => request.action === "restore")).toEqual([]);
+  expect(sent(f.backups, "backup.restore")).toEqual([]);
   expect(f.errors).toEqual([]);
 });

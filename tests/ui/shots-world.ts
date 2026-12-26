@@ -1,7 +1,6 @@
 import type { Page } from "@playwright/test";
 import { pilotSummary } from "../../src/features/telemetry/telemetry-fixtures.test-support";
 import type { RuntimeResourceMetrics, WorktreeStorageSnapshot } from "../../src/shared/contracts";
-import type { BackupOverview } from "../../src/shared/contracts/backups";
 import type { KnowledgeHistoryEntry, KnowledgeMemoryHistorySnapshot, KnowledgeTask, KnowledgeThread } from "../../src/shared/contracts/knowledge";
 import type { KnowledgeMemory, KnowledgeSearchHit } from "../../src/shared/contracts/knowledge-memory";
 import type { DiscoveredWorktree, RegistrationFailure, RegistrationPhase, WorktreeInsights } from "../../src/shared/contracts/operations";
@@ -10,6 +9,7 @@ import { accountOperationsFixture, publicError, SELF_ID, setProjectRoles } from 
 import { dashboardFixture, fixtureClaimId, fixtureRunId, mountDashboard, testRunFixture, type FixtureClaim, type FixtureSnapshot, type FixtureTestRun } from "./dashboard-fixture";
 import { createKnowledgeOperations } from "./knowledge-operations-fixture";
 import { mcpDiagnosticsFixture } from "./mcp-sessions-fixture";
+import { backupCopy, type FixtureBackups } from "./backup-fixture";
 import { executionId, exportResult, exportSchedule, type FixtureUserBackups } from "./user-backup-fixture";
 import { vaultEntry, type FixtureVault } from "./vault-fixture";
 
@@ -243,10 +243,11 @@ function knowledge(name: string, input: Record<string, unknown>): unknown {
 export type SessionName = "installation" | "maintainer";
 const CAPACITY = { enabled: true, limit: 4, used: 2, available: 2, holders: [{ projectId: WEB, projectName: "storefront-web", phase: "running" as const }, { projectId: "storefront-api", projectName: "storefront-api", phase: "running" as const }] };
 
-const BACKUPS = (): BackupOverview => ({
-  policy: { destinationConfigured: true, intervalSeconds: 86_400, retainCount: 14, retainDays: 30, maxBytes: 20 * GIB, timeoutSeconds: 300, queueLimit: 4, uiActions: ["create", "restore"] },
-  schedule: { nextAt: new Date(Date.now() + 7 * HOUR).toISOString(), lastOperation: null, error: null, retention: "succeeded" }, maintenance: false, operations: [],
-  copies: [1, 2, 3].map(day => ({ id: `backup-00000000-0000-4000-8000-${String(day).padStart(12, "0")}`, createdAt: ago(day * DAY), sizeBytes: (180 - day * 6) * MIB, compatibility: "supported", verification: day === 3 ? "unverified" : "verified", protected: day === 1 })),
+/** A daily schedule and three copies, one of them never verified. */
+const backupsWorld = (): Partial<FixtureBackups> => ({
+  policy: { destinations: [{ id: "default" }], intervalSeconds: 86_400, retainCount: 14, retainDays: 30, maxBytes: 20 * GIB, timeoutSeconds: 300, queueLimit: 4, networkActions: ["create", "restore"] },
+  schedule: { nextAt: ago(-7 * HOUR), lastOperation: null, error: null, retention: "succeeded" },
+  copies: [1, 2, 3].map(day => backupCopy(day, { createdAt: ago(day * DAY), sizeBytes: (180 - day * 6) * MIB, verification: day === 3 ? "unverified" : "verified", protected: day === 1 })),
 });
 
 function snapshotOf(place: Place): FixtureSnapshot {
@@ -346,11 +347,11 @@ async function mountInstallation(page: Page): Promise<World> {
     },
     // Account administration is off in token mode.
     operationApi: (request, operation) => (operation === "account.list" ? publicError("unavailable", 503, "accounts_not_enabled", "none", null) : operations.serve(request, operation)),
-    readApi: url => (url.pathname === "/api/backups" ? { json: BACKUPS() } : null),
   });
   fixture.system.diagnostics = mcpDiagnosticsFixture;
   Object.assign(fixture.vault, vaultWorld());
   Object.assign(fixture.userBackups, exportsWorld());
+  Object.assign(fixture.backups, backupsWorld());
   operations.report(fixture.errors);
   return fixture;
 }
@@ -393,6 +394,7 @@ async function mountMaintainer(page: Page): Promise<World> {
   fixture.system.diagnostics = mcpDiagnosticsFixture;
   Object.assign(fixture.vault, vaultWorld());
   Object.assign(fixture.userBackups, exportsWorld());
+  Object.assign(fixture.backups, backupsWorld());
   return fixture;
 }
 
