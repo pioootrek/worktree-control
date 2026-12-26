@@ -12,6 +12,7 @@ import { shell } from "./messages/shell";
 import { system } from "./messages/system";
 import { tests } from "./messages/tests";
 import { vault } from "./messages/vault";
+import { workers } from "./messages/workers";
 import { worktrees } from "./messages/worktrees";
 
 export type Locale = "pl" | "en";
@@ -33,6 +34,7 @@ const pl = {
   ...system.pl,
   ...tests.pl,
   ...vault.pl,
+  ...workers.pl,
   ...worktrees.pl,
 } as const;
 
@@ -51,6 +53,7 @@ const en: Record<keyof typeof pl, string> = {
   ...system.en,
   ...tests.en,
   ...vault.en,
+  ...workers.en,
   ...worktrees.en,
 };
 

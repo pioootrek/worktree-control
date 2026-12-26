@@ -1,0 +1,124 @@
+"use client";
+
+import { RefreshCw, ServerCog } from "lucide-react";
+import { useCallback, useEffect, useMemo } from "react";
+
+import { Button } from "@/components/ui/button";
+import { Verdict } from "@/components/verdict";
+import { ViewEmpty, ViewFailed, ViewLoading, ViewStale } from "@/components/view-state";
+import { useCommands, type Command } from "@/features/commands";
+import type { TabCoordination } from "@/features/coordination/tab-coordination";
+import { useFocusPlace } from "@/features/exports/use-focus-place";
+import type { ProjectReadCredential } from "@/features/projects/project-reads-client";
+import { useI18n } from "@/i18n/provider";
+import { PROJECT_MAX_WORKERS } from "@/shared/contracts/remote-operations";
+import type { ProjectWorker } from "@/shared/contracts/remote-results";
+import type { SentRegistration } from "./saved-steps";
+import { useAgents } from "./use-agents";
+import { useRegistration } from "./use-registration";
+import { useWorkers } from "./use-workers";
+import { useWorkersSession } from "./use-workers-session";
+import { WorkerForm } from "./worker-form";
+import { WorkerList } from "./worker-list";
+import { draftOf, NEW_WORKER, workersVerdict, type WorkerMode } from "./worker-model";
+import { PLACES, type KnownPresets, type WorkerPlaces } from "./worker-parts";
+import { WorkerSetup } from "./worker-setup";
+
+const NO_WORKERS: ProjectWorker[] = [];
+
+/**
+ * The machines that run the tests of one project: which can take work now, and for whoever holds `workers:manage` their
+ * registration, up to the first contact of the other machine. A token is neither shown nor asked for here.
+ */
+export function WorkersView({ credential, coordination, onSessionLost, owner, mode, project, manage, presets, places, notify }: {
+  credential: ProjectReadCredential;
+  coordination: TabCoordination;
+  onSessionLost: () => void;
+  /** Whose drafts the tab keeps. */
+  owner: string;
+  mode: WorkerMode;
+  project: { projectId: string; name: string; archived: boolean };
+  manage: boolean;
+  presets: KnownPresets;
+  places: WorkerPlaces;
+  notify: (message: string) => void;
+}) {
+  const { t } = useI18n();
+  const { projectId } = project;
+  const session = useWorkersSession({ credential, tab: coordination, onSessionLost });
+  const { value, askedAt, receivedAt, failure, loading, refresh } = useWorkers(session, projectId);
+  const workers = value ?? NO_WORKERS;
+  const { move } = useFocusPlace();
+
+  const accepted = useCallback(({ input, reason }: SentRegistration) => {
+    refresh();
+    notify(t(reason === "new" ? "workers.saved.new" : "workers.saved.changed", { name: input.name }));
+    move(...(reason === null ? [PLACES.edit(input.workerId), PLACES.register] : [PLACES.heading]));
+  }, [move, notify, refresh, t]);
+  const registration = useRegistration({ session, owner, projectId, workers, askedAt, onAccepted: accepted });
+  const { step, edit, close, showSetup } = registration;
+  const editable = manage && !project.archived;
+  const shown = editable ? step : null;
+  const agents = useAgents(projectId, onSessionLost, editable && mode === "account" && shown !== null);
+
+  const full = workers.length >= PROJECT_MAX_WORKERS;
+  const blocked = full ? t("workers.full", { most: PROJECT_MAX_WORKERS }) : null;
+  const create = useCallback(() => { edit(null, NEW_WORKER); move(PLACES.heading); }, [edit, move]);
+  const change = useCallback((worker: ProjectWorker) => { edit(worker.workerId, draftOf(worker, mode)); move(PLACES.heading); }, [edit, mode, move]);
+  const setup = useCallback((worker: ProjectWorker) => { showSetup(worker.workerId); move(PLACES.heading); }, [move, showSetup]);
+  const back = useCallback(() => {
+    const from = step?.kind === "form" ? step.editing : step?.workerId ?? null;
+    close();
+    move(...(from === null ? [] : [PLACES.edit(from), PLACES.any(from)]), PLACES.register);
+  }, [close, move, step]);
+
+  // The form offers what the project has: reading it scans the worktrees, so only an open form asks.
+  const { discover } = presets;
+  const inForm = shown?.kind === "form";
+  useEffect(() => { if (inForm) discover(); }, [discover, inForm]);
+
+  const listed = Array.isArray(value);
+  useCommands("view", useMemo<Command[]>(() => [
+    ...(editable && listed && shown === null ? [{ id: "workers.register", title: t("workers.register"), icon: ServerCog, shortcut: "n", run: create, ...(blocked === null ? {} : { disabled: blocked }) }] : []),
+    { id: "workers.refresh", title: t("workers.refresh"), icon: RefreshCw, run: refresh },
+  ], [blocked, create, editable, listed, refresh, shown, t]));
+
+  if (value === undefined) return failure ? <ViewFailed title={t("workers.unread")} detail={failure.message} onRetry={refresh} /> : <ViewLoading shape="table" />;
+  if (value === null) return <ViewEmpty title={t("workers.denied")} description={t("workers.deniedHint")} />;
+
+  const register = editable && (
+    <Button type="button" onClick={create} disabled={blocked !== null} aria-describedby={blocked === null ? undefined : "workers-full"} data-worker-register><ServerCog aria-hidden />{t("workers.register")}</Button>
+  );
+  const verdict = workersVerdict(value, mode);
+
+  let content;
+  if (shown?.kind === "form") {
+    content = (
+      <WorkerForm key={shown.editing ?? "new"} registration={registration} step={shown} projectId={projectId} mode={mode} workers={value} presets={presets} agents={agents} places={places} onClose={back} />
+    );
+  } else if (shown?.kind === "setup") {
+    content = <WorkerSetup worker={value.find(({ workerId }) => workerId === shown.workerId) ?? null} reason={shown.reason} current={failure === null && !loading} project={project} mode={mode} agents={agents} places={places} onClose={back} />;
+  } else if (value.length === 0) {
+    content = (
+      <ViewEmpty title={t("workers.none")} action={register}
+        description={<>{t("workers.what")}{!editable && <span className="mt-1 block">{t(manage ? "workers.archived" : "workers.askAdministrator")}</span>}</>} />
+    );
+  } else {
+    content = (
+      <>
+        <Verdict tone={verdict.tone} text={t(`workers.verdict.${verdict.text}`, { working: verdict.working, count: value.length, name: value[0]!.name })}
+          action={<div className="flex flex-wrap items-center gap-2"><Button type="button" variant="ghost" size="icon" aria-label={t("workers.refresh")} title={t("workers.refresh")} onClick={refresh}><RefreshCw aria-hidden /></Button>{register}</div>} />
+        {blocked !== null && editable && <p id="workers-full" className="max-w-prose text-sm text-muted-foreground">{blocked}</p>}
+        {manage && project.archived && <p className="max-w-prose text-sm text-muted-foreground">{t("workers.archived")}</p>}
+        <WorkerList session={session} workers={value} projectId={projectId} mode={mode} editable={editable} places={places} notify={notify} onChanged={refresh} onEdit={change} onSetup={setup} />
+        <p className="max-w-prose text-xs text-pretty text-muted-foreground">{t("workers.what")}</p>
+      </>
+    );
+  }
+  return (
+    <div className="grid min-w-0 gap-5" data-workers-view>
+      {failure && <div className="grid gap-1"><ViewStale at={receivedAt} onRefresh={refresh} /><p className="text-xs text-muted-foreground">{failure.message}</p></div>}
+      {content}
+    </div>
+  );
+}

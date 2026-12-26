@@ -123,6 +123,7 @@ describe("nextReads", () => {
     ["vault", {}],
     ["exports", {}],
     ["backups", {}],
+    ["workers", {}],
     ["knowledge", {}],
     ["configuration", { configuration: ["web"], godotWeb: ["web"] }],
     ["system", {}],

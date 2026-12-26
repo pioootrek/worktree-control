@@ -18,11 +18,12 @@ import { shell } from "./messages/shell";
 import { system } from "./messages/system";
 import { tests } from "./messages/tests";
 import { vault } from "./messages/vault";
+import { workers } from "./messages/workers";
 import { worktrees } from "./messages/worktrees";
 
 type Part = Record<Locale, Record<string, string>>;
 
-const PARTS: Readonly<Record<string, Part>> = { accounts, analysis, backups, cli, common, configuration, exports: userExports, knowledge, projects, resources, shell, system, tests, vault, worktrees };
+const PARTS: Readonly<Record<string, Part>> = { accounts, analysis, backups, cli, common, configuration, exports: userExports, knowledge, projects, resources, shell, system, tests, vault, workers, worktrees };
 const parts = Object.entries(PARTS);
 
 const placeholders = (message: string) => [...new Set(message.match(/\{[^{}]*\}/g))].sort();
