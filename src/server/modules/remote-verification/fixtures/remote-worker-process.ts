@@ -13,10 +13,16 @@ import { GitCommandAdmission, SystemGitWorktreeReader } from "@/server/git-workt
 import { createRemoteVerificationRuntime } from "@/cli/remote-verification-runtime";
 import { remoteVerificationConfigSchema } from "@/cli/remote-verification";
 
-const [databasePath, lockPath, configPath] = process.argv.slice(2);
+const [databasePath, lockPath, configPath, dieAt] = process.argv.slice(2);
 const lock = acquireControllerLock(lockPath);
 const store = new SqliteStateStore(databasePath);
 const jobs = new TestJobManager(store, nullLogWriter);
+// The process ends itself between two durable steps of one acceptance, with no handler and no close.
+const die = (edge: string) => { if (dieAt === edge) process.kill(process.pid, "SIGKILL"); };
+const accept = store.remoteConnection.accept.bind(store.remoteConnection), saveReceipt = store.remoteConnection.saveReceipt.bind(store.remoteConnection), enqueue = jobs.enqueue.bind(jobs);
+store.remoteConnection.accept = receipt => { die("before-receipt"); const accepted = accept(receipt); die("after-receipt"); return accepted; };
+store.remoteConnection.saveReceipt = receipt => { saveReceipt(receipt); die(receipt.handedOver ? "after-flag" : "after-first-report"); };
+jobs.enqueue = (...input) => { const run = enqueue(...input); die("after-enqueue"); return run; };
 const admission = new GitCommandAdmission();
 const git = new SystemGitWorktreeReader(admission);
 const processes = new ProcessManager(() => undefined, nullLogWriter);

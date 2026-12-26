@@ -83,6 +83,24 @@ describe("remote verification and worker arguments", () => {
     for (const args of [["remote-verification", "inspect"], ["remote-verification", "reconcile", "--attempt-id", "a"], ["test-run", "submit"], ["start"]]) expect(isRemoteOperationCommand(args)).toBe(false);
   });
 
+  it("takes the path options of remote-verification before the verb as well as after it", () => {
+    for (const { args: [command, ...rest], write } of cases.filter(({ args }) => args[0] === "remote-verification")) {
+      const before = [command!, "--state-dir", "/s", "--data-dir", "/d", ...rest];
+      expect(isRemoteOperationCommand(before)).toBe(true);
+      expect(remoteOperationWrite(before)).toBe(write);
+      const { success, ...parsed } = parseRemoteOperationCommand(before), { success: _same, ...expected } = parseRemoteOperationCommand([command!, ...rest, "--state-dir", "/s", "--data-dir", "/d"]);
+      expect(success).toBeTypeOf("function");
+      expect(parsed).toEqual(expected);
+      expect(parsed).toMatchObject({ stateDir: "/s", dataDir: "/d" });
+      expect(parseError([...before, "--data-dir", "/e"]).message).toBe(REMOTE_VERIFICATION_USAGE);
+    }
+    for (const verb of ["inspect", "reconcile"]) expect(isRemoteOperationCommand(["remote-verification", "--state-dir", "/s", verb])).toBe(false);
+    // A missing value takes the verb, so nothing is left to run.
+    for (const args of [["--state-dir", "status"], ["--state-dir"], ["--data-dir", "status", "request-1"], ["--text", "status", "request-1"]]) {
+      expect(parseError(["remote-verification", ...args]).message, args.join(" ")).toBe(REMOTE_VERIFICATION_USAGE);
+    }
+  });
+
   it("answers any other form with the usage of its command", () => {
     const submit = cases[0]!.args, register = cases[4]!.args;
     for (const args of [["remote-verification"], ["remote-verification", "submit"], ["remote-verification", "unknown", "x"], ["remote-verification", "status"], ["remote-verification", "status", "a", "b"],

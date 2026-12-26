@@ -2,7 +2,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { EnqueueTestInput } from "@/server/modules/verification";
 import type { RemoteWorkerReport } from "@/shared/contracts/remote-verification";
 import type { TestRun } from "@/shared/contracts";
@@ -307,12 +307,14 @@ it.each([
   const f = fixture(), workerStore = new SqliteStateStore(f.workerPath);
   const assignment = f.receipt.assignment;
   const reports = [report(assignment, 1, "preparing"), report(assignment, 2, "running"), report(assignment, 3, "succeeded")];
-  workerStore.remoteConnection.accept({ ...f.receipt, reports });
+  // At the limit nothing here may leave: an audited recovery is kept for good, an uncertain end is still open.
+  const kept = { recovery: { provenance: {}, audit: {} } } as unknown as Pick<WorkerReceipt, "recovery">;
+  workerStore.remoteConnection.accept({ ...f.receipt, ...(kind === "capacity" ? kept : {}), reports });
   if (kind === "capacity") workerStore.remoteConnection.atomic(() => {
     for (let index = 1; index < 1000; index++) {
       const tombstone = { ...assignment, attemptId: `history-${index}`, requestId: `history-request-${index}` };
       workerStore.remoteConnection.accept({ ...f.receipt, assignment: tombstone,
-        reports: [report(tombstone, 1, "preparing"), report(tombstone, 2, "running"), report(tombstone, 3, "succeeded")], acknowledgedSequence: 3,
+        reports: [report(tombstone, 1, "preparing"), report(tombstone, 2, "running"), { ...report(tombstone, 3, "succeeded"), phase: "uncertain" }], acknowledgedSequence: 3,
       });
     }
   });
@@ -320,10 +322,10 @@ it.each([
     : kind === "conflict" ? { ...assignment, commitSha: "d".repeat(40) }
       : { ...assignment, workerId: "other-worker" };
   const jobs = { enqueue: vi.fn(), cancel: vi.fn(), blockAdmission: vi.fn() }, execution = { resolve: vi.fn() };
-  const uploaded = vi.fn(f.transport.report);
+  const uploaded = vi.fn(f.transport.report), observe = vi.fn();
   const worker = new RemoteVerificationWorker("worker", workerStore.remoteConnection, jobs, () => null, execution, {
     poll: async () => ({ version: 2, assignments: [rejected, assignment], cancellations: [] }), report: uploaded,
-  });
+  }, undefined, undefined, undefined, observe);
   try {
     await expect(worker.tick()).rejects.toThrow(error);
     expect(uploaded.mock.calls.map(([input]) => input)).toEqual(reports);
@@ -333,6 +335,8 @@ it.each([
     await expect(worker.tick()).rejects.toThrow(error);
     expect(uploaded).not.toHaveBeenCalled();
     expect(workerStore.remoteConnection.receipts()).toHaveLength(kind === "capacity" ? 1000 : 1);
+    // Offered on every poll, told once.
+    expect(observe.mock.calls).toEqual([[{ state: "assignment_not_accepted", attemptId: rejected.attemptId, reason: error }]]);
     expect(workerStore.remoteConnection.receipt("over-capacity")).toBeNull();
     expect(jobs.enqueue).not.toHaveBeenCalled(); expect(execution.resolve).not.toHaveBeenCalled();
   } finally { await worker.close(); workerStore.close(); }
@@ -440,11 +444,118 @@ it("keeps a compact 1000-receipt replay index and reads only an unacknowledged r
     expect(Buffer.byteLength(JSON.stringify([...retained.values()]))).toBeLessThan(1024 * 1024);
     expect(JSON.stringify([...retained.values()])).not.toContain("history-must-stay-on-disk");
     expect(enqueue).not.toHaveBeenCalled(); expect(resolve).not.toHaveBeenCalled();
-    expect(() => reopened.remoteConnection.accept({ ...f.receipt, assignment: { ...duplicate, attemptId: "over-capacity" } })).toThrow("worker_receipt_capacity_exhausted");
     // Full immutable evidence is still available for local diagnostics/replay.
     expect(reopened.remoteConnection.receipt("history-999")?.reports.at(-1)?.logs).toEqual(logs);
   } finally { await worker.close(); reopened.close(); }
 }, 15_000);
+
+describe("at the limit of 1000 receipts", () => {
+  type Change = (receipt: WorkerReceipt) => Partial<WorkerReceipt>;
+  /** Uncertain, acknowledged receipts, which stay; those named are finished in the given way. Stored in the order of their index. */
+  function full(changes: Record<number, Change>) {
+    const f = fixture(), store = new SqliteStateStore(f.workerPath);
+    store.remoteConnection.atomic(() => {
+      for (let index = 0; index < 1000; index++) {
+        const assignment = { ...f.receipt.assignment, attemptId: `history-${index}`, requestId: `history-request-${index}` };
+        const receipt: WorkerReceipt = { ...f.receipt, assignment, localRunId: `run-${index}`, acknowledgedSequence: 3,
+          reports: [report(assignment, 1, "preparing"), report(assignment, 2, "running"), { ...report(assignment, 3, "succeeded"), phase: "uncertain" }] };
+        store.remoteConnection.accept({ ...receipt, ...changes[index]?.(receipt) });
+      }
+    });
+    return { ...f, store, next: { ...f.receipt.assignment, attemptId: "next", requestId: "next-request" } };
+  }
+  const ended = (phase: "succeeded" | "failed" | "cancelled", cleanup: "confirmed" | "not_required"): Change => ({ reports }) =>
+    ({ reports: [reports[0]!, reports[1]!, { ...reports[2]!, phase, execution: { ...reports[2]!.execution!, cleanup } }] });
+  const unstarted = (phase: "failed" | "cancelled"): Change => ({ reports }) => ({ acknowledgedSequence: 2, reports: [reports[0]!, { ...reports[0]!, sequence: 2, phase }] });
+  const provenance = { provenance: {} } as unknown as WorkerReceipt["recovery"], audited = { provenance: {}, audit: {} } as unknown as WorkerReceipt["recovery"];
+
+  it("removes the oldest finished receipt for each new assignment, forgets it in memory, and refuses once none is left", async () => {
+    const removable: Record<number, Change> = {
+      40: ended("succeeded", "confirmed"), 41: ended("failed", "not_required"), 42: ended("cancelled", "confirmed"), 43: unstarted("failed"), 44: unstarted("cancelled"),
+      // What every executed attempt has: the record of its start. Its cleanup is confirmed, so nothing reads it again.
+      45: receipt => ({ ...ended("succeeded", "confirmed")(receipt), recovery: provenance }),
+    };
+    const f = full({
+      ...removable,
+      1: receipt => ({ ...ended("succeeded", "confirmed")(receipt), acknowledgedSequence: 2 }),
+      2: receipt => ({ ...ended("succeeded", "confirmed")(receipt), recovery: audited }),
+      3: ({ reports }) => ({ reports: [reports[0]!, reports[1]!, { ...reports[2]!, phase: "failed", execution: { ...reports[2]!.execution!, cleanup: "unknown" } }] }),
+      4: ({ reports }) => ({ reports: [reports[0]!, reports[1]!, { ...reports[2]!, phase: "failed", execution: undefined }] }),
+      5: receipt => ({ ...unstarted("failed")(receipt), recovery: provenance }),
+      6: ({ reports }) => ({ reports: reports.slice(0, 2), acknowledgedSequence: 2 }),
+      7: () => ({ reports: [], acknowledgedSequence: 0 }),
+    });
+    const offered: RemoteAssignment[] = [], observe = vi.fn();
+    const jobs = { enqueue: vi.fn(), cancel: vi.fn(), blockAdmission: vi.fn() }, execution = { resolve: vi.fn(async () => ({} as EnqueueTestInput)) };
+    // Reports are not taken, so nothing becomes removable by itself.
+    const worker = new RemoteVerificationWorker("worker", f.store.remoteConnection, jobs, () => null, execution, {
+      poll: async () => ({ version: 2, assignments: offered, cancellations: [] }), report: async () => { throw new Error("offline"); },
+    }, undefined, undefined, undefined, observe);
+    const memory = Reflect.get(worker, "receipts") as Map<string, unknown>;
+    const attempts = () => new Set(f.store.remoteConnection.receipts().map(receipt => receipt.assignment.attemptId));
+    try {
+      for (const index of Object.keys(removable)) {
+        offered.splice(0, 1, { ...f.next, attemptId: `next-${index}` });
+        const before = attempts();
+        await expect(worker.tick()).rejects.toThrow("offline");
+        const now = attempts();
+        expect([...before].filter(id => !now.has(id)), index).toEqual([`history-${index}`]);
+        expect([...now].filter(id => !before.has(id))).toEqual([`next-${index}`]);
+        expect(new Set(memory.keys())).toEqual(now);
+      }
+      expect(jobs.enqueue).toHaveBeenCalledTimes(6);
+      expect(observe).not.toHaveBeenCalled();
+      offered.splice(0, 1, f.next);
+      const before = attempts();
+      await expect(worker.tick()).rejects.toThrow("worker_receipt_capacity_exhausted");
+      expect(attempts()).toEqual(before);
+      expect(observe.mock.calls).toEqual([[{ state: "assignment_not_accepted", attemptId: "next", reason: "worker_receipt_capacity_exhausted" }]]);
+    } finally { await worker.close(); f.store.close(); }
+  }, 30_000);
+
+  it("removes nothing for an assignment it already has, nor when the new receipt is not stored", () => {
+    const f = full({ 0: ended("succeeded", "confirmed") }), removed = vi.fn(), connection = f.store.remoteConnection;
+    try {
+      expect(connection.accept({ ...f.receipt, assignment: { ...f.receipt.assignment, attemptId: "history-0", requestId: "history-request-0" } }, removed).localRunId).toBe("run-0");
+      const cyclic = { ...f.receipt, assignment: f.next } as WorkerReceipt & { self?: unknown }; cyclic.self = cyclic;
+      expect(() => connection.accept(cyclic, removed)).toThrow();
+      expect(removed).not.toHaveBeenCalled();
+      expect(connection.receipt("history-0")).not.toBeNull();
+      expect(connection.receipts()).toHaveLength(1000);
+    } finally { f.store.close(); }
+  }, 30_000);
+});
+
+it("names an assignment it could not store by a fixed code, once and never by the text of the error, and takes it when it can", async () => {
+  const f = fixture(), store = new SqliteStateStore(f.workerPath), observe = vi.fn();
+  const worker = new RemoteVerificationWorker("worker", store.remoteConnection, { enqueue: vi.fn(), cancel: vi.fn(), blockAdmission: vi.fn() }, () => null,
+    { resolve: async () => ({} as EnqueueTestInput) }, f.transport, undefined, undefined, undefined, observe);
+  const accept = vi.spyOn(store.remoteConnection, "accept").mockImplementation(() => { throw new Error(`disk full at ${f.workerPath}`); });
+  try {
+    for (let index = 0; index < 3; index++) await expect(worker.tick()).rejects.toThrow("disk full");
+    expect(observe.mock.calls).toEqual([[{ state: "assignment_not_accepted", attemptId: "attempt", reason: "receipt_not_stored" }]]);
+    accept.mockRestore();
+    await worker.tick();
+    expect(f.broker.phase).toBe("preparing");
+    expect(observe).toHaveBeenCalledOnce();
+  } finally { vi.restoreAllMocks(); await worker.close(); store.close(); }
+});
+
+it.each([
+  ["local_mapping_forbidden", "local_mapping_forbidden"],
+  ["ENOENT: no such file or directory, open '/home/someone/private'", "admission_failed"],
+  ["some_other_code", "admission_failed"],
+])("reports a failure before the queue by a known code only: %s", async (message, errorCode) => {
+  const f = fixture(), store = new SqliteStateStore(f.workerPath), enqueue = vi.fn();
+  const worker = new RemoteVerificationWorker("worker", store.remoteConnection, { enqueue, cancel: vi.fn(), blockAdmission: vi.fn() }, () => null,
+    { resolve: async () => { throw new Error(message); } }, f.transport);
+  try {
+    await worker.tick();
+    expect(f.broker.reports).toMatchObject([{ phase: "preparing" }, { phase: "failed", failureKind: "setup", errorCode }]);
+    expect(store.remoteConnection.receipt("attempt")).toMatchObject({ handedOver: false, acknowledgedSequence: 2 });
+    expect(enqueue).not.toHaveBeenCalled();
+  } finally { await worker.close(); store.close(); }
+});
 
 it("merges an ACK with execution evidence appended while the upload was in flight", async () => {
   const f = fixture(), workerStore = new SqliteStateStore(f.workerPath);

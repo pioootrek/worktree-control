@@ -18,12 +18,20 @@ interface PublicRefusal { status: number; category: string | null; reason: strin
 /**
  * What an operator has to see of the exchange with the broker. `refused`,
  * `unreachable` (no valid answer), `credential_unusable` and `restored` are
- * told once per change of state; `report_refused` once per attempt.
+ * told once per change of state; `report_refused` once per attempt, and
+ * `assignment_not_accepted` once per attempt and reason: the broker offers such
+ * an assignment again on every poll.
  */
 export type RemoteWorkerExchangeEvent =
   | { state: "refused" } & PublicRefusal
   | { state: "unreachable" } | { state: "credential_unusable" } | { state: "restored" }
-  | { state: "report_refused"; attemptId: string } & PublicRefusal;
+  | { state: "report_refused"; attemptId: string } & PublicRefusal
+  | { state: "assignment_not_accepted"; attemptId: string; reason: string };
+/** Why this worker stored no receipt. The text of any other error stays here. */
+const ACCEPTANCE_REFUSALS: ReadonlySet<string> = new Set(["worker_receipt_capacity_exhausted", "assignment_conflict", "assignment_forbidden"]);
+const MAX_ACCEPTANCES_TOLD = 1000;
+/** What a report may name of a failure before the queue took the run; any other is `admission_failed`. */
+const ADMISSION_FAILURES: ReadonlySet<string> = new Set(["local_mapping_forbidden"]);
 /** What the loop reads of a transport's error when the broker answered and refused. Anything else is a lost answer. */
 interface BrokerRefusal extends PublicRefusal { retry: string | null; retryAfterSeconds: number | null }
 function refusalOf(error: unknown): BrokerRefusal | null {
@@ -66,6 +74,8 @@ export class RemoteVerificationWorker {
   /** The failure of the last poll as it was told, or null while the broker answers. */
   private failing: string | null = null;
   private readonly refusalsTold = new Set<string>();
+  /** The reason last told for each assignment without a receipt. */
+  private readonly acceptancesTold = new Map<string, string>();
   private stopped = false;
   constructor(
     private readonly workerId: string,
@@ -147,6 +157,7 @@ export class RemoteVerificationWorker {
       } catch (error) {
         // Failed admission must not strand evidence for already accepted work.
         failure ??= error;
+        this.notAccepted(assignment.attemptId, error);
       }
     }
     const summaries = [...this.receipts.values()];
@@ -181,8 +192,7 @@ export class RemoteVerificationWorker {
         // Execution callbacks can append while a report is in flight. Merge the ACK
         // into the current outbox instead of overwriting it with this snapshot.
         await this.admitted(() => {
-          const current = this.connection.receipt(receipt.assignment.attemptId);
-          if (!current) throw new Error("worker_receipt_missing");
+          const current = this.current(receipt.assignment.attemptId);
           current.acknowledgedSequence = Math.max(current.acknowledgedSequence, report.sequence);
           this.save(current);
         });
@@ -200,6 +210,25 @@ export class RemoteVerificationWorker {
   }
   private tell(event: RemoteWorkerExchangeEvent): void {
     try { this.observe(event); } catch { /* Diagnostics never change the exchange. */ }
+  }
+
+  private notAccepted(attemptId: string, error: unknown): void {
+    const code = error instanceof Error && ACCEPTANCE_REFUSALS.has(error.message) ? error.message : null;
+    // With a receipt the assignment was accepted, and a later step failed.
+    if (code === null && this.receipts.has(attemptId)) return;
+    const reason = code ?? "receipt_not_stored";
+    if (this.acceptancesTold.get(attemptId) === reason) return;
+    if (this.acceptancesTold.size >= MAX_ACCEPTANCES_TOLD) this.acceptancesTold.clear();
+    this.acceptancesTold.set(attemptId, reason);
+    this.tell({ state: "assignment_not_accepted", attemptId, reason });
+  }
+  /** The store removed this receipt; nothing here may still speak of it. */
+  private forget(attemptId: string): void {
+    this.receipts.delete(attemptId);
+    this.active.delete(attemptId);
+    this.refused.delete(attemptId);
+    this.refusalsTold.delete(attemptId);
+    if (this.uploadCursor === attemptId) this.uploadCursor = null;
   }
 
   /** Delays the next upload of one attempt after a refusal. Its evidence stays in the outbox until the broker takes it. */
@@ -226,9 +255,11 @@ export class RemoteVerificationWorker {
         if (fingerprint(remoteAssignmentSchema.parse(existing.assignment)) !== fingerprint(assignment)) throw new Error("assignment_conflict");
         return null;
       }
-      const accepted = this.connection.accept({ assignment, localRunId: randomUUID(), cancellationRequested: cancelled, reports: [], acknowledgedSequence: 0 });
+      const accepted = this.connection.accept({ assignment, localRunId: randomUUID(), handedOver: false, cancellationRequested: cancelled, reports: [], acknowledgedSequence: 0 },
+        attemptId => this.forget(attemptId));
       if (fingerprint(remoteAssignmentSchema.parse(accepted.assignment)) !== fingerprint(assignment)) throw new Error("assignment_conflict");
       this.receipts.set(assignment.attemptId, summarizeReceipt(accepted));
+      this.acceptancesTold.delete(assignment.attemptId);
       this.append(accepted, { phase: "preparing" });
       if (cancelled) { this.append(accepted, { phase: "cancelled" }); return null; }
       return accepted;
@@ -238,22 +269,41 @@ export class RemoteVerificationWorker {
       // Mapping resolution is a bounded admitted phase; preparation itself is deferred to the queue.
       const input = await this.admission.run(() => this.execution.resolve(assignment, receipt, evidence => {
         // Called by the queue inside its own admitted `started` phase.
-        const current = this.connection.receipt(assignment.attemptId);
-        if (!current) throw new Error("worker_receipt_missing");
-        this.append(current, { ...evidence, phase: "running" });
+        this.append(this.current(assignment.attemptId), { ...evidence, phase: "running" });
       }));
       await this.admitted(() => {
-        if (this.stopped) { this.append(receipt, { phase: "uncertain" }); return; }
+        const current = this.current(assignment.attemptId);
+        if (this.stopped) { this.endUnstarted(current); return; }
+        // Durable before the queue has it: from here on only the run's own evidence shows how it ended.
+        this.save({ ...current, handedOver: true });
         this.jobs.enqueue({ ...input, runId: receipt.localRunId, actor: this.actor(), idempotencyKey: assignment.attemptId });
         this.active.add(assignment.attemptId);
       });
-    } catch {
-      await this.admitted(() => this.append(receipt, { phase: "failed", failureKind: "setup", errorCode: "admission_failed" }));
+    } catch (error) {
+      const errorCode = error instanceof Error && ADMISSION_FAILURES.has(error.message) ? error.message : "admission_failed";
+      await this.admitted(() => {
+        // The queue can fail after it stored the run. Then the run is the evidence, not this failure.
+        if (this.run(receipt.localRunId)) { this.active.add(assignment.attemptId); return; }
+        this.append(this.current(assignment.attemptId), { phase: "failed", failureKind: "setup", errorCode });
+      });
     }
+  }
+  private current(attemptId: string): WorkerReceipt {
+    const receipt = this.connection.receipt(attemptId);
+    if (!receipt) throw new Error("worker_receipt_missing");
+    return receipt;
+  }
+  /** The queue never had the run, so nothing was executed. The broker takes an end only after a first report. */
+  private endUnstarted(receipt: WorkerReceipt): void {
+    if (!receipt.reports.length) this.append(receipt, { phase: "preparing" });
+    this.append(receipt, receipt.cancellationRequested ? { phase: "cancelled" }
+      : { phase: "failed", failureKind: "setup", errorCode: "worker_stopped_before_queue" });
   }
   private collect(receipt: WorkerReceipt, recovering = false): void {
     const previous = receipt.reports.at(-1);
     if (previous && settled.has(previous.phase)) return;
+    // Only an interrupted `accept` leaves such a receipt, and nothing hands it over later.
+    if (neverHandedOver(summarizeReceipt(receipt))) { this.endUnstarted(receipt); return; }
     const run = this.run(receipt.localRunId);
     if (!run || run.phase === "interrupted" && !run.telemetry?.finalizedAt || recovering && ["queued", "running"].includes(run.phase)) {
       if (recovering) this.append(receipt, { phase: "uncertain" });
@@ -290,11 +340,18 @@ export class RemoteVerificationWorker {
 
 export function fingerprint(value: unknown): string { return createHash("sha256").update(JSON.stringify(value)).digest("hex"); }
 
+/** The receipt itself says that the queue never had the run, and nothing in it contradicts that. */
+function neverHandedOver(receipt: WorkerReceiptSummary): boolean {
+  return receipt.handedOver === false && !receipt.recovery && receipt.cleanup === null && receipt.lastPhase !== "running";
+}
+
 /** A restarted queue cannot assume that an orphaned process tree has exited. */
 export function hasUnconfirmedRemoteExecution(receipts: WorkerReceiptSummary[], run: (id: string) => TestRun | null, reconciled: (receipt: WorkerReceiptSummary) => boolean = () => false): boolean {
   return receipts.some(receipt => {
     if (reconciled(receipt)) return false;
     if (receipt.recovery?.audit) return true;
+    // A missing local run proves nothing, because its history is pruned. This does.
+    if (neverHandedOver(receipt)) return false;
     // A terminal uncertain outcome can still have confirmed process-tree cleanup.
     // This durable evidence outlives the queue's retained local history.
     if (["confirmed", "not_required"].includes(receipt.cleanup ?? "")) return false;

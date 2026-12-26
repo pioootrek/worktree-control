@@ -4,6 +4,7 @@ import {
 } from "../shared/contracts/remote-operations";
 import { decodeRemoteResult, REMOTE_LOGS_BYTES, type RemoteResult } from "../shared/contracts/remote-results";
 import { knowledgeInputRefusal, runLifecycleMutation, runOnlineRead, type RemoteMutationId, type ThreadsCreateOutput } from "./session-describe";
+import { verbFirst } from "./verb-first";
 
 export const REMOTE_VERIFICATION_USAGE = "Usage: remote-verification submit PROJECT_ID --worker ID --commit SHA --preset ID [--idempotency-key KEY]"
   + " | status REQUEST_ID | logs REQUEST_ID | cancel REQUEST_ID [--idempotency-key KEY]"
@@ -32,9 +33,12 @@ const COMMANDS: Readonly<Record<string, Command>> = Object.freeze({
   },
 });
 
+/** Path options may stand before the verb of `remote-verification`. */
+const ordered = (args: readonly string[]): readonly string[] => args[0] === "remote-verification" ? [args[0], ...verbFirst(args.slice(1))] : args;
 /** Recovery (`inspect`, `reconcile`) needs a stopped controller and has its own entry. */
 export function isRemoteOperationCommand(args: readonly string[]): boolean {
-  return args[0] === "worker" || (args[0] === "remote-verification" && args[1] !== "inspect" && args[1] !== "reconcile");
+  const [command, verb] = ordered(args);
+  return command === "worker" || (command === "remote-verification" && verb !== "inspect" && verb !== "reconcile");
 }
 const commandOf = (args: readonly string[]): Command | null => {
   const name = `${args[0]} ${args[1]}`;
@@ -44,12 +48,13 @@ const isWrite = (operation: RemoteOperationId): operation is RemoteMutationId =>
 
 /** Whether the command writes, and therefore reports an effect with each refusal. */
 export function remoteOperationWrite(args: readonly string[]): boolean {
-  const command = commandOf(args);
+  const command = commandOf(ordered(args));
   return command !== null && isWrite(command.operation);
 }
 
-/** `args` starts with the command itself. Its grammar is a usage error; a value outside the shared contract is `invalid_remote_input`. */
-export function parseRemoteOperationCommand(args: readonly string[]) {
+/** `given` starts with the command itself. Its grammar is a usage error; a value outside the shared contract is `invalid_remote_input`. */
+export function parseRemoteOperationCommand(given: readonly string[]) {
+  const args = ordered(given);
   const usage = () => new Error(args[0] === "worker" ? WORKER_USAGE : REMOTE_VERIFICATION_USAGE);
   const command = commandOf(args);
   if (!command) throw usage();

@@ -6,6 +6,20 @@ function payload<T>(row: unknown): T | null {
   return row ? JSON.parse((row as { payload_json: string }).payload_json) as T : null;
 }
 const CONTACT_WRITE_MS = 10_000;
+const MAX_RECEIPTS = 1000;
+/**
+ * A receipt keeps a delivery from running twice, and proves a cleanup. Neither
+ * is needed once the broker has acknowledged the end: it delivers only attempts
+ * without a report, and a restored broker database advances the generation. A
+ * null cleanup needs the proof that nothing ran. An audited recovery stays,
+ * because it keeps the retained paths excluded.
+ */
+const REMOVABLE_RECEIPT = `json_extract(payload_json, '$.reports[#-1].phase') IN ('succeeded','failed','cancelled')
+  AND json_extract(payload_json, '$.acknowledgedSequence')=json_array_length(payload_json, '$.reports')
+  AND json_type(payload_json, '$.recovery.audit') IS NULL
+  AND (json_extract(payload_json, '$.reports[#-1].execution.cleanup') IN ('confirmed','not_required')
+    OR json_extract(payload_json, '$.reports[#-1].execution.cleanup') IS NULL AND json_type(payload_json, '$.recovery') IS NULL
+      AND NOT EXISTS (SELECT 1 FROM json_each(payload_json, '$.reports') WHERE json_extract(value, '$.phase') IN ('running','succeeded')))`;
 /** Borrows the singleton owner's SQLite connection. */
 export class RemoteConnectionQueries implements RemoteConnectionStore {
   private readonly pendingCursors = new Map<string, [string, string]>();
@@ -88,15 +102,22 @@ export class RemoteConnectionQueries implements RemoteConnectionStore {
   saveReport(report: RemoteWorkerReport): void {
     this.database.prepare("INSERT INTO remote_verification_reports VALUES (?,?,?)").run(report.attemptId, report.sequence, JSON.stringify(report));
   }
-  accept(receipt: WorkerReceipt): WorkerReceipt {
-    return this.atomic(() => {
+  accept(receipt: WorkerReceipt, removed: (attemptId: string) => void = () => undefined): WorkerReceipt {
+    let oldest: string | undefined;
+    const accepted = this.atomic(() => {
       const existing = payload<WorkerReceipt>(this.database.prepare("SELECT payload_json FROM remote_worker_receipts WHERE attempt_id=?").get(receipt.assignment.attemptId));
       if (existing) return existing;
-      // Retain tombstones for replay safety. Exhaustion needs explicit owner maintenance.
-      if ((this.database.prepare("SELECT count(*) n FROM remote_worker_receipts").get() as { n: number }).n >= 1000) throw new Error("worker_receipt_capacity_exhausted");
+      if ((this.database.prepare("SELECT count(*) n FROM remote_worker_receipts").get() as { n: number }).n >= MAX_RECEIPTS) {
+        // Rows are read in the order they were stored, and only up to the first match.
+        oldest = this.database.prepare(`SELECT attempt_id FROM remote_worker_receipts WHERE ${REMOVABLE_RECEIPT} ORDER BY rowid LIMIT 1`).pluck().get() as string | undefined;
+        if (oldest === undefined) throw new Error("worker_receipt_capacity_exhausted");
+        this.database.prepare("DELETE FROM remote_worker_receipts WHERE attempt_id=?").run(oldest);
+      }
       this.database.prepare("INSERT INTO remote_worker_receipts VALUES (?,?)").run(receipt.assignment.attemptId, JSON.stringify(receipt));
       return receipt;
     });
+    if (oldest !== undefined) removed(oldest);
+    return accepted;
   }
   receipt(attemptId: string): WorkerReceipt | null {
     return payload(this.database.prepare("SELECT payload_json FROM remote_worker_receipts WHERE attempt_id=?").get(attemptId));
@@ -107,24 +128,25 @@ export class RemoteConnectionQueries implements RemoteConnectionStore {
       substr(json_extract(payload_json, '$.recovery'),1,32769) recovery_json,
       substr(json_extract(payload_json, '$.assignment'),1,4097) assignment_json,
       json_extract(payload_json, '$.localRunId') localRunId,
+      json_type(payload_json, '$.handedOver') handedOver,
       json_extract(payload_json, '$.cancellationRequested') cancellationRequested,
       json_extract(payload_json, '$.acknowledgedSequence') acknowledgedSequence,
       json_array_length(payload_json, '$.reports') reportCount,
       json_extract(payload_json, '$.reports[#-1].phase') lastPhase,
       json_extract(payload_json, '$.reports[#-1].execution.cleanup') cleanup
-      FROM remote_worker_receipts LIMIT 1001`).all() as Array<Omit<WorkerReceiptSummary, "assignment" | "cancellationRequested"> & { assignment_json: string; recovery_json: string | null; cancellationRequested: number }>;
-    if (rows.length > 1000) throw new Error("worker_receipt_capacity_exhausted");
+      FROM remote_worker_receipts LIMIT ${MAX_RECEIPTS + 1}`).all() as Array<Omit<WorkerReceiptSummary, "assignment" | "cancellationRequested" | "handedOver"> & { assignment_json: string; recovery_json: string | null; handedOver: string | null; cancellationRequested: number }>;
+    if (rows.length > MAX_RECEIPTS) throw new Error("worker_receipt_capacity_exhausted");
     try {
-      return rows.map(({ assignment_json, recovery_json, cancellationRequested, ...row }) => {
+      return rows.map(({ assignment_json, recovery_json, handedOver, cancellationRequested, ...row }) => {
         if (assignment_json?.length > 4096 || recovery_json && recovery_json.length > 32768
           || typeof row.localRunId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(row.localRunId)
           || !Number.isInteger(row.reportCount) || row.reportCount < 0 || row.reportCount > 8
           || !Number.isInteger(row.acknowledgedSequence) || row.acknowledgedSequence < 0 || row.acknowledgedSequence > row.reportCount
-          || ![0, 1].includes(cancellationRequested)
+          || ![0, 1].includes(cancellationRequested) || ![null, "true", "false"].includes(handedOver)
           || row.lastPhase !== null && !["preparing", "running", "succeeded", "failed", "cancelled", "uncertain"].includes(row.lastPhase)
           || row.reportCount === 0 && row.lastPhase !== null || row.reportCount > 0 && row.lastPhase === null
           || row.cleanup !== null && (typeof row.cleanup !== "string" || row.cleanup.length > 64)) throw new Error("metadata_invalid");
-        return { ...row, ...(recovery_json ? { recovery: JSON.parse(recovery_json) } : {}),
+        return { ...row, ...(recovery_json ? { recovery: JSON.parse(recovery_json) } : {}), ...(handedOver === null ? {} : { handedOver: handedOver === "true" }),
           assignment: remoteAssignmentSchema.parse(JSON.parse(assignment_json)), cancellationRequested: cancellationRequested === 1 };
       });
     } catch { throw new Error("worker_receipt_metadata_invalid"); }

@@ -338,6 +338,11 @@ describe("CLI help and version", () => {
     expect(removedCommandRefusal(["remote-verification", "provision", "--file", "x"])).toContain("Use: worker register");
     expect(removedCommandRefusal(["remote-verification", "revoke-token", "--credential-id", "x"])).toMatch(/account token-revoke .*auth token rotate/);
     for (const action of actions) expect(removedCommandRefusal(["remote-verification", action!]), action).toBeNull();
+    // Path options may stand before the verb; the value of one is never taken for it.
+    for (const action of ["provision", "revoke-token"]) {
+      expect(removedCommandRefusal(["remote-verification", "--state-dir", "/s", "--data-dir", "/d", action, "--file", "x"])).toBe(REMOVED_REMOTE_VERIFICATION_ACTIONS[action]);
+      expect(removedCommandRefusal(["remote-verification", "--state-dir", action, "status", "request-1"])).toBeNull();
+    }
   });
 
   it("describes the online-only session lifecycle verbs the CLI parses, with local recovery and no secret argument (D1c-2)", () => {
@@ -457,6 +462,7 @@ describe("CLI help and version", () => {
       [["identity", "create-knowledge-project", "--name", "Fixture", ...explicit], IDENTITY_REMOVED],
       [["remote-verification", "provision", "--file", join(root, "missing.json"), ...explicit], REMOVED_REMOTE_VERIFICATION_ACTIONS.provision!],
       [["remote-verification", "revoke-token", "--credential-id", "credential", ...explicit], REMOVED_REMOTE_VERIFICATION_ACTIONS["revoke-token"]!],
+      [["remote-verification", ...explicit, "provision", "--file", join(root, "missing.json")], REMOVED_REMOTE_VERIFICATION_ACTIONS.provision!],
       [["identity", "bootstrap-owner"], IDENTITY_REMOVED],
       // The legacy Knowledge lifecycle names and any other unknown name never reach a path, lock or /api/knowledge.
       [["knowledge", "archive_project", "--json", '{"projectId":"p"}', ...explicit], legacyKnowledgeRefusal("archive_project")!],
@@ -467,7 +473,7 @@ describe("CLI help and version", () => {
       // The removed test-run verbs (D3-7) have no alias and are refused without reading standard input.
       ...[["inspect", runId], ["stop", runId, "--reason", "stuck run"]].map((args): [string[], string] => [["test-run", ...args, ...explicit], testRunRefusal]),
     ];
-    // At most three processes at a time: seven rounds stay well inside the test's 60 s.
+    // At most three processes at a time: eight rounds stay well inside the test's 60 s.
     const results = await mapWithLimit(cases, 3, ([args]) => run(args));
     for (const [index, result] of results.entries()) {
       expect(result, cases[index]![0].join(" ")).toMatchObject({ code: 1, stdout: "" });

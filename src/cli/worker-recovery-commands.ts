@@ -2,6 +2,7 @@ import { runOfflineWorkerRecovery } from "../server/bootstrap/offline-worker-rec
 import { resolveAppPaths } from "../server/paths";
 import { parseWorkerRecoveryInput, WORKER_RECOVERY_INVALID_INPUT, type WorkerRecoveryOperationId, type WorkerRecoveryRequest } from "../shared/contracts/worker-recovery-operations";
 import { knowledgeInputRefusal, runLockOnlyOperation, type ThreadsCreateOutput } from "./session-describe";
+import { verbFirst } from "./verb-first";
 
 const PATHS = ["--data-dir", "--state-dir"];
 const COMMANDS: Readonly<Record<string, { operation: WorkerRecoveryOperationId; flags: Readonly<Record<string, string>> }>> = Object.freeze({
@@ -9,21 +10,15 @@ const COMMANDS: Readonly<Record<string, { operation: WorkerRecoveryOperationId; 
   reconcile: { operation: "worker.recovery_reconcile", flags: { "--attempt-id": "attemptId", "--operation-id": "operationId" } },
 });
 
-/** The verb may follow the path options, as for the rest of `remote-verification`. */
-function verb(args: readonly string[]): number {
-  let index = 0;
-  while (PATHS.includes(args[index] ?? "")) index += 2;
-  return index;
-}
 /** Whether `remote-verification ARGS` is `inspect` or `reconcile`. */
-export function isWorkerRecoveryCommand(args: readonly string[]): boolean { return Object.hasOwn(COMMANDS, args[verb(args)] ?? ""); }
-export function workerRecoveryWrite(args: readonly string[]): boolean { return args[verb(args)] === "reconcile"; }
+export function isWorkerRecoveryCommand(args: readonly string[]): boolean { return Object.hasOwn(COMMANDS, verbFirst(args)[0] ?? ""); }
+export function workerRecoveryWrite(args: readonly string[]): boolean { return verbFirst(args)[0] === "reconcile"; }
 
 export function parseWorkerRecoveryCommand(args: readonly string[]) {
   const invalid = () => knowledgeInputRefusal(workerRecoveryWrite(args), "invalid_request", WORKER_RECOVERY_INVALID_INPUT);
   if (!isWorkerRecoveryCommand(args)) throw invalid();
-  const at = verb(args), { operation, flags } = COMMANDS[args[at]!]!;
-  const given = new Map<string, string>(), rest = [...args.slice(0, at), ...args.slice(at + 1)];
+  const [verb, ...rest] = verbFirst(args), { operation, flags } = COMMANDS[verb!]!;
+  const given = new Map<string, string>();
   for (let index = 0; index < rest.length; index += 2) {
     const name = rest[index]!, value = rest[index + 1];
     if ((!Object.hasOwn(flags, name) && !PATHS.includes(name)) || given.has(name) || !value || value.startsWith("--")) throw invalid();

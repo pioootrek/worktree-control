@@ -108,14 +108,18 @@ it("writes one controller log line per changed state of the worker's exchange, w
     answer = () => new Response(`<p>${token}</p>`, { status: 502 }); await vi.advanceTimersByTimeAsync(3000);
     answer = url => { throw new TypeError(`fetch failed ${url} ${token}`); }; await vi.advanceTimersByTimeAsync(3000);
     answer = () => new Response(JSON.stringify({ version: 2, assignments: [], cancellations: [] })); await vi.advanceTimersByTimeAsync(3000);
+    // The store of this fixture takes no receipt.
+    const assignment = { requestId: "request", attemptId: "attempt", projectId: "project", workerId: "worker", presetId: "node:test", commitSha: "a".repeat(40) };
+    answer = () => new Response(JSON.stringify({ version: 2, assignments: [assignment], cancellations: [] })); await vi.advanceTimersByTimeAsync(3000);
   } finally { await runtime.close(); vi.useRealTimers(); vi.unstubAllGlobals(); }
-  expect(request).toHaveBeenCalledTimes(15);
+  expect(request).toHaveBeenCalledTimes(18);
   expect(controller.mock.calls).toEqual([
     ["remote_verification.worker_exchange_refused", { status: 401, category: "unauthenticated", reason: "invalid_credential" }],
     ["remote_verification.worker_exchange_refused", { status: 403, category: "forbidden", reason: "worker_unregistered" }],
     ["remote_verification.worker_exchange_refused", { status: 502, category: null, reason: "unrecognized_answer" }],
     ["remote_verification.worker_exchange_unreachable", {}],
     ["remote_verification.worker_exchange_restored", {}],
+    ["remote_verification.worker_assignment_not_accepted", { attemptId: "attempt", reason: "receipt_not_stored" }],
   ]);
   for (const text of [token, "127.0.0.1", root]) expect(JSON.stringify(controller.mock.calls)).not.toContain(text);
 });
