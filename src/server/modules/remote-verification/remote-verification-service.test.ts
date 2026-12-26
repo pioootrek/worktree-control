@@ -15,10 +15,18 @@ function fixture(phase: "assigned" | "preparing" | "running" = "assigned") {
 const preparing = { attemptId: "attempt", sequence: 1, phase: "preparing" as const, localRunId: "run-1", logs: [] };
 
 describe("the reports of an attempt", () => {
-  it.each(["assigned", "preparing", "running"] as const)("makes an execution that was %s at a restart uncertain, and takes its next report", phase => {
+  it.each(["preparing", "running"] as const)("makes an execution that was %s at a restart uncertain, and takes its next report", phase => {
     const { broker, attempts } = fixture(phase);
     expect(attempts.recoverInterruptedAttempts()).toBe(1);
     expect(broker.state.attempts).toMatchObject([{ phase: "uncertain" }]);
+    expect(attempts.report("worker", preparing, () => {})).toEqual({ acceptedSequence: 1 });
+    expect(broker.state.attempts).toMatchObject([{ phase: "preparing", localRunId: "run-1" }]);
+  });
+
+  it("leaves an assignment without a report as it is at a restart, and takes its first report", () => {
+    const { broker, attempts } = fixture("assigned"), before = structuredClone(broker.state);
+    expect(attempts.recoverInterruptedAttempts()).toBe(0);
+    expect(broker.state).toEqual(before);
     expect(attempts.report("worker", preparing, () => {})).toEqual({ acceptedSequence: 1 });
     expect(broker.state.attempts).toMatchObject([{ phase: "preparing", localRunId: "run-1" }]);
   });

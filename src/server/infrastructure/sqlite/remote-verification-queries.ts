@@ -241,7 +241,7 @@ export class RemoteVerificationQueries implements RemoteVerificationStore {
       const result = this.database.prepare(`
         UPDATE remote_verification_attempts SET
           phase = 'uncertain', version = version + 1, last_reported_at = ?, finished_at = NULL
-        WHERE phase IN ('assigned', 'preparing', 'running')
+        WHERE phase IN ('preparing', 'running') OR (phase = 'assigned' AND worker_generation IS NULL)
       `).run(observedAt);
       if (result.changes > 0) {
         this.database.prepare(`

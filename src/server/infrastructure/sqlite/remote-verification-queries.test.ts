@@ -223,18 +223,25 @@ describe("remote verification requests and attempts", () => {
     expect(store.getRemoteVerificationRequest("r")).toEqual(request("r", { phase: "completed", updatedAt: T2 }));
   });
 
-  it("marks interrupted attempts uncertain after a restart, and leaves a requested cancellation and finished work", () => {
-    const { database, store } = world();
+  it("marks interrupted executions uncertain after a restart, and leaves an undelivered assignment, a requested cancellation and finished work", () => {
+    const { database, store, connection } = world();
     store.saveRemoteWorkerRegistration(worker(), project(), "installation");
     for (const phase of ["assigned", "running", "cancel_requested", "succeeded"] as const) {
       store.createRemoteVerificationRequest(request(phase));
       store.createRemoteVerificationAttempt(attempt(phase));
       if (phase !== "assigned") store.updateRemoteVerificationAttempt(attempt(phase, { phase, version: 2 }), 1, phase === "succeeded" ? "completed" : "assigned");
     }
+    // An old release's assignment has no generation, so no registration can receive it.
+    const old = legacyRemote(database);
+    old.identity("remote-a");
+    old.request({ id: "legacy", identity: "remote-a", workerId: "worker-1", requestedBy: "agent-1", at: T0, phase: "assigned" });
+    old.attempt({ id: "attempt-legacy", requestId: "legacy", workerId: "worker-1", phase: "assigned", at: T0 });
     expect(store.markRemoteVerificationAttemptsUncertain(T2)).toBe(2);
     expect(store.markRemoteVerificationAttemptsUncertain(T2)).toBe(0);
-    expect(["assigned", "running", "cancel_requested", "succeeded"].map(phase => store.getRemoteVerificationAttempt(`attempt-${phase}`)?.phase)).toEqual(["uncertain", "uncertain", "cancel_requested", "succeeded"]);
-    expect(phases(database)).toEqual({ assigned: "assigned", running: "assigned", cancel_requested: "assigned", succeeded: "completed" });
+    expect(["running", "cancel_requested", "succeeded", "legacy"].map(phase => store.getRemoteVerificationAttempt(`attempt-${phase}`)?.phase)).toEqual(["uncertain", "cancel_requested", "succeeded", "uncertain"]);
+    expect(store.getRemoteVerificationAttempt("attempt-assigned")).toEqual(attempt("assigned"));
+    expect(connection.pendingRequests("worker-1")).toEqual(["assigned"]);
+    expect(phases(database)).toEqual({ assigned: "assigned", running: "assigned", cancel_requested: "assigned", succeeded: "completed", legacy: "assigned" });
   });
 
   it("cancels an old release's work bound to a removed registration, and leaves requests for projects", () => {
@@ -313,6 +320,19 @@ describe("the worker connection", () => {
     expect(contact("2026-12-20T10:00:10.000Z")).toEqual({ written: false, stored: "2026-12-20T10:00:00.000Z" });
     expect(contact("2026-12-20T10:00:10.001Z")).toEqual({ written: true, stored: "2026-12-20T10:00:10.001Z" });
     expect(contact("2026-12-20T09:00:00.000Z")).toEqual({ written: true, stored: "2026-12-20T09:00:00.000Z" });
+  });
+
+  it("shows a worker each of its waiting requests once a round, however many wait", () => {
+    const { store, connection } = world();
+    store.saveRemoteWorkerRegistration(worker(), project(), "installation");
+    // Pairs share a time, so a page also ends between two requests of one instant.
+    const ids = Array.from({ length: 251 }, (_, index) => `waiting-${String(index).padStart(3, "0")}`);
+    ids.forEach((id, index) => { const at = new Date(Date.parse(T0) + Math.ceil(index / 2) * 1000).toISOString(); store.createRemoteVerificationRequest(request(id, { createdAt: at, updatedAt: at })); });
+    for (let round = 0; round < 2; round++) {
+      const pages = Array.from({ length: 3 }, () => connection.pendingRequests("worker-1"));
+      expect(pages.map(page => page.length)).toEqual([100, 100, 51]);
+      expect(pages.flat()).toEqual(ids);
+    }
   });
 
   it("pages pending requests and cancellations in bounds, so another worker's history never hides a worker's work", () => {

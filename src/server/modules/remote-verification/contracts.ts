@@ -89,7 +89,12 @@ export interface RemoteVerificationStore {
   createRemoteVerificationAttempt(attempt: RemoteVerificationAttempt): boolean;
   /** Atomically applies an optimistic attempt update and keeps the parent request phase in sync. */
   updateRemoteVerificationAttempt(attempt: RemoteVerificationAttempt, expectedVersion: number, requestPhase: RemoteVerificationRequestPhase): boolean;
-  /** Converts controller-owned in-flight attempts into honest, recoverable uncertainty after a restart. */
+  /**
+   * At a restart, marks the executions whose end was not reported as
+   * `uncertain`. An `assigned` attempt has no report yet, so its answer may
+   * have been lost with the controller: it stays, and the next poll delivers
+   * it again. One without a generation can never be delivered and is marked too.
+   */
   markRemoteVerificationAttemptsUncertain(observedAt: string): number;
 }
 
