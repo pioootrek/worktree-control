@@ -7,7 +7,7 @@ import type { WorkerRecoveryResult } from "@/shared/contracts/worker-recovery-re
  * message of the filesystem or of SQLite names host data and never leaves it.
  */
 export interface WorkerRecoveryOperationPorts {
-  /** Writes nothing. */
+  /** Changes no record. */
   inspect(input: WorkerRecoveryInput<"worker.recovery_inspect">): WorkerRecoveryResult<"worker.recovery_inspect">;
   /** Synchronous. Calls `commit` once, after every check and immediately before the audit is written or returned again. */
   reconcile(input: WorkerRecoveryInput<"worker.recovery_reconcile">, commit: () => void): WorkerRecoveryResult<"worker.recovery_reconcile">;

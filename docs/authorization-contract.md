@@ -3690,7 +3690,9 @@ describes use and evidence.
 - **No resource.** The attempt is in the worker's own journal, which the
   resolver does not know, so the input names it.
 - **Opening.** Inspection opens the database read-only: no migration, repair
-  or write. Reconciling uses the ordinary opening. Both stop at the
+  or write. SQLite may leave an empty `-wal` and a `-shm` file beside it, which
+  the next ordinary opening removes when it closes. Reconciling uses the
+  ordinary opening. Both stop at the
   [security fence](authentication.md#after-an-unclean-stop-or-a-storage-failure),
   at an unfinished restore and at a schema that needs `upgrade`.
 - **Audit.** Version 2 names `operator` / `local_lock`. Version 1, signed by an
