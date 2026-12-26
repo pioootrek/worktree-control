@@ -10,7 +10,11 @@ export interface RemoteWorkerTransport {
   report(report: RemoteWorkerReport): Promise<void>;
 }
 export interface RemoteWorkerExecution {
-  /** Resolves local-only mapping and returns queue-owned, deferred preparation. */
+  /**
+   * Resolves local-only mapping and returns queue-owned, deferred preparation.
+   * The preparation must make `mayHaveStarted` durable before it starts any
+   * process (`WorkerRecoveryService.recordStart`), and start none if that fails.
+   */
   resolve(assignment: RemoteAssignment, receipt: WorkerReceipt, running: (evidence: Partial<RemoteWorkerReport>) => void): Promise<EnqueueTestInput>;
 }
 /** The public part of a refusal: codes, never the text of an answer. */
@@ -255,7 +259,7 @@ export class RemoteVerificationWorker {
         if (fingerprint(remoteAssignmentSchema.parse(existing.assignment)) !== fingerprint(assignment)) throw new Error("assignment_conflict");
         return null;
       }
-      const accepted = this.connection.accept({ assignment, localRunId: randomUUID(), handedOver: false, cancellationRequested: cancelled, reports: [], acknowledgedSequence: 0 },
+      const accepted = this.connection.accept({ assignment, localRunId: randomUUID(), mayHaveStarted: false, cancellationRequested: cancelled, reports: [], acknowledgedSequence: 0 },
         attemptId => this.forget(attemptId));
       if (fingerprint(remoteAssignmentSchema.parse(accepted.assignment)) !== fingerprint(assignment)) throw new Error("assignment_conflict");
       this.receipts.set(assignment.attemptId, summarizeReceipt(accepted));
@@ -272,10 +276,7 @@ export class RemoteVerificationWorker {
         this.append(this.current(assignment.attemptId), { ...evidence, phase: "running" });
       }));
       await this.admitted(() => {
-        const current = this.current(assignment.attemptId);
-        if (this.stopped) { this.endUnstarted(current); return; }
-        // Durable before the queue has it: from here on only the run's own evidence shows how it ended.
-        this.save({ ...current, handedOver: true });
+        if (this.stopped) { this.endUnstarted(this.current(assignment.attemptId)); return; }
         this.jobs.enqueue({ ...input, runId: receipt.localRunId, actor: this.actor(), idempotencyKey: assignment.attemptId });
         this.active.add(assignment.attemptId);
       });
@@ -293,18 +294,21 @@ export class RemoteVerificationWorker {
     if (!receipt) throw new Error("worker_receipt_missing");
     return receipt;
   }
-  /** The queue never had the run, so nothing was executed. The broker takes an end only after a first report. */
+  /** No process was started for the attempt and none will be. The broker takes an end only after a first report. */
   private endUnstarted(receipt: WorkerReceipt): void {
     if (!receipt.reports.length) this.append(receipt, { phase: "preparing" });
     this.append(receipt, receipt.cancellationRequested ? { phase: "cancelled" }
-      : { phase: "failed", failureKind: "setup", errorCode: "worker_stopped_before_queue" });
+      : { phase: "failed", failureKind: "setup", errorCode: "run_not_started" });
   }
   private collect(receipt: WorkerReceipt, recovering = false): void {
     const previous = receipt.reports.at(-1);
     if (previous && settled.has(previous.phase)) return;
-    // Only an interrupted `accept` leaves such a receipt, and nothing hands it over later.
-    if (neverHandedOver(summarizeReceipt(receipt))) { this.endUnstarted(receipt); return; }
     const run = this.run(receipt.localRunId);
+    if (neverStarted(summarizeReceipt(receipt))) {
+      // A restarted queue starts none of its earlier runs again. One that had already failed keeps its own reason.
+      const failed = !!run?.telemetry?.finalizedAt && ["failed", "timed_out"].includes(run.phase);
+      if (!run || recovering && !failed) { this.endUnstarted(receipt); return; }
+    }
     if (!run || run.phase === "interrupted" && !run.telemetry?.finalizedAt || recovering && ["queued", "running"].includes(run.phase)) {
       if (recovering) this.append(receipt, { phase: "uncertain" });
       return;
@@ -340,9 +344,9 @@ export class RemoteVerificationWorker {
 
 export function fingerprint(value: unknown): string { return createHash("sha256").update(JSON.stringify(value)).digest("hex"); }
 
-/** The receipt itself says that the queue never had the run, and nothing in it contradicts that. */
-function neverHandedOver(receipt: WorkerReceiptSummary): boolean {
-  return receipt.handedOver === false && !receipt.recovery && receipt.cleanup === null && receipt.lastPhase !== "running";
+/** The receipt itself says that no process was started for it, and nothing in it contradicts that. */
+function neverStarted(receipt: WorkerReceiptSummary): boolean {
+  return receipt.mayHaveStarted === false && !receipt.recovery && receipt.cleanup === null && receipt.lastPhase !== "running";
 }
 
 /** A restarted queue cannot assume that an orphaned process tree has exited. */
@@ -350,8 +354,8 @@ export function hasUnconfirmedRemoteExecution(receipts: WorkerReceiptSummary[], 
   return receipts.some(receipt => {
     if (reconciled(receipt)) return false;
     if (receipt.recovery?.audit) return true;
-    // A missing local run proves nothing, because its history is pruned. This does.
-    if (neverHandedOver(receipt)) return false;
+    // A missing or interrupted local run proves nothing. This does.
+    if (neverStarted(receipt)) return false;
     // A terminal uncertain outcome can still have confirmed process-tree cleanup.
     // This durable evidence outlives the queue's retained local history.
     if (["confirmed", "not_required"].includes(receipt.cleanup ?? "")) return false;

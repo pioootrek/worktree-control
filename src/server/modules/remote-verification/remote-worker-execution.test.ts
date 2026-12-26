@@ -33,7 +33,7 @@ function fixture() {
     { canonicalRepositoryPath: vi.fn(), list: vi.fn(), observe: vi.fn() }, new ProjectTestCommandResolver([]), preparer, workspaces, new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(join(root, "worker.sqlite3"))));
   const assignment: RemoteAssignment = { requestId: "request", attemptId: "attempt", projectId: "remote-project",
     workerId: "worker", presetId: "node:test", commitSha: "a".repeat(40) };
-  const receipt: WorkerReceipt = { assignment, localRunId: "run", cancellationRequested: false, reports: [], acknowledgedSequence: 0 };
+  const receipt: WorkerReceipt = { assignment, localRunId: "run", mayHaveStarted: false, cancellationRequested: false, reports: [], acknowledgedSequence: 0 };
   store.remoteConnection.accept(receipt);
   const prepare = async () => {
     const input = await execution.resolve(assignment, receipt, vi.fn());
@@ -48,6 +48,11 @@ function fixture() {
 it("reaches preparation with a valid selected project and an unrelated absent registration", async () => {
   const f = fixture();
   f.register(join(f.root, "absent"));
+  // The first step that runs Git finds the marker and the journal stored.
+  f.preparer.prepare.mockImplementation(async () => {
+    expect(f.store.remoteConnection.receipt("attempt")).toMatchObject({ mayHaveStarted: true, recovery: { provenance: { attemptId: "attempt" } } });
+    throw new Error("preparer_reached");
+  });
   await expect(f.prepare()).rejects.toThrow("preparer_reached");
   expect(f.preparer.prepare).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ requestId: f.assignment.attemptId,
     repositoryPath: f.cache, sourceRemote: "origin", commitSha: f.assignment.commitSha,
@@ -100,6 +105,7 @@ it("rejects a linked human worktree as a source cache", async () => {
   f.mapping.sourceCachePath = linked;
   await expect(f.prepare()).rejects.toThrow("independent_source_cache_required");
   expect(f.preparer.prepare).not.toHaveBeenCalled();
+  expect(f.store.remoteConnection.receipt("attempt")).toEqual(f.receipt);
 });
 
 it.each(["selected-repository", "selected-source-cache"] as const)("fails closed for a missing %s", async missing => {
@@ -125,5 +131,5 @@ it("refuses to reach the first Git/setup adapter when the durable pre-work journ
   vi.spyOn(f.store.remoteConnection, "saveRecovery").mockImplementation(() => { throw new Error("journal_failed"); });
   await expect(f.prepare()).rejects.toThrow("journal_failed");
   expect(f.preparer.prepare).not.toHaveBeenCalled();
-  expect(f.store.remoteConnection.receipt(f.assignment.attemptId)?.recovery).toBeUndefined();
+  expect(f.store.remoteConnection.receipt(f.assignment.attemptId)).toEqual(f.receipt);
 });
