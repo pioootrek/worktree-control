@@ -1,9 +1,9 @@
 // test-tier: heavy (durable SQLite stores)
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { runAuthCommand } from "@/cli/auth-management";
 import { runUpgradeCommand } from "@/cli/upgrade";
 import { RESTORE_CONFIRMATION } from "@/shared/contracts/backup-operations";
@@ -13,6 +13,7 @@ import { findControllerRestoreRequest, requestControllerRestore } from "../resto
 import { SqliteStateStore } from "../sqlite-store";
 import { runOfflineBackup, type OfflineBackupRequest } from "./offline-backups";
 
+vi.mock("node:fs", async original => { const actual = await original<typeof import("node:fs")>(); return { ...actual, statfsSync: vi.fn(actual.statfsSync) }; });
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 const SECRET = "secret-host-name";
@@ -71,6 +72,14 @@ describe("the backups of a stopped installation", () => {
     expect(refused).toMatchObject({ ok: false, error: { category: "unavailable", reason: "backup_failed" } }); clean(refused); expect(existsSync(join(root, "second"))).toBe(false);
     expect(await run(paths, restore(backup))).toMatchObject({ ok: true, value: { state: "verified" } });
     expect(readFileSync(paths.databasePath).subarray(0, 15).toString()).toBe("SQLite format 3");
+  });
+  it("answers a copy that was accepted but not made as a failure, with the limit it met", async () => {
+    const { paths, backup, root } = fixture();
+    vi.mocked(statfsSync).mockReturnValueOnce({ ...statfsSync(root), bavail: 0 });
+    const full = await run(paths, create(backup)); expect(full).toMatchObject({ ok: false, error: { category: "conflict", reason: "backup_limit_filesystem_space" } }); clean(full); expect(existsSync(backup)).toBe(false);
+    mkdirSync(backup); const occupied = await run(paths, create(backup));
+    expect(occupied).toMatchObject({ ok: false, error: { category: "unavailable", reason: "backup_failed" } }); clean(occupied); expect(readdirSync(backup)).toEqual([]);
+    expect(await run(paths, create(join(root, "second")))).toMatchObject({ ok: true, value: { state: "succeeded" } });
   });
   it.each(["create", "restore"] as const)("refuses to %s without the held lock, and writes nothing", async operation => {
     const { paths, backup, root } = fixture(); expect(await run(paths, create(backup))).toMatchObject({ ok: true });

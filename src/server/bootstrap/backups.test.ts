@@ -99,6 +99,11 @@ describe("the ports on a running controller", () => {
     // One key, two requests: the caller says which one it means.
     expect(ports.status({ owner: ALICE, key: "ports-key", request: "restore" })).toEqual({ kind: "restore", ...restore });
   });
+  it("stop a check whose caller has left", async () => {
+    const { backups, ports } = fixture(), commit = vi.fn(async () => {}); const { backupId } = ports.create({}, identity("k"), () => {}); await backups.drain();
+    expect(reason(await thrown(() => ports.preview(backupId, AbortSignal.abort())))).toBe("unavailable/backup_failed");
+    expect(reason(await thrown(() => ports.restore({ backupId, confirmation }, identity("k"), commit, AbortSignal.abort())))).toBe("unavailable/backup_failed"); expect(commit).not.toHaveBeenCalled();
+  });
   it("find nothing for an unknown request or another principal", async () => {
     const { backups, ports } = fixture(); ports.create({}, identity("mine"), () => {}); await backups.drain();
     for (const request of [{ operationId: randomUUID() }, { owner: account("bob"), key: "mine", request: "create" as const }, { owner: ALICE, key: "mine", request: "restore" as const }, { owner: ALICE, key: "min", request: "create" as const }])

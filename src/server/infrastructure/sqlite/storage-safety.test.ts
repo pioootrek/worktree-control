@@ -258,7 +258,7 @@ describe("SQLite storage safety", () => {
   it("releases state and database ownership when opening or manual backup fails",async()=>{
     const f=fixture(); expect(await offlineCreate(f.paths,join(f.root,"missing-parent","backup"))).toMatchObject(copied);
     rmSync(f.paths.knowledgeAttachmentDirectory,{recursive:true});
-    expect(await offlineCreate(f.paths,join(f.root,"failed"))).toMatchObject({ok:true,value:{state:"failed",error:"backup_failed"}});
+    expect(await offlineCreate(f.paths,join(f.root,"failed"))).toMatchObject(unavailable);
     expect(existsSync(f.paths.controllerLockPath)).toBe(false); expect(existsSync(`${f.paths.databasePath}.owner.lock`)).toBe(false);
     const other=join(f.root,"missing.sqlite3");expect(()=>new OwnedSqliteDatabase(other)).toThrow();expect(existsSync(`${other}.owner.lock`)).toBe(false);
     const state=acquireControllerLock(f.paths.controllerLockPath); state.release();
