@@ -18,7 +18,7 @@ import { KnowledgeAttachmentService } from "./modules/knowledge/legacy-attachmen
 import { LegacyKnowledgeContentService } from "./modules/knowledge/legacy-content-fixture";
 import { BACKUP_LIMITS, hashFile } from "./infrastructure/sqlite";
 import { getOwnedRestoreStatus, prepareOwnedRestore, recoverOwnedRestore, restoreRoot } from "./infrastructure/sqlite";
-import { executeControllerRestoreRequest, findControllerRestoreRequest, interruptUnpreparedRestoreRequests, requestControllerRestore } from "./restore-requests";
+import { executeControllerRestoreRequest, findControllerRestoreRequest, requestControllerRestore } from "./restore-requests";
 import { createFencedDatabase, openStoreAt } from "./infrastructure/sqlite/fixtures/released-schema";
 import { legacyOwnerActor, legacyOwnerAuthority, seedLegacyOwner, seedLegacyOwnerKnowledge, TRUSTED_INSTALLATION, type LegacyOwnerSession } from "./infrastructure/sqlite/fixtures/legacy-identity";
 
