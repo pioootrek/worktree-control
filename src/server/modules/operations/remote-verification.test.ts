@@ -298,10 +298,11 @@ describe.each(modes)("a verification from its request to its result in %s mode",
     expect(await read()).toMatchObject({ executionUncertain: true });
     await f.polled();
     expect(await read()).toMatchObject({ executionUncertain: false });
+    expect(await f.report(reports(attemptId).preparing)).toMatchObject({ ok: true });
     f.broker.markRemoteVerificationAttemptsUncertain();
     expect(await read()).toMatchObject({ executionUncertain: true, attempt: { phase: "uncertain" } });
-    expect(await f.report(reports(attemptId).preparing)).toMatchObject({ ok: true });
-    expect(await read()).toMatchObject({ executionUncertain: false, attempt: { phase: "preparing" } });
+    expect(await f.report(reports(attemptId).running)).toMatchObject({ ok: true });
+    expect(await read()).toMatchObject({ executionUncertain: false, attempt: { phase: "running" } });
   });
 
   it("serves the worker's protocol to workers alone and everything else to everyone but them", async () => {

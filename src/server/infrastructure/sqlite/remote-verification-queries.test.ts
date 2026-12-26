@@ -223,18 +223,25 @@ describe("remote verification requests and attempts", () => {
     expect(store.getRemoteVerificationRequest("r")).toEqual(request("r", { phase: "completed", updatedAt: T2 }));
   });
 
-  it("marks interrupted attempts uncertain after a restart, and leaves a requested cancellation and finished work", () => {
-    const { database, store } = world();
+  it("marks interrupted executions uncertain after a restart, and leaves an undelivered assignment, a requested cancellation and finished work", () => {
+    const { database, store, connection } = world();
     store.saveRemoteWorkerRegistration(worker(), project(), "installation");
     for (const phase of ["assigned", "running", "cancel_requested", "succeeded"] as const) {
       store.createRemoteVerificationRequest(request(phase));
       store.createRemoteVerificationAttempt(attempt(phase));
       if (phase !== "assigned") store.updateRemoteVerificationAttempt(attempt(phase, { phase, version: 2 }), 1, phase === "succeeded" ? "completed" : "assigned");
     }
+    // An old release's assignment has no generation, so no registration can receive it.
+    const old = legacyRemote(database);
+    old.identity("remote-a");
+    old.request({ id: "legacy", identity: "remote-a", workerId: "worker-1", requestedBy: "agent-1", at: T0, phase: "assigned" });
+    old.attempt({ id: "attempt-legacy", requestId: "legacy", workerId: "worker-1", phase: "assigned", at: T0 });
     expect(store.markRemoteVerificationAttemptsUncertain(T2)).toBe(2);
     expect(store.markRemoteVerificationAttemptsUncertain(T2)).toBe(0);
-    expect(["assigned", "running", "cancel_requested", "succeeded"].map(phase => store.getRemoteVerificationAttempt(`attempt-${phase}`)?.phase)).toEqual(["uncertain", "uncertain", "cancel_requested", "succeeded"]);
-    expect(phases(database)).toEqual({ assigned: "assigned", running: "assigned", cancel_requested: "assigned", succeeded: "completed" });
+    expect(["running", "cancel_requested", "succeeded", "legacy"].map(phase => store.getRemoteVerificationAttempt(`attempt-${phase}`)?.phase)).toEqual(["uncertain", "cancel_requested", "succeeded", "uncertain"]);
+    expect(store.getRemoteVerificationAttempt("attempt-assigned")).toEqual(attempt("assigned"));
+    expect(connection.pendingRequests("worker-1")).toEqual(["assigned"]);
+    expect(phases(database)).toEqual({ assigned: "assigned", running: "assigned", cancel_requested: "assigned", succeeded: "completed", legacy: "assigned" });
   });
 
   it("cancels an old release's work bound to a removed registration, and leaves requests for projects", () => {

@@ -65,7 +65,7 @@ export class MemoryRemoteBroker implements RemoteVerificationStore, Pick<RemoteC
     return true;
   }
   markRemoteVerificationAttemptsUncertain() {
-    const running = this.state.attempts.filter(attempt => ["assigned", "preparing", "running"].includes(attempt.phase));
+    const running = this.state.attempts.filter(attempt => ["preparing", "running"].includes(attempt.phase) || (attempt.phase === "assigned" && attempt.workerGeneration === null));
     for (const attempt of running) Object.assign(attempt, { phase: "uncertain", version: attempt.version + 1 });
     return running.length;
   }
