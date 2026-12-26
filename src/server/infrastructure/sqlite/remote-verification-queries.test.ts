@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AuthenticationPolicy } from "@/server/modules/authentication";
 import { RemoteVerificationService, type RemoteVerificationAttempt, type RemoteVerificationRequest, type RemoteWorkerRegistration } from "@/server/modules/remote-verification";
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
@@ -382,6 +382,61 @@ describe("the worker connection", () => {
     expect(connection.pendingRequests("worker-1")).toEqual([]);
     expect(connection.cancellationAttempts("worker-1")).toEqual(["attempt-assigned"]);
     expect(() => connection.cancellationAttempts("worker-1", 101)).toThrow(RangeError);
+  });
+
+  /** Requests of one worker in a row, each assigned, cancelled and with an execution whose end nobody knows. */
+  function staleCancellations({ store, connection }: ReturnType<typeof world>, count: number, at: (index: number) => string) {
+    return Array.from({ length: count }, (_, index) => {
+      const id = `stale-${String(index).padStart(3, "0")}`;
+      store.createRemoteVerificationRequest(request(id, { createdAt: at(index), updatedAt: at(index) }));
+      store.createRemoteVerificationAttempt(attempt(id));
+      store.updateRemoteVerificationAttempt(attempt(id, { phase: "uncertain", version: 2 }), 1, "assigned");
+      connection.requestCancellation(id, T2);
+      return `attempt-${id}`;
+    });
+  }
+
+  it("pages cancellations round and round, and reaches a live one behind any number of stale ones", () => {
+    const w = world(), { database, store, connection } = w;
+    store.saveRemoteWorkerRegistration(worker(), project(), "installation");
+    // Pairs share a time, so a page also ends between two requests of one instant.
+    const at = (index: number) => new Date(Date.parse(T0) + Math.ceil(index / 2) * 1000).toISOString();
+    const stale = staleCancellations(w, 150, at);
+    store.createRemoteVerificationRequest(request("live", { createdAt: at(152), updatedAt: at(152) }));
+    store.createRemoteVerificationAttempt(attempt("live"));
+    store.updateRemoteVerificationAttempt(attempt("live", { phase: "running", version: 2 }), 1, "assigned");
+    connection.requestCancellation("live", T2);
+    const first = stale.slice(0, 100), second = [...stale.slice(100), "attempt-live"];
+    for (let round = 0; round < 2; round++) {
+      expect(connection.cancellationAttempts("worker-1"), `round ${round}`).toEqual(first);
+      expect(connection.cancellationAttempts("worker-1"), `round ${round}`).toEqual(second);
+    }
+    expect(connection.cancellationAttempts("worker-2")).toEqual([]);
+    // The cursor is the connection's own: a restarted controller begins with the first page.
+    expect(connection.cancellationAttempts("worker-1")).toEqual(first);
+    expect(new RemoteConnectionQueries(database).cancellationAttempts("worker-1")).toEqual(first);
+  });
+
+  it("sends the cancellation of an assignment with it when its attempt lies outside the page of cancellations", () => {
+    const w = world(), { store, connection } = w, service = broker(w);
+    for (const id of ["worker-1", "worker-2"]) store.saveRemoteWorkerRegistration(worker({ id }), project({ workerId: id }), "installation");
+    const at = (index: number) => new Date(Date.parse(T0) + index * 1000).toISOString();
+    // Another worker's waiting requests lie in the pages of requests and not in those of cancellations, so the two part.
+    for (let index = 0; index < 110; index++) store.createRemoteVerificationRequest(request(`other-${index}`, { workerId: "worker-2", createdAt: at(index), updatedAt: at(index) }));
+    const stale = staleCancellations(w, 120, index => at(200 + index));
+    store.createRemoteVerificationRequest(request("target", { createdAt: at(400), updatedAt: at(400) }));
+    store.createRemoteVerificationAttempt(attempt("target"));
+    connection.requestCancellation("target", T2);
+    const pages = vi.spyOn(connection, "cancellationAttempts");
+    const poll = () => service.poll("worker-1", service.candidates("worker-1")[0]?.requestId ?? null, () => {});
+    for (let turn = 0; turn < 2; turn++) expect(poll().assignments).toEqual([]);
+
+    const { assignments, cancellations } = poll();
+    expect(assignments).toMatchObject([{ requestId: "target", attemptId: "attempt-target" }]);
+    expect(pages.mock.results.at(-1)!.value).toEqual(stale.slice(0, 99));
+    expect(cancellations).toEqual(["attempt-target", ...stale.slice(0, 99)]);
+    // The page gave up one place for it, and what stood there comes next.
+    expect(poll()).toMatchObject({ assignments: [], cancellations: [...stale.slice(99), "attempt-target"] });
   });
 });
 
