@@ -299,14 +299,14 @@ carries every credential as of the backup, including any you revoked later, so
 rotate its installation token and revoke stale agent tokens before exposing it.
 This is a separate recovery copy, not a rollback of the upgraded installation.
 
-## Unreleased integration build: the explicit upgrade to schema 62
+## Unreleased integration build: the explicit upgrade to schema 63
 
 This section applies only to `integration/auth-unification`. The released
-versions above have their own upgrade instructions. Schema steps 50 to 61
+versions above have their own upgrade instructions. Schema steps 50 to 63
 may still change until the release candidate. Use disposable test data in
 isolated directories for this build.
 
-This build runs schema 62. It never migrates an existing database at an
+This build runs schema 63. It never migrates an existing database at an
 ordinary start: every ordinary opening of the store (`start`, the service,
 `service install`, `auth`, `identity`, `knowledge`, `project`, `doctor`,
 `config mcp`, `remote-verification`, `transfer`) admits only a database that is current, and refuses any
@@ -314,8 +314,8 @@ other one before it writes anything:
 
 | State | Recognised by | Refusal | Next step |
 | --- | --- | --- | --- |
-| Current | trusted fence, schema 62, upgrade marker `complete` | none | start |
-| Upgrade needed | trusted fence, and schema below 61 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply` |
+| Current | trusted fence, schema 63, upgrade marker `complete` | none | start |
+| Upgrade needed | trusted fence, and schema below 63 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply` |
 | Pre-fence (`0.1.1`) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish` |
 | Fenced | an unresolved or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume` |
 
@@ -328,7 +328,7 @@ still requires recovery. See [restart outcomes](authentication.md#after-an-uncle
 
 A fence refusal always wins: a rolled-back, restored or pending database goes
 to recovery, never to the upgrade. A database that an earlier integration build
-completed at schema 50 through 59 is not upgraded: `upgrade inspect` and
+completed at schema 50 through 62 is not upgraded: `upgrade inspect` and
 `upgrade apply` refuse it as `upgrade_intermediate_schema` before they write a
 plan or a backup. Such a database is disposable; start from a released
 database or a fresh installation. `service install` with a restore handoff
@@ -361,6 +361,10 @@ The upgrade is a one-way reset of the old authorization model:
 
 If the upgrade reports [unsupported account IDs](authentication.md#unsupported-account-ids),
 stop and preserve the original database. The upgrade leaves those IDs intact.
+
+A remote verification broker and its workers must be upgraded together, and
+each worker
+[registered again](https://github.com/pioootrek/worktree-control/blob/main/docs/remote-verification-plan.md#upgrade-an-existing-worker-integration-branch).
 
 ### From `0.1.1` (pre-fence)
 
