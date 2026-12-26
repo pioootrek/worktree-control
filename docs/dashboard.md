@@ -22,6 +22,7 @@ The sidebar lists the views your session may use.
 | **Test analysis** | See how long tests take, and compare two runs | `g` `a` |
 | **Resources** | Check disk use and the memory and CPU of servers, delete a `.next` directory | `g` `r` |
 | **Logs** | Read and search server output | `g` `l` |
+| **Workers** | See the other machines that run a project's tests, register one and connect it. See [Workers](#workers) | `g` `m` |
 | **Configuration** | Change environment profiles, HTTPS, Godot Web and test presets of one registration | `g` `c` |
 | **Knowledge** | Read and write tasks, discussions and memory | `g` `k` |
 | **DEV vault** | Keep development credentials of one registration: read, copy, change and compare its entries. See the [Vault guide](dev-environment-vault.md#use-the-dashboard) | `g` `v` |
@@ -150,6 +151,32 @@ view shows those options.
 - **Clean up export files** needs `backups:manage`. It lists files without
   their owner, project or path, and deletes one after a confirmation. This
   cannot be undone.
+
+## Workers
+
+A worker is another machine that runs the tests of a project on the commit you
+pushed. **Workers** appears when you may run tests in a project
+(`tests:run`). Registering, changing and withdrawing a worker needs
+`workers:manage` and a recent sign-in.
+
+The list says which workers can take a test now, since when a silent one has not
+reported, and what is missing when one cannot work.
+
+- **Register a worker** (`n`) asks for a name and for the presets the worker may
+  run. With accounts it also asks for the agent account the worker signs in with,
+  which needs the `executor` role in the project.
+- The next page says what to do on the other machine and gives the configuration
+  to copy, with marked places to fill in. It never shows or asks for a token. It
+  notices the first contact by itself. **Setup** opens it again later.
+- **Edit** changes the name and the presets. After a change of presets, change
+  them in the configuration on the other machine too. Another account has to be
+  confirmed, because it ends the test the worker has under way.
+- **Withdraw…** ends the worker's work for this project. Its other projects stay
+  as they are.
+
+A form you have begun waits in the tab when you open another view or sign in
+again. If the answer to a registration was lost, send the same one again; it is
+never saved twice.
 
 ## Installation backups
 
