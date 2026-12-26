@@ -356,7 +356,8 @@ const LAUNCH_KEYS = Object.freeze(["executable", "args"] as const);
 const WORKER_KEYS = Object.freeze(["workerId", "name", "presetIds", "lastContactAt", "connected", "ready"] as const);
 const WORKER_READY = Object.freeze({ require: onProject("worker:execute", "project") });
 const CLAIM_HOLDER_KEYS = Object.freeze(["kind", "accountId"] as const);
-const statusKeys = Object.freeze(["projectId", "name", "status", "revision", "writable", "compact", "registrations", "registrationsTruncated", "workers"] as const);
+const compactStatusKeys = Object.freeze(["projectId", "name", "status", "revision", "writable", "compact", "registrations", "registrationsTruncated"] as const);
+const statusKeys = Object.freeze([...compactStatusKeys, "workers"] as const);
 
 function statusDetail(registration: Placed, projectId: ProjectId, release: ReleaseContext): RegistrationStatus {
   const compact = summary(registration, release);
@@ -452,7 +453,7 @@ export function compactStatusPage(state: CompactProjectState, writable: boolean)
   return pick({
     projectId: project.id, name: project.name, status: project.status, revision: project.revision, writable, compact: true as const,
     registrations: listed.items, registrationsTruncated: listed.truncated,
-  }, statusKeys);
+  }, compactStatusKeys);
 }
 
 // project.worktrees -------------------------------------------------------

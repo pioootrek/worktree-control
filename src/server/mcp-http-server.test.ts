@@ -4,25 +4,13 @@ import type { AddressInfo } from "node:net";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { McpCoordinationDiagnostics } from "@/shared/contracts/mcp-diagnostics";
 import type { ControlService } from "./control-service";
 import { createMcpControllerServer, type McpControllerServer } from "./mcp-http-server";
+import { answerHeldCalls, heldCall } from "./transports/mcp/held-call-fixture";
 import type { OperationsHttpRuntime } from "./transports/operations-http";
-
-// The real tools of this listener answer at once. A service with `execute` gets one stub tool that can hold a call open.
-vi.mock("./transports/mcp/remote-verification-tools", async importOriginal => {
-  const real = await importOriginal<typeof import("./transports/mcp/remote-verification-tools")>();
-  return {
-    registerRemoteVerificationTools: (server: McpServer, service: ControlService & { execute?(): Promise<unknown> }, actor: Parameters<typeof real.registerRemoteVerificationTools>[2]) => {
-      if (!("execute" in service)) return real.registerRemoteVerificationTools(server, service, actor);
-      server.registerTool("held_call", {}, async () => ({ content: [{ type: "text" as const, text: JSON.stringify(await service.execute!()) }] }));
-      return true;
-    },
-  };
-});
 
 const controllers: McpControllerServer[] = [];
 /** Legacy project, identity, configuration, test and system handlers have no aliases. */
@@ -58,6 +46,8 @@ const reservationId = "a3a76c68-c531-4dc8-838a-88416746a581";
 afterEach(async () => {
   await Promise.all(controllers.splice(0).map((controller) => controller.close()));
 });
+
+afterEach(() => answerHeldCalls({}));
 
 describe("MCP loopback server", () => {
   it("registers no tool or resource for a scoped credential, refuses every retired Knowledge and identity tool and reauthenticates existing sessions", async () => {
@@ -264,15 +254,16 @@ describe("bounded MCP diagnostics", () => {
   it("keeps a handler counted after closure until its actual completion", async () => {
     let finish!: () => void;
     const pending = new Promise<void>(resolve => { finish = resolve; });
+    answerHeldCalls({ execute: async () => { await pending; return {}; } });
     const installation = { principalId: "installation", principalKind: "installation" as const, credentialId: "installation-token", authenticationMethod: "installation_token" as const };
-    const controller = createMcpControllerServer({ service: { execute: async () => { await pending; return {}; } } as unknown as ControlService, port: 0, accessToken: "unused",
+    const controller = createMcpControllerServer({ service: {} as ControlService, port: 0, accessToken: "unused",
       authentication: { mode: () => "token", authenticateInstallation: () => installation, anonymousInstallation: () => null } });
     controllers.push(controller);
     await new Promise<void>(resolve => controller.server.listen(0, "127.0.0.1", resolve));
     const client = new Client({ name: "owned-fixture", version: "1" });
     await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${(controller.server.address() as AddressInfo).port}/mcp`),
       { requestInit: { headers: { Authorization: "Bearer wsi_diagnostics-fixture" } } }));
-    const call = client.callTool({ name: "held_call", arguments: {} }).catch(() => undefined);
+    const call = client.callTool(heldCall).catch(() => undefined);
     await expect.poll(async () => (await controller.diagnosticsSnapshot() as { operations: number }).operations).toBe(1);
     await controller.closeSessions();
     expect(await controller.diagnosticsSnapshot()).toMatchObject({ logicalSessions: 0, operations: 1, drainingSessions: 1, closeReasons: { "authentication-policy": 1 } });

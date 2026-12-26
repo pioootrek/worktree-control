@@ -8,6 +8,7 @@ import { join } from "node:path";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as serverTransport from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -25,19 +26,11 @@ import { McpInitializeLimiter, type McpSessionLimits } from "../../modules/mcp-s
 import { ManualMcpClock } from "../../modules/mcp-sessions/manual-clock";
 import { resolveAppPaths } from "../../paths";
 import type { OperationsHttpRuntime, OperationsLegacyCoordination } from "../operations-http";
+import { answerHeldCalls, heldCall } from "./held-call-fixture";
 
 // Wrap the native ESM exports so a test can observe or fail SDK construction.
 vi.mock("@modelcontextprotocol/sdk/server/streamableHttp.js", async importOriginal => ({
   ...await importOriginal<typeof import("@modelcontextprotocol/sdk/server/streamableHttp.js")>(),
-}));
-
-// The real tools of this listener answer at once. One stub tool in their place can hold a call open.
-vi.mock("./remote-verification-tools", () => ({
-  registerRemoteVerificationTools: (server: McpServer, service: { execute?(): Promise<unknown> }) => {
-    if (!service.execute) return false;
-    server.registerTool("held_call", {}, async () => ({ content: [{ type: "text" as const, text: JSON.stringify(await service.execute!()) }] }));
-    return true;
-  },
 }));
 
 // Owned fixtures only: an in-process loopback listener on an ephemeral port,
@@ -168,6 +161,7 @@ function recordingAdmission() {
 type ListenOptions = Partial<Parameters<typeof createMcpControllerServer>[0]> & { limits?: Partial<McpSessionLimits> };
 
 async function listen(service: FixtureService, options: ListenOptions = {}) {
+  answerHeldCalls(service);
   const clock = new ManualMcpClock();
   const { limits, ...rest } = options;
   const controller = createMcpControllerServer({
@@ -227,9 +221,8 @@ const installationMode = {
   authenticateInstallation: (bearer: string) => bearer === installationToken
     ? agent({ principalId: "installation", principalKind: "installation", credentialId: "installation-credential", authenticationMethod: "installation_token" }) : null,
 };
-/** A service whose installation sessions have the stub tool; `execute` can hold its answer. */
+/** A service whose installation sessions answer a held call; `execute` can delay that answer. */
 const toolService = (execute: () => Promise<unknown> = async () => ({ items: [] }), overrides: FixtureService = {}) => fixtureService({ execute, ...overrides });
-const heldCall = { name: "held_call", arguments: {} };
 
 /** Counts SDK transport constructions without changing them. */
 function countTransports() {
@@ -495,7 +488,7 @@ describe("shared lease lifetime", () => {
     if (stage === "transport construction") {
       vi.spyOn(serverTransport, "StreamableHTTPServerTransport").mockImplementation(class { constructor() { failure(); } } as never);
     } else if (stage === "tool registration") {
-      vi.spyOn(McpServer.prototype, "registerTool").mockImplementation(failure);
+      vi.spyOn(Server.prototype, "registerCapabilities").mockImplementation(failure);
     } else {
       vi.spyOn(McpServer.prototype, "connect").mockRejectedValue(new Error("owned connection failure"));
     }

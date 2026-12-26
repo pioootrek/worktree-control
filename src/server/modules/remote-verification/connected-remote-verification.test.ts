@@ -563,7 +563,7 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
     expect((await poll(f.installationToken, 1)).status).toBe(400);
     expect(await poll(f.installationToken, 2, "other-worker")).toEqual({ status: 403, reason: "worker_not_registered" });
     expect((await f.status(waiting.id)).attempt).toBeNull();
-    await expect(f.call("worker.report", { version: 2, workerId: "worker", report: { attemptId: "unassigned", sequence: 1, phase: "preparing", localRunId: "run" } })).rejects.toThrow("resource_not_found");
+    await expect(f.call("worker.report", { version: 2, workerId: "worker", report: { attemptId: "unassigned", sequence: 1, phase: "preparing", localRunId: "run", logs: [] } })).rejects.toThrow("resource_not_found");
     await expect(f.call("remote_verification.submit", { projectId: "remote-project", workerId: "worker", commitSha: f.failedSha, presetId: "node:build" }, "wrong-preset")).rejects.toThrow("preset_unavailable");
     // Withdrawn, the project gives the worker no work; the request waits.
     await f.register([]);

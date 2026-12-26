@@ -1,5 +1,4 @@
 import type { RemoteWorkerReport } from "@/shared/contracts/remote-verification";
-import type { RemoteWorkerReport } from "@/shared/contracts/remote-verification";
 import type { RemoteConnectionStore } from "../connection-contracts";
 import type {
   RemoteVerificationAttempt, RemoteVerificationRequest, RemoteVerificationStore, RemoteWorkerProject, RemoteWorkerRegistration,
