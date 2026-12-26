@@ -22,7 +22,7 @@ describe("the worker listener", () => {
 
   it("serves neither the retired protocol nor any other path, whatever is presented, and never mints for one", async () => {
     const mint = vi.fn();
-    for (const post of [await listener(), await listener({ supported: true, mint } as unknown as OperationsHttpRuntime)]) {
+    for (const post of [await listener(), await listener({ supported: true, mint, registry: { get: () => undefined, idsOn: () => [] } } as unknown as OperationsHttpRuntime)]) {
       for (const path of ["/remote-verification/v1/poll", "/remote-verification/v1/report", "/mcp", "/"]) {
         const reply = await post(path, { Authorization: "Bearer CANARY_wts_secret" });
         expect({ status: reply.status, body: await reply.json() }, path).toEqual({ status: 404, body: { error: "not_found" } });
