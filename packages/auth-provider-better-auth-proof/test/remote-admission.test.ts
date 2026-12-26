@@ -95,7 +95,8 @@ async function session(r: Awaited<ReturnType<typeof remote>>) {
   const send = (handle: string | undefined, method: string, params: object) => exchange(r.operations.mcp, r.submitter.token, handle, { jsonrpc: "2.0", id: ++id, method, params });
   const { handle } = await send(undefined, "initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "strict-remote", version: "1" } });
   if (!handle) throw new Error("no session");
-  return (name: string, args: object) => send(handle, "tools/call", { name, arguments: args }).then(answer => answer.body!.result!);
+  const answer = async (name: string, args: object) => (await send(handle, "tools/call", { name, arguments: args })).body!;
+  return Object.assign(async (name: string, args: object) => (await answer(name, args)).result!, { answer });
 }
 
 describe("strict remote protocol and worker persistence", () => {
@@ -132,11 +133,15 @@ describe("strict remote protocol and worker persistence", () => {
     try {
       await hold.paused;
       const revoked = f.run(() => seedProjectRole(f.store, r.submitter.agentId, r.project.id, "operator", false));
-      const submitting = call("remote_verification_submit", { ...r.submission, commitSha: "c".repeat(40), idempotencyKey: "must-not-submit" });
-      const cancelling = call("remote_verification_cancel", { requestId: r.requestId });
+      const submitting = call.answer("remote_verification_submit", { ...r.submission, commitSha: "c".repeat(40), idempotencyKey: "must-not-submit" });
+      const cancelling = call.answer("remote_verification_cancel", { requestId: r.requestId });
       await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(3));
       hold.resume(); await hold.pending; await revoked;
-      expect((await submitting).isError).toBe(true); expect((await cancelling).isError).toBe(true);
+      // A refused mutation is a JSON-RPC error. Without a role the project and the request are not there for the account.
+      for (const refused of await Promise.all([submitting, cancelling])) {
+        expect(refused.result).toBeUndefined();
+        expect(refused.error).toMatchObject({ code: -32000, data: { category: "not_found", reason: "resource_not_found", effect: "not_started" } });
+      }
       expect(await r.stored()).toMatchObject({ phase: "pending", cancellationRequested: false });
       expect(requests(f)).toBe(1);
     } finally { hold.resume(); await hold.pending; await r.operations.close(); await closeStrictProof(f); }
@@ -174,17 +179,19 @@ describe("strict remote protocol and worker persistence", () => {
     } finally { hold.resume(); await hold.pending; await r.operations.close(); await closeStrictProof(f); }
   });
 
-  it.each(["commit", "rollback"] as const)("admits a report after provider %s without repeated transitions", async outcome => {
+  it.each(["commit", "rollback"] as const)("asks for a report again while the provider holds the database, and takes it once after the %s", async outcome => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults), r = await remote(f);
     const [assignment] = await r.assigned();
     const input = { report: { attemptId: assignment!.attemptId, localRunId: "local-run", sequence: 1, phase: "preparing" } };
     const hold = pauseProvisioning(f, faults, outcome);
     try {
       await hold.paused;
-      const report = r.operations.protocol("worker.report", r.executor.token, input);
-      await sleep(20); expect(report.ended).toBe(false);
+      // A report is a large body: its credential is checked before the body is read, now or not at all. The worker sends it again.
+      expect(await r.operations.protocol("worker.report", r.executor.token, input).completed)
+        .toMatchObject({ status: 503, body: { error: { category: "busy", reason: "admission_refused", retry: "retry" } } });
       hold.resume(); await hold.pending;
-      expect(await report.completed).toMatchObject({ status: 200, body: { acceptedSequence: 1 } });
+      expect(await r.stored()).toMatchObject({ attempt: { phase: "assigned" }, report: null });
+      expect(await r.operations.protocol("worker.report", r.executor.token, input).completed).toMatchObject({ status: 200, body: { acceptedSequence: 1 } });
       const { attempt } = await r.stored();
       expect(attempt).toMatchObject({ phase: "preparing" });
       expect(await r.operations.protocol("worker.report", r.executor.token, input).completed).toMatchObject({ status: 200, body: { acceptedSequence: 1 } });
@@ -300,7 +307,8 @@ describe("strict remote protocol and worker persistence", () => {
     };
     const reports: RemoteWorkerReport[] = [];
     const worker = await reopened.run(() => {
-      expect(new RemoteVerificationAttemptService(store, store.remoteConnection).recoverInterruptedAttempts()).toBe(1);
+      // Assigned and never reported: it stays assigned, and the worker answers the second delivery from its receipt.
+      expect(new RemoteVerificationAttemptService(store, store.remoteConnection).recoverInterruptedAttempts()).toBe(0);
       return new RemoteVerificationWorker("worker", store.remoteConnection, jobs, () => null, { resolve }, {
         poll: async () => await answered("worker.poll", {}) as unknown as RemotePollResult,
         report: async report => { reports.push(report); await answered("worker.report", { report }); },

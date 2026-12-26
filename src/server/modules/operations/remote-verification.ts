@@ -7,7 +7,8 @@ import { OperationError } from "./errors";
 import type { AdmittedCommitScope, MutationOperation, ReadOperation } from "./operation";
 import type { RemoteOperationPorts, WorkerExecutor } from "./remote-ports";
 import {
-  allOf, authenticated, installation, onProject, requestSubmitter, workerAssignment, type OperationRequirement, type ResourceRef,
+  allOf, authenticated, installation, onProject, requestSubmitter, workerAssignment, type OperationRequirement, type ResolvedResources, type ResourceRef,
+  type StoredPrincipal,
 } from "./requirements";
 import { resolveAll, sameRelation } from "./resolver";
 import { synchronous } from "./synchronous";
@@ -32,11 +33,6 @@ const forCallers = Object.freeze(["worker", "offline"] as const);
 const forWorkers = Object.freeze(["api", "mcp", "unix", "offline"] as const);
 const RUN: OperationRequirement = Object.freeze({ require: onProject("tests:run", "request") });
 const EXECUTE: OperationRequirement = Object.freeze({ require: onProject("worker:execute", "request") });
-/**
- * Submitters one poll decides on. A phase reads the grants of a bounded number
- * of accounts; the page after this one belongs to the next poll.
- */
-const POLL_SUBMITTERS = 32;
 const invalidResult = () => new OperationError("internal", "invalid_remote_result");
 const unavailable = (): never => { throw new OperationError("unavailable", "remote_verification_unavailable"); };
 
@@ -122,16 +118,25 @@ export function createRemoteOperations(configured: RemoteOperationPorts | undefi
     project: value => checked("remote_verification.cancel", value),
   };
 
-  /** The first request whose project lets this executor work and still lets its submitter ask for it. */
+  /**
+   * The first request whose project lets this executor work and still lets its
+   * submitter ask for it. The page of candidates is what bounds a poll: it is
+   * examined to its end, because the next poll gets another page and a request
+   * left out here would be left out every time this one comes round.
+   */
   function assignable(workerId: string, scope: AdmittedCommitScope): string | null {
-    const executor = durablePrincipal(scope.authority), submitters = new Set<string>();
+    const executor = durablePrincipal(scope.authority), decisions = new Map<string, boolean>();
+    /** Both requirements ask about the project alone, so one decision holds for all of a principal's requests there. */
+    const may = (principal: StoredPrincipal, requirement: OperationRequirement, projectId: string, resources: ResolvedResources) => {
+      const key = JSON.stringify([requirement === EXECUTE, principal, projectId]);
+      let allowed = decisions.get(key);
+      if (allowed === undefined) decisions.set(key, allowed = scope.authorizePrincipal(principal, requirement, resources).allowed);
+      return allowed;
+    };
     for (const candidate of synchronous(ports().candidates(workerId), "remote_verification_not_synchronous")) {
       const resources = resolveAll(scope.resolver, request(candidate), { now: scope.now }), { projectId, relation } = resources.request;
       if (projectId === null || projectId !== candidate.projectId || relation?.kind !== "remote_request") throw invalidResult();
-      if (!scope.authorizePrincipal(executor, EXECUTE, resources).allowed) continue;
-      const { submitter } = relation;
-      if (submitter.kind === "account" && submitters.add(submitter.accountId).size > POLL_SUBMITTERS) break;
-      if (scope.authorizePrincipal(submitter, RUN, resources).allowed) return candidate.requestId;
+      if (may(executor, EXECUTE, projectId, resources) && may(relation.submitter, RUN, projectId, resources)) return candidate.requestId;
     }
     return null;
   }

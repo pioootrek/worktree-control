@@ -15,7 +15,7 @@ export type {
 } from "./contracts";
 
 export type { RemoteConnectionStore, WorkerReceipt, WorkerReceiptSummary } from "./connection-contracts";
-export { RemoteVerificationWorker, hasUnconfirmedRemoteExecution, fingerprint, type RemoteWorkerExecution, type RemoteWorkerTransport } from "./remote-worker";
+export { RemoteVerificationWorker, hasUnconfirmedRemoteExecution, fingerprint, type RemoteWorkerExchangeEvent, type RemoteWorkerExecution, type RemoteWorkerTransport } from "./remote-worker";
 
 export { summarizeReceipt } from "./connection-contracts";
 export { remoteDependencySetupSchema, remotePreparationTimeoutSchema, type RemoteDependencySetupPolicy } from "./dependency-setup-policy";

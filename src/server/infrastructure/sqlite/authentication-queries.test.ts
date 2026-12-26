@@ -143,7 +143,10 @@ it("rolls back next-start configuration and its audit when the atomic audit writ
     // migration ledger stops before AUTHENTICATION_COORDINATION_STEP.
     db.exec(`CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
       CREATE TABLE controller_settings(key TEXT PRIMARY KEY, value_json TEXT, updated_at TEXT);
-      CREATE TABLE controller_audit_events(event_type TEXT, actor TEXT, details_json TEXT, created_at TEXT);`);
+      CREATE TABLE controller_audit_events(event_type TEXT, actor TEXT, details_json TEXT, created_at TEXT);
+      CREATE TABLE remote_verification_requests(id TEXT PRIMARY KEY, requested_by TEXT, phase TEXT, updated_at TEXT);
+      CREATE TABLE remote_verification_attempts(id TEXT PRIMARY KEY, request_id TEXT, phase TEXT);
+      CREATE TABLE remote_verification_cancellations(request_id TEXT PRIMARY KEY, requested_at TEXT);`);
     db.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(AUTHENTICATION_COORDINATION_STEP - 1, NOW);
     db.prepare("INSERT INTO controller_settings VALUES ('authentication', ?, ?)").run(JSON.stringify({ mode: "open", token: null, generation: 0 }), NOW);
     const queries = new AuthenticationQueries(db), auth = new AuthenticationService(queries);

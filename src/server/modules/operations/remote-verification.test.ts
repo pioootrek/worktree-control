@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { remoteVerificationPorts } from "@/server/bootstrap/remote-verification";
 import { MemoryRemoteBroker } from "@/server/modules/remote-verification/fixtures/memory-broker";
 import type { AccountId, AuthenticationMode, PublicOperationError, Role } from "@/shared/contracts/operations";
@@ -239,7 +239,9 @@ describe.each(modes)("a verification from its request to its result in %s mode",
     await refused({ ...steps.preparing, localRunId: "run-2" }, "report_conflict");
     await refused({ ...steps.running, localRunId: "run-2" }, "invalid_evidence");
     await refused({ ...steps.running, executedCommitSha: OTHER_SHA }, "invalid_evidence");
-    await refused({ ...steps.running, presetFingerprint: undefined }, "invalid_evidence");
+    const { presetFingerprint: _fingerprint, ...withoutFingerprint } = steps.running;
+    void _fingerprint;
+    await refused(withoutFingerprint, "invalid_evidence");
     expect(await f.report(steps.running)).toMatchObject({ ok: true });
     await refused({ ...steps.succeeded, presetFingerprint: "d".repeat(64) }, "invalid_evidence");
     await refused({ ...steps.succeeded, exitCode: 1 }, "invalid_evidence");
@@ -298,10 +300,11 @@ describe.each(modes)("a verification from its request to its result in %s mode",
     expect(await read()).toMatchObject({ executionUncertain: true });
     await f.polled();
     expect(await read()).toMatchObject({ executionUncertain: false });
+    expect(await f.report(reports(attemptId).preparing)).toMatchObject({ ok: true });
     f.broker.markRemoteVerificationAttemptsUncertain();
     expect(await read()).toMatchObject({ executionUncertain: true, attempt: { phase: "uncertain" } });
-    expect(await f.report(reports(attemptId).preparing)).toMatchObject({ ok: true });
-    expect(await read()).toMatchObject({ executionUncertain: false, attempt: { phase: "preparing" } });
+    expect(await f.report(reports(attemptId).running)).toMatchObject({ ok: true });
+    expect(await read()).toMatchObject({ executionUncertain: false, attempt: { phase: "running" } });
   });
 
   it("serves the worker's protocol to workers alone and everything else to everyone but them", async () => {
@@ -365,6 +368,23 @@ describe("the two principals in account mode", () => {
     expect((await f.polled()).assignments[0]!.requestId).toBe(first.requestId);
   });
 
+  it("decides on each submitter once in a poll, on however many it takes", async () => {
+    const reads = async (requests: number) => {
+      const f = fixture("better-auth"), last = f.agent("last", "api", "operator");
+      await f.register();
+      for (let index = 0; index < 40; index++) await f.submit({}, f.agent(`gone-${index}`, "api", "operator"));
+      for (let index = 0; index < requests; index++) await f.submit();
+      const { requestId } = await f.submit({}, last);
+      for (const id of ["sam", ...Array.from({ length: 40 }, (_, index) => `gone-${index}`)]) f.world.grants.revokeAll(A(id));
+      const grantsFor = vi.spyOn(f.world.grants, "grantsFor");
+      expect((await f.polled()).assignments).toMatchObject([{ requestId }]);
+      return grantsFor.mock.calls.filter(([id]) => id === "sam").length;
+    };
+    const once = await reads(1);
+    expect(once).toBeGreaterThan(0);
+    expect(await reads(5)).toBe(once);
+  });
+
   it("decides on an unconfirmed assignment again before it delivers it again", async () => {
     for (const account of ["sam", "exe"]) {
       const f = fixture("better-auth");
@@ -416,7 +436,7 @@ describe("the two principals in account mode", () => {
     await refused(f.agent("bot", "api", "operator"), { ok: false, error: { category: "forbidden" } }, "agent");
     const stale = f.world.human("old", { authenticatedAt: f.world.clock.now - 24 * 3_600_000 });
     f.grant(stale.id, "admin");
-    await refused(stale, { ok: false, error: { category: "reauthentication_required" } }, "stale login");
+    await refused(stale, { ok: false, error: { category: "login_stale" } }, "stale login");
     expect(f.definitions["worker.register"].requirement).toEqual({ require: { kind: "installation", permission: "workers:manage" }, agents: false, freshLogin: true });
     expect(await f.register()).toMatchObject({ generation: 1 });
     expect(f.broker.state.workers.worker).toMatchObject({ registeredBy: "ada", accountId: "exe" });
@@ -426,7 +446,9 @@ describe("the two principals in account mode", () => {
     const f = fixture("better-auth"), refused = (change: object, category: string, reason: string) =>
       unchanged(f, () => f.call("worker.register", f.admin, f.registration(change)), refusal(category, reason), reason);
     f.human("hugo"); f.agent("other", "worker", "executor");
-    await refused({ accountId: undefined }, "invalid_request", "worker_account_required");
+    const { accountId: _account, ...withoutAccount }: Record<string, unknown> = f.registration();
+    void _account;
+    await unchanged(f, () => f.call("worker.register", f.admin, withoutAccount), refusal("invalid_request", "worker_account_required"), "worker_account_required");
     for (const accountId of ["missing", "hugo"]) await refused({ accountId }, "conflict", "worker_account_unavailable");
     await f.register();
     const { attemptId } = await f.assigned();

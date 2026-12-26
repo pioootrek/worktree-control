@@ -90,7 +90,11 @@ export class RemoteVerificationAttemptService {
     return accepted;
   }
 
-  /** At controller start: an execution whose end was not reported yet is uncertain until its worker reports again. */
+  /**
+   * At controller start: an execution whose end was not reported yet is
+   * uncertain until its worker reports again. An assignment nobody has reported
+   * on is delivered again instead; the worker's receipt keeps it to one execution.
+   */
   recoverInterruptedAttempts(): number {
     return this.records.markRemoteVerificationAttemptsUncertain(this.now());
   }
