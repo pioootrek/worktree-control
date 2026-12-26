@@ -30,6 +30,8 @@ export type RemoteWorkerExchangeEvent =
 /** Why this worker stored no receipt. The text of any other error stays here. */
 const ACCEPTANCE_REFUSALS: ReadonlySet<string> = new Set(["worker_receipt_capacity_exhausted", "assignment_conflict", "assignment_forbidden"]);
 const MAX_ACCEPTANCES_TOLD = 1000;
+/** What a report may name of a failure before the queue took the run; any other is `admission_failed`. */
+const ADMISSION_FAILURES: ReadonlySet<string> = new Set(["local_mapping_forbidden"]);
 /** What the loop reads of a transport's error when the broker answered and refused. Anything else is a lost answer. */
 interface BrokerRefusal extends PublicRefusal { retry: string | null; retryAfterSeconds: number | null }
 function refusalOf(error: unknown): BrokerRefusal | null {
@@ -277,11 +279,12 @@ export class RemoteVerificationWorker {
         this.jobs.enqueue({ ...input, runId: receipt.localRunId, actor: this.actor(), idempotencyKey: assignment.attemptId });
         this.active.add(assignment.attemptId);
       });
-    } catch {
+    } catch (error) {
+      const errorCode = error instanceof Error && ADMISSION_FAILURES.has(error.message) ? error.message : "admission_failed";
       await this.admitted(() => {
         // The queue can fail after it stored the run. Then the run is the evidence, not this failure.
         if (this.run(receipt.localRunId)) { this.active.add(assignment.attemptId); return; }
-        this.append(this.current(assignment.attemptId), { phase: "failed", failureKind: "setup", errorCode: "admission_failed" });
+        this.append(this.current(assignment.attemptId), { phase: "failed", failureKind: "setup", errorCode });
       });
     }
   }

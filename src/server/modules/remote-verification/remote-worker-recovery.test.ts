@@ -541,6 +541,22 @@ it("names an assignment it could not store by a fixed code, once and never by th
   } finally { vi.restoreAllMocks(); await worker.close(); store.close(); }
 });
 
+it.each([
+  ["local_mapping_forbidden", "local_mapping_forbidden"],
+  ["ENOENT: no such file or directory, open '/home/someone/private'", "admission_failed"],
+  ["some_other_code", "admission_failed"],
+])("reports a failure before the queue by a known code only: %s", async (message, errorCode) => {
+  const f = fixture(), store = new SqliteStateStore(f.workerPath), enqueue = vi.fn();
+  const worker = new RemoteVerificationWorker("worker", store.remoteConnection, { enqueue, cancel: vi.fn(), blockAdmission: vi.fn() }, () => null,
+    { resolve: async () => { throw new Error(message); } }, f.transport);
+  try {
+    await worker.tick();
+    expect(f.broker.reports).toMatchObject([{ phase: "preparing" }, { phase: "failed", failureKind: "setup", errorCode }]);
+    expect(store.remoteConnection.receipt("attempt")).toMatchObject({ handedOver: false, acknowledgedSequence: 2 });
+    expect(enqueue).not.toHaveBeenCalled();
+  } finally { await worker.close(); store.close(); }
+});
+
 it("merges an ACK with execution evidence appended while the upload was in flight", async () => {
   const f = fixture(), workerStore = new SqliteStateStore(f.workerPath);
   let running!: (evidence: Partial<RemoteWorkerReport>) => void;
