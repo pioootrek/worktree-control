@@ -30,6 +30,12 @@ export class RemoteWorkerRefusedError extends Error {
   }
 }
 
+/** The worker's own credential cannot be read or sent. Says nothing of the file or its content. */
+class RemoteWorkerCredentialError extends Error {
+  readonly credentialUnusable = true;
+  constructor() { super("invalid_worker_credential"); this.name = "RemoteWorkerCredentialError"; }
+}
+
 /** The worker's side of protocol 2: `worker.poll` and `worker.report` on the broker's worker listener. */
 export class HttpRemoteWorkerTransport implements RemoteWorkerTransport {
   private readonly origin: string;
@@ -52,9 +58,10 @@ export class HttpRemoteWorkerTransport implements RemoteWorkerTransport {
   }
 
   private async post(operation: "worker.poll" | "worker.report", input: unknown): Promise<unknown> {
-    const credential = this.credential();
+    let credential: string | null;
+    try { credential = this.credential(); } catch { throw new RemoteWorkerCredentialError(); }
     // Checked here as well: the HTTP client would repeat a malformed header value in its error.
-    if (credential !== null && !WORKER_CREDENTIAL_PATTERN.test(credential)) throw new Error("invalid_worker_credential");
+    if (credential !== null && !WORKER_CREDENTIAL_PATTERN.test(credential)) throw new RemoteWorkerCredentialError();
     const response = await fetch(`${this.origin}/api/operations/${operation}`, {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS),
       headers: { "Content-Type": "application/json", ...(credential === null ? {} : { Authorization: `Bearer ${credential}` }) },

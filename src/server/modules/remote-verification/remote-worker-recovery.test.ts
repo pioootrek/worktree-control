@@ -170,6 +170,59 @@ it("backs off a definitively refused attempt alone, for five minutes at most, wh
   } finally { await worker.close(); workerStore.close(); }
 });
 
+it("tells each changed state of the exchange once, however often a failure repeats, and only its codes", async () => {
+  const f = fixture(), workerStore = new SqliteStateStore(f.workerPath);
+  const secret = "wts_secret-token-value", address = "https://broker.internal:8443";
+  const denied = Object.assign(refused(403, "none"), { message: `${address} ${secret}`, category: "forbidden", reason: "worker_unregistered" });
+  const lost = Object.assign(new Error(`connect ECONNREFUSED ${address}`), { cause: new Error(secret) });
+  const credential = Object.assign(new Error(`${secret} in ${f.workerPath}`), { credentialUnusable: true });
+  let error: Error | null = null;
+  const events: unknown[] = [];
+  const poll = vi.fn(async () => { if (error) throw error; return { version: 2 as const, assignments: [], cancellations: [] }; });
+  const observe = vi.fn((event: unknown) => { events.push(event); throw new Error("a broken log"); });
+  const worker = new RemoteVerificationWorker("worker", workerStore.remoteConnection, { enqueue: vi.fn(), cancel: vi.fn(), blockAdmission: vi.fn() },
+    () => null, { resolve: vi.fn() }, { poll, report: vi.fn() }, undefined, undefined, undefined, observe);
+  const ticks = async (next: Error | null) => {
+    error = next;
+    for (let index = 0; index < 3; index++) await (next ? expect(worker.tick()).rejects.toBe(next) : worker.tick());
+    return events.splice(0);
+  };
+  try {
+    expect(await ticks(null)).toEqual([]);
+    expect(await ticks(denied)).toEqual([{ state: "refused", status: 403, category: "forbidden", reason: "worker_unregistered" }]);
+    expect(await ticks(refused(401, "reauthenticate"))).toEqual([{ state: "refused", status: 401, category: null, reason: null }]);
+    expect(await ticks(lost)).toEqual([{ state: "unreachable" }]);
+    expect(await ticks(credential)).toEqual([{ state: "credential_unusable" }]);
+    expect(await ticks(null)).toEqual([{ state: "restored" }]);
+    expect(await ticks(lost)).toEqual([{ state: "unreachable" }]);
+    expect(poll).toHaveBeenCalledTimes(21);
+    const told = JSON.stringify(observe.mock.calls);
+    for (const text of [secret, "broker.internal", f.workerPath]) expect(told).not.toContain(text);
+  } finally { await worker.close(); workerStore.close(); }
+});
+
+it("tells a definitive refusal of a report once per attempt, and a passing one not at all", async () => {
+  const f = fixture(), workerStore = new SqliteStateStore(f.workerPath);
+  const passing = { ...f.receipt.assignment, attemptId: "passing", requestId: "passing-request" };
+  for (const assignment of [f.receipt.assignment, passing]) workerStore.remoteConnection.accept({ ...f.receipt, assignment,
+    reports: [report(assignment, 1, "preparing"), report(assignment, 2, "running"), report(assignment, 3, "succeeded")] });
+  let clock = 0, refusing = true;
+  const observe = vi.fn();
+  const upload = vi.fn(async (input: RemoteWorkerReport) => {
+    if (refusing) throw Object.assign(refused(input.attemptId === "attempt" ? 409 : 503, input.attemptId === "attempt" ? "none" : "retry"), { category: "conflict", reason: "stale_report" });
+  });
+  const worker = new RemoteVerificationWorker("worker", workerStore.remoteConnection, { enqueue: vi.fn(), cancel: vi.fn(), blockAdmission: vi.fn() },
+    () => null, { resolve: vi.fn() }, { poll: async () => ({ version: 2, assignments: [], cancellations: [] }), report: upload }, undefined, undefined, () => clock, observe);
+  try {
+    for (let index = 0; index < 4; index++) { await expect(worker.tick()).rejects.toThrow("refused_"); clock += 300_000; }
+    expect(upload.mock.calls.filter(([input]) => input.attemptId === "attempt")).toHaveLength(4);
+    refusing = false;
+    for (let index = 0; index < 3; index++) await worker.tick();
+    expect(workerStore.remoteConnection.receipt("attempt")?.acknowledgedSequence).toBe(3);
+    expect(observe.mock.calls).toEqual([[{ state: "report_refused", attemptId: "attempt", status: 409, category: "conflict", reason: "stale_report" }]]);
+  } finally { await worker.close(); workerStore.close(); }
+});
+
 it.each([
   ["a lost answer", new Error("fetch failed"), 0],
   ["a missing or rotated credential", refused(401, "reauthenticate"), 0],

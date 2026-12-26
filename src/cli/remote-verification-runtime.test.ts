@@ -60,10 +60,11 @@ it("marks attempts a stopped controller left open as uncertain at every start, w
 
 it("reads the worker credential again for every request and refuses to start with an unusable file", async () => {
   const root = directory(), tokenFile = join(root, "credential"), authorizations: Array<string | null> = [];
+  const controller = vi.fn();
   const compose = (extra: object) => createRemoteVerificationRuntime(remoteVerificationConfigSchema.parse({ version: 1, worker: {
     workerId: "worker", origin: "http://127.0.0.1:9", allowLoopbackHttpFixture: true, workspaceRoot: root, ...extra,
     mappings: [{ projectId: "project", localProjectId: "local", sourceCachePath: root, sourceRemote: "origin", presetIds: ["node:test"] }],
-  } }), { mode: "token", logs: { controller() {} }, jobs: { configurePathAdmission() {}, blockAdmission() {} }, store: { remoteConnection: { receipts: () => [] }, markRemoteVerificationAttemptsUncertain() {} }, recovery: {} } as unknown as Parameters<typeof createRemoteVerificationRuntime>[1])!;
+  } }), { mode: "token", logs: { controller }, jobs: { configurePathAdmission() {}, blockAdmission() {} }, store: { remoteConnection: { receipts: () => [] }, markRemoteVerificationAttemptsUncertain() {} }, recovery: {} } as unknown as Parameters<typeof createRemoteVerificationRuntime>[1])!;
   expect(() => compose({ tokenFile })).toThrow("Worker token file could not be opened as a regular file.");
   writeFileSync(tokenFile, "first-credential-value\n", { mode: 0o600 });
   vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
@@ -79,12 +80,44 @@ it("reads the worker credential again for every request and refuses to start wit
     await vi.advanceTimersByTimeAsync(1000);
     // A file that became unusable stops the exchange, not the process.
     writeFileSync(tokenFile, "short");
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(3000);
     await running[0]!.close();
     await running[1]!.start();
     await vi.advanceTimersByTimeAsync(1000);
   } finally { for (const runtime of running) await runtime.close(); vi.useRealTimers(); vi.unstubAllGlobals(); }
   expect(authorizations).toEqual(["Bearer first-credential-value", "Bearer second-credential-value", null]);
+  expect(controller.mock.calls).toEqual([["remote_verification.worker_credential_unusable", {}]]);
+});
+
+it("writes one controller log line per changed state of the worker's exchange, without the token, the origin or an answer's text", async () => {
+  const root = directory(), tokenFile = join(root, "credential"), token = "a-wrong-credential-value", controller = vi.fn();
+  writeFileSync(tokenFile, token, { mode: 0o600 });
+  const runtime = createRemoteVerificationRuntime(remoteVerificationConfigSchema.parse({ version: 1, worker: {
+    workerId: "worker", origin: "http://127.0.0.1:9", allowLoopbackHttpFixture: true, workspaceRoot: root, tokenFile,
+    mappings: [{ projectId: "project", localProjectId: "local", sourceCachePath: root, sourceRemote: "origin", presetIds: ["node:test"] }],
+  } }), { mode: "token", logs: { controller }, jobs: { configurePathAdmission() {}, blockAdmission() {} }, store: { remoteConnection: { receipts: () => [] }, markRemoteVerificationAttemptsUncertain() {} }, recovery: {} } as unknown as Parameters<typeof createRemoteVerificationRuntime>[1])!;
+  const refusal = (status: number, category: string, reason: string) => () => new Response(JSON.stringify({ error: { category, status, reason, retry: "none", effect: null } }), { status });
+  let answer: (url: string) => Response = refusal(401, "unauthenticated", "invalid_credential");
+  const request = vi.fn(async (url: string) => answer(url));
+  vi.stubGlobal("fetch", request);
+  vi.useFakeTimers();
+  try {
+    await runtime.start();
+    await vi.advanceTimersByTimeAsync(3000);
+    answer = refusal(403, "forbidden", "worker_unregistered"); await vi.advanceTimersByTimeAsync(3000);
+    answer = () => new Response(`<p>${token}</p>`, { status: 502 }); await vi.advanceTimersByTimeAsync(3000);
+    answer = url => { throw new TypeError(`fetch failed ${url} ${token}`); }; await vi.advanceTimersByTimeAsync(3000);
+    answer = () => new Response(JSON.stringify({ version: 2, assignments: [], cancellations: [] })); await vi.advanceTimersByTimeAsync(3000);
+  } finally { await runtime.close(); vi.useRealTimers(); vi.unstubAllGlobals(); }
+  expect(request).toHaveBeenCalledTimes(15);
+  expect(controller.mock.calls).toEqual([
+    ["remote_verification.worker_exchange_refused", { status: 401, category: "unauthenticated", reason: "invalid_credential" }],
+    ["remote_verification.worker_exchange_refused", { status: 403, category: "forbidden", reason: "worker_unregistered" }],
+    ["remote_verification.worker_exchange_refused", { status: 502, category: null, reason: "unrecognized_answer" }],
+    ["remote_verification.worker_exchange_unreachable", {}],
+    ["remote_verification.worker_exchange_restored", {}],
+  ]);
+  for (const text of [token, "127.0.0.1", root]) expect(JSON.stringify(controller.mock.calls)).not.toContain(text);
 });
 
 it("refuses a start in open mode with an exposed worker listener and leaves no listener", async () => {

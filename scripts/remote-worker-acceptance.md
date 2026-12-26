@@ -271,7 +271,21 @@ to force kill, abandons a running child or restarts the CLI. Such a shutdown
 timeout also fails the later audit, even if the child eventually exits.
 
 On the broker, register the worker once its controller serves the private
-socket. Until then the worker's polls are refused, and it keeps asking:
+socket. Until then the worker's polls are refused, and it keeps asking. Look in
+the worker's controller log, `state/logs/controller.log` under its trial root.
+Each change is one line there; a failure that repeats adds none:
+
+- `remote_verification.worker_exchange_refused`: the broker answered and
+  refused, with the status, category and reason, for example an unregistered
+  worker or a wrong token.
+- `remote_verification.worker_exchange_unreachable`: no valid answer came.
+- `remote_verification.worker_credential_unusable`: the worker's own token file
+  cannot be read or used.
+- `remote_verification.worker_exchange_restored`: the broker answers again.
+- `remote_verification.worker_report_refused`: the broker refused a report of
+  the named attempt for good. One line per attempt.
+
+Register the worker:
 
 ```bash
 "$trial_node" scripts/remote-worker-acceptance.mjs register --root "$trial_root"

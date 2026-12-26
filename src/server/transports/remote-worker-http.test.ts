@@ -60,6 +60,11 @@ it("sends no Authorization header without a credential, and no request with a ma
     expect(String(error.stack)).not.toContain(token);
   }
   expect(seen).toHaveLength(1);
+  const unreadable = await broker(() => json(poll), () => { throw new Error("EACCES /private/credential"); });
+  const error = await failure(unreadable.transport.poll());
+  expect(error).toMatchObject({ message: "invalid_worker_credential", credentialUnusable: true });
+  expect(String(error.stack)).not.toContain("/private");
+  expect(unreadable.seen).toEqual([]);
 });
 
 it("carries category, reason, retry and Retry-After of a refusal, and never the credential", async () => {
