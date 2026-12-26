@@ -10,17 +10,17 @@ import { Value } from "@/components/value";
 import { formatAge } from "@/components/view-state";
 import { State } from "@/features/backups/parts";
 import { Busy } from "@/features/configuration/section-parts";
-import { useFocusPlace } from "@/features/exports/use-focus-place";
 import { useNow } from "@/features/exports/when";
 import { ConfirmDialog } from "@/features/projects/confirm-dialog";
 import { randomKey } from "@/features/projects/project-management-model";
 import type { TranslationKey } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";
+import { cn } from "@/lib/utils";
 import type { ProjectWorker } from "@/shared/contracts/remote-results";
 import { WorkersFailure, type WorkersSession } from "./use-workers-session";
 import { standingOf, withdrawable, withdrawalInput, type RegisterInput, type Standing, type WorkerMode } from "./worker-model";
 import { hindranceText } from "./worker-texts";
-import { PLACES, RegistrationFailure, useKept, type WorkerPlaces } from "./worker-parts";
+import { RegistrationFailure, useKept, WRAPS_SMALL, type WorkerPlaces } from "./worker-parts";
 
 const STANDINGS = {
   working: { icon: CircleCheck, key: "workers.state.working", className: "text-success-foreground" },
@@ -41,7 +41,7 @@ export function WorkerStanding({ worker, mode, now }: { worker: ProjectWorker; m
 /** A withdrawal that was not confirmed; the same request is sent again while its outcome is open. */
 interface Withdrawal { worker: ProjectWorker; input: RegisterInput; key: string; failure: WorkersFailure }
 
-export function WorkerList({ session, workers, projectId, mode, manage, editable, places, notify, onChanged, onEdit, onSetup }: {
+export function WorkerList({ session, workers, projectId, mode, manage, editable, places, onWithdrawn, onChanged, onEdit, onSetup }: {
   session: WorkersSession;
   workers: readonly ProjectWorker[];
   projectId: string;
@@ -50,14 +50,14 @@ export function WorkerList({ session, workers, projectId, mode, manage, editable
   /** An archived project only lets its workers go. */
   editable: boolean;
   places: WorkerPlaces;
-  notify: (message: string) => void;
+  /** The last one takes this list with it, so what follows is up to the view. */
+  onWithdrawn: (worker: ProjectWorker) => void;
   onChanged: () => void;
   onEdit: (worker: ProjectWorker) => void;
   onSetup: (worker: ProjectWorker) => void;
 }) {
   const { t } = useI18n();
   const now = useNow();
-  const { move } = useFocusPlace();
   const [asked, setAsked] = useState<ProjectWorker | null>(null);
   const question = useKept(asked);
   const [pending, setPending] = useState<string | null>(null);
@@ -69,8 +69,7 @@ export function WorkerList({ session, workers, projectId, mode, manage, editable
     setFailed(null);
     try {
       await session.register(input, key);
-      notify(t("workers.withdrawn", { name: worker.name }));
-      move(PLACES.register);
+      onWithdrawn(worker);
     } catch (cause) {
       if (!(cause instanceof WorkersFailure)) throw cause;
       setFailed({ worker, input, key, failure: cause });
@@ -78,7 +77,7 @@ export function WorkerList({ session, workers, projectId, mode, manage, editable
       setPending(null);
       onChanged();
     }
-  }, [move, notify, onChanged, session, t]);
+  }, [onChanged, onWithdrawn, session]);
   // Once the worker is gone from the list, its lost answer no longer matters.
   const failure = failed !== null && workers.some(({ workerId }) => workerId === failed.worker.workerId) ? failed : null;
 
@@ -89,7 +88,7 @@ export function WorkerList({ session, workers, projectId, mode, manage, editable
           <p className="text-sm font-medium wrap-anywhere">{t("workers.withdraw.failed", { name: failure.worker.name })}</p>
           <RegistrationFailure failure={failure.failure} onReauthenticate={places.reauthenticate} />
           {failure.failure.write !== "freshLogin" && (
-            <Button type="button" variant="outline" size="sm" disabled={pending !== null} onClick={() => void withdraw(failure.worker, failure.input, failure.failure.open && failure.failure.reason !== "previous_attempt_outcome_unknown" ? failure.key : randomKey())}>
+            <Button type="button" variant="outline" size="sm" className={WRAPS_SMALL} disabled={pending !== null} onClick={() => void withdraw(failure.worker, failure.input, failure.failure.open && failure.failure.reason !== "previous_attempt_outcome_unknown" ? failure.key : randomKey())}>
               <RefreshCw aria-hidden />{t("workers.sendAgain")}
             </Button>
           )}
@@ -125,8 +124,8 @@ export function WorkerList({ session, workers, projectId, mode, manage, editable
               {why !== null && (
                 <Alert variant="warning" role="note" data-worker-why={standing}><TriangleAlert aria-hidden /><AlertDescription className="grid justify-items-start gap-2">
                   <span className="wrap-anywhere">{why}</span>
-                  {standing === "role" && places.roles && <Button type="button" variant="outline" size="sm" className="text-foreground" onClick={places.roles}><UserCog aria-hidden />{t("workers.openRoles")}</Button>}
-                  {standing === "register" && editable && <Button type="button" variant="outline" size="sm" className="text-foreground" onClick={() => onEdit(worker)}><RefreshCw aria-hidden />{t("workers.registerAgain")}</Button>}
+                  {standing === "role" && places.roles && <Button type="button" variant="outline" size="sm" className={cn(WRAPS_SMALL, "text-foreground")} onClick={places.roles}><UserCog aria-hidden />{t("workers.openRoles")}</Button>}
+                  {standing === "register" && editable && <Button type="button" variant="outline" size="sm" className={cn(WRAPS_SMALL, "text-foreground")} onClick={() => onEdit(worker)}><RefreshCw aria-hidden />{t("workers.registerAgain")}</Button>}
                 </AlertDescription></Alert>
               )}
               {standing === "silent" && <p className="max-w-prose text-sm text-muted-foreground">{t("workers.why.silent")}</p>}

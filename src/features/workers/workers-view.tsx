@@ -21,7 +21,7 @@ import { useWorkersSession } from "./use-workers-session";
 import { WorkerForm } from "./worker-form";
 import { WorkerList } from "./worker-list";
 import { draftOf, NEW_WORKER, workersVerdict, type WorkerMode } from "./worker-model";
-import { PLACES, type KnownPresets, type WorkerPlaces } from "./worker-parts";
+import { PLACES, WRAPS, type KnownPresets, type WorkerPlaces } from "./worker-parts";
 import { WorkerSetup } from "./worker-setup";
 
 const NO_WORKERS: ProjectWorker[] = [];
@@ -68,6 +68,10 @@ export function WorkersView({ credential, coordination, onSessionLost, owner, mo
   const create = useCallback(() => { edit(null, NEW_WORKER); move(PLACES.heading); }, [edit, move]);
   const change = useCallback((worker: ProjectWorker) => { edit(worker.workerId, draftOf(worker, mode)); move(PLACES.heading); }, [edit, mode, move]);
   const setup = useCallback((worker: ProjectWorker) => { showSetup(worker.workerId); move(PLACES.heading); }, [move, showSetup]);
+  const withdrawn = useCallback(({ name }: ProjectWorker) => {
+    notify(t("workers.withdrawn", { name }));
+    move(PLACES.register);
+  }, [move, notify, t]);
   const back = useCallback(() => {
     const from = step?.kind === "form" ? step.editing : step?.workerId ?? null;
     close();
@@ -89,7 +93,7 @@ export function WorkersView({ credential, coordination, onSessionLost, owner, mo
   if (value === null) return <ViewEmpty title={t("workers.denied")} description={t("workers.deniedHint")} />;
 
   const register = editable && (
-    <Button type="button" onClick={create} disabled={blocked !== null} aria-describedby={blocked === null ? undefined : "workers-full"} data-worker-register><ServerCog aria-hidden />{t("workers.register")}</Button>
+    <Button type="button" className={WRAPS} onClick={create} disabled={blocked !== null} aria-describedby={blocked === null ? undefined : "workers-full"} data-worker-register><ServerCog aria-hidden />{t("workers.register")}</Button>
   );
   const verdict = workersVerdict(value, mode);
 
@@ -112,7 +116,7 @@ export function WorkersView({ credential, coordination, onSessionLost, owner, mo
           action={<div className="flex flex-wrap items-center gap-2"><Button type="button" variant="ghost" size="icon" aria-label={t("workers.refresh")} title={t("workers.refresh")} onClick={refresh}><RefreshCw aria-hidden /></Button>{register}</div>} />
         {blocked !== null && editable && <p id="workers-full" className="max-w-prose text-sm text-muted-foreground">{blocked}</p>}
         {manage && project.archived && <p className="max-w-prose text-sm text-muted-foreground">{t("workers.archived")}</p>}
-        <WorkerList session={session} workers={value} projectId={projectId} mode={mode} manage={manage} editable={editable} places={places} notify={notify} onChanged={refresh} onEdit={change} onSetup={setup} />
+        <WorkerList session={session} workers={value} projectId={projectId} mode={mode} manage={manage} editable={editable} places={places} onWithdrawn={withdrawn} onChanged={refresh} onEdit={change} onSetup={setup} />
         <p className="max-w-prose text-xs text-pretty text-muted-foreground">{t("workers.what")}</p>
       </>
     );

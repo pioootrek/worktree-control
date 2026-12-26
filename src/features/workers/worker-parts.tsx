@@ -6,6 +6,7 @@ import { useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n/provider";
+import { cn } from "@/lib/utils";
 import type { WorkersFailure } from "./use-workers-session";
 
 /** The test presets the page knows, and the way to find them. */
@@ -22,6 +23,10 @@ export const PLACES = Object.freeze({
   any: (workerId: string) => `[data-worker="${CSS.escape(workerId)}"] button`,
 });
 
+/** A button whose words may take a second line where the page is narrow or the text large. */
+export const WRAPS = "h-auto min-h-8 max-w-full shrink whitespace-normal";
+export const WRAPS_SMALL = "h-auto min-h-7 max-w-full shrink whitespace-normal";
+
 /** Why a registration was refused; a login that is too old is renewed from here, and the draft waits for the return. */
 export function RegistrationFailure({ failure, earlier = false, onReauthenticate }: {
   failure: WorkersFailure;
@@ -35,7 +40,7 @@ export function RegistrationFailure({ failure, earlier = false, onReauthenticate
     <Alert variant={failure.open ? "warning" : "destructive"} data-worker-failure={failure.write ?? undefined}>
       <AlertDescription className="grid justify-items-start gap-2">
         <span>{failure.message}{earlier && !failure.open && ` ${t("workers.open")}`}</span>
-        {stale && <><span>{t("workers.draftKept")}</span><Button type="button" variant="outline" size="sm" className="text-foreground" onClick={onReauthenticate}><LogOut aria-hidden />{t("accountAdmin.reauthenticate")}</Button></>}
+        {stale && <><span>{t("workers.draftKept")}</span><Button type="button" variant="outline" size="sm" className={cn(WRAPS_SMALL, "text-foreground")} onClick={onReauthenticate}><LogOut aria-hidden />{t("accountAdmin.reauthenticate")}</Button></>}
       </AlertDescription>
     </Alert>
   );

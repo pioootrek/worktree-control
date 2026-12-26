@@ -14,7 +14,7 @@ import { cn } from "@/lib/utils";
 import type { ProjectWorker } from "@/shared/contracts/remote-results";
 import type { Agents } from "./use-agents";
 import { BLANKS, standingOf, withBlanks, workerConfiguration, workerMapping, type SetupReason, type WorkerMode } from "./worker-model";
-import type { WorkerPlaces } from "./worker-parts";
+import { WRAPS_SMALL, type WorkerPlaces } from "./worker-parts";
 import { hindranceText } from "./worker-texts";
 
 /**
@@ -36,7 +36,7 @@ export function WorkerSetup({ worker, reason, current, project, mode, agents, pl
   const { t } = useI18n();
   const id = useId();
   const heading = <h2 id={`${id}-heading`} tabIndex={-1} className="text-lg font-semibold wrap-anywhere outline-none" data-worker-heading>{t("workers.setup.title", { name: worker?.name ?? "" })}</h2>;
-  const back = <Button type="button" variant="ghost" size="sm" className="-ml-2 w-fit" onClick={onClose} data-worker-back><ArrowLeft aria-hidden />{t("workers.backToList")}</Button>;
+  const back = <Button type="button" variant="ghost" size="sm" className={cn(WRAPS_SMALL, "-ml-2 w-fit")} onClick={onClose} data-worker-back><ArrowLeft aria-hidden />{t("workers.backToList")}</Button>;
   if (worker === null) {
     return (
       <section className="grid min-w-0 max-w-3xl content-start gap-3" data-worker-gone={current || undefined}>
@@ -72,7 +72,7 @@ export function WorkerSetup({ worker, reason, current, project, mode, agents, pl
             <>
               <p className="max-w-prose text-sm wrap-anywhere">{mode === "token" ? t("workers.setup.tokenInstallation") : t("workers.setup.tokenAccount", { account: accountId ?? "" })}</p>
               {agent?.token === false && <Alert variant="warning" role="note" data-worker-no-token><TriangleAlert aria-hidden /><AlertDescription>{t("workers.setup.tokenMissing", { account: agent.accountId })}</AlertDescription></Alert>}
-              {mode === "account" && places.accounts && <Button type="button" variant="outline" size="sm" className="w-fit" onClick={places.accounts}><Users aria-hidden />{t("workers.openAccounts")}</Button>}
+              {mode === "account" && places.accounts && <Button type="button" variant="outline" size="sm" className={cn(WRAPS_SMALL, "w-fit")} onClick={places.accounts}><Users aria-hidden />{t("workers.openAccounts")}</Button>}
               <p className="max-w-prose text-sm">{t("workers.setup.tokenFile")}</p>
               <Command value="install -m 600 /dev/null /TOKEN_FILE" />
             </>
@@ -83,16 +83,16 @@ export function WorkerSetup({ worker, reason, current, project, mode, agents, pl
           <div className="grid min-w-0 overflow-hidden rounded-lg border">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/50 px-3 py-1.5">
               <span className="font-mono text-xs text-muted-foreground">{joined ? "mappings" : "worker.json"}</span>
-              <CopyButton value={configuration} label={t("workers.setup.copy")} text={t("workers.setup.copy")} />
+              <CopyButton value={configuration} label={t("workers.setup.copy")} text={t("workers.setup.copyShort")} />
             </div>
             <pre tabIndex={0} aria-label={t("workers.setup.file")} className="min-w-0 overflow-x-auto p-3 text-xs leading-5 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset" data-worker-configuration>
               {withBlanks(configuration).map(({ text, blank }, index) => (blank === null ? text : <mark key={index} className="rounded-sm bg-warning px-0.5 font-semibold text-warning-foreground">{text}</mark>))}
             </pre>
           </div>
-          <dl className="grid min-w-0 gap-x-4 gap-y-2 text-sm sm:grid-cols-[auto_minmax(0,1fr)]" data-worker-blanks>
+          <dl className="grid min-w-0 gap-x-4 gap-y-2 text-sm @lg:grid-cols-[auto_minmax(0,1fr)]" data-worker-blanks>
             {blanks.map(blank => (
               <div key={blank} className="contents">
-                <dt className="font-mono text-xs leading-5 font-semibold text-warning-foreground max-sm:mt-1">{blank}</dt>
+                <dt className="font-mono text-xs leading-5 font-semibold wrap-anywhere text-warning-foreground @max-lg:mt-1">{blank}</dt>
                 <dd className="max-w-prose min-w-0 text-muted-foreground">{t(`workers.blank.${blank}`)}</dd>
               </div>
             ))}
@@ -128,7 +128,7 @@ function Contact({ worker, joined, mode, places }: { worker: ProjectWorker; join
       <div className="grid min-w-0 justify-items-start gap-1">
         <p className="font-medium">{t(good ? joined ? "workers.contact.joined" : "workers.contact.working" : waiting ? "workers.contact.waiting" : standing === "silent" ? "workers.contact.silent" : "workers.contact.stopped", { age: worker.lastContactAt === null ? "" : formatAge(locale, Date.parse(worker.lastContactAt), now) })}</p>
         <p className="max-w-prose wrap-anywhere">{why ?? t(good ? joined ? "workers.contact.joinedHint" : "workers.contact.workingHint" : waiting ? "workers.contact.waitingHint" : "workers.why.silent")}</p>
-        {standing === "role" && places.roles && <Button type="button" variant="outline" size="sm" className="mt-1 text-foreground" onClick={places.roles}><UserCog aria-hidden />{t("workers.openRoles")}</Button>}
+        {standing === "role" && places.roles && <Button type="button" variant="outline" size="sm" className={cn(WRAPS_SMALL, "mt-1 text-foreground")} onClick={places.roles}><UserCog aria-hidden />{t("workers.openRoles")}</Button>}
       </div>
     </div>
   );
@@ -138,7 +138,7 @@ function Stage({ number, title, name, children }: { number: number; title: strin
   return (
     <li className="grid min-w-0 grid-cols-[1.75rem_minmax(0,1fr)] gap-x-3" data-worker-stage={name}>
       <span aria-hidden className="grid size-7 place-content-center rounded-full border text-xs font-semibold tabular-nums">{number}</span>
-      <div className="grid min-w-0 content-start gap-2.5 pt-0.5"><h3 className="font-medium">{title}</h3>{children}</div>
+      <div className="@container grid min-w-0 content-start gap-2.5 pt-0.5"><h3 className="font-medium">{title}</h3>{children}</div>
     </li>
   );
 }

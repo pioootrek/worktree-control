@@ -128,8 +128,9 @@ function decideRegistration(state: FixtureWorkers, { projectId, workerId, name, 
   if ((!withdrawal || differs) && executor !== null && store.executes(executor) === null) return conflict("worker_account_unavailable");
   if (!withdrawal) {
     if (store.status(projectId) !== "active") return conflict("project_archived");
-    if (current === null && state.stored.length >= INSTALLATION_MAX_WORKERS) return conflict("installation_worker_limit");
     if (!current?.projects[projectId]) {
+      // Only workers with a project count, so one that gets its first needs a place.
+      if (Object.keys(current?.projects ?? {}).length === 0 && state.stored.filter(worker => Object.keys(worker.projects).length > 0).length >= INSTALLATION_MAX_WORKERS) return conflict("installation_worker_limit");
       if (current !== null && Object.keys(current.projects).length >= WORKER_MAX_PROJECTS) return conflict("worker_project_limit");
       if (state.stored.filter(worker => worker.projects[projectId]).length >= PROJECT_MAX_WORKERS) return conflict("project_worker_limit");
     }

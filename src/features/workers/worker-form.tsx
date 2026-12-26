@@ -24,7 +24,7 @@ import type { Registration } from "./use-registration";
 import {
   changesExecutor, changesNothing, draftInput, draftProblems, presetOffers, setupAfter, suggestedId, validPreset, type RegisterInput, type WorkerDraft, type WorkerMode, type WorkerProblem,
 } from "./worker-model";
-import { PLACES, RegistrationFailure, useKept, type KnownPresets, type WorkerPlaces } from "./worker-parts";
+import { PLACES, RegistrationFailure, useKept, WRAPS, WRAPS_SMALL, type KnownPresets, type WorkerPlaces } from "./worker-parts";
 import { problemText } from "./worker-texts";
 
 /** From this many offers on, a filter stands above them. */
@@ -134,11 +134,11 @@ export function WorkerForm({ registration, step, projectId, mode, workers, prese
           </Field>
         )}
 
-        <fieldset className="grid min-w-0 gap-2" aria-describedby={`${id}-presets-note`} data-worker-presets>
+        <fieldset className="@container grid min-w-0 gap-2" aria-describedby={`${id}-presets-note`} data-worker-presets>
           <legend className="mb-1.5 text-sm font-medium">{t("workers.presets")}</legend>
           {offers.length >= FILTER_FROM && <Input value={filter} onChange={event => setFilter(event.target.value)} placeholder={t("workers.presetsFilter")} aria-label={t("workers.presetsFilter")} autoComplete="off" className="max-w-md" />}
           {offers.length > 0 && (
-            <ul className="grid max-h-64 min-w-0 max-w-xl gap-x-4 overflow-y-auto overscroll-contain rounded-md border p-1 sm:grid-cols-2">
+            <ul className="grid max-h-64 min-w-0 max-w-xl gap-x-4 overflow-y-auto overscroll-contain rounded-md border p-1 @md:grid-cols-2">
               {visible.map((preset, index) => (
                 <li key={preset} className="min-w-0">
                   <label htmlFor={`${id}-preset-${index}`} className={cn("flex min-h-9 min-w-0 items-center gap-2.5 rounded-sm px-2 py-1 text-sm", !locked && "cursor-pointer hover:bg-muted")}>
@@ -147,7 +147,7 @@ export function WorkerForm({ registration, step, projectId, mode, workers, prese
                   </label>
                 </li>
               ))}
-              {visible.length === 0 && <li className="px-2 py-1.5 text-sm text-muted-foreground sm:col-span-2">{t("workers.presetsNoMatch")}</li>}
+              {visible.length === 0 && <li className="px-2 py-1.5 text-sm text-muted-foreground @md:col-span-2">{t("workers.presetsNoMatch")}</li>}
             </ul>
           )}
           {presets.loading && <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Busy />{t("workers.presetsLoading")}</p>}
@@ -170,8 +170,8 @@ export function WorkerForm({ registration, step, projectId, mode, workers, prese
       {failure !== null && !(differs && replacing !== null) && <RegistrationFailure failure={failure} earlier={open} onReauthenticate={places.reauthenticate} />}
       <FormActions>
         {unchanged && <p className="mr-auto text-sm text-muted-foreground">{t("workers.nothingChanged")}</p>}
-        <Button type="button" variant="ghost" disabled={sending} onClick={onClose}>{t(open ? "workers.backToList" : "common.cancel")}</Button>
-        <Button type="submit" aria-disabled={sending || undefined} disabled={!sending && !open && unchanged} data-worker-save>{sending && <Busy />}{t(open ? "workers.sendAgain" : editing === null ? "workers.register" : stored !== null && !stored.ready ? "workers.registerAgain" : "workers.save")}</Button>
+        <Button type="button" variant="ghost" className={WRAPS} disabled={sending} onClick={onClose}>{t(open ? "workers.backToList" : "common.cancel")}</Button>
+        <Button type="submit" className={WRAPS} aria-disabled={sending || undefined} disabled={!sending && !open && unchanged} data-worker-save>{sending && <Busy />}{t(open ? "workers.sendAgain" : editing === null ? "workers.register" : stored !== null && !stored.ready ? "workers.registerAgain" : "workers.save")}</Button>
       </FormActions>
 
       <ConfirmDialog open={replacing !== null} onOpenChange={next => { if (!next) setReplacing(null); }} title={t("workers.replace.title", { name: question?.name ?? "" })}
@@ -231,7 +231,7 @@ function Hint({ text, action }: { text: string; action: { label: string; run: ()
   return (
     <Alert variant="warning" role="note" data-worker-account-hint><TriangleAlert aria-hidden /><AlertDescription className="grid justify-items-start gap-2">
       <span className="wrap-anywhere">{text}</span>
-      {action && <Button type="button" variant="outline" size="sm" className="text-foreground" onClick={action.run}><UserCog aria-hidden />{action.label}</Button>}
+      {action && <Button type="button" variant="outline" size="sm" className={cn(WRAPS_SMALL, "text-foreground")} onClick={action.run}><UserCog aria-hidden />{action.label}</Button>}
     </AlertDescription></Alert>
   );
 }
