@@ -284,6 +284,8 @@ Each change is one line there; a failure that repeats adds none:
 - `remote_verification.worker_exchange_restored`: the broker answers again.
 - `remote_verification.worker_report_refused`: the broker refused a report of
   the named attempt for good. One line per attempt.
+- `remote_verification.worker_assignment_not_accepted`: the worker did not store
+  the assignment of the named attempt, with the reason.
 
 Register the worker:
 

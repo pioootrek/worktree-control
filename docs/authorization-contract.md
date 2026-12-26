@@ -3732,9 +3732,11 @@ account.
   requests.
 - No operation revokes a worker. Removing its executor's role, disabling the
   account or revoking its token stops it through the decisions below. A fence
-  quarantine revokes every worker and advances its generation.
+  quarantine revokes every worker and advances its generation. Registering a
+  revoked worker keeps only the project it names; a replaced executor keeps all.
 - A worker serves at most 16 projects with 16 presets each, a project has at
-  most 16 workers and an installation at most 64. A registration writes the
+  most 16 workers and an installation at most 64 registered workers with a
+  project; revoked and withdrawn ones do not count. A registration writes the
   audit event `remote.worker_registered`.
 
 #### An assignment takes two decisions
