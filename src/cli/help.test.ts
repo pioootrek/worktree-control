@@ -326,9 +326,9 @@ describe("CLI help and version", () => {
     const refusal = await runRemoteVerificationCommand(["unknown"], {} as AppPaths, () => undefined).then(() => null, (error: unknown) => error as Error);
     const actions = [...(refusal?.message ?? "").matchAll(/(?:^Usage: remote-verification |\| )([a-z-]+)/g)].map((match) => match[1]);
     expect(actions).toEqual(["provision", "revoke-token", "inspect", "reconcile"]);
-    const line = CLI_HELP.split("\n").findIndex((text) => text.startsWith("  remote-verification"));
-    const described = CLI_HELP.split("\n").slice(line, line + 3).join(" ");
-    for (const action of ["provision --file FILE", "revoke-token --credential-id ID", "inspect/reconcile"]) expect(described).toContain(action);
+    const lines = CLI_HELP.split("\n");
+    const described = lines.slice(lines.findIndex((text) => text.startsWith("  remote-verification ")), lines.findIndex((text) => text.startsWith("  sandbox "))).join(" ");
+    for (const action of ["provision --file FILE", "revoke-token --credential-id ID", "inspect [--attempt-id ID]", "reconcile --attempt-id ID --operation-id ID"]) expect(described).toContain(action);
   });
 
   it("describes the online-only session lifecycle verbs the CLI parses, with local recovery and no secret argument (D1c-2)", () => {
