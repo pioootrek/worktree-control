@@ -219,12 +219,13 @@ are verified by installed `operations-worker-${mode}`.
 > **Open mode and an exposed worker port.** In `open` mode this request needs no
 > credential, so anyone who can reach the worker port and complete TLS receives
 > the installation's authority description, including up to 500 project IDs
-> with their permissions (no names, paths, secrets or history). Until this is
-> decided before the release (a recorded release blocker), keep the worker
-> listener on `127.0.0.1` or `::1` in `open` mode, or use `token` or
-> `better-auth` mode before exposing it. Poll and report still require a worker
-> token in every mode. See the [changelog](../CHANGELOG.md) and
-> [owner decision 4(b)](authorization-contract.md#mounted-worker-boundary).
+> with their permissions (no names, paths, secrets or history), and can also
+> take and report work as any registered worker. The controller therefore
+> refuses to start in `open` mode with a worker listener on anything but
+> `127.0.0.0/8` or `::1`. To accept the exposure, set
+> `"acknowledgeOpenModeExposure": true` in the `listener` of the remote
+> verification configuration; otherwise use `token` or `better-auth` mode. See
+> [the worker boundary](authorization-contract.md#mounted-worker-boundary).
 
 MCP uses a separate port and the exact `/mcp/operations` path. Each POST
 authenticates independently. A successful initialize returns a secret

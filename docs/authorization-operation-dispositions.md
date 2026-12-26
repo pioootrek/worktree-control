@@ -1869,12 +1869,10 @@ nor its usage writer. Synthetic-fixture acceptance does not approve live-host
 exposure. See the [worker boundary](authorization-contract.md#mounted-worker-boundary)
 for exact checks, limits, public refusals and executable evidence.
 
-Open release blocker, decision 4(b): decide whether `open` mode may serve the
-worker listener on a non-loopback address at all, or only with an explicit
-operator acknowledgement. Recommend: refuse a non-loopback worker binding in
-`open` mode unless the operator explicitly acknowledges the disclosed authority
-and data exposure; settle this before the release. This step does not implement
-that restriction.
+Decision 4(b), owner, 2026-12-26 (Knowledge reply `32a25577`): in `open` mode the
+controller refuses a worker listener on a non-loopback address unless the
+operator acknowledges it explicitly in the configuration. D3-12 implements it
+([worker boundary](authorization-contract.md#mounted-worker-boundary)).
 
 D2a mounts the other three reads of item 3: `project.list`, `project.status` and
 `project.worktrees`, on the API listener, the private unix socket, MCP and the CLI,
