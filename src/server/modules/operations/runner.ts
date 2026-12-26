@@ -584,13 +584,13 @@ const RECHECKED_MUTATIONS: ReadonlySet<string> = new Set(["test_run.cancel", "go
  * D3-7, D3-8a: the mutations whose accepted work starts later, in its owner's
  * own admission. Only these receive `AdmittedCommitScope.workDispatch`.
  */
+const DEFERRED_WORK_MUTATIONS: ReadonlySet<string> = new Set(["test_run.enqueue", "storage.refresh", "godot_web.rebuild"]);
 /** D3-11: an accepted copy or restore is found again by the key of its request, so its handler gets the runner's key or a fresh one. */
 const REQUEST_KEY_MUTATIONS: ReadonlySet<string> = new Set(["backup.create", "backup.restore"]);
 /** Idle effects with a declared commit point and no lease, besides the administrative stop: each owns its exclusion itself. */
 const UNLEASED_IDLE_MUTATIONS: ReadonlySet<string> = new Set(["test_run.admin_stop", "backup.restore", "backup.remote_rebind"]);
 /** Queries bounded by their own `timeoutMs` alone: checking a whole copy takes longer than the runtime's query deadline. */
 const LONG_QUERIES: ReadonlySet<string> = new Set(["backup.preview"]);
-const DEFERRED_WORK_MUTATIONS: ReadonlySet<string> = new Set(["test_run.enqueue", "storage.refresh", "godot_web.rebuild"]);
 /**
  * D3-5: the claim releases, whose admitted effect commits at entry and which
  * hold the registration's lifecycle coordination (the lease of `acquire`)

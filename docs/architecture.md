@@ -49,6 +49,27 @@ to `user-schedules.format-<n>.json`. Runs share the backup executor. A run's
 file is named only after the owner check is repeated. The recovery journal
 `user-export-recovery.json` keeps its format.
 
+## Installation backups on the integration branch
+
+The [backup operations](authorization-contract.md#installation-backups-and-restore-d3-11)
+are the only way in; the [README](../README.md#optional-installation-backups)
+describes use. `modules/operations/backups.ts` defines all ten with strict
+input and result contracts, `bootstrap/backups.ts` connects them to the backup
+module of a running controller, and `bootstrap/offline-backups.ts` runs
+`create`, `restore` and `remote_rebind` under the controller lock with no store.
+`/api/backups` and the `backup`, `backup-remote` and `backup-monitor` socket
+commands are retired.
+
+`BackupOperations` keeps its ledger and `RestoreOperations` its handoff in
+`<database>.backup-operations/`, and restore requests live in
+`<database>.restore-requests/`, so a restore does not rewind any of them. A copy
+records the durable principal that asked and is decided on again inside the
+admitted phase that starts it. A restore is accepted by its first durable write,
+launched once the transport reports that the answer settled, decided on again
+with the security fence, and only then drains the controller. The handoff has
+format 3, which adds the principal; formats 1 and 2 are read and finished by
+their own rules.
+
 ## A5 account integration in the release candidate
 
 Production bootstrap now validates the actual pinned optional provider, canonical
@@ -626,8 +647,7 @@ than the estimate plus a 16 MiB reserve (`current: 0`, `maximum: available`).
 `catalog_entries` use counts; `snapshot_bytes` identifies an oversized snapshot
 at asynchronous verification. Remote-transfer limits remain separate.
 
-`worktree-control backup list`, `backup status --idempotency-key <key>`, and
-the authorized backup HTTP API expose recorded execution evidence on each
+`backup.overview` and `backup.status` expose recorded execution evidence on each
 operation. Missed scheduled admission records evidence in `schedule.limit`;
 `schedule.error` describes admission, while `schedule.lastOperation` describes
 the latest admitted attempt. A successful admission clears the previous
@@ -861,6 +881,9 @@ P3b requires protected quarantine before the next boot: captured policy/token
 remain evidence, resumed mode is explicit, and a durable receipt follows handoff
 acknowledgement. Malformed records fail closed; A5 transport/cutover acceptance
 remains open.
+This describes the release candidate. The integration branch writes
+[format 3](#installation-backups-on-the-integration-branch), whose execution
+takes no token.
 
 New databases default to `token` and cannot
 start until a token has been generated. Existing databases migrate to `legacy`;
@@ -1038,7 +1061,8 @@ Installed restore completion callbacks and deferred launch are covered under
 contention, including duplicate finish/close, disconnected responses, current
 revocation and refused shutdown. Execution waits for confirmed shutdown, retaining
 the controller lock while closing database ownership. Physical replacement and
-restart are mocked. HTTP 202 acknowledges admission, not completed restore.
+restart are mocked. The answer of `backup.restore` acknowledges acceptance, not
+a completed restore.
 
 The implemented provider-to-core handoff authenticates outside admission and
 issues an exact runtime-owned frozen actor. `IdentityService` uses that runtime

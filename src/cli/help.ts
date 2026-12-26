@@ -62,7 +62,7 @@ export const CLI_HELP = [
   "                     overview, preview BACKUP_ID, status OPERATION_ID or status --idempotency-key KEY --request create|restore,",
   "                     monitor, remote status, remote reupload BACKUP_ID, remote retry BACKUP_ID --generation N: running controller",
   "                     create [DIRECTORY] [--idempotency-key KEY]: without DIRECTORY, the running controller's --backup-dir",
-  "                     restore BACKUP_ID --confirm replace-entire-installation: running controller, which then stops for good",
+  "                     restore BACKUP_ID --confirm replace-entire-installation [--idempotency-key KEY]: running controller, which then stops",
   "                     restore DIRECTORY --confirm replace-entire-installation [--idempotency-key KEY]: stopped controller;",
   "                     repeat it with the same key after an interruption",
   "                     remote rebind --from DESTINATION_ID --target-config FILE --generation N: stopped controller, restore completed",

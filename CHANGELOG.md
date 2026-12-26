@@ -34,6 +34,25 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ### Changed
 
+- **Breaking: installation backups are shared operations on the authorization
+  integration branch.** Copies and restores need installation `backups:manage`,
+  which the installation token, the local operator and `admin` accounts have.
+  **`open` mode now has this access over the API and MCP**; `legacy` mode has
+  none over any listener. `/api/operations/backup.*`, the MCP `backup_*` tools
+  and `worktree-control backup` replace `GET` and `POST /api/backups` and the
+  `backup`, `backup-remote` and `backup-monitor` socket commands, and remote
+  transfer can be read and retried over the network. Update scripts:
+  `backup now` is `backup create`, `backup list` is `backup overview`,
+  `backup restore` needs `--confirm replace-entire-installation` (online and
+  offline), and `backup status` takes an operation ID or
+  `--idempotency-key KEY --request create|restore`. Keys have at most 128
+  characters. A stopped `backup create` and `backup restore` print the status of
+  the request. `--backup-ui-actions` now also limits MCP and the API, `create`
+  covering the remote re-upload and retry. A copy and a restore are decided
+  again, for whoever asked, before they start. `backup preview` is new on the
+  command line. While a restore drains the controller, `backup monitor` reports
+  unknown. See
+  [installation backups](README.md#optional-installation-backups).
 - **One project moves with `worktree-control transfer` on the authorization
   integration branch.** `transfer export`, `transfer create` and
   `transfer import` replace `backup export-project` and `backup import-project`.
@@ -174,7 +193,7 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   prints a notice. The backup catalogue accepts and protects
   `pre-upgrade-v<n>-<UUID>` and `pre-establishment-v<n>-<UUID>`; operators
   remove them. See
-  [the unreleased upgrade procedure](docs/package-trial.md#unreleased-integration-build-the-explicit-upgrade-to-schema-60).
+  [the unreleased upgrade procedure](docs/package-trial.md#unreleased-integration-build-the-explicit-upgrade-to-schema-62).
 
 - In a Node.js project, an invalid `scripts/worktree-control-presets.json` now
   fails Node.js preset discovery. Before, only Godot projects read the file.

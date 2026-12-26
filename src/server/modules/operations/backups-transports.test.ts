@@ -1,6 +1,6 @@
 // test-tier: heavy (network listeners, durable SQLite stores)
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
-import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest, type ClientRequest, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import { connect, type AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -52,6 +52,9 @@ const ORIGIN = "https://controller.test";
 const MISSING = "99999999-0000-4000-8000-000000000009", MISSING_COPY = `backup-${MISSING}`;
 const REPOSITORY = "s3:FAKE_REPOSITORY", DESTINATION = "a".repeat(64), SNAPSHOT = "b".repeat(64);
 
+/** How long an accepted restore waits for an answer that never leaves (`RESTORE_ANSWER_MS`). */
+const RESTORE_ANSWER_MS = 60_000;
+
 type Listener = "api" | "worker" | "mcp" | "unix";
 const callers = ["api", "mcp", "unix"] as const;
 interface Answer { status: number; body: unknown }
@@ -95,6 +98,17 @@ async function world(mode: Mode, { uiActions = ["create", "restore"], remote = f
   cleanups.push(() => { expect(failure).not.toHaveBeenCalled(); });
   const hooks: { beforeLaunch?: () => Promise<unknown> } = {};
   const real = backupPorts(backups, restores);
+  /** The timers of the accepted restores, oldest first; `overdue` ends the wait of the next one without waiting for it. */
+  const waits: (() => void)[] = [], accept = restores.accept.bind(restores), timer = globalThis.setTimeout;
+  vi.spyOn(restores, "accept").mockImplementation(async (...args) => {
+    const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((action: () => void, delay?: number, ...rest: unknown[]) => {
+      if (delay !== RESTORE_ANSWER_MS) return timer(action, delay, ...rest as []);
+      waits.push(action);
+      return timer(() => undefined, 0);
+    }) as typeof setTimeout);
+    try { return await accept(...args); } finally { spy.mockRestore(); }
+  });
+  const overdue = () => { const wait = waits.shift(); if (!wait) throw new Error("no accepted restore waits"); wait(); };
   const composed = buildOperationsRuntime({ ...f.runtimeOptions(), backups: {
     ports: { ...real, ...ports?.(real) },
     launchRestore: operationId => { if (hooks.beforeLaunch) void hooks.beforeLaunch().then(() => restores.launch(operationId)); else restores.launch(operationId); },
@@ -219,30 +233,38 @@ async function world(mode: Mode, { uiActions = ["create", "restore"], remote = f
     ? readdirSync(root, { recursive: true, withFileTypes: true }).map(entry => { const path = join(entry.parentPath, entry.name); return `${path} ${entry.isFile() ? statSync(path).size : "directory"}`; }) : []).sort();
   /** Long enough for a launch that must not happen: it needs one admitted phase. */
   const quiet = async () => { for (let turn = 0; turn < 5; turn++) { await new Promise(resolve => setTimeout(resolve, 10)); await f.admitted(() => undefined); } };
-  const restarted = async () => { await vi.waitFor(() => { expect(restart).toHaveBeenCalled(); }); await quiet(); };
-  /** No answer, log line or receipt may hold a host path, a credential, the repository or a request's key. */
+  /** The durable record of the last accepted restore. */
+  const handoff = () => (JSON.parse(readFileSync(join(backups.recordDirectory, "handoff.json"), "utf8")) as { payload: { operationId: string; state: string } }).payload;
+  /** The wait may include the check of the copy, a process of its own that takes most of a second. */
+  const restarted = async () => { await vi.waitFor(() => { expect(restart).toHaveBeenCalled(); }, { timeout: 10_000 }); await quiet(); };
+  /** No answer, log line or receipt, beside its own key and principal columns, may hold a host path, a credential, the repository or a request's key. */
   const nothingLeaked = async (...keys: string[]) => {
-    const kept = (await receipts()).map(({ idempotency_key: key, ...rest }) => { void key; return rest; });
+    const kept = (await receipts()).map(({ idempotency_key: key, principal, ...rest }) => { void key; void principal; return rest; });
     const text = JSON.stringify([answered, f.logs.lines, printed, kept]);
     for (const secret of [f.root, REPOSITORY, "local-admin", "installation:", f.installationSecret, ...f.agents.values(), ...keys]) expect(text, secret).not.toContain(secret);
   };
-  return { f, directory, backups, restores, restart, refused, events, state, hooks, upload, estimate, message, target, start, call, ok, tools, full, human, admin, agent, cli, copy, receipts, files, quiet, restarted, nothingLeaked };
+  return { f, directory, backups, restores, overdue, restart, refused, events, state, hooks, upload, estimate, message, target, start, call, ok, tools, full, human, admin, agent, cli, copy, receipts, files, quiet, handoff, restarted, nothingLeaked };
 }
 type World = Awaited<ReturnType<typeof world>>;
 
-/** Holds a restore open after its durable acceptance and before its answer. */
-function heldAnswer() {
-  const accepted = deferred(), release = deferred();
-  cleanups.push(() => { release.resolve(); });
-  let first = true;
+/** Holds the first `count` restores open after their durable acceptance and before their answer; `lost` ones then fail. */
+function heldAnswers(count: number, lost: readonly number[] = []) {
+  const holds = Array.from({ length: count }, () => ({ accepted: deferred(), release: deferred() }));
+  cleanups.push(() => { for (const { release } of holds) release.resolve(); });
+  let turn = 0;
   const ports = (real: BackupOperationPorts): Partial<BackupOperationPorts> => ({
     async restore(...args) {
-      const value = await real.restore(...args);
-      if (first) { first = false; accepted.resolve(); await release.promise; }
+      const value = await real.restore(...args), own = turn++, hold = holds[own];
+      if (hold) { hold.accepted.resolve(); await hold.release.promise; }
+      if (lost.includes(own)) throw new Error("EIO FAKE_CAUSE");
       return value;
     },
   });
-  return { accepted: accepted.promise, release: () => { release.resolve(); }, ports };
+  return { holds: holds.map(({ accepted, release }) => ({ accepted: accepted.promise, release: () => { release.resolve(); } })), ports };
+}
+function heldAnswer() {
+  const { holds: [hold], ports } = heldAnswers(1);
+  return { ...hold!, ports };
 }
 /** Holds the check of a whole copy, as a large one would. */
 function heldVerification(w: World) {
@@ -256,8 +278,8 @@ describe("installation backups on the mounted transports (D3-11)", () => {
   it("lists nine tools, none of which takes a path, and serves the rebind and the worker's calls nowhere", async () => {
     const w = await world("open"), listed = (await w.tools({})).filter(tool => tool.name.startsWith("backup_"));
     expect(listed.map(tool => tool.name)).toEqual(BACKUP_TOOLS);
-    for (const tool of listed) expect(JSON.stringify(tool), tool.name).not.toMatch(/path/i);
-    expect(listed.filter(tool => "idempotencyKey" in tool.inputSchema.properties).map(tool => tool.name)).toEqual(["backup_create", "backup_remote_reupload", "backup_remote_retry", "backup_restore", "backup_status"]);
+    for (const tool of listed) expect(JSON.stringify(tool.inputSchema), tool.name).not.toMatch(/path/i);
+    expect(listed.filter(tool => "idempotencyKey" in tool.inputSchema.properties).map(tool => tool.name)).toEqual(["backup_create", "backup_remote_retry", "backup_remote_reupload", "backup_restore", "backup_status"]);
     expect(listed.filter(tool => tool.annotations).map(tool => [tool.name, tool.annotations])).toEqual([["backup_restore", { destructiveHint: true }]]);
     const rebind = { from: DESTINATION, targetConfigPath: "/FAKE/restic.json", generation: 1 };
     for (const listener of ["api", "unix", "worker"] as const) expect(await w.call(listener, "backup.remote_rebind", rebind), listener).toEqual(refusal("not_found", 404, "operation_not_found", null));
@@ -337,14 +359,18 @@ describe("installation backups on the mounted transports (D3-11)", () => {
     await w.nothingLeaked();
   });
 
-  it("better-auth: a role lost between the commit and the answer withholds the answer, and a restore accepted so far does not start", async () => {
-    let lose: (() => Promise<void>) | undefined;
+  it("better-auth: a role lost between the commit and the answer withholds the answer, and the accepted restore is refused when it is overdue", async () => {
+    const role: { lose?: () => Promise<void> } = {};
     const w = await world("better-auth", { ports: real => ({
-      async restore(...args) { const value = await real.restore(...args); await lose?.(); return value; },
+      async restore(...args) { const value = await real.restore(...args); await role.lose?.(); return value; },
     }) });
     const ada = await w.admin("ada"), backupId = await w.copy();
-    lose = () => w.f.revoke("ada");
+    role.lose = () => w.f.revoke("ada");
     expect(await w.call("api", "backup.restore", restoreInput(backupId), { ...ada, key: "restore-1" })).toEqual(refusal("forbidden", 403, "permission_denied", "committed"));
+    // A refusal names no request, so it starts none and ends none.
+    await w.quiet();
+    expect(w.refused).not.toHaveBeenCalled(); expect(w.handoff()).toMatchObject({ state: "requested", actor: { backupId } });
+    w.overdue();
     await vi.waitFor(() => { expect(w.refused).toHaveBeenCalledOnce(); });
     const [operationId, reason] = w.refused.mock.calls[0] as [string, string];
     expect(reason).toBe("backup_forbidden");
@@ -389,7 +415,7 @@ describe("a host path (D3-11)", () => {
     const w = await world("token"), path = join(w.f.root, "operator-copy");
     const { value } = await w.cli("create", path, "--idempotency-key", "path-1");
     await w.backups.drain();
-    expect(readdirSync(path).sort()).toEqual(["manifest.json", "state.sqlite3"]);
+    expect(readdirSync(path).sort()).toEqual(["attachments", "manifest.json", "state.sqlite3"]);
     expect((await w.cli("status", String(value.operationId))).value).toMatchObject({ kind: "create", state: "succeeded" });
     expect((await w.ok("unix", "backup.overview", {})).copies).toEqual([]);
     expect(await w.call("unix", "backup.restore", { path, confirmation: RESTORE_CONFIRMATION })).toEqual(refusal("conflict", 409, "backup_offline_required", "not_started"));
@@ -442,7 +468,7 @@ describe("the answer to a restore and its launch", () => {
   }, 30_000);
 
   const departures = callers.flatMap(listener => (["hangs up", "resets the connection"] as const).map(how => [listener, how] as const));
-  it.each(departures)("%s: a caller who %s after the acceptance still starts it, once", async (listener, how) => {
+  it.each(departures)("%s: a caller who %s after the acceptance and before the answer still starts it, once", async (listener, how) => {
     const held = heldAnswer(), w = await world("token", { ports: held.ports }), backupId = await w.copy();
     const { request, reply } = w.start(listener, "backup.restore", restoreInput(backupId), w.full(listener, "restore-1"));
     await held.accepted;
@@ -452,6 +478,10 @@ describe("the answer to a restore and its launch", () => {
     await w.quiet();
     expect(w.events).toEqual([]);
     held.release();
+    // No answer was given, so none has settled: the restore starts when it is overdue.
+    await w.quiet();
+    expect(w.events).toEqual([]); expect(w.handoff().state).toBe("requested");
+    w.overdue();
     await w.restarted();
     expect(w.events).toEqual(["maintenance", "restart"]);
     // The key finds what became of it.
@@ -514,6 +544,34 @@ describe("the answer to a restore and its launch", () => {
     expect(w.events).toEqual(["answered", "maintenance", "restart"]);
   }, 30_000);
 
+  it.each(callers)("%s: the late refusal of an overdue restore does not start the newer one accepted since", async listener => {
+    const { holds: [first, second], ports } = heldAnswers(2, [0]), w = await world("token", { ports }), backupId = await w.copy();
+    const lost = w.start(listener, "backup.restore", restoreInput(backupId), w.full(listener, "restore-1"));
+    await first!.accepted;
+    const ended = w.handoff().operationId;
+    // Overdue, and refused where it decides again: the controller goes on and accepts the next one.
+    const decision = vi.spyOn(w.backups, "permitted").mockReturnValueOnce(false);
+    w.overdue();
+    await vi.waitFor(() => { expect(w.refused.mock.calls).toEqual([[ended, "backup_forbidden"]]); });
+    decision.mockRestore();
+    const newer = w.start(listener, "backup.restore", restoreInput(backupId), w.full(listener, "restore-2"));
+    await second!.accepted;
+    const accepted = w.handoff();
+    expect(accepted).toMatchObject({ state: "requested" }); expect(accepted.operationId).not.toBe(ended);
+    first!.release();
+    expect(await lost.reply).toMatchObject({ body: { error: { category: "outcome_unknown", effect: "unknown" } } });
+    await w.quiet();
+    expect(w.events).toEqual(["answered"]); expect(w.handoff()).toEqual(accepted); expect(w.restart).not.toHaveBeenCalled();
+    second!.release();
+    expect(await newer.reply).toMatchObject({ status: 200, body: { operationId: accepted.operationId, state: "requested" } });
+    await w.restarted();
+    expect(w.events).toEqual(["answered", "answered", "maintenance", "restart"]); expect(w.restart).toHaveBeenCalledOnce();
+    // The wait of the newer one ended with its answer.
+    w.overdue(); await w.quiet();
+    expect(w.restart).toHaveBeenCalledOnce();
+    await w.nothingLeaked("FAKE_CAUSE", "restore-1", "restore-2");
+  }, 30_000);
+
   it("better-auth: a request of somebody without the permission, or of another administrator, does not start it either", async () => {
     const held = heldAnswer(), w = await world("better-auth", { ports: held.ports }), ada = await w.admin("ada"), bob = await w.admin("bob"), rob = await w.agent("rob", ["maintainer", "project-a"]);
     const backupId = await w.copy(), first = w.start("api", "backup.restore", restoreInput(backupId), { ...ada, key: "restore-1" });
@@ -531,17 +589,19 @@ describe("the answer to a restore and its launch", () => {
   }, 30_000);
 
   it("a refused restore starts nothing and leaves no request", async () => {
-    const w = await world("token"), backupId = await w.copy(), damaged = await w.copy();
+    const w = await world("token"), backupId = await w.copy(), damaged = await w.copy(), unreadable = await w.copy();
     writeFileSync(join(w.directory, damaged, "state.sqlite3"), "FAKE_DATABASE", { mode: 0o600 });
+    writeFileSync(join(w.directory, unreadable, "manifest.json"), "FAKE_MANIFEST", { mode: 0o600 });
     for (const listener of callers) {
       expect(await w.call(listener, "backup.restore", restoreInput(MISSING_COPY), w.full(listener)), listener).toEqual(refusal("not_found", 404, "backup_not_found", "not_started"));
-      expect(await w.call(listener, "backup.restore", restoreInput(damaged), w.full(listener)), listener).toEqual(refusal("conflict", 409, "backup_invalid", "not_started"));
+      expect(await w.call(listener, "backup.restore", restoreInput(damaged), w.full(listener)), listener).toEqual(refusal("unavailable", 503, "backup_failed", "not_started"));
+      expect(await w.call(listener, "backup.restore", restoreInput(unreadable), w.full(listener)), listener).toEqual(refusal("conflict", 409, "backup_invalid", "not_started"));
       expect((await w.call(listener, "backup.restore", { backupId, confirmation: "yes" }, w.full(listener))).status, listener).toBeGreaterThanOrEqual(400);
     }
     await w.quiet();
     expect(w.state.maintenance).toBe(false); expect(w.restart).not.toHaveBeenCalled(); expect(w.refused).not.toHaveBeenCalled();
     expect(existsSync(join(w.backups.recordDirectory, "handoff.json"))).toBe(false); expect(w.files().filter(line => /restore-requests\/.*json/.test(line))).toEqual([]);
-    await w.nothingLeaked("FAKE_DATABASE");
+    await w.nothingLeaked("FAKE_DATABASE", "FAKE_MANIFEST");
   }, 30_000);
 });
 
@@ -562,7 +622,7 @@ describe("the check of a whole copy", () => {
     await vi.waitFor(() => { expect(check.spy).toHaveBeenCalledOnce(); });
     w.f.clock.now += BACKUP_VERIFICATION_EXTENSION_MS + 11_000;
     check.release();
-    expect(await late.reply).toMatchObject({ status: 503, body: { error: { category: "unavailable", reason: "request_timed_out", effect: null } } });
+    expect(await late.reply).toMatchObject({ status: 503, body: { error: { category: "unavailable", reason: "release_timed_out", effect: null } } });
     expect(w.files()).toEqual(before); expect(await w.receipts()).toEqual(receipts); expect(existsSync(`${w.f.paths.databasePath}.restore-requests`)).toBe(false);
   }, 30_000);
 
@@ -573,7 +633,7 @@ describe("the check of a whole copy", () => {
     await vi.waitFor(() => { expect(check.spy).toHaveBeenCalledOnce(); });
     w.f.clock.now += BACKUP_VERIFICATION_EXTENSION_MS + 11_000;
     check.release();
-    expect(await late.reply).toMatchObject({ status: 503, body: { error: { reason: "request_timed_out", effect: "not_started" } } });
+    expect(await late.reply).toMatchObject({ status: 503, body: { error: { reason: "release_timed_out", effect: "not_started" } } });
     await w.quiet();
     expect(w.state.maintenance).toBe(false);
     check = heldVerification(w);
@@ -600,8 +660,12 @@ describe("failures and their evidence", () => {
     const status = await w.ok(listener, "backup.status", { idempotencyKey: "create-1", request: "create" }, w.full(listener));
     expect(status).toMatchObject({ kind: "create", state: "succeeded" });
     expect(await w.call(listener, "backup.create", {}, w.full(listener, "create-1"))).toMatchObject(unknown);
-    // Accepted is accepted: the restore starts although nobody learned of it.
+    // Accepted is accepted: the restore starts although nobody learned of it, once its answer is overdue and not before.
     expect(await w.call(listener, "backup.restore", restoreInput(status.backupId!), w.full(listener, "restore-1"))).toMatchObject(unknown);
+    await w.quiet();
+    expect(w.events).toEqual(["answered"]);
+    expect(await w.ok(listener, "backup.status", { idempotencyKey: "restore-1", request: "restore" }, w.full(listener))).toMatchObject({ kind: "restore", state: "requested" });
+    w.overdue();
     await w.restarted();
     expect(w.events).toEqual(["answered", "maintenance", "restart"]);
     expect(await w.ok(listener, "backup.status", { idempotencyKey: "restore-1", request: "restore" }, w.full(listener))).toMatchObject({ kind: "restore", state: "maintenance" });

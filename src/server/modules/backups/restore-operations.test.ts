@@ -16,13 +16,13 @@ import { IdentityService } from "@/server/modules/identity";
 import { BackupOperations } from "./backup-operations";
 import { ownerKey, type BackupOwner } from "./backup-owner";
 import { backupPolicySchema } from "./policy";
-import { RestoreOperations, recoverBackupHandoff, finishBackupHandoff, assertBackupHandoffCompleted, assertNoUnfinishedBackupHandoff } from "./restore-operations";
+import { RESTORE_ANSWER_MS, RestoreOperations, recoverBackupHandoff, finishBackupHandoff, assertBackupHandoffCompleted, assertNoUnfinishedBackupHandoff } from "./restore-operations";
 import { writeRecord } from "./records";
 import { changeAdmin, createAdminAccount, disableAccount, scopedAgent } from "./fixtures/backup-accounts";
 
 vi.mock("node:fs", async original => ({ ...await original<typeof import("node:fs")>() }));
 const cleanups: Array<() => void | Promise<void>> = [];
-afterEach(async () => { vi.restoreAllMocks(); for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+afterEach(async () => { vi.useRealTimers(); vi.restoreAllMocks(); for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 const INSTALLATION = { kind: "installation" } as const, OPERATOR = { kind: "operator" } as const, ALICE: BackupOwner = { kind: "account", accountId: "alice" };
 const noCommit = async () => {};
@@ -132,6 +132,16 @@ describe("the acceptance of a restore", () => {
     }
     expect(commit).not.toHaveBeenCalled(); nothingRecorded(f); expect(f.projects()).toEqual(live);
   });
+  it("stops the verification nobody waits for, before the commit, and frees its slot", async () => {
+    const f = await fixture(), commit = vi.fn(noCommit), scratch = () => readdirSync(`${f.database}.backup-operations`).filter(name => name.startsWith(".verify-"));
+    for (const verification of [(signal: AbortSignal) => f.restores.preview(f.backupId, signal), (signal: AbortSignal) => f.restores.accept(f.request(), commit, signal)]) {
+      await expect(verification(AbortSignal.abort())).rejects.toThrow("backup_failed");
+      const caller = new AbortController(), pending = verification(caller.signal), refusal = expect(pending).rejects.toThrow("backup_failed");
+      await vi.waitFor(() => expect(scratch()).toHaveLength(1)); caller.abort(); await refusal; expect(scratch()).toEqual([]);
+    }
+    expect(commit).not.toHaveBeenCalled(); nothingRecorded(f);
+    await f.restores.preview(f.backupId); await f.restores.accept(f.request(), commit); expect(commit).toHaveBeenCalledOnce();
+  });
   it("is refused in the retired mode, during maintenance and by a closed controller", async () => {
     const f = await fixture({ mode: "legacy" }), commit = vi.fn(noCommit);
     await expect(f.restores.accept(f.request(INSTALLATION), commit)).rejects.toThrow("backup_forbidden");
@@ -141,6 +151,12 @@ describe("the acceptance of a restore", () => {
     await expect(f.restores.accept(f.request(), commit)).rejects.toThrow("backup_busy");
     await expect(f.restores.preview(f.backupId)).rejects.toThrow("backup_busy");
     expect(commit).not.toHaveBeenCalled(); nothingRecorded(f);
+  });
+  it.each(["maintenance", "closed"])("records nothing when the controller begins to stop during the verification (%s)", async how => {
+    const f = await fixture(), commit = vi.fn(noCommit), verify = f.backups.catalog.verifyAsync.bind(f.backups.catalog);
+    vi.spyOn(f.backups.catalog, "verifyAsync").mockImplementationOnce(async id => { const manifest = await verify(id); if (how === "closed") await f.backups.close(); else f.state.maintenance = true; return manifest; });
+    await expect(f.restores.accept(f.request(), commit)).rejects.toThrow("backup_busy");
+    expect(commit).not.toHaveBeenCalled(); nothingRecorded(f); f.restores.launch(); expect(f.restart).not.toHaveBeenCalled();
   });
   it("admits one verification or acceptance at a time, and none after an accepted restore", async () => {
     const f = await fixture(); let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; });
@@ -190,6 +206,46 @@ describe("the launch of an accepted restore", () => {
     f.restores.launch(); f.restores.launch(); await vi.waitFor(() => expect(f.restart).toHaveBeenCalled()); f.restores.launch(); await new Promise(resolve => setTimeout(resolve, 60));
     expect(f.enterMaintenance).toHaveBeenCalledOnce(); expect(f.restart).toHaveBeenCalledOnce(); expect(f.failure).not.toHaveBeenCalled(); expect(f.refused).not.toHaveBeenCalled();
     expect(() => f.backups.create(INSTALLATION, "during-maintenance")).toThrow("backup_busy");
+  });
+  it("starts for the answer of its own request alone", async () => {
+    const f = await fixture(); const { operationId } = await f.restores.accept(f.request(), noCommit);
+    for (const other of [randomUUID(), ""]) f.restores.launch(other);
+    await new Promise(resolve => setTimeout(resolve, 30)); expect(f.policyRead).not.toHaveBeenCalled(); expect(f.record().state).toBe("requested");
+    f.restores.launch(operationId); f.restores.launch(operationId); await vi.waitFor(() => expect(f.restart).toHaveBeenCalledOnce());
+    f.restores.launch(operationId); f.restores.launch(); await new Promise(resolve => setTimeout(resolve, 30)); expect(f.restart).toHaveBeenCalledOnce(); expect(f.refused).not.toHaveBeenCalled();
+  });
+  it("starts once an answer that never settles is overdue, and not again for the late one", async () => {
+    const f = await fixture(); const { operationId } = await f.restores.accept(f.request(), async () => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }); });
+    await vi.advanceTimersByTimeAsync(RESTORE_ANSWER_MS - 1); expect(f.restart).not.toHaveBeenCalled(); expect(f.record().state).toBe("requested");
+    await vi.advanceTimersByTimeAsync(1); expect(f.restart).toHaveBeenCalledOnce(); expect(f.record().state).toBe("maintenance");
+    f.restores.launch(operationId); await vi.advanceTimersByTimeAsync(2 * RESTORE_ANSWER_MS); expect(f.restart).toHaveBeenCalledOnce();
+  });
+  it("lets no deadline of an ended request start the next one", async () => {
+    const f = await fixture(); f.policyRead.mockImplementationOnce(() => { throw new Error("no"); });
+    const faked = async () => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }); };
+    await f.restores.accept(f.request(), faked); f.restores.launch(); await vi.advanceTimersByTimeAsync(0); expect(f.refused).toHaveBeenCalledOnce(); expect(vi.getTimerCount()).toBe(0); vi.useRealTimers();
+    await f.restores.accept(f.request(undefined, "next"), faked); expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(RESTORE_ANSWER_MS - 1); expect(f.restart).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1); expect(f.restart).toHaveBeenCalledOnce();
+  });
+  it("leaves an overdue request of a stopping controller to the next start", async () => {
+    const f = await fixture(); await f.restores.accept(f.request(), async () => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }); });
+    f.state.maintenance = true; await vi.advanceTimersByTimeAsync(RESTORE_ANSWER_MS);
+    for (const reached of [f.restart, f.enterMaintenance, f.refused, f.failure]) expect(reached).not.toHaveBeenCalled(); expect(f.record().state).toBe("requested");
+  });
+  const foreign: Record<string, (f: Fixture) => void> = {
+    "of another request": f => writeRecord(f.handoff, { ...f.record(), operationId: randomUUID() }),
+    "that already ended": f => writeRecord(f.handoff, { ...f.record(), state: "interrupted" }),
+    "of a released format": f => { const { principal: _principal, ...record } = f.record(); writeRecord(f.handoff, { ...record, format: 2, local: true }); },
+    "that is gone": f => rmSync(f.handoff), "that is damaged": f => writeFileSync(f.handoff, "{"),
+  };
+  it.each(Object.keys(foreign))("ends the request and stops nothing when it finds a handoff %s", async name => {
+    const f = await fixture(), { operationId } = await f.restores.accept(f.request(), noCommit); foreign[name]!(f); const left = existsSync(f.handoff) ? readFileSync(f.handoff) : null;
+    f.restores.launch(operationId); await vi.waitFor(() => expect(f.refused).toHaveBeenCalledOnce());
+    expect(f.refused).toHaveBeenCalledWith(operationId, "backup_failed"); expect(f.enterMaintenance).not.toHaveBeenCalled(); expect(f.restart).not.toHaveBeenCalled(); expect(f.failure).not.toHaveBeenCalled();
+    expect(f.requestRecords()).toMatchObject([{ operationId, state: "failed" }]); expect(f.projects()).toEqual(live);
+    // Damage is evidence: the refusal does not write over it.
+    if (name !== "of a released format") expect(existsSync(f.handoff) ? readFileSync(f.handoff) : null).toEqual(left);
   });
   it("waits for a contended admission and still starts once", async () => {
     let refusals = 2, armed = false; const busy = () => Object.assign(new Error("busy"), { name: "ExclusiveConnectionError", code: "busy" });
@@ -356,6 +412,26 @@ describe("handoffs of released versions", () => {
   });
 });
 
+describe("request files of released versions", () => {
+  // Byte for byte what 0.1.0, 0.1.1 and 0.2.0 published: the private socket, the installation token over HTTP and the offline CLI.
+  it.each(["local-admin", "installation:3b241101-e2bb-4255-8caf-4136c566a962", "local-uid:1000"])("of %s are read in every state, by full authority alone", async actorId => {
+    const f = await fixture(); mkdirSync(`${f.database}.restore-requests`, { mode: 0o700 });
+    const manifestHash = createHash("sha256").update(readFileSync(join(f.policy.directory!, f.backupId, "manifest.json"))).digest("hex"), written = new Map<string, { path: string; text: string; operationId: string }>();
+    for (const state of ["requested", "verified", "failed", "interrupted"]) {
+      const operationId = randomUUID(), payload = { formatVersion: 1, operationId, actor: { actorId, backupId: f.backupId, idempotencyKey: state }, createdAt: "2026-10-08T06:38:00.000Z", source: join(f.policy.directory!, f.backupId), manifestHash, state };
+      const path = join(`${f.database}.restore-requests`, `${createHash("sha256").update(JSON.stringify([actorId, state])).digest("hex")}.json`), text = JSON.stringify({ payload, sha256: createHash("sha256").update(JSON.stringify(payload)).digest("hex") });
+      writeFileSync(path, text, { mode: 0o600 }); written.set(state, { path, text, operationId });
+    }
+    for (const [state, { operationId }] of written) {
+      for (const owner of [INSTALLATION, OPERATOR]) expect(f.restores.status({ owner, key: state })).toEqual({ operationId, backupId: f.backupId, state, createdAt: "2026-10-08T06:38:00.000Z" });
+      for (const accountId of ["alice", actorId]) expect(() => f.restores.status({ owner: { kind: "account", accountId }, key: state })).toThrow("backup_missing");
+    }
+    expect(recoverBackupHandoff(f.database, f.attachments, f.policy)).toBeNull();
+    for (const [state, { path, text, operationId }] of written) { if (state === "requested") expect(requestState(f, operationId)).toBe("interrupted"); else expect(readFileSync(path, "utf8")).toBe(text); }
+    expect(f.projects()).toEqual(live);
+  });
+});
+
 describe("damaged records at the next start", () => {
   it.each(["unknown mode", "old mode", "future format", "another principal", "missing principal", "missing policy", "extra field"])("refuse a handoff with %s even under a valid checksum", async invalid => {
     const f = await fixture(); await f.restores.accept(f.request(), noCommit); f.restores.launch(); const record = f.record();
@@ -384,14 +460,16 @@ describe("damaged records at the next start", () => {
     // Another request's record under this request's name, its checksum intact.
     "another request": ({ path, good, backupId }) => writeFileSync(path, rehashed(good, { actor: { actorId: "installation", backupId, idempotencyKey: "other" } })),
   };
-  it.each([...Object.keys(damage).map(name => ["handoff", name] as const), ...Object.keys(requestDamage).map(name => ["request", name] as const)])("refuse an executing %s that is %s, keep the live database, and complete once it is put back", async (record, name) => {
+  it.each([...Object.keys(damage).map(name => ["handoff", name] as const), ...Object.keys(requestDamage).map(name => ["request", name] as const)])("refuse an executing %s that is %s and keep the live database until it is put back", async (record, name) => {
     const f = await fixture(); await f.restores.accept(f.request(), noCommit); f.restores.launch(); writeRecord(f.handoff, { ...f.record(), state: "executing" }); await f.stop();
     const request = f.requestFiles()[0]!, path = record === "handoff" ? f.handoff : request, before = readFileSync(f.database), good = readFileSync(path), aside = join(f.root, "aside.json");
     (record === "handoff" ? damage : requestDamage)[name]!({ path, aside, other: record === "handoff" ? request : f.handoff, good, backupId: f.backupId });
-    expect(() => recoverBackupHandoff(f.database, f.attachments, f.policy)).toThrow();
+    for (let start = 0; start < 2; start++) expect(() => recoverBackupHandoff(f.database, f.attachments, f.policy)).toThrow();
     expect(readFileSync(f.database)).toEqual(before); expect(existsSync(`${f.database}.restore`)).toBe(false);
     rmSync(path, { recursive: true, force: true }); rmSync(aside, { force: true }); writeFileSync(path, good, { mode: 0o600 });
-    expect(await f.start()).toMatchObject({ projects: copied });
+    // Without a readable handoff nothing was decided. Without a readable request the restore ended before it began.
+    const started = await f.start(); expect(started.projects).toEqual(record === "handoff" ? copied : live); expect(started.recovered === null).toBe(record === "request");
+    expect(f.requestRecords()).toMatchObject([{ state: record === "handoff" ? "verified" : "failed" }]);
   });
   it("refuse a record of another owner", async () => {
     const f = await fixture(); await f.restores.accept(f.request(), noCommit); await f.stop(); const uid = process.getuid!();
@@ -400,16 +478,47 @@ describe("damaged records at the next start", () => {
     try { expect(() => recoverBackupHandoff(f.database, f.attachments, f.policy)).toThrow(); } finally { other.mockRestore(); }
     expect(await f.start()).toEqual({ recovered: null, projects: live });
   });
-  it.each(["database", "manifest", "extra file", "replaced by a link", "removed"])("refuse an executing restore whose copy was changed (%s)", async change => {
+  const copyChanges: Record<string, (copy: string) => void> = {
+    database: copy => writeFileSync(join(copy, "state.sqlite3"), Buffer.concat([readFileSync(join(copy, "state.sqlite3")), Buffer.alloc(4096)])),
+    manifest: copy => writeFileSync(join(copy, "manifest.json"), readFileSync(join(copy, "manifest.json"), "utf8").replace('"fixture"', '"changed"')),
+    "extra file": copy => writeFileSync(join(copy, "extra"), "x", { mode: 0o600 }),
+    "replaced by a link": copy => { fs.renameSync(copy, `${copy}-moved`); symlinkSync(`${copy}-moved`, copy); }, removed: copy => rmSync(copy, { recursive: true }),
+  };
+  const untouched = (f: Fixture, before: Buffer) => { expect(readFileSync(f.database)).toEqual(before); expect(readdirSync(f.root).filter(name => name.includes("restore-stage"))).toEqual([]); };
+  it.each(Object.keys(copyChanges))("end an executing restore whose copy was changed before anything was replaced (%s), and start the live installation", async change => {
+    const f = await fixture(), { operationId } = await f.restores.accept(f.request(), noCommit); f.restores.launch(); await f.stop();
+    const before = readFileSync(f.database); copyChanges[change]!(join(f.policy.directory!, f.backupId));
+    expect(() => f.execute()).toThrow(); expect(f.record().state).toBe("executing");
+    expect(recoverBackupHandoff(f.database, f.attachments, f.policy)).toBeNull();
+    untouched(f, before); expect(existsSync(`${f.database}.restore`)).toBe(false);
+    expect(f.record()).toMatchObject({ operationId, state: "failed" }); expect(f.requestRecords()).toMatchObject([{ operationId, state: "failed" }]);
+    expect(await f.start()).toEqual({ recovered: null, projects: live });
+  });
+  it("end it also when the disk cannot hold the staged copy", async () => {
+    const f = await fixture(); await f.restores.accept(f.request(), noCommit); f.restores.launch(); await f.stop(); const before = readFileSync(f.database);
+    vi.spyOn(fs, "statfsSync").mockImplementation((() => ({ bavail: 0, bsize: 4096 })) as unknown as typeof fs.statfsSync); expect(() => f.execute()).toThrow();
+    expect(recoverBackupHandoff(f.database, f.attachments, f.policy)).toBeNull(); untouched(f, before); expect(f.record().state).toBe("failed");
+  });
+  it("end it although an earlier finished restore has left its own journal", async () => {
+    const f = await fixture(); await f.restores.accept(f.request(), noCommit); f.restores.launch(); await f.stop(); f.execute(); expect((await f.start()).projects).toEqual(copied);
+    const first = f.record(), actor = { ...first.actor, idempotencyKey: "second" }, before = readFileSync(f.database);
+    const { operationId, createdAt } = await requestControllerRestore(f.database, actor.actorId, { backupId: f.backupId, idempotencyKey: "second", confirmation: "replace-entire-installation" }, { authorize: () => {}, resolveBackup: id => f.backups.catalog.path(id) });
+    writeRecord(f.handoff, { ...first, actor, operationId, createdAt, state: "executing" }); rmSync(join(f.policy.directory!, f.backupId), { recursive: true });
+    expect(recoverBackupHandoff(f.database, f.attachments, f.policy)).toBeNull(); untouched(f, before); expect(f.record()).toMatchObject({ operationId, state: "failed" });
+    expect(requestState(f, first.operationId)).toBe("verified"); expect(requestState(f, operationId)).toBe("failed"); expect(getOwnedRestoreStatus(f.database)).toMatchObject({ operationId: first.operationId, state: "verified" });
+  });
+  it("never end one that has begun: with a journal the start fails until the replacement can be completed", async () => {
     const f = await fixture(); await f.restores.accept(f.request(), noCommit); f.restores.launch(); await f.stop();
-    const copy = join(f.policy.directory!, f.backupId), before = readFileSync(f.database);
-    if (change === "database") writeFileSync(join(copy, "state.sqlite3"), Buffer.concat([readFileSync(join(copy, "state.sqlite3")), Buffer.alloc(4096)]));
-    if (change === "manifest") writeFileSync(join(copy, "manifest.json"), readFileSync(join(copy, "manifest.json"), "utf8").replace('"fixture"', '"changed"'));
-    if (change === "extra file") writeFileSync(join(copy, "extra"), "x", { mode: 0o600 });
-    if (change === "replaced by a link") { fs.renameSync(copy, `${copy}-moved`); symlinkSync(`${copy}-moved`, copy); }
-    if (change === "removed") rmSync(copy, { recursive: true });
-    expect(() => f.execute()).toThrow(); expect(() => recoverBackupHandoff(f.database, f.attachments, f.policy)).toThrow();
-    expect(readFileSync(f.database)).toEqual(before); expect(existsSync(`${f.database}.restore`)).toBe(false);
+    const rename = fs.renameSync, blocked = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => { if (String(to) === f.database) throw Object.assign(new Error("EIO"), { code: "EIO" }); rename(from, to); });
+    expect(() => f.execute()).toThrow("EIO"); rmSync(join(f.policy.directory!, f.backupId), { recursive: true });
+    for (let start = 0; start < 2; start++) expect(() => recoverBackupHandoff(f.database, f.attachments, f.policy)).toThrow("EIO");
+    expect(f.record().state).toBe("executing"); expect(f.requestRecords()).toMatchObject([{ state: "requested" }]);
+    blocked.mockRestore(); expect(await f.start()).toMatchObject({ projects: copied });
+  });
+  it.each([1, 2] as const)("refuse the start for a format %s restore whose copy has gone, as the release that wrote it did", async format => {
+    const f = await fixture(), operationId = await released(f, format, true, "executing"); await f.stop(); const before = readFileSync(f.database);
+    rmSync(join(f.policy.directory!, f.backupId), { recursive: true });
+    expect(() => recoverBackupHandoff(f.database, f.attachments, f.policy)).toThrow(); untouched(f, before); expect(f.record()).toMatchObject({ format, state: "executing" }); expect(requestState(f, operationId)).toBe("requested");
   });
   it("end a request that never got a handoff, and one whose end was recorded only in the handoff", async () => {
     const f = await fixture();

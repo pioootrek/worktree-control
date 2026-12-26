@@ -21,7 +21,7 @@ import type { VerifiedProviderSession, AuthenticationProviderRuntime } from "../
 import type { ProviderSessionEligibility } from "../bootstrap/authentication-provider-lifetime";
 import type { AuthenticationRequestBudget, AuthenticationRequestSlot } from "../bootstrap/authentication-request-budget";
 import { authenticationRequestBoundary, authenticationProviderHeaders, authenticationRequestOrigin, authenticationJsonContentType } from "./authentication-http";
-import type { EffectState, PublicOperationError } from "@/shared/contracts/operations";
+import type { PublicOperationError } from "@/shared/contracts/operations";
 import type { McpCoordinationDiagnostics } from "@/shared/contracts/mcp-diagnostics";
 import { BodyReadAbortedError, BoundaryError, parseStrictJson, readBoundedBody, requestCookies, SESSION_COOKIE } from "./authentication-http-boundary";
 import { parseOperationsPath } from "./operations-path";
@@ -82,8 +82,6 @@ export type OperationsLegacyCoordination = (accountId: string | null, credential
   | { allowed: true; release?: () => void }
   | { allowed: false; scope: "global" | "credential" | "rate"; retryAfterSeconds: number };
 /** Value supplied by the one bootstrap composition. No boundary is constructed here. */
-/** What the runner answered to a mutation: its value, or the effect behind its refusal. */
-export type SettledAnswer = { readonly value: object } | { readonly effect: EffectState };
 export type OperationsHttpRuntime = { supported: false; mint: Mint } | {
   supported: true; mint: Mint; eligible(): boolean;
   /**
@@ -108,8 +106,8 @@ export type OperationsHttpRuntime = { supported: false; mint: Mint } | {
   registry: Pick<OperationRegistry, "get" | "idsOn">;
   /** `waitRelease` serves the two one-event waits, `streamRelease` serves `events.subscribe`. */
   runner: Pick<OperationRunner, "readRelease" | "queryRelease" | "mutationRelease" | "waitRelease" | "streamRelease">;
-  /** Called once per mutation the runner answered, after its work and its response settled, delivered or not. Never throws. */
-  settled?(operationId: string, answer: SettledAnswer): void;
+  /** Called once per mutation that was answered with its value, after its work and its response settled, delivered or not. Never throws. */
+  settled?(operationId: string, value: object): void;
 };
 
 export function isOperationsWait(id: string): boolean {
@@ -535,7 +533,7 @@ export function createOperationsHttp(options: {
       request.off("aborted", cancel); request.off("error", cancel);
       response.off("finish", finished); response.off("close", closed);
     };
-    let streaming = false, settling: { readonly id: string; answer: SettledAnswer } | undefined;
+    let streaming = false, settling: { readonly id: string; readonly value: object } | undefined;
     /**
      * Captures a minted lease's members once. Its release is registered even
      * when the lease is unusable; it is synchronous, idempotent and never throws.
@@ -753,7 +751,7 @@ export function createOperationsHttp(options: {
             eligible: () => !closing && runtime.eligible(), connected, deadline: deadline + extendDeadline(runtimeExtensionMs(operation.id, body)), signal: abort.signal, idempotencyKey,
             commit(value: object) {
               written = true;
-              settling = { id: operation.id, answer: { value } };
+              settling = { id: operation.id, value };
               const serialized = JSON.stringify(value);
               // The operation's size proof keeps its DTO below the ceiling. An oversized one is a failed
               // delivery (the runner classifies it with this invocation's effect), never a misleading envelope.
@@ -763,7 +761,6 @@ export function createOperationsHttp(options: {
             // Inside the admitted phase that established the refusal.
             refuse(error: PublicOperationError) { written = true; operationsFailure(response, error); },
           });
-          if (released.status !== "committed") settling ??= { id: operation.id, answer: { effect: released.error.effect ?? "unknown" } };
           if (released.status === "commit_failed") { written = true; terminateOperationsResponse(response); }
           // Only the runner's returned refusals (policy, refused admission, invalid options) are written here, as returned.
           else if (released.status === "refused") writeRefusal(released.error);
@@ -814,7 +811,7 @@ export function createOperationsHttp(options: {
       finally {
         await completed;
         // After the actual work and the response's finish or close, whatever the outcome.
-        if (runtime.supported && settling) runtime.settled?.(settling.id, settling.answer);
+        if (runtime.supported && settling) runtime.settled?.(settling.id, settling.value);
         for (const release of leases.splice(0)) release();
         timer.stop();
         if (!streaming) detach();

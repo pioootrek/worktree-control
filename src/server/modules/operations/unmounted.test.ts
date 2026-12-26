@@ -333,6 +333,8 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/http-admission.test.ts": "D3-11 provider proof types the backup port it holds open through the module's public index; not a production importer",
   [PROJECT_TRANSFER_PORTS]: "D3-10b ports of the project transfers over the store, the attachment storage and the host's files, imported by the composition alone and never constructing the operations: the module's public index only",
   "src/server/directory-browser.ts": "D3-8a directory browser raises its refusals through the module's public OperationError only",
+  "src/server/bootstrap/backups.test.ts": "D3-11 installation backup ports test checks refusals with the module's public OperationError and names stored principals; not a production importer",
+  "tests/ui/backup-fixture.ts": "D3-11 UI fixture of the installation backups types its permission list by the shared contract only; test support, not a production importer",
   "src/server/bootstrap/user-backups.test.ts": "D3-10 export schedule ports test checks refusals with the module's public OperationError and names stored owners; not a production importer",
   "src/server/bootstrap/system.test.ts": "D3-8a system ports test checks refusals with the module's public OperationError and builds release contexts with the shared contract's ID brands; not a production importer",
   "tests/ui/system-fixture.ts": "D3-8a UI fixture of the system operations types its session description by the shared contract only; test support, not a production importer",
@@ -497,6 +499,8 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "packages/auth-provider-better-auth-proof/test/http-admission.test.ts": ["src/server/modules/operations/index.ts"],
   [PROJECT_TRANSFER_PORTS]: ["src/server/modules/operations/index.ts"],
   "src/server/directory-browser.ts": ["src/server/modules/operations/index.ts"],
+  "src/server/bootstrap/backups.test.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
+  "tests/ui/backup-fixture.ts": ["src/shared/contracts/operations.ts"],
   "src/server/bootstrap/user-backups.test.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   "src/server/bootstrap/system.test.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   "tests/ui/system-fixture.ts": ["src/shared/contracts/operations.ts"],
@@ -798,8 +802,8 @@ interface FactorySpec {
   readonly from: string;
   /** Whether the composition imports and calls the factory (mounted). */
   readonly composed: boolean;
-  /** A bootstrap file that may import the factory once and call it once inside its exported function: an unmounted adapter, or beside the composition the offline one (D3-11). */
-  readonly adapter?: { readonly file: string; readonly function: string };
+  /** A bootstrap file that may import the factory once and call it once inside its exported function: an unmounted adapter, or beside the composition the offline one (D3-11). `step` names the function's own `const` arrow that holds the call. */
+  readonly adapter?: { readonly file: string; readonly function: string; readonly step?: string };
 }
 const PROJECT_MUTATIONS_FACTORY_SPEC: FactorySpec = Object.freeze({
   factory: PROJECT_MUTATIONS_FACTORY, definition: PROJECT_MUTATIONS_DEFINITION, from: "./project-mutations", composed: true,
@@ -819,7 +823,7 @@ function factoryMentions(root: string, spec: FactorySpec = PROJECT_MUTATIONS_FAC
   const composition = COMPOSITION;
   const { factory, definition, adapter } = spec;
   /** The files that may import and call the factory, and the exported function each call must sit in. */
-  const builders = [...(spec.composed ? [{ file: composition, function: COMPOSITION_FUNCTION }] : []), ...(adapter ? [adapter] : [])];
+  const builders: { file: string; function: string; step?: string }[] = [...(spec.composed ? [{ file: composition, function: COMPOSITION_FUNCTION }] : []), ...(adapter ? [adapter] : [])];
   const slots: ReadonlyArray<readonly [string, string]> = [[definition, "declaration"], [OPERATIONS_INDEX, "re-export"],
     ...builders.flatMap(({ file }): [string, string][] => [[file, "import"], [file, "call"]])];
   const allowed = new Map<string, number>(slots.map(([name, kind]): [string, number] => [`${name} ${kind}`, 0]));
@@ -848,7 +852,11 @@ function factoryMentions(root: string, spec: FactorySpec = PROJECT_MUTATIONS_FAC
     };
     const called = (node: ts.Identifier) => {
       if (!builder || !ts.isCallExpression(node.parent) || node.parent.expression !== node) return false;
-      const around = enclosingFunction(node);
+      let around = enclosingFunction(node);
+      if (builder.step !== undefined) {
+        if (!around || !ts.isArrowFunction(around) || !ts.isVariableDeclaration(around.parent) || !ts.isIdentifier(around.parent.name) || around.parent.name.text !== builder.step) return false;
+        around = enclosingFunction(around);
+      }
       return !!around && ts.isFunctionDeclaration(around) && around.name?.text === builder.function && ts.isSourceFile(around.parent)
         && (around.modifiers ?? []).some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword);
     };
@@ -1360,11 +1368,12 @@ describe("authorization contract stays unmounted", () => {
   it("mounts the installation backup factory once in the composition and once over the offline ports, and its ports only from controller start (D3-11)", () => {
     expect(factoryMentions(repository, {
       factory: "createBackupOperations", definition: "src/server/modules/operations/backups.ts", from: "./backups", composed: true,
-      adapter: { file: OFFLINE_BACKUPS, function: "runOfflineBackup" },
+      adapter: { file: OFFLINE_BACKUPS, function: "runOfflineBackup", step: "work" },
     })).toEqual([]);
     for (const [target, importers] of [
       [BACKUP_PORTS, {
         "src/cli/index.ts": "controller start builds the ports over the one store, its copies and its restore requests and passes them to the composition",
+        "src/server/modules/backups/fixtures/handoff-crash-worker.ts": "D3-11 crash fixture decides about a stored principal as the controller does; test support, not a production importer",
         [OFFLINE_BACKUPS]: "the offline operations translate a failure to the same fixed codes",
       }],
       [OFFLINE_BACKUPS, { "src/cli/backup-commands.ts": "the CLI command runs a stopped installation's copy, restore and rebind under the lock it holds" }],

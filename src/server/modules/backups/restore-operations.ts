@@ -134,7 +134,7 @@ const restoreStatus = ({ operationId, backupId, state, createdAt }: { operationI
 export class RestoreOperations {
   private working = false;
   /** The accepted request that waits for its launch; from then on until the process or its owner ends. */
-  private accepted: string | null = null;
+  private accepted: { operationId: string; actor: RestoreActor } | null = null;
   private launched = false;
   private overdue: ReturnType<typeof setTimeout> | null = null;
   constructor(private readonly backups: BackupOperations, private readonly database: string, private readonly attachments: string, private readonly deps: {
@@ -171,19 +171,19 @@ export class RestoreOperations {
       if (status.state === "verified") return restoreStatus(status);
       try { writeRecord(handoffPath(this.database), { format: 3, principal: owner, actor, operationId: status.operationId, createdAt: status.createdAt, state: "requested", executionMode, authentication: null } satisfies RestoreHandoff); }
       catch (error) { finishControllerRestoreRequest(this.database, actor, status.operationId, "failed"); throw error; }
-      this.accepted = status.operationId; this.launched = false;
-      this.overdue = setTimeout(() => this.launch(), RESTORE_ANSWER_MS); this.overdue.unref?.();
+      this.accepted = { operationId: status.operationId, actor }; this.launched = false;
+      this.overdue = setTimeout(() => this.launch(status.operationId), RESTORE_ANSWER_MS); this.overdue.unref?.();
       return restoreStatus(status);
     });
   }
   /**
-   * Starts the accepted restore, once. Its caller's answer has settled,
-   * delivered or not: acceptance is durable. `operationId` names the request
-   * that was answered; another one starts nothing. A controller that is
+   * Starts the accepted restore `operationId` names, once; another one starts
+   * nothing. Its caller's answer has settled, delivered or not, or is overdue:
+   * acceptance is durable. A controller that is
    * already stopping leaves the request to the next start, which ends it.
    */
-  launch(operationId?: string): void {
-    if (!this.accepted || this.launched || (operationId !== undefined && operationId !== this.accepted)) return;
+  launch(operationId = this.accepted?.operationId): void {
+    if (!this.accepted || this.launched || operationId !== this.accepted.operationId) return;
     this.launched = true;
     if (this.overdue) clearTimeout(this.overdue);
     this.overdue = null;
@@ -193,7 +193,7 @@ export class RestoreOperations {
     if (!this.accepted || this.backups.stopping) return;
     const record = readRecord(handoffPath(this.database), handoffSchema);
     // Only the owner of the lock writes this record, so another one is damage: end, and say so.
-    if (record?.format !== 3 || record.state !== "requested" || record.operationId !== this.accepted) throw new BackupError("backup_failed");
+    if (record?.format !== 3 || record.state !== "requested" || record.operationId !== this.accepted.operationId) throw new BackupError("backup_failed");
     if (!this.backups.permitted(record.principal)) throw new BackupError("backup_forbidden", 403);
     record.authentication = this.deps.authentication(); record.state = "maintenance";
     writeRecord(handoffPath(this.database), record);
@@ -213,12 +213,16 @@ export class RestoreOperations {
   }
   /** Nothing was stopped or replaced: the request ends and the controller goes on. */
   private refuse(error: unknown): void {
-    const operationId = this.accepted; this.accepted = null;
+    const accepted = this.accepted; this.accepted = null;
     // A stopping controller no longer owns the record; the next start ends the request.
-    if (!operationId || this.backups.stopping) return;
+    if (!accepted || this.backups.stopping) return;
+    const { operationId, actor } = accepted;
     try {
-      const record = readRecord(handoffPath(this.database), handoffSchema);
+      let record: RestoreHandoff | null = null;
+      try { record = readRecord(handoffPath(this.database), handoffSchema); } catch { /* Damage stays for inspection. */ }
       if (record?.operationId === operationId && (record.state === "requested" || record.state === "maintenance")) endHandoff(this.database, record, "failed");
+      // No handoff of its own is left to carry this end over to the request.
+      else finishControllerRestoreRequest(this.database, actor, operationId, "failed");
     } catch { /* The next start ends what cannot be written now. */ }
     this.deps.refused(operationId, error instanceof BackupError ? error.code : "backup_failed");
   }

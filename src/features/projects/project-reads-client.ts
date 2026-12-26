@@ -2050,12 +2050,13 @@ function backupAnswer<N extends BackupClientOperationId>(operation: N, request: 
   let result: BackupResult<N>;
   try { result = decodeBackupResult(operation, answer); } catch { throw malformed(); }
   const sent = request as { backupId?: string; operationId?: string; request?: string; generation?: number };
-  const got = result as { backup?: { id: string }; backupId?: string | null; operationId?: string; kind?: string; retryGeneration?: number };
+  const got = result as { backup?: { id: string }; backupId?: string | null; operationId?: string; kind?: string; state?: string; retryGeneration?: number };
   if (sent.backupId !== undefined && (got.backup?.id ?? got.backupId) !== sent.backupId) throw mismatched();
   if (sent.operationId !== undefined && got.operationId !== sent.operationId) throw mismatched();
   if (sent.request !== undefined && got.kind !== sent.request) throw mismatched();
-  // A repeated generation answers with the transfer as it is now, which a later retry may have moved on.
-  if (sent.generation !== undefined && (got.retryGeneration ?? 0) < sent.generation) throw mismatched();
+  // A repeated generation answers with the transfer as it is now, which a later retry may have moved on. A confirmed
+  // transfer needs no retry and keeps its generation.
+  if (sent.generation !== undefined && got.state !== "confirmed" && (got.retryGeneration ?? 0) < sent.generation) throw mismatched();
   return result;
 }
 

@@ -118,8 +118,12 @@ export function createBackupOperations(configured: BackupOperationPorts | undefi
   const status: Read<"backup.status"> = {
     ...base, id: "backup.status", kind: "read", excludedListeners: runningOnly, parse: parse("backup.status"),
     publicKeys: ["kind", "operationId", "backupId", "state", "createdAt", "finishedAt", "error", "limit"] as (keyof Result<"backup.status"> & string)[],
-    read: ({ operationId, idempotencyKey, request }, scope) => ports().status(operationId !== undefined ? { operationId }
-      : { owner: durablePrincipal(scope.authority), key: idempotencyKey!, request: request! }),
+    read({ operationId, idempotencyKey, request }, scope) {
+      const value = checked("backup.status", ports().status(operationId !== undefined ? { operationId }
+        : { owner: durablePrincipal(scope.authority), key: idempotencyKey!, request: request! }));
+      if (operationId !== undefined ? value.operationId !== operationId : value.kind !== request) throw invalidResult();
+      return value;
+    },
     project: value => checked("backup.status", value),
   };
   const monitor: Read<"backup.monitor"> = {
