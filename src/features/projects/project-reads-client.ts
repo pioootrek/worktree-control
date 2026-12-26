@@ -50,6 +50,8 @@ import {
   backupMutationIds, isBackupOperationId, parseBackupInput, type BackupInput, type BackupMutationId, type BackupOperationId,
 } from "@/shared/contracts/backup-operations";
 import { BACKUP_OVERVIEW_BYTES, decodeBackupResult, type BackupResult } from "@/shared/contracts/backup-results";
+import { PROJECT_MAX_WORKERS } from "@/shared/contracts/remote-operations";
+import { projectWorkerSchema, type ProjectWorker } from "@/shared/contracts/remote-results";
 import { decodeUserBackupResult, USER_BACKUP_OVERVIEW_BYTES, USER_EXPORT_RESPONSE_BYTES, type UserBackupResult } from "@/shared/contracts/user-backup-results";
 import { pageLargeRequests, type LargeRequestPriority } from "@/features/projects/large-request-gate";
 import { knowledgeThreadContentConfirms, knowledgeWriteConfirmationFault } from "@/features/knowledge/knowledge-write-confirmation";
@@ -1087,13 +1089,25 @@ async function listPages(prepared: Prepared, signal: AbortSignal | undefined, pr
 
 const STATUS_KEYS = ["projectId", "name", "status", "revision", "writable", "compact", "registrations", "registrationsTruncated"];
 
+/** The project's workers by worker ID, which only the detailed form names. */
+function parseWorkers(value: unknown, compact: boolean): ProjectWorker[] {
+  if (compact) throw mismatched();
+  const workers = array(value, PROJECT_MAX_WORKERS).map(entry => {
+    const parsed = projectWorkerSchema.safeParse(entry);
+    if (!parsed.success) throw malformed();
+    return parsed.data;
+  });
+  ascending(workers.map(({ workerId }) => workerId));
+  return workers;
+}
+
 function requestedProject(value: string): ProjectId {
   try { return parseProjectId(value); } catch { throw localError("invalid_project_id"); }
 }
 
 /** One validated `project.status` page of the requested project and form. */
 function parseStatusPage(value: unknown, requested: ProjectId, compact: boolean, fullAuthority: boolean): ProjectStatusResult {
-  const body = exact(value, STATUS_KEYS);
+  const body = exact(value, STATUS_KEYS, ["workers"]);
   if (projectIdOf(body.projectId) !== requested) throw mismatched();
   if (body.compact !== compact) throw mismatched();
   const revision = body.revision;
@@ -1108,7 +1122,7 @@ function parseStatusPage(value: unknown, requested: ProjectId, compact: boolean,
   registrationBound(registrations, truncated);
   return {
     projectId: requested, name: text(body.name), status: oneOf(body.status, ["active", "archived"] as const), revision, writable,
-    compact, registrations, registrationsTruncated: truncated,
+    compact, registrations, registrationsTruncated: truncated, ...(has(body, "workers") ? { workers: parseWorkers(body.workers, compact) } : {}),
   };
 }
 
@@ -1141,7 +1155,7 @@ async function statusPages(prepared: Prepared, requested: ProjectId, compact: bo
     if (!page.registrationsTruncated) {
       return {
         projectId: requested, name: head.name, status: head.status, revision: head.revision, writable: head.writable, compact,
-        registrations, registrationsTruncated: false,
+        registrations, registrationsTruncated: false, ...(head.workers === undefined ? {} : { workers: head.workers }),
       };
     }
   }
