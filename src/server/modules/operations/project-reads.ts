@@ -375,9 +375,11 @@ function statusDetail(registration: Placed, projectId: ProjectId, release: Relea
 /** The project's workers, each with whether its own executor may take work of the project now; `null` without `tests:run`. */
 function statusWorkers(ports: ProjectReadPorts, project: CatalogProject, scope: PhaseScope): StatusWorker[] | null {
   if (!ports.workers || !scope.release.can("tests:run", project.id)) return null;
+  const accounts = scope.authority.mode === "better-auth";
   return port(() => ports.workers!(project.id), "worker_read_failed").map(worker => ({
     ...worker,
-    ready: project.status === "active" && scope.authorizePrincipal(
+    // Grants outlive a mode change, and an account executes in account mode alone.
+    ready: project.status === "active" && (worker.accountId === null || accounts) && scope.authorizePrincipal(
       worker.accountId === null ? { kind: "installation" } : { kind: "account", accountId: worker.accountId }, WORKER_READY).allowed,
   }));
 }

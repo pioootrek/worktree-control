@@ -5,6 +5,7 @@ import {
 import { RUNTIME_METRICS_MAX_LIMIT } from "@/shared/contracts/runtime-operations";
 import { runtimeResultOf, RUNTIME_METRICS_HISTORY_MAX } from "@/shared/contracts/runtime-results";
 import { backupOperationIds } from "@/shared/contracts/backup-operations";
+import { REMOTE_LOGS_BYTES } from "@/shared/contracts/remote-results";
 import { userBackupOperationIds } from "@/shared/contracts/user-backup-operations";
 import { TASK_STATE_MAX_BYTES, TASK_STATE_MAX_SOURCES } from "@/shared/contracts/knowledge-task-state";
 import { parseStrictJson } from "./authentication-http-boundary";
@@ -104,7 +105,7 @@ describe("operations HTTP per-operation request allowances", () => {
   it("declares 256 KiB raw for knowledge.create_thread, the 11 content writes, the two project registration writes the two system requests that carry lists and the two Vault writes, and the attachment upload and manifest their own", () => {
     expect(writes).toHaveLength(11);
     expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationBodyBytes).sort())
-      .toEqual(["knowledge.create_thread", ...writes, ...Object.keys(attachmentBodies), ...projectRegistrationWrites, ...valueWrites, ...structureWrites, ...systemRequests, ...vaultWrites, "test_run.enqueue", "test_run.lookup_intent"].sort());
+      .toEqual(["knowledge.create_thread", ...writes, ...Object.keys(attachmentBodies), ...projectRegistrationWrites, ...valueWrites, ...structureWrites, ...systemRequests, ...vaultWrites, "test_run.enqueue", "test_run.lookup_intent", "worker.report"].sort());
     for (const operation of ["knowledge.create_thread", ...writes, ...projectRegistrationWrites, ...systemRequests, ...vaultWrites]) {
       expect(OPERATIONS_HTTP_LIMITS.operationBodyBytes[operation], operation).toBe(256 * KIB);
     }
@@ -135,6 +136,11 @@ describe("operations HTTP per-operation request allowances", () => {
       for (const listener of ["api", "unix"]) expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, listener, operation), `${listener} ${operation}`).toBe(256 * KIB);
       expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "worker", operation), operation).toBe(64 * KIB);
     }
+    // A report carries 512 KiB of logs, on the listener of the workers alone.
+    expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "worker", "worker.report")).toBe(516 * KIB);
+    expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "api", "worker.report")).toBe(64 * KIB);
+    expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "unix", "worker.report")).toBe(16 * KIB);
+    expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "worker", "worker.poll")).toBe(64 * KIB);
     // Inherited names are never allowances.
     for (const operation of ["toString", "__proto__", "constructor", "hasOwnProperty"]) {
       expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "api", operation)).toBe(64 * KIB);
@@ -254,12 +260,13 @@ describe("operations HTTP per-operation request allowances", () => {
       }
     });
 
-    it("declares larger responses for the download, the listing, the manifest report, runtime metrics, test history, the schedules and one export of a user, and the copies of the installation", () => {
-      expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationResponseBytes).sort()).toEqual([...Object.keys(attachmentResponses), "backup.overview", "runtime.metrics", "test_run.history_list", "user_backup.artifact", "user_backup.overview", ...valueReads].sort());
+    it("declares larger responses for the download, the listing, the manifest report, runtime metrics, test history, the schedules and one export of a user, the copies of the installation, and the log of a remote verification", () => {
+      expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationResponseBytes).sort()).toEqual([...Object.keys(attachmentResponses), "backup.overview", "remote_verification.get_logs", "runtime.metrics", "test_run.history_list", "user_backup.artifact", "user_backup.overview", ...valueReads].sort());
       expect(operationsResponseLimit(OPERATIONS_HTTP_LIMITS, "runtime.metrics")).toBe(MIB);
       expect(operationsResponseLimit(OPERATIONS_HTTP_LIMITS, "test_run.history_list")).toBe(MIB);
       expect(operationsResponseLimit(OPERATIONS_HTTP_LIMITS, "user_backup.overview")).toBe(MIB);
       expect(operationsResponseLimit(OPERATIONS_HTTP_LIMITS, "backup.overview")).toBe(512 * KIB);
+      expect(operationsResponseLimit(OPERATIONS_HTTP_LIMITS, "remote_verification.get_logs")).toBe(REMOTE_LOGS_BYTES);
       // A file of 4 MiB and its envelope.
       expect(operationsResponseLimit(OPERATIONS_HTTP_LIMITS, "user_backup.artifact")).toBe(4 * MIB + 64 * KIB);
       expect(Object.isFrozen(OPERATIONS_HTTP_LIMITS.operationResponseBytes)).toBe(true);

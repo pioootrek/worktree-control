@@ -1,7 +1,7 @@
 // test-tier: heavy (network listeners, durable SQLite stores)
 import { configurationFixture } from "@/server/configuration-fixture";
 import { unmanagedFixtureDatabase } from "./unmanaged-sqlite-fixture";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -333,8 +333,11 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     const f = await fixture(undefined, false);
     expect(f.clients).toHaveLength(0);
     const target = { principalId: f.agents[0].id, projectId: f.projects[0].id };
-    const worker = f.identity.createWorker(f.installation);
-    const workerToken = f.identity.issueWorkerToken({ principalId: worker.id, label: "worker" }, f.installation).token;
+    // A worker principal and its token, as an old release stored them: nothing issues or accepts one any more (D3-12).
+    const worker = { id: randomUUID() }, workerCredentialId = randomUUID(), workerToken = `wts_${workerCredentialId}_${"a".repeat(64)}`;
+    f.store.savePrincipal({ id: worker.id, kind: "worker", status: "active" }, "fixture");
+    f.store.saveCredential({ id: workerCredentialId, principalId: worker.id, kind: "worker_token", label: "worker", tokenPrefix: `wts_${workerCredentialId}`,
+      verifierHash: createHash("sha256").update(workerToken).digest("hex"), status: "active", expiresAt: null, createdAt: new Date().toISOString(), revokedAt: null, lastUsedAt: null }, "fixture");
     const delegation = f.store.getRuntimeDelegation(target.principalId, target.projectId);
     const credentials = f.store.listPrincipalCredentials(target.principalId);
     const workerCredentials = f.store.listPrincipalCredentials(worker.id);

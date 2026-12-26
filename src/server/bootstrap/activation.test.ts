@@ -154,11 +154,14 @@ describe("the authority reset as the product sees it, at the last schema with ow
       expect(store.saveRuntimeDelegation({ principalId: agent.id, projectId: runtime.id, sponsorId: owner.principalId, actions: ["projects:read"], revision: 1, expiresAt: null, updatedAt: at, revokedAt: null }, 0, owner.principalId)).toBe(true);
       const scoped = releasedAgentCredential(agent.id, "scoped", at), scopedId = scoped.record.id, scopedToken = scoped.token;
       store.issueScopedCredential(scoped.record, [{ credentialId: scopedId, projectId: runtime.id, actions: ["projects:read"], createdAt: at }], owner.principalId);
-      const worker = identity.createWorker(installationActor), workerToken = identity.issueWorkerToken({ principalId: worker.id, label: "worker" }, installationActor).token;
-      // Before the reset: the agent and worker tokens authenticate and the grant confers access; the owner session authenticates nothing.
+      // A worker's token as a released build stored it; nothing issues or accepts one any more (D3-12).
+      const worker = { id: randomUUID() }, releasedWorker = releasedAgentCredential(worker.id, "worker", at), workerToken = releasedWorker.token;
+      store.savePrincipal({ id: worker.id, kind: "worker", status: "active" }, installationActor.principalId);
+      store.saveCredential({ ...releasedWorker.record, kind: "worker_token" }, installationActor.principalId);
+      // Before the reset: the agent tokens authenticate and the grant confers access; the owner session and the worker token authenticate nothing.
       expect(identity.authenticateBearer(scopedToken)).toMatchObject({ principalId: agent.id, credentialId: scopedId });
       expect(() => identity.authorizeKnowledge(identity.authenticateBearer(agentToken), project.id, "knowledge:read")).not.toThrow();
-      expect(identity.authenticateBearer(workerToken)).toMatchObject({ principalId: worker.id, principalKind: "worker" });
+      expect(() => identity.authenticateBearer(workerToken)).toThrow();
       expect(() => identity.authenticateBearer(ownerToken)).toThrow();
       store.acquireReservation({ projectId: runtime.id, worktreePath: "/code/kept-runtime", kind: "agent", owner: "agent:mcp:old", reason: "old claim",
         ttlSeconds: 600, maximumLifetimeSeconds: 1200, leaseTokenHash: leaseTokenHash("old-claim"), idempotencyKey: "old-claim" });

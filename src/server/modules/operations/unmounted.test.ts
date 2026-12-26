@@ -51,6 +51,8 @@ const BACKUP_PORTS = "src/server/bootstrap/backups.ts";
 const OFFLINE_BACKUPS = "src/server/bootstrap/offline-backups.ts";
 /** D3-10b ports of the three project transfers. The composition alone builds them. */
 const PROJECT_TRANSFER_PORTS = "src/server/bootstrap/project-transfer.ts";
+/** D3-12 ports of the remote verification. The composition alone builds them: they are also its resolver's and `project.status`'s. */
+const REMOTE_VERIFICATION_PORTS = "src/server/bootstrap/remote-verification.ts";
 /** Untracked build and dependency trees; never scanned, so the inventory does not depend on local builds. */
 const SKIPPED_DIRECTORIES = new Set(["node_modules", ".git", ".next", "dist", "out", "build", "coverage", ".turbo", "test-results", "playwright-report"]);
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".mjs", ".cjs", ".mts", ".cts", ".jsx"]);
@@ -331,6 +333,7 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   [BACKUP_PORTS]: "D3-11 ports of the installation backups over the copies, the restore requests and the decision about a stored principal, passed to the composition by controller start and never constructing the operations: the module's public index and the shared contract's types",
   [OFFLINE_BACKUPS]: "D3-11 runs the three backup operations of a stopped installation through the module's own runner and definitions, for the operator that holds the controller lock: the module's public index and the shared contract's PublicOperationError",
   "packages/auth-provider-better-auth-proof/test/http-admission.test.ts": "D3-11 provider proof types the backup port it holds open through the module's public index; not a production importer",
+  [REMOTE_VERIFICATION_PORTS]: "D3-12 ports of the remote verification over the broker, the project directory and the account rows, imported by the composition alone and never constructing the operations: the module's public index and the shared contract's types only",
   [PROJECT_TRANSFER_PORTS]: "D3-10b ports of the project transfers over the store, the attachment storage and the host's files, imported by the composition alone and never constructing the operations: the module's public index only",
   "src/server/directory-browser.ts": "D3-8a directory browser raises its refusals through the module's public OperationError only",
   "src/server/bootstrap/backups.test.ts": "D3-11 installation backup ports test checks refusals with the module's public OperationError and names stored principals; not a production importer",
@@ -497,6 +500,7 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   [BACKUP_PORTS]: ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   [OFFLINE_BACKUPS]: ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   "packages/auth-provider-better-auth-proof/test/http-admission.test.ts": ["src/server/modules/operations/index.ts"],
+  [REMOTE_VERIFICATION_PORTS]: ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   [PROJECT_TRANSFER_PORTS]: ["src/server/modules/operations/index.ts"],
   "src/server/directory-browser.ts": ["src/server/modules/operations/index.ts"],
   "src/server/bootstrap/backups.test.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
@@ -1392,6 +1396,13 @@ describe("authorization contract stays unmounted", () => {
       factory: "createProjectTransferOperations", definition: "src/server/modules/operations/project-transfer.ts", from: "./project-transfer", composed: true,
     })).toEqual([]);
     expect(compositionAdapterUses(repository, PROJECT_TRANSFER_PORTS, ["projectTransferPorts"], "projectTransferPorts")).toEqual([]);
+  }, 30_000);
+
+  it("mounts the remote verification factory and its ports only once in the operations composition", () => {
+    expect(factoryMentions(repository, {
+      factory: "createRemoteOperations", definition: "src/server/modules/operations/remote-verification.ts", from: "./remote-verification", composed: true,
+    })).toEqual([]);
+    expect(compositionAdapterUses(repository, REMOTE_VERIFICATION_PORTS, ["remoteVerificationPorts"], "remoteVerificationPorts")).toEqual([]);
   }, 30_000);
 
   it("mounts events.subscribe once, over the hub of controller start and the SSE adapter of the HTTP listener", () => {

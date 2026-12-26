@@ -4,6 +4,7 @@ import { CAPACITY_TOOLS, DIAGNOSTIC_TOOLS, RUNTIME_LOGS_TOOLS, STORAGE_TOOLS } f
 import { TEST_RUN_TOOLS } from "@/server/transports/test-run-expectations-fixture";
 import { USER_BACKUP_TOOLS } from "@/server/transports/user-backup-expectations-fixture";
 import { VAULT_ACCOUNT_TOOLS, VAULT_TOOLS } from "@/server/transports/vault-expectations-fixture";
+import { REMOTE_TOOLS, WORKER_TOOLS } from "@/server/transports/remote-expectations-fixture";
 import { CONFIG_TOOLS, PROFILE_TOOLS, TEST_CONFIG_TOOLS } from "./configuration-expectations-fixture";
 import { createServer, request as httpRequest, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -65,10 +66,10 @@ const PROJECT_TOOLS = ["project_archive", "project_create", "project_list", "pro
 /** D3-5: the claim and runtime tools, every caller's (no forced release or stop on MCP), in the registry's order. */
 const CLAIM_TOOLS = ["claim_acquire", "claim_release", "claim_renew"];
 const RUNTIME_TOOLS = ["runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch"];
-const OTHER_TOOLS = [...BACKUP_TOOLS, ...CAPACITY_TOOLS, ...CLAIM_TOOLS, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROFILE_TOOLS, ...PROJECT_TOOLS, ...RUNTIME_TOOLS, ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS, ...USER_BACKUP_TOOLS, ...VAULT_ACCOUNT_TOOLS];
+const OTHER_TOOLS = [...BACKUP_TOOLS, ...CAPACITY_TOOLS, ...CLAIM_TOOLS, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROFILE_TOOLS, ...PROJECT_TOOLS, ...REMOTE_TOOLS, ...RUNTIME_TOOLS, ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS, ...USER_BACKUP_TOOLS, ...VAULT_ACCOUNT_TOOLS];
 /** Every tool a full-authority caller sees, in the registry's order: the Knowledge tools with approval. */
 const FULL_TOOLS = [ACCOUNT_TOOLS[0], ACCOUNT_TOOLS[1], PROVIDER_TOOLS[0], ACCOUNT_TOOLS[2], ACCOUNT_TOOLS[3], PROVIDER_TOOLS[1],
-  ...TOKEN_TOOLS, ...ADMIN_ROLE_TOOLS, ...BACKUP_TOOLS, ...CAPACITY_TOOLS, ...CLAIM_TOOLS, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, ...EXPECTED_KNOWLEDGE_TOOLS, ...PROFILE_TOOLS, ...PROJECT_TOOLS, ...ROLE_TOOLS, ...RUNTIME_TOOLS, ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS, ...USER_BACKUP_TOOLS, ...VAULT_TOOLS];
+  ...TOKEN_TOOLS, ...ADMIN_ROLE_TOOLS, ...BACKUP_TOOLS, ...CAPACITY_TOOLS, ...CLAIM_TOOLS, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, ...EXPECTED_KNOWLEDGE_TOOLS, ...PROFILE_TOOLS, ...PROJECT_TOOLS, ...REMOTE_TOOLS, ...ROLE_TOOLS, ...RUNTIME_TOOLS, ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS, ...USER_BACKUP_TOOLS, ...VAULT_TOOLS, ...WORKER_TOOLS];
 type Reply = { status: number; body: Record<string, unknown>; headers: IncomingMessage["headers"] };
 type Row = Record<string, unknown>;
 type Listener = "api" | "unix" | "worker";
@@ -209,7 +210,7 @@ describe("account operations: routing and the MCP catalogue", () => {
     expect(FULL_TOOLS).toHaveLength(131);
     expect(OTHER_TOOLS).toHaveLength(116);
     expect(FULL_TOOLS.filter(name => !OTHER_TOOLS.includes(name))).toEqual([...ACCOUNT_TOOLS.slice(0, 2), PROVIDER_TOOLS[0], ...ACCOUNT_TOOLS.slice(2), PROVIDER_TOOLS[1],
-      ...TOKEN_TOOLS, ...ADMIN_ROLE_TOOLS, "knowledge_approve_memory", ...ROLE_TOOLS, "vault_recover_key"]);
+      ...TOKEN_TOOLS, ...ADMIN_ROLE_TOOLS, "knowledge_approve_memory", ...ROLE_TOOLS, "vault_recover_key", ...WORKER_TOOLS]);
     expect(ACCOUNT_OPERATION_IDS.map(toolOf)).toEqual(ACCOUNT_TOOLS);
     expect(operationsMcpCatalogue(true).map(tool => tool.name)).toEqual(FULL_TOOLS);
     expect(operationsMcpCatalogue(false).map(tool => tool.name)).toEqual(OTHER_TOOLS);

@@ -84,7 +84,7 @@ describe("MCP loopback server", () => {
       })),
     };
     const controller = createMcpControllerServer({
-      service: { remoteVerificationEnabled: () => false } as ControlService,
+      service: {} as ControlService,
       port: 0,
       accessToken: "legacy-runtime-token",
       identity,

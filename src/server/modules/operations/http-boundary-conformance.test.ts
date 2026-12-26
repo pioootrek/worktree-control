@@ -4,6 +4,7 @@ import { CAPACITY_TOOLS, DIAGNOSTIC_TOOLS, RUNTIME_LOGS_TOOLS, STORAGE_TOOLS } f
 import { TEST_RUN_TOOLS } from "@/server/transports/test-run-expectations-fixture";
 import { USER_BACKUP_TOOLS } from "@/server/transports/user-backup-expectations-fixture";
 import { VAULT_ACCOUNT_TOOLS, VAULT_TOOLS } from "@/server/transports/vault-expectations-fixture";
+import { REMOTE_TOOLS, WORKER_TOOLS } from "@/server/transports/remote-expectations-fixture";
 import { CONFIG_TOOLS, PROFILE_TOOLS, TEST_CONFIG_TOOLS } from "./configuration-expectations-fixture";
 import * as nodeHttp from "node:http";
 import * as nodeHttps from "node:https";
@@ -16,7 +17,6 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { IdentityService } from "@/server/modules/identity";
 import { DEFAULT_ATTACHMENT_LIMITS } from "@/server/modules/knowledge";
-import type { RemoteVerificationController } from "@/server/modules/remote-verification";
 import { createRemoteVerificationServer } from "@/server/transports/remote-verification-http";
 import { createRemoteVerificationRuntime } from "@/cli/remote-verification-runtime";
 import { createProviderWorld } from "./adapters/provider-session-fixture";
@@ -1392,10 +1392,8 @@ async function workerFixture(mode = "open", plain = false, fault?: "early_releas
   execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", key, "-out", cert,
     "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"], { stdio: "ignore", timeout: 15_000 });
   const tls = { key: readFileSync(key), cert: readFileSync(cert) };
-  const identity = new IdentityService(f.store), authenticate = vi.spyOn(identity, "authenticateBearer"), usage = vi.spyOn(f.store, "recordCredentialUsed");
-  const poll = vi.fn(() => ({ version: 1, assignments: [], cancellations: [] })), report = vi.fn(() => ({ acceptedSequence: 1 }));
-  const worker = createRemoteVerificationServer({ identity, controller: { poll, report } as unknown as RemoteVerificationController,
-    admission: f.store.admission, ...(plain ? { allowLoopbackHttpFixture: true } : { tls }), operations: f.runtime });
+  const usage = vi.spyOn(f.store, "recordCredentialUsed");
+  const worker = createRemoteVerificationServer({ ...(plain ? { allowLoopbackHttpFixture: true } : { tls }), operations: f.runtime });
   await new Promise<void>(r => worker.server.listen(0, "127.0.0.1", r));
   f.state.workerOpen = true;
   cleanups.push(() => { f.state.workerOpen = false; return worker.close(); });
@@ -1415,7 +1413,7 @@ async function workerFixture(mode = "open", plain = false, fault?: "early_releas
   }
   const driver = createBoundaryDriver({ kind: "worker", server: worker.server, close: worker.close, ...(plain ? {} : { tls: { ca: tls.cert } }),
     legacyPath: "/remote-verification/v1/poll", acceptedCredentials: mode === "open" ? ["none"] : mode === "token" ? ["installation"] : mode === "better-auth" ? ["agent"] : [] });
-  return { ...f, worker, driver, authenticate, usage, poll, report };
+  return { ...f, worker, driver, usage };
 }
 
 const workerGuard = (reply: Reply, reason: string) => {
@@ -1470,7 +1468,7 @@ describe("body cancellation through mounted HTTP listeners", () => {
 });
 
 describe("worker HTTPS boundary conformance", () => {
-  it.each(["open", "token", "better-auth", "legacy"])("stored credential matrix in %s; protocol retains worker authentication", async mode => {
+  it.each(["open", "token", "better-auth", "legacy"])("stored credential matrix in %s; the retired protocol answers no credential", async mode => {
     const f = await workerFixture(mode);
     const rows = [
       [undefined, mode === "open" ? null : "credential_required"],
@@ -1490,16 +1488,16 @@ describe("worker HTTPS boundary conformance", () => {
     }
     const cookie = await f.driver.send({ slow: true, headers: { "Content-Type": "application/json", Cookie: "wtc.session=x" } }).reply;
     expect(cookie.status).toBe(401); expect(cookie.body).toEqual(refusal("provider_cookie_not_supported"));
-    expect(f.authenticate).not.toHaveBeenCalled(); expect(f.usage).not.toHaveBeenCalled();
-    expect(f.poll).not.toHaveBeenCalled(); expect(f.report).not.toHaveBeenCalled(); expect(f.provider.resolveRequest).not.toHaveBeenCalled();
+    expect(f.usage).not.toHaveBeenCalled(); expect(f.provider.resolveRequest).not.toHaveBeenCalled();
     await f.store.admission.run(() => {
       expect(f.store.getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull();
       for (const row of f.storedLegacy) expect(f.store.getCredentialForAuthentication(row.secret.slice(4, 40))?.lastUsedAt).toBe(iso(NOW - 1000));
     });
-    const headers = auth(f.storedLegacy[0].secret);
-    expect((await f.driver.send({ path: f.driver.legacyPath, headers, body: '{"version":1,"workerId":"worker"}' }).reply).body).toEqual({ version: 1, assignments: [], cancellations: [] });
-    expect((await f.driver.send({ path: "/remote-verification/v1/report", headers, body: JSON.stringify({ version: 1, workerId: "worker", report: { attemptId: "attempt", sequence: 1, phase: "running", localRunId: "run" } }) }).reply).body).toEqual({ version: 1, acceptedSequence: 1 });
-    expect(f.authenticate).toHaveBeenCalledTimes(4); expect(f.poll).toHaveBeenCalledOnce(); expect(f.report).toHaveBeenCalledOnce(); expect(f.usage).toHaveBeenCalledTimes(4);
+    for (const path of [f.driver.legacyPath, "/remote-verification/v1/report"]) {
+      const retired = await f.driver.send({ path, headers: auth(f.storedLegacy[0].secret), body: '{"version":1,"workerId":"worker"}' }).reply;
+      expect({ status: retired.status, body: retired.body }).toEqual({ status: 404, body: { error: "not_found" } });
+    }
+    expect(f.usage).not.toHaveBeenCalled();
   });
 
   it.each(["open", "token", "better-auth"])("preserves mixed and duplicate credentials and refuses cookies before any work in %s", async mode => {
@@ -1515,18 +1513,18 @@ describe("worker HTTPS boundary conformance", () => {
     expect(reads).toBe(0); expect(mint).not.toHaveBeenCalled(); expect(admission).not.toHaveBeenCalled(); expect(f.runtime.requestBudget.active).toBe(0); expect(f.provider.resolveRequest).not.toHaveBeenCalled();
   });
 
-  it("shares peer and Origin refusals with poll/report and keeps Fetch Metadata policy", async () => {
+  it("shares peer and Origin refusals with every other path and keeps Fetch Metadata policy", async () => {
     const f = await workerFixture(), mint = vi.spyOn(f.runtime, "mint");
     for (const path of [route, f.driver.legacyPath, "/remote-verification/v1/report"]) {
       const reply = await f.driver.send({ path, headers: { "Content-Type": "application/json", Origin: "https://controller.test" } }).reply;
       if (path === route) workerGuard(reply, "origin_forbidden"); else expect(reply.body).toEqual({ error: "origin_forbidden" });
     }
-    expect(mint).not.toHaveBeenCalled(); expect(f.authenticate).not.toHaveBeenCalled();
+    expect(mint).not.toHaveBeenCalled(); expect(f.usage).not.toHaveBeenCalled();
     expect((await f.driver.send({ headers: { "Content-Type": "application/json", "Sec-Fetch-Site": "cross-site" } }).reply).status).toBe(200);
     const plain = await workerFixture("open", true);
     plain.worker.server.prependListener("request", req => { Object.defineProperty(req.socket, "remoteAddress", { configurable: true, value: "192.0.2.1" }); });
     workerGuard(await plain.driver.send().reply, "loopback_fixture_only");
-    expect((await plain.driver.send({ path: plain.driver.legacyPath }).reply).body).toEqual({ error: "loopback_fixture_only" }); expect(plain.authenticate).not.toHaveBeenCalled();
+    expect((await plain.driver.send({ path: plain.driver.legacyPath }).reply).body).toEqual({ error: "loopback_fixture_only" });
   });
 
   it("negative control: omitted Origin guard has the exact conformance failure", async () => {
@@ -1543,7 +1541,7 @@ describe("worker HTTPS boundary conformance", () => {
     expect((await f.driver.send().reply).status).toBe(200); expect(f.provider.resolveRequest).not.toHaveBeenCalled();
   });
 
-  it("raw aliases, methods, JSON and byte limits terminate before poll/report", async () => {
+  it("raw aliases, methods, JSON and byte limits terminate before any credential use", async () => {
     const f = await workerFixture();
     for (const path of [route + "/", route + "?x=1", route.replace("session.", "session%2e"), "/api/operations/../session.describe", "/x/../api/operations/session.describe", "/api%2foperations/session.describe", "//api/operations/session.describe", "/mcp/operations"]) {
       for (const method of ["POST", "GET", "OPTIONS", "DELETE", "PATCH", "PUT", "HEAD", "TRACE"]) {
@@ -1566,7 +1564,7 @@ describe("worker HTTPS boundary conformance", () => {
       expect(reply.status).toBe(400);
     }
     expect((await f.driver.send({ headers: { "Content-Type": "application/json", "X-Actor": "operator", "X-Session": "spoof", "X-Listener": "unix" } }).reply).body.actor.kind).toBe("installation");
-    expect(f.authenticate).not.toHaveBeenCalled(); expect(f.poll).not.toHaveBeenCalled(); expect(f.report).not.toHaveBeenCalled();
+    expect(f.usage).not.toHaveBeenCalled();
   });
 
   it("Node CONNECT closes without dispatch; Upgrade uses the shared raw parser and legacy routing", async () => {
@@ -1574,7 +1572,7 @@ describe("worker HTTPS boundary conformance", () => {
     const reply = await f.driver.wire(route, "GET", true); expect(reply.status).toBe(400);
     expect(JSON.parse(reply.body)).toEqual(refusal("method_not_allowed", "invalid_request", 400, "none"));
     const legacy = await f.driver.wire(f.driver.legacyPath, "GET", true);
-    expect(legacy).toEqual({ status: 405, body: JSON.stringify({ error: "method_not_allowed" }) });
+    expect(legacy).toEqual({ status: 404, body: JSON.stringify({ error: "not_found" }) });
     const socket = f.driver.connection();
     try {
       const bytes = await new Promise<string>((resolve, reject) => {
@@ -1584,18 +1582,18 @@ describe("worker HTTPS boundary conformance", () => {
         socket.on("close", () => resolve(Buffer.concat(chunks).toString()));
         socket.once("secureConnect", () => socket.write(`CONNECT ${route} HTTP/1.1\r\nHost: localhost\r\n\r\n`));
       });
-      expect(bytes).toBe(""); expect(f.authenticate).not.toHaveBeenCalled(); expect(f.poll).not.toHaveBeenCalled(); expect(f.report).not.toHaveBeenCalled();
+      expect(bytes).toBe(""); expect(f.usage).not.toHaveBeenCalled();
     } finally { socket.destroy(); }
   });
 
   it("real admission contention keeps its retryable public reason", async () => {
     const f = await workerFixture(), entered = pause(), release = pause();
     const borrowed = f.store.authenticationProviderStorage().borrow(async () => { entered.done(); await release.promise; }); await entered.promise;
-    try { const reply = await f.driver.send().reply; expect(reply.body).toEqual(refusal("admission_refused", "busy", 503, "retry")); expect(reply.headers["retry-after"]).toBe("1"); expect(f.authenticate).not.toHaveBeenCalled(); }
+    try { const reply = await f.driver.send().reply; expect(reply.body).toEqual(refusal("admission_refused", "busy", 503, "retry")); expect(reply.headers["retry-after"]).toBe("1"); expect(f.usage).not.toHaveBeenCalled(); }
     finally { release.done(); await borrowed; }
   });
 
-  it("keeps production connection and request limits for both surfaces", async () => {
+  it("keeps production connection and request limits on every path", async () => {
     const f = await workerFixture();
     expect(f.worker.server.maxConnections).toBe(32); expect(f.worker.server.requestTimeout).toBe(15000); expect(f.worker.server.headersTimeout).toBe(10000);
     const sockets = Array.from({ length: 32 }, () => f.driver.connection());
@@ -1680,11 +1678,11 @@ describe("worker HTTPS boundary conformance", () => {
   it("without listener configuration no server or namespace is mounted", async () => {
     const f = await fixture();
     expect(createRemoteVerificationRuntime(null, {} as never)).toBeNull();
-    // No operations option means no mount even when the protocol listener exists.
-    const protocolOnly = createRemoteVerificationServer({ controller: {} as never, identity: new IdentityService(f.store), allowLoopbackHttpFixture: true });
+    // No operations option means no mount even when the listener exists.
+    const protocolOnly = createRemoteVerificationServer({ allowLoopbackHttpFixture: true });
     await new Promise<void>(r => protocolOnly.server.listen(0, "127.0.0.1", r)); cleanups.push(protocolOnly.close);
     const driver = createBoundaryDriver({ kind: "worker", server: protocolOnly.server, close: protocolOnly.close, legacyPath: "/remote-verification/v1/poll", acceptedCredentials: [] });
-    expect((await driver.send().reply).body).toEqual({ error: "protocol_not_found" });
+    expect((await driver.send().reply).body).toEqual({ error: "not_found" });
     const minted = f.built.supported ? await f.built.mint("worker", { bearers: [], providerSession: null, browserHeaders: false, legacySecret: false }, null, {}) : undefined;
     expect(minted).toMatchObject({ ok: false, error: { reason: "listener_closed" } });
   });
@@ -1712,7 +1710,7 @@ async function mcpFixture(mode = "open", fault?: "early_release", base?: Fixture
   const f = base ?? await fixture(mode);
   const identity = new IdentityService(f.store), authenticate = vi.spyOn(identity, "authenticateBearer"), usage = vi.spyOn(f.store, "recordCredentialUsed");
   const diagnostics: Record<string, unknown>[] = [];
-  const mcpOptions = { service: { admission: f.store.admission, remoteVerificationEnabled: () => false } as unknown as ControlService,
+  const mcpOptions = { service: { admission: f.store.admission } as unknown as ControlService,
     port: 0, accessToken: "synthetic-mcp-secret", authentication: f.oldAuthentication, identity, operations: f.runtime,
     onDiagnostic: (_message: string, details?: Record<string, unknown>) => { diagnostics.push({ message: _message, ...details }); },
     sessionLimits: setup.sessionLimits ?? { maxSessions: 2, maxSessionsPerCredential: 1 } };
@@ -2004,9 +2002,9 @@ describe("MCP listener boundary conformance", () => {
     const claimTools = ["claim_acquire", "claim_release", "claim_renew"];
     const runtimeTools = ["runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch"];
     expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(mode === "better-auth"
-      ? [...BACKUP_TOOLS, ...CAPACITY_TOOLS, ...claimTools, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROFILE_TOOLS, ...projectTools, ...runtimeTools, ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS, ...USER_BACKUP_TOOLS, ...VAULT_ACCOUNT_TOOLS]
+      ? [...BACKUP_TOOLS, ...CAPACITY_TOOLS, ...claimTools, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROFILE_TOOLS, ...projectTools, ...REMOTE_TOOLS, ...runtimeTools, ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS, ...USER_BACKUP_TOOLS, ...VAULT_ACCOUNT_TOOLS]
       : ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
-      ...BACKUP_TOOLS, ...CAPACITY_TOOLS, ...claimTools, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, ...EXPECTED_KNOWLEDGE_TOOLS, ...PROFILE_TOOLS, ...projectTools, "role_grant", "role_list", "role_revoke", ...runtimeTools, ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS, ...USER_BACKUP_TOOLS, ...VAULT_TOOLS]);
+      ...BACKUP_TOOLS, ...CAPACITY_TOOLS, ...claimTools, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, ...EXPECTED_KNOWLEDGE_TOOLS, ...PROFILE_TOOLS, ...projectTools, ...REMOTE_TOOLS, "role_grant", "role_list", "role_revoke", ...runtimeTools, ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS, ...USER_BACKUP_TOOLS, ...VAULT_TOOLS, ...WORKER_TOOLS]);
     expect((await client.callTool({ name: "session_describe", arguments: {} })).structuredContent).toMatchObject({ listener: "mcp", mode });
     // The pinned SDK sent initialize unbound (an open), then the handle with notifications/initialized, the listing and the
     // call; its GET for a stream was answered 405 before any mint.
@@ -2264,7 +2262,7 @@ describe("MCP listener boundary conformance", () => {
         constructor(...args: ConstructorParameters<typeof legacyModule.McpRuntime>) { super(...args); throw failure; }
       });
     }
-    const mcp = createMcpControllerServer({ service: { admission: f.store.admission, remoteVerificationEnabled: () => false } as unknown as ControlService,
+    const mcp = createMcpControllerServer({ service: { admission: f.store.admission } as unknown as ControlService,
       port: 0, accessToken: "synthetic", authentication: f.oldAuthentication, operations: f.runtime });
     await new Promise<void>(r => mcp.server.listen(0, "127.0.0.1", r)); f.state.mcpOpen = true;
     // A failed legacy shutdown deliberately leaves the listener open. Dispose
@@ -3438,7 +3436,7 @@ it.each(["token", "better-auth"])("worker %s recognized tokens in legacy header 
     const reply = await f.driver.send({ headers: { "Content-Type": "application/json", [name]: mode === "token" ? f.installation : f.agent } }).reply;
     expect(reply.status).toBe(200); expect(reply.body.actor.kind).toBe(mode === "token" ? "installation" : "agent");
   }
-  expect(f.authenticate).not.toHaveBeenCalled(); expect(f.usage).not.toHaveBeenCalled();
+  expect(f.usage).not.toHaveBeenCalled();
 });
 
 /** Include non-enumerable Error fields and keys (notably HTTP header names). */
@@ -3778,7 +3776,7 @@ const refusalSites: Record<string, () => Promise<RefusalSite>> = {
     const f = await workerFixture(), mint = vi.spyOn(f.runtime, "mint"), admission = vi.spyOn(f.store.admission, "run");
     return { status: 403, listener: "worker", server: f.worker.server,
       refused: () => f.driver.send({ headers: { "Content-Type": "application/json", Origin: "https://controller.test" } }),
-      work: () => ({ mint: mint.mock.calls.length, admission: admission.mock.calls.length, bearer: f.authenticate.mock.calls.length, poll: f.poll.mock.calls.length, report: f.report.mock.calls.length }),
+      work: () => ({ mint: mint.mock.calls.length, admission: admission.mock.calls.length, usage: f.usage.mock.calls.length }),
       release: async () => undefined, control: () => f.driver.send().reply };
   },
   "worker non-loopback peer (remote-verification-http)": async () => {
@@ -3789,7 +3787,7 @@ const refusalSites: Record<string, () => Promise<RefusalSite>> = {
         f.worker.server.prependOnceListener("request", (request: IncomingMessage) => { Object.defineProperty(request.socket, "remoteAddress", { configurable: true, value: "192.0.2.1" }); });
         return f.driver.send();
       },
-      work: () => ({ mint: mint.mock.calls.length, admission: admission.mock.calls.length, bearer: f.authenticate.mock.calls.length, poll: f.poll.mock.calls.length, report: f.report.mock.calls.length }),
+      work: () => ({ mint: mint.mock.calls.length, admission: admission.mock.calls.length, usage: f.usage.mock.calls.length }),
       release: async () => undefined, control: () => f.driver.send().reply };
   },
 };

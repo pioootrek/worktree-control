@@ -159,18 +159,31 @@ describe("session relations: complete references, copied and compared whole", ()
   const relations = (session: typeof mine): ResourceRelation[] => [
     { kind: "claim", holder: session },
     { kind: "test_run", origin: session },
-    { kind: "worker_attempt", assignee: { accountId: null, session } },
   ];
 
   it("copies each session relation as a fresh deeply frozen value", () => {
     for (const relation of [...relations(mine), ...relations(localOperatorSession("s-unix"))]) {
       const copy = copyRelation(relation)!;
       expect(copy).toEqual(relation);
-      const session = copy.kind === "claim" ? copy.holder! : copy.kind === "test_run" ? copy.origin! : copy.kind === "worker_attempt" ? copy.assignee!.session : null;
+      const session = copy.kind === "claim" ? copy.holder! : copy.kind === "test_run" ? copy.origin! : null;
       for (const value of [copy, session, session!.binding]) expect(Object.isFrozen(value)).toBe(true);
       expect(session).not.toBe(mine);
       expect(copyRelation(relation)).not.toBe(copy);
     }
+  });
+
+  it("knows a worker assignment by its executor alone", () => {
+    const assigned = (accountId: string | null): ResourceRelation => ({ kind: "worker_attempt", assignee: { accountId: accountId as never } });
+    for (const relation of [assigned(null), assigned("bot"), { kind: "worker_attempt", assignee: null } as const]) {
+      const copy = copyRelation(relation)!;
+      expect(copy).toEqual(relation);
+      expect(Object.isFrozen(copy)).toBe(true);
+      if (copy.kind === "worker_attempt" && copy.assignee) expect(Object.isFrozen(copy.assignee)).toBe(true);
+    }
+    expect(sameRelation(assigned("bot"), assigned("bot"))).toBe(true);
+    expect(sameRelation(assigned(null), assigned("bot"))).toBe(false);
+    expect(sameRelation(assigned("other"), assigned("bot"))).toBe(false);
+    expect(sameRelation(assigned(null), { kind: "worker_attempt", assignee: null })).toBe(false);
   });
 
   it("equals only the same complete session: same ID with another generation or binding differs", () => {
@@ -178,8 +191,6 @@ describe("session relations: complete references, copied and compared whole", ()
       expect(sameRelation(relation, relations(credentialSession("s-1", "agent_token", "c-1"))[index])).toBe(true);
       for (const other of nearMisses) expect(sameRelation(relation, relations(other)[index])).toBe(false);
     });
-    expect(sameRelation({ kind: "worker_attempt", assignee: { accountId: null, session: mine } },
-      { kind: "worker_attempt", assignee: { accountId: "bot" as never, session: mine } })).toBe(false);
     expect(sameRelation({ kind: "claim", holder: null }, { kind: "claim", holder: mine })).toBe(false);
     expect(sameRelation({ kind: "test_run", origin: null }, { kind: "test_run", origin: null })).toBe(true);
   });
@@ -201,7 +212,7 @@ describe("session relations: complete references, copied and compared whole", ()
     });
   });
 
-  it("refuses a session generation of zero in a claim holder, run origin or worker assignment on both branches", () => {
+  it("refuses a session generation of zero in a claim holder or run origin on both branches", () => {
     for (const session of [
       credentialSession("s-1", "agent_token", "c-1", { generation: 0 }),
       credentialSession("s-1", "agent_token", "c-1", { generation: 0, credentialGeneration: 0 }),
@@ -228,10 +239,12 @@ describe("session relations: complete references, copied and compared whole", ()
       { kind: "test_run", origin: { sessionId: "s-1", credentialId: "c-1" } },
       { kind: "test_run", origin: legacySession },
       { kind: "test_run" },
+      { kind: "worker_attempt", assignee: { accountId: null, session: mine } },
       { kind: "worker_attempt", assignee: { accountId: null, sessionId: "s-1" } },
-      { kind: "worker_attempt", assignee: { accountId: null, session: legacySession } },
-      { kind: "worker_attempt", assignee: { accountId: null, session: mine, sessionId: "s-1" } },
       { kind: "worker_attempt", assignee: { session: mine } },
+      { kind: "worker_attempt", assignee: {} },
+      { kind: "worker_attempt", assignee: { accountId: "" } },
+      { kind: "worker_attempt" },
       { kind: "claim", holder: { ...mine, binding: { ...mine.binding, path: "operator_unix" } } },
       { kind: "claim", holder: { ...mine, binding: { ...localOperatorSession("s-1").binding, installationId: "abc" } } },
       { kind: "claim", holder: { ...mine, binding: { ...localOperatorSession("s-1").binding, via: "offline" } } },
