@@ -11,7 +11,7 @@ import { localeFrom } from "../i18n/messages";
 import { localizeServerMessage } from "../i18n/server-errors";
 import { resolveControllerAuthentication, type ControllerAuthenticationDependencies } from "./modules/authentication";
 import { databaseAdmissionFailure, directAdmission, type DatabaseAdmission } from "./database-admission";
-import { IdentityError, type AuthenticatedPrincipal, type ControllerAuthentication, type IdentityService } from "./modules/identity";
+import { IdentityError, type ControllerAuthentication, type IdentityService } from "./modules/identity";
 
 const MIME_TYPES: Record<string, string> = {
   ".css": "text/css; charset=utf-8",

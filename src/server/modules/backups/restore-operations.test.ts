@@ -199,11 +199,21 @@ describe("the acceptance of a restore", () => {
     f.policyRead.mockImplementationOnce(() => { throw new Error("no"); });
     const first = await f.restores.accept(f.request(), noCommit); f.restores.launch(); await vi.waitFor(() => expect(f.refused).toHaveBeenCalledOnce());
     await expect(f.restores.accept(f.request(undefined, "restore-one", second), commit)).rejects.toMatchObject({ code: "conflict" });
+    // The ledger knows this copy, so the change is the fault of the copy and not of the key.
     writeFileSync(manifest, good.replace('"fixture"', '"changed"'));
-    await expect(f.restores.accept(f.request(), commit)).rejects.toMatchObject({ code: "conflict" });
+    await expect(f.restores.accept(f.request(), commit)).rejects.toMatchObject({ code: "backup_invalid" });
     expect(commit).not.toHaveBeenCalled(); expect(f.requestRecords()).toMatchObject([{ operationId: first.operationId, state: "failed" }]);
     writeFileSync(manifest, good);
     expect((await f.restores.accept(f.request(), commit)).operationId).not.toBe(first.operationId); expect(commit).toHaveBeenCalledOnce();
+  });
+  it("refuses under a used key a copy without a record that changed, which only the request can tell", async () => {
+    const f = await fixture(), commit = vi.fn(noCommit), unrecorded = `pre-migration-v1-${randomUUID()}`, copy = join(f.policy.directory!, unrecorded), manifest = join(copy, "manifest.json");
+    cpSync(join(f.policy.directory!, f.backupId), copy, { recursive: true });
+    f.policyRead.mockImplementationOnce(() => { throw new Error("no"); });
+    const first = await f.restores.accept(f.request(undefined, "restore-one", unrecorded), noCommit); f.restores.launch(); await vi.waitFor(() => expect(f.refused).toHaveBeenCalledOnce());
+    writeFileSync(manifest, readFileSync(manifest, "utf8").replace('"fixture"', '"changed"'));
+    await expect(f.restores.accept(f.request(undefined, "restore-one", unrecorded), commit)).rejects.toMatchObject({ code: "conflict" });
+    expect(commit).not.toHaveBeenCalled(); expect(f.requestRecords()).toMatchObject([{ operationId: first.operationId, state: "failed" }]);
   });
 });
 
