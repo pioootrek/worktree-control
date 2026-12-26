@@ -27,16 +27,24 @@ it("bounds verification to one child and waits for its exit before cleaning the 
   f.child.emit("close", 0); await pending;
   expect(readdirSync(f.root)).toEqual([]); await f.verifier.close();
 });
-it.each(["timeout", "shutdown"])("kills only its own verifier and accounts for %s before cleanup", async mode => {
-  const f = fixture(), pending = f.verifier.verify("/server/catalog/id");
+it.each(["timeout", "shutdown", "a caller that left"])("kills only its own verifier and accounts for %s before cleanup", async mode => {
+  const f = fixture(), caller = new AbortController(), pending = f.verifier.verify("/server/catalog/id", caller.signal);
   const rejected = expect(pending).rejects.toThrow("backup_failed");
   await vi.waitFor(() => expect(fork).toHaveBeenCalledOnce());
   let closing: Promise<void> | undefined;
   if (mode === "timeout") await vi.waitFor(() => expect(f.child.kill).toHaveBeenCalledWith("SIGKILL"), { timeout: 1500 });
-  else closing = f.verifier.close();
+  else if (mode === "shutdown") closing = f.verifier.close();
+  else caller.abort();
   expect(f.child.kill).toHaveBeenCalledWith("SIGKILL");
   expect(readdirSync(f.root)).toHaveLength(1);
   f.child.emit("close", null); await rejected; await closing;
   expect(readdirSync(f.root)).toEqual([]);
   await f.verifier.close(); await expect(f.verifier.verify("/server/catalog/id")).rejects.toThrow("backup_busy");
+});
+it("starts no child for a caller that has left, and ignores one that leaves afterwards", async () => {
+  const f = fixture(); await expect(f.verifier.verify("/server/catalog/id", AbortSignal.abort())).rejects.toThrow("backup_failed");
+  expect(fork).not.toHaveBeenCalled(); expect(readdirSync(f.root)).toEqual([]);
+  const caller = new AbortController(), pending = expect(f.verifier.verify("/server/catalog/id", caller.signal)).rejects.toThrow("backup_failed");
+  await vi.waitFor(() => expect(fork).toHaveBeenCalledOnce()); f.child.emit("close", 1); await pending;
+  caller.abort(); expect(f.child.kill).not.toHaveBeenCalled();
 });

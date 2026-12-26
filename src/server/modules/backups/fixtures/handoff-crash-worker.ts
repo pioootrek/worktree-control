@@ -25,6 +25,7 @@ fs.renameSync = (from, to) => {
   if (target.endsWith("/journal.json") && record.state === "verified") hold("before-restore-verified");
   if (target.includes(".restore-requests/") && record.state === "verified") hold("before-receipt");
   rename(from, to);
+  if (target.includes(".restore-requests/")) hold(`request-${record.state}`);
   if (target.endsWith("/handoff.json")) hold(record.state);
   if (target === `${database}.restore`) hold("published");
   if (target.endsWith("/journal.json") && record.intent !== null) hold("restore-intent");

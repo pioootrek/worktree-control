@@ -47,8 +47,8 @@ async function kill(f: Fixture, point: string, recover = false) {
   }
 }
 
-/** The next start gives exactly one of: the live data untouched and an interrupted request, or the copied data. */
-async function nextStart(f: Fixture, outcome: "interrupted" | "completed") {
+/** The next start gives exactly one of: the live data untouched and an ended request, or the copied data. */
+async function nextStart(f: Fixture, outcome: "interrupted" | "failed" | "completed") {
   const handoff = recoverBackupHandoff(f.database, f.attachments, f.policy), completed = outcome === "completed";
   expect(handoff !== null).toBe(completed);
   if (completed) {
@@ -66,7 +66,7 @@ async function nextStart(f: Fixture, outcome: "interrupted" | "completed") {
     expect(authentication.authenticateInstallation(f.oldToken)).toBeNull();
     opened.addProject({ name: "Later", repositoryPath: join(f.root, "post"), port: 4442, executable: "node", args: [] });
   } finally { opened.close(); }
-  const state = completed ? "verified" : "interrupted";
+  const state = completed ? "verified" : outcome;
   expect(findControllerRestoreRequest(f.database, () => true)?.state).toBe(state);
   const path = join(`${f.database}.backup-operations`, "handoff.json");
   if (existsSync(path)) expect(JSON.parse(readFileSync(path, "utf8")).payload.state).toBe(state);
@@ -85,6 +85,13 @@ describe("SIGKILL during a restore", { timeout: 40_000 }, () => {
   });
   it.each([["installation", "maintenance", "interrupted"], ["installation", "database-swapped", "completed"], ["operator", "maintenance", "interrupted"], ["operator", "database-swapped", "completed"]] as const)("of the %s at %s ends as %s", async (kind, point, outcome) => {
     const f = await fixture({ kind }); await kill(f, point); await nextStart(f, outcome);
+  });
+  it.each(["before-failed", "failed", "request-failed"])("at %s, while the start ends a restore whose copy has gone, leaves the live installation and a failed request", async point => {
+    const f = await fixture(ALICE); await kill(f, "executing"); rmSync(join(f.policy.directory!, f.input.backupId), { recursive: true });
+    await kill(f, point, true); await nextStart(f, "failed");
+  });
+  it("at published completes the restore from its staged copy although the copy has gone", async () => {
+    const f = await fixture(ALICE); await kill(f, "published"); rmSync(join(f.policy.directory!, f.input.backupId), { recursive: true }); await nextStart(f, "completed");
   });
   it("again during the recovery itself completes the same restore", async () => {
     const f = await fixture(ALICE); await kill(f, "executing"); await kill(f, "old-database-moved", true); await kill(f, "before-restore-verified", true); await nextStart(f, "completed");
