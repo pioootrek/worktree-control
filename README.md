@@ -738,7 +738,317 @@ Local exports require a surviving host and filesystem.
 
 ## Optional installation backups
 
-The independent monitor runs once in a separate CLI process:
+An installation backup is a copy of the whole installation: the database, with
+every project, account and record, and the Knowledge attachments. It does not
+hold your repositories, logs, startup options, the security witness or the
+files the controller keeps beside the database. One
+[project transfer](docs/authentication.md#move-a-project-between-installations-integration-branch)
+is a different thing.
+
+The commands, API routes and MCP tools in this section belong to the unreleased
+authorization integration build. Versions 0.1.x and 0.2.0 have
+[other commands](#replace-the-released-backup-commands).
+
+### Turn backups on
+
+Automatic copies, and create and restore over the network, are off by default.
+Only the operator of the host sets this policy, with arguments of `start` or
+`service install`. A directory alone enables neither.
+
+```sh
+worktree-control start --backup-dir /private/installation-copies \
+  --backup-interval-seconds 1800 --backup-retain-count 30 \
+  --backup-retain-days 30 --backup-max-bytes 17179869184 \
+  --backup-timeout-seconds 300 --backup-queue-limit 4 \
+  --backup-ui-actions create,restore
+```
+
+`service install --refresh` keeps these options. The interval is 60 to
+2,592,000 seconds. Retention defaults to 30 copies and 30 days, the space
+budget to 16 GiB, the cooperative timeout to 300 seconds and the number of
+pending or running requests to four. These are application limits, independent
+of the limits of the host process. A request that times out publishes no
+successful copy. Filesystem work can run past the timeout until the next check.
+
+`--backup-ui-actions none|create|restore|create,restore` says what a caller may
+do over the network, on top of the permission. It covers the dashboard, the API
+and MCP:
+
+| Value | Allows |
+| --- | --- |
+| `create` | `backup.create`, `backup.remote_reupload` and `backup.remote_retry` |
+| `restore` | `backup.restore` |
+
+Without it those calls answer `backup_policy`. The other operations need only
+the permission. The local operator's CLI is not limited by the option.
+
+`--backup-before-migration` is deprecated in this build. Start no longer
+migrates an existing database, so the option takes no copy and prints a notice.
+`auth fence establish --backup-dir` and `upgrade apply --backup-dir` take the
+maintenance backups instead. Local copies are useful only while the host and
+the filesystem survive; see [remote transfer](#encrypted-remote-transfer).
+
+### Who may use backups
+
+Every backup operation needs `backups:manage` on the installation:
+
+| Caller | How |
+| --- | --- |
+| The local operator | The CLI, with a running or a stopped controller |
+| The installation token, in `token` mode | Dashboard, API and MCP |
+| Anyone who reaches the listeners, in `open` mode | API and MCP, without a credential |
+| A person's account with the `admin` role, in `better-auth` mode | API, with the browser sign-in |
+
+No project role grants it. Agent accounts cannot hold `admin`, so no agent
+reaches backups in `better-auth` mode. In `open` mode everything that can reach
+the API or MCP port can read, preview and, where the option above allows,
+restore the installation. Released versions refused this in `open` mode.
+
+A controller in `legacy` mode serves no backup operation to anyone, the CLI
+included. The schedule still runs, and the commands for a stopped controller
+still work.
+
+The dashboard shows **System → Installation backups** only when you signed in
+with the installation token. It does not offer backups to accounts.
+
+### Commands and routes
+
+The CLI prints JSON. A refusal goes to standard error with exit code 1. Every
+command accepts `--data-dir` and `--state-dir`.
+
+| Command | What it does | Controller |
+| --- | --- | --- |
+| `backup overview` | Copies, recent requests, schedule and limits | running |
+| `backup create [DIRECTORY]` | Request a copy | running; stopped with `DIRECTORY` |
+| `backup preview BACKUP_ID` | Check one copy and say what a restore would do | running |
+| `backup restore BACKUP_ID` | Replace the installation with a catalogued copy | running |
+| `backup restore DIRECTORY` | The same from a directory | stopped |
+| `backup status OPERATION_ID` | One create or restore request | running |
+| `backup status --idempotency-key KEY --request create` or `restore` | The same by its key | running |
+| `backup monitor` | [Finite health probe](#monitor-the-copies) | running |
+| `backup remote status`, `remote retry`, `remote reupload` | [Remote transfer](#encrypted-remote-transfer) | running |
+| `backup remote rebind` | Move transfer to another repository | stopped |
+
+A catalogued copy is one in `--backup-dir`. `overview` lists it with an ID such
+as `backup-<uuid>`, `pre-upgrade-v<n>-<uuid>` or
+`pre-establishment-v<n>-<uuid>`.
+
+Over HTTP use `POST /api/operations/<operation>`; over MCP, on
+[`/mcp/operations`](docs/authentication.md#project-resources-on-mcp-integration-branch),
+use the tools `backup_overview`, `backup_create`, `backup_preview`,
+`backup_restore`, `backup_status`, `backup_monitor`, `backup_remote_status`,
+`backup_remote_reupload` and `backup_remote_retry`. A host path is accepted only
+from the local operator, so the API and MCP name catalogued copies. There is no
+`remote_rebind` over the network.
+
+These examples read and create copies. The HTTP one needs `create` in
+`--backup-ui-actions`.
+
+```sh
+curl --fail-with-body -X POST http://127.0.0.1:47831/api/operations/backup.create \
+  -H "Authorization: Bearer $WTC_INSTALLATION_TOKEN" \
+  -H 'Idempotency-Key: nightly-copy-1' \
+  -H 'Content-Type: application/json' --data '{}'
+```
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"backup_status","arguments":{
+  "request":"create","idempotencyKey":"nightly-copy-1"}}}
+```
+
+### Create a copy
+
+```sh
+worktree-control backup create --idempotency-key before-change-1
+worktree-control backup status --idempotency-key before-change-1 --request create
+```
+
+The answer holds `operationId`, the `backupId` of the new copy and
+`"state": "queued"`. The copy is made after the answer, so read its status until
+it is `succeeded`, `failed` or `interrupted`. When the work starts, the
+controller checks again that whoever asked still holds the permission; if not,
+the copy is `failed`.
+
+Without `--idempotency-key`, `create` and `restore` choose a key and print
+`Idempotency key: …` to standard error before they send anything. Keep it. A key
+is 1 to 128 characters of `A-Z a-z 0-9 . _ : -`. With a running controller the
+same key returns the same request, also a failed or interrupted one. For a new
+attempt use a new key.
+
+The local operator may name a new directory instead of the configured one:
+
+```sh
+worktree-control backup create /private/manual-copy --idempotency-key manual-1
+```
+
+With the controller stopped, a directory is required. The command waits for the
+copy and prints how it ended. Check that `state` is `succeeded`; do not rely on
+the exit code.
+
+### Restore an installation
+
+A restore replaces the whole installation with the copy. Everything saved after
+the copy was made is lost: projects, registrations, Knowledge, attachments,
+accounts, Vault entries and history. Export schedules are suspended.
+
+It also ends all access, including what the copy held: every session, password,
+second factor, installation token (yours too), agent token and role grant.
+Claims are released and running tests are interrupted. The controller stops its
+managed servers, replaces the data and **exits. It stays stopped until someone
+with a shell on the host resumes it.** Do not start without that shell.
+
+**Before you start.** If the installation still works, make a copy of it and
+wait for `succeeded`. That copy is your way back.
+
+1. Find the copy and check it. Preview reads every file, can take several
+   minutes and changes nothing.
+
+   ```sh
+   worktree-control backup overview
+   worktree-control backup preview BACKUP_ID
+   ```
+
+2. Restore it. The confirmation text is fixed.
+
+   ```sh
+   worktree-control backup restore BACKUP_ID \
+     --confirm replace-entire-installation
+   ```
+
+   The command prints the idempotency key, checks the copy and answers
+   `"state": "requested"` with an `operationId`. Write both down. Nothing has
+   been replaced yet.
+
+3. Wait for the controller to stop. After the answer it checks your permission
+   and its security fence once more, drains, replaces the data and exits with
+   code 1. Its terminal or service log says:
+
+   `The controller stopped after the restore (security_fence_recovery_required). On this host, run auth fence inspect, then auth fence resume.`
+
+4. On the host, stop the service. It restarts the controller, which is refused
+   each time until you finish. Skip this for a controller you started in a
+   terminal.
+
+   ```sh
+   worktree-control service stop
+   ```
+
+5. Resume, in this order. Add the same `--data-dir` and `--state-dir` that the
+   controller uses. `--expect` takes the value that the command before it
+   printed.
+
+   ```sh
+   worktree-control auth fence inspect
+   worktree-control auth fence resume --expect <preflight> --mode token
+   worktree-control upgrade inspect
+   worktree-control upgrade apply --expect <plan hash> --backup-dir <dir>
+   worktree-control auth token generate
+   worktree-control service start
+   ```
+
+   Follow the `nextStep` that each command prints. `--mode` is `token`, `open`
+   or `better-auth`, and you choose it now; the restore does not. A resume
+   leaves the [explicit upgrade](docs/authentication.md#the-explicit-upgrade-unreleased-integration-build)
+   pending, also for a copy that was up to date, so run it before you create any
+   credential. `auth token generate` is for `token` mode. In `better-auth`, mode
+   [appoint an administrator](docs/authentication.md#appoint-an-installation-administrator)
+   and [restore sign-in](docs/authentication.md#enroll-or-recover-a-human-account-integration-branch)
+   instead. If systemd refuses to start the service because it was started too
+   often, run `systemctl --user reset-failed worktree-control.service`.
+
+6. Give access back. Issue agent tokens and
+   [grant roles](docs/authentication.md#manage-roles-integration-branch) again,
+   check the restored records, and read the request:
+   `worktree-control backup status <operationId>` shows `verified`. Before you
+   repeat a keyed write made after the copy, check whether its effect already
+   happened.
+
+To go back, restore the copy you made before step 1 in the same way.
+
+### If a restore does not finish as expected
+
+| What you see | What happened | What to do |
+| --- | --- | --- |
+| The answer was lost, or the command or a proxy timed out | It may or may not have been accepted. A connection that closes while the copy is still checked cancels the request | Ask by key: `backup status --idempotency-key KEY --request restore`. `backup_not_found` means nothing was accepted; wait a few minutes and repeat the restore with the same key. `backup_busy` means a check is still running |
+| The controller is gone when you look | It may have replaced the data | Read its log. An `auth fence inspect` that asks for `auth fence resume` confirms it: continue at step 5 |
+| `requested` or `maintenance` | Accepted, the controller still runs or drains | Wait. While it drains, requests are refused as `release_not_eligible` |
+| `executing`, or the host or the controller died during the replacement | The data is the old or the new installation, never a mix | Start the controller with the same options. It finishes the restore and stops at the fence. Continue at step 4 |
+| `failed` | Nothing was replaced. The permission was gone, or the security state could not be read; or the drain failed and the controller exited | Read the log: `backup.restore_refused` with a reason, or `Restore handoff failed`. Fix the cause, then ask again with a **new** key |
+| `interrupted` | The controller stopped before the replacement began. The data is unchanged | Start it and ask again with a **new** key |
+| `verified` | The copy is installed | Finish the steps above |
+
+For 24 hours a repeated key answers with the first answer, `requested`, without
+asking again. That is why a `failed` or `interrupted` restore needs a new key.
+Once a restore succeeded, do not send it again under a new key: that restores a
+second time.
+
+While the controller is stopped after a restore, the offline `backup` commands
+answer `Start the controller to complete restore authentication recovery before
+offline administration.` Step 5 clears this.
+
+A proxy with a short idle timeout can cut a long preview or restore request.
+Preview saves nothing, so run it again. For a restore, ask by key.
+
+### Restore with the controller stopped
+
+This needs no working database. Give the copy as a directory, absolute or
+starting with `./`; a bare copy ID is read as a catalogue ID and refused.
+
+```sh
+worktree-control backup restore /private/manual-copy \
+  --confirm replace-entire-installation --idempotency-key recover-1
+```
+
+Add `--data-dir` and `--state-dir` to restore into another installation. The
+command checks the copy, replaces the data and answers `"state": "verified"`.
+The restored installation is fenced like any other, so continue with step 5.
+If the command was interrupted, run it again with the same key; offline, the
+same key resumes. A running controller answers `backup_offline_required`.
+
+### Refusals
+
+| Reason | Meaning and what to do |
+| --- | --- |
+| `permission_denied` | The caller lacks `backups:manage` |
+| `unknown_mode` | The controller is in `legacy` mode |
+| `invalid_backup_input` | A wrong or missing argument, such as `--confirm` |
+| `backup_path_not_permitted` | Only the local operator names a path |
+| `backup_policy` | Start the controller with the needed `--backup-ui-actions` |
+| `backup_offline_required` | Stop the controller: a restore from a directory and `remote rebind` need it stopped |
+| `backup_destination_not_configured` | No `--backup-dir`, or an offline command without a directory |
+| `remote_backup_not_configured` | Remote transfer is off |
+| `backup_not_found` | No such copy or request. A key finds only your own request |
+| `backup_busy` | Another check or restore is under way, or the controller is stopping. Try again later |
+| `backup_limit`, `backup_limit_<reason>` | A limit of space, history or queue. `<reason>` is for example `queue` or `manual_history` |
+| `backup_limit_restore_history` | 1,024 restore requests are recorded; they need operator review |
+| `backup_invalid` | The copy does not pass its checks, or a retry names the wrong generation |
+| `backup_changed` | The copy changed while it was checked |
+| `backup_request_conflict`, `idempotency_conflict` | The key was used for something else. Use a new one |
+| `backup_failed`, `backups_unavailable` | The controller could not finish. Check the files, the space and the log |
+| `release_not_eligible` | The controller is draining or stopping |
+| `remote_configuration_invalid`, `remote_repository_unverified` | `rebind` cannot use the new repository |
+| `admin_outcome_unknown` | The request was sent and no answer came. Ask by key before you repeat it |
+
+A copy that ended `failed` carries `backup_failed` or `backup_limit`, with the
+measured `limit` when there is one.
+
+### Retention and records
+
+Retention runs only after a successful scheduled backup. Disabling the schedule
+keeps the copies and runs no retention. Manual copies, maintenance backups,
+unknown material, the latest recovery points and every copy that a restore
+named are protected. Retention refuses altered candidates.
+
+Request records are files beside the database, so a restore does not rewind
+them. Copy records are capped at 1,024 manual requests per installation. Old
+schedule records without a remaining copy are pruned beyond the last 50, with a
+durable deadline watermark that prevents a replay. Reaching a cap refuses new
+requests and needs operator review. Interrupted private staging and earlier
+restore generations stay on disk for recovery and use space.
+
+### Monitor the copies
+
+The monitor runs once in a separate CLI process:
 
 ```bash
 worktree-control backup monitor                         # disabled, no probe or alerts
@@ -746,37 +1056,40 @@ worktree-control backup monitor --enabled \
   --warn-after-seconds 2700 --critical-after-seconds 3600 --timeout-ms 5000
 ```
 
-It reads a small, owner-only controller metadata reply without opening SQLite,
-scanning backups, starting the controller or sending notifications. Configure an
-external scheduler and notification delivery separately. Exit codes are `0` for
-healthy or disabled, `1` for warning, `2` for critical and `3` for unknown.
-An enabled probe reports an absent, unreadable, incompatible or timed-out
-controller as unknown. An available controller with both service scheduling and
-remote transfer off produces no stale-backup alerts. Local-only scheduling
-produces no remote alerts; enabled remote transfer is monitored even when copies
-are created manually and the local service schedule is off.
-Thresholds belong to this CLI invocation and cannot modify service policy.
-Invalid invocation options also return safe JSON with `unknown`, exit `3` and
-`invalid_options`, without echoing the arguments or checking the controller.
+It reads a small metadata reply from the running controller's private socket
+without opening SQLite, scanning backups, starting the controller or sending
+notifications. Configure an external scheduler and notification delivery
+separately. Exit codes are `0` for healthy or disabled, `1` for warning, `2` for
+critical and `3` for unknown. An enabled probe reports unknown when the
+controller is absent, unreadable, incompatible or timed out, and also while a
+restore drains it or when it runs in `legacy` mode. A controller with both
+service scheduling and remote transfer off produces no stale-backup alerts.
+Local-only scheduling produces no remote alerts; enabled remote transfer is
+monitored even when copies are created by hand and the schedule is off.
+Thresholds belong to this CLI invocation and cannot change service policy.
+Invalid options also return safe JSON with `unknown`, exit `3` and
+`invalid_options`, without repeating the arguments or checking the controller.
 
-Local and remote ages use the recorded snapshot creation request time, including
-queue delay. A recent upload completion never refreshes the remote data age.
-Failed attempts, unavailable local copy paths, retention errors and maintenance
-are reported separately. The reply contains no filesystem paths, credentials,
-actors or backup contents. It checks recorded evidence and local file types;
-it does not rehash copies, contact the remote repository, or prove restoration.
-`remoteReachability: not-checked` and `recovery: not-measured` preserve those limits.
+Local and remote ages use the time the copy was requested, queue delay included.
+A recent upload never refreshes the age of the remote data. Failed attempts,
+unavailable local copy paths and retention errors are reported separately. The
+reply holds no filesystem paths, credentials, actors or backup contents. It
+checks recorded evidence and local file types; it does not hash copies again,
+contact the remote repository or prove that a restore works.
+`remoteReachability: not-checked` and `recovery: not-measured` say so.
 
-Encrypted transfer defaults to off and is independent of the local schedule.
-The first adapter uses an existing restic HTTPS REST repository. Provision the
-repository and preserve its password outside the source host before enabling
-transfer; Worktree Control never initializes, prunes or changes its keys.
-All policy comes from operator CLI arguments. Only credentials are read from
-private files: a restic repository password file and a JSON file containing
-`{"username":"...","password":"..."}` for the REST server. Keep both files
-in a private directory, owned by the controller user, mode `0600`, without
-symlink or hardlink aliases. The executable must be an absolute, trusted restic
-path. Obtain the repository's cryptographic ID with `restic cat config`.
+### Encrypted remote transfer
+
+Transfer is off by default and independent of the local schedule. The first
+adapter uses an existing restic HTTPS REST repository. Provision the repository
+and keep its password outside the source host before you turn transfer on;
+Worktree Control never initializes, prunes or changes its keys. All policy comes
+from operator CLI arguments. Only credentials are read from private files: a
+restic repository password file and a JSON file with
+`{"username":"...","password":"..."}` for the REST server. Keep both in a
+private directory, owned by the controller user, mode `0600`, without symlink or
+hardlink aliases. The executable must be an absolute, trusted restic path. Get
+the repository's cryptographic ID with `restic cat config`.
 
 ```sh
 worktree-control start --backup-dir /private/installation-copies \
@@ -790,201 +1103,142 @@ worktree-control start --backup-dir /private/installation-copies \
   --backup-remote-upload-kib-per-second 10240
 ```
 
-Use `--backup-remote-ca-file <private-pem-file>` when an explicit CA is required;
-otherwise restic verifies HTTPS using system roots. Userinfo, query strings,
-HTTP and other backends are rejected. Repository/password commands and ambient
-restic credentials or proxy settings are not inherited. TLS and authenticated
-encryption are supplied by [restic](https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html).
+Use `--backup-remote-ca-file <private-pem-file>` when you need an explicit CA;
+otherwise restic verifies HTTPS with the system roots. Userinfo, query strings,
+HTTP and other backends are rejected. Repository and password commands, restic
+credentials of the environment and proxy settings are not inherited. TLS and
+authenticated encryption come from
+[restic](https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html).
 
-New successful installation backups created in the configured catalog are
-eligible while transfer is enabled. Explicit CLI destination copies, migration
-copies and scoped user exports are not automatically transferred. Every upload
-shares the existing single backup/export executor. A stable installation ID,
-backup ID, manifest hash and repository ID fence retries; confirmation reads
-back the authenticated manifest and checks the exact remote file inventory.
-An incomplete snapshot never counts as confirmation. No remote retention is
-performed; the repository owner must manage it separately.
+New successful copies in the configured catalogue are eligible while transfer
+is on. Copies in a directory you named, maintenance backups and scheduled
+exports are not transferred. Every upload shares the single backup and export
+executor. A stable installation ID, backup ID, manifest hash and repository ID
+fence retries; confirmation reads back the authenticated manifest and checks the
+exact remote file inventory. An incomplete snapshot never counts as confirmed.
+Nothing is pruned remotely; the owner of the repository manages that.
 
 ```sh
 worktree-control backup remote status
-worktree-control backup remote retry <backup-id> --generation <next-generation>
+worktree-control backup remote retry BACKUP_ID --generation <next-generation>
 ```
 
-These commands require the running controller's private administrative socket.
-Status separates local success from remote confirmation and always labels
-recovery `not-measured`. Data age uses the conservative local admission time,
-not upload completion. Automatic attempts are bounded per round; an explicit
-retry increments the reported generation by one and admits a fresh bounded
-round. Repeating an accepted generation replays its status. Unknown final
-attempts after a crash first reconcile without authorizing a new upload.
-Pending/failed sources remain protected from local retention, including when
-transfer is disabled. Their limit rejects new catalog backups before copying;
-it never deletes pending data to make room. Local backups with an explicit
-destination remain available for operator rescue. Confirmed receipt history
-compacts only after the source and its durable service operation have retired,
-using the existing service replay fence; latest confirmation remains visible.
+Both need the running controller. The API and MCP offer the same as
+`backup.remote_status` and `backup.remote_retry`; the dashboard does not show
+remote transfer. Status separates local success from remote confirmation and
+always says recovery `not-measured`. Data age uses the local admission time, not
+the end of the upload. Automatic attempts are bounded per round. An explicit
+retry raises the reported `retryGeneration` by one and starts a new bounded
+round; repeating an accepted generation returns its state. After a crash, an
+unknown last attempt is reconciled first, without a new upload. Sources that are
+pending or failed stay protected from local retention, also while transfer is
+off. Their limit refuses new catalogue copies before copying and never deletes
+pending data to make room. Copies in a directory you name stay available for
+rescue. The history of confirmed receipts is compacted only after the source and
+its durable service operation are retired, and the latest confirmation stays
+visible.
 
-`service install --refresh` preserves and revalidates omitted installed local
-and remote settings. Explicit options replace only that setting. Use
-`--unset --backup-interval-seconds` to disable the automatic local schedule,
-or `--backup-remote-disabled` to disable remote transfer;
-this preserves retry material and makes no background connections or alarms.
-Remote policy/status is not available through dashboard, HTTP or MCP actions.
+`service install --refresh` keeps and checks the installed local and remote
+settings you leave out; an explicit option replaces only that setting. Use
+`--unset --backup-interval-seconds` to turn off the local schedule, or
+`--backup-remote-disabled` to turn off remote transfer. That keeps the retry
+material and makes no background connections or alarms.
 
-The cryptographic repository ID fences receipts; changing the HTTPS hostname,
-port, path or trailing slash for that same repository preserves pending work.
-For a different repository ID, stop the controller and explicitly rebind:
+The cryptographic repository ID fences receipts. Changing the HTTPS hostname,
+port, path or trailing slash of the same repository keeps pending work. For
+another repository ID, stop the controller and rebind:
 
 ```sh
 worktree-control backup remote rebind --from <current-destination-id> \
   --target-config /private/backup-secrets/new-restic.json --generation <next-generation>
 ```
 
-Use the active `destinationId` from `backup remote status` for `--from`; it is
-SHA256 of the restic repository ID, not the raw `repositoryId` from `cat config`.
-Prepare the new startup parameters and a maintenance window first. Keep any
-supervised service stopped without automatic restart while changing the binding;
-refresh its configuration before resuming. Rebind does not change the service.
-An enabled startup with stale repository parameters fails closed. An explicit
-`--backup-remote-disabled` startup permits local operation while preserving old
-pins if the new policy cannot yet be installed.
+Take `--from` from `destinationId` in `backup remote status`; it is the SHA256 of
+the restic repository ID, not the raw ID from `cat config`. Prepare the new
+startup options and a maintenance window first. Keep a supervised service
+stopped, without automatic restart, while you change the binding, and refresh
+its definition before you start it. Rebind changes neither. A start with stale
+repository options fails closed. A start with `--backup-remote-disabled` allows
+local operation and keeps the old pins if the new policy cannot be installed
+yet.
 
-The private JSON uses the existing restic configuration fields: `executable`,
-`repository`, `repositoryId`, `passwordFile`, `credentialsFile`, optional `caFile`,
-`uploadKiBPerSecond` and `policy`. The command authenticates the target with a
-read-only repository check under the existing controller and canonical database
-owner locks. Unfinished restores refuse rebind without performing recovery.
-One atomic ledger publication archives all old receipts, confirmations and
-uncertain-source pins. The new target initially has no confirmed protection.
-Matching retries replay the accepted generation; stale or conflicting requests
-refuse. Rebind does not change startup arguments or service configuration: start
-with the new target policy separately. Never delete the ledger to retarget.
+The private JSON has the restic configuration fields `executable`, `repository`,
+`repositoryId`, `passwordFile`, `credentialsFile`, optionally `caFile`,
+`uploadKiBPerSecond` and `policy`. The command checks the target with a
+read-only repository read under the controller lock and the database lock. An
+unfinished restore refuses the rebind. One atomic write archives all old
+receipts, confirmations and pins of uncertain sources. The new target starts
+with no confirmed protection. A matching retry returns the accepted generation;
+a stale or conflicting one is refused. Never delete the ledger to retarget.
 
-At most four archived bindings and a 4MiB ledger are retained. Limits refuse
-new publication without dropping evidence. Private `backup remote status`
-separates active destination/generation/confirmation from archived receipt and
-pin counts. Historic receipts prevent automatic uploads of old copies. To
-select one archived source still present in the configured catalog:
+At most four archived bindings and a 4 MiB ledger are kept. At a limit, new
+publications are refused and no evidence is dropped. `backup remote status`
+shows the active destination, generation and confirmation apart from the counts
+of archived receipts and pins. Old receipts keep old copies from uploading by
+themselves. To send one archived source that is still in the catalogue:
 
 ```sh
-worktree-control backup remote reupload <backup-id>
+worktree-control backup remote reupload BACKUP_ID
 ```
 
-This requires the running controller's private administrative socket and verifies
-the archived manifest identity and original data age. Duplicate admission is
-idempotent; failed transfers require an explicit retry generation. Confirmation
-on the new target never releases an uncertain old-target pin. Disabled transfer
-preserves this material without making background connections.
+It needs the running controller and verifies the archived manifest and the
+original data age. Asking twice changes nothing; a failed transfer needs an
+explicit retry generation. A confirmation on the new target never releases an
+uncertain pin of the old one.
 
-Reconciliation inventories at most 256 matching snapshots in 512KiB, then
-validates at most 32 new candidates per pass. Authenticated ID/tree proofs and
-budgets persist across restart and inventory reordering. Only a full successful
-authenticated mismatch proves a partial copy; errors, malformed or truncated
-output remain unknown and cannot authorize another write. Read output is bounded
-to 256MiB per pass and eight automatic passes (2GiB reserved total), preserving
-the per-command 8MiB manifest and 64MiB tree limits. Upload progress has a separate
-64MiB bound. Global proof limits are 256 per receipt and 1,024 across all bindings.
-Confirmation and rebind discard disposable proof/inventory caches while retaining
-receipts, original identities, budget counters, confirmations and uncertain pins.
-Continuations share the existing executor and configured retry spacing.
+Reconciliation lists at most 256 matching snapshots in 512 KiB, then validates
+at most 32 new candidates per pass. Authenticated ID and tree proofs and budgets
+survive a restart and a reordered inventory. Only a full successful
+authenticated mismatch proves a partial copy; errors and malformed or truncated
+output stay unknown and allow no further write. Read output is bounded to
+256 MiB per pass and eight automatic passes (2 GiB reserved in total), within
+the 8 MiB manifest and 64 MiB tree limits per command. Upload progress has a
+separate 64 MiB bound. Proofs are limited to 256 per receipt and 1,024 across
+all bindings. Confirmation and rebind discard the proof and inventory caches and
+keep receipts, original identities, budget counters, confirmations and uncertain
+pins. Continuations share the executor and the retry spacing.
 
-Changed inventory fails closed as `remote_inventory_changed` until an explicit
-`backup remote retry <backup-id> --generation <next-generation>` renews the
-inventory fence and budgets while retaining stable source identity and proofs.
-This also handles an uncertain upload that may already have created a snapshot:
-renewal authenticates the current inventory before any new write. Multiple
-complete candidates, unknown reads or exhausted capacity leave the source
-protected. The application never runs `forget`, `prune` or remote deletion.
-Keep local rescue material and use separately held maintenance credentials for
-any independent repository investigation; do not remove unknown or last copies.
+A changed inventory fails closed as `remote_inventory_changed` until a
+`backup remote retry BACKUP_ID --generation <next-generation>` renews the
+inventory fence and budgets while keeping the source identity and proofs. The
+same applies to an uncertain upload that may already have made a snapshot: the
+renewal reads the current inventory before any new write. Several complete
+candidates, unknown reads or exhausted capacity leave the source protected. The
+application never runs `forget`, `prune` or a remote deletion. Keep local rescue
+copies, and use separately held maintenance credentials to investigate a
+repository. Do not remove unknown or last copies.
 
-To recover, use a trusted restic and separately held repository password/backend
-credentials to restore the full confirmed snapshot ID into an empty private
-directory (`restic restore <snapshot-id> --target <directory> --verify`). Run
-`worktree-control backup restore <directory> --data-dir <fresh-data-dir>
---state-dir <fresh-state-dir>` with the controller stopped. The existing restore
-validates schema, integrity, references and attachments before publication.
-Check restored records and attachment bytes through authenticated clients,
-rotate credentials after an incident, and configure startup policy separately.
-Keep the source/current state before any rollback after new writes. A transfer
-receipt is not a recovery drill or a host-loss RPO/RTO guarantee: the finite monitor reports ledger metadata, while operational key custody and
-real-host recovery measurements require a separate operator rehearsal. The
-installed upgrade/recovery fixture described below provides isolated evidence.
+To recover, use a trusted restic and the separately held repository password and
+backend credentials to restore the full confirmed snapshot ID into an empty
+private directory (`restic restore <snapshot-id> --target <directory> --verify`).
+Then [restore from that directory](#restore-with-the-controller-stopped) with
+new `--data-dir` and `--state-dir`. Check restored records and attachment bytes
+through authenticated clients, rotate credentials after an incident and set the
+startup policy separately. Keep the source state before any rollback after new
+writes. A transfer receipt is not a recovery drill or a guarantee of recovery
+after a host loss: the monitor reports ledger metadata, and key custody and
+recovery time on a real host need a rehearsal by the operator.
 
-Automatic backups and browser create/restore actions default to off. Only the
-installation operator selects policy, through `start` or `service install`
-arguments. A directory alone enables neither automation nor web actions.
+### Replace the released backup commands
 
-```sh
-worktree-control start --backup-dir /private/installation-copies \
-  --backup-interval-seconds 1800 --backup-retain-count 30 \
-  --backup-retain-days 30 --backup-max-bytes 17179869184 \
-  --backup-timeout-seconds 300 --backup-queue-limit 4 \
-  --backup-ui-actions create,restore
-```
+Versions 0.1.x and 0.2.0 keep the commands on the left. The integration build
+has no alias for them.
 
-The same options are preserved by `service install --refresh`. The interval is
-60–2,592,000 seconds. Retention defaults to 30 copies and 30 days; the budget
-defaults to 16 GiB, the cooperative execution timeout to 300 seconds, and the
-pending/running request bound to four. These are application limits, independent
-of host process limits. A timed-out operation cannot publish a successful copy;
-synchronous filesystem work may take longer before reaching its next limit check.
+| 0.1.x and 0.2.0 | Integration build |
+| --- | --- |
+| `backup now` | `backup create` |
+| `backup list` | `backup overview` |
+| `backup restore ID` or `DIRECTORY` | the same with `--confirm replace-entire-installation` |
+| `backup status --idempotency-key KEY` | `backup status --idempotency-key KEY --request create` |
+| `backup status BACKUP_ID --idempotency-key KEY` | `backup status --idempotency-key KEY --request restore`, or `backup status OPERATION_ID` |
+| `GET /api/backups` | `POST /api/operations/backup.overview` |
+| `POST /api/backups` | `backup.create`, `backup.preview`, `backup.restore`, `backup.status` under `/api/operations/` |
+| Socket commands `backup`, `backup-remote`, `backup-monitor` | `/api/operations/backup.*` on the socket |
 
-`--backup-before-migration` is deprecated in this build: start no longer
-migrates an existing database, so the flag takes no copy and prints a notice;
-`auth fence establish --backup-dir` and `upgrade apply --backup-dir` take the
-maintenance backups instead. This local policy does not enable remote transfer
-or attachment store garbage collection. Configure the optional remote transfer
-separately as described above. Local copies require a surviving host and
-filesystem to be useful.
-
-```sh
-worktree-control backup now --idempotency-key operator-request-1
-worktree-control backup status --idempotency-key operator-request-1
-worktree-control backup list
-worktree-control backup create /private/manual-copy --idempotency-key manual-1
-worktree-control backup restore backup-<uuid> --idempotency-key restore-1
-worktree-control backup status backup-<uuid> --idempotency-key restore-1
-```
-
-Online CLI administration uses the existing owner-only Unix socket. A missing
-channel refuses the operation without opening another SQLite owner. Online
-restore selects an ID from the configured catalog. Offline `backup create` and
-`backup restore` still accept a directory under the singleton lock; restore
-requires explicit local administration. Keep the same idempotency key when
-retrying a request. Failed or interrupted backup keys return their original
-result; a new attempt requires a new key.
-
-The operator dashboard is under **System → Installation backups**. It requires
-the current installation token. Legacy pairing, project credentials and open
-mode cannot browse or operate installation backups. Policy is read-only;
-`--backup-ui-actions none|create|restore|create,restore` controls the two web
-mutations. The list reports verification at publication; restore preview and
-admission independently validate the complete artifact again.
-
-Online catalog restore explicitly replaces the entire installation and loses
-later changes.
-A durable receipt precedes maintenance. Maintenance stops owned managed processes
-and finite tests, closes SQLite, executes the recoverable replacement, and
-rebuilds the controller with the same startup arguments. Current installation
-authentication is fenced outside the restored database. Restored sessions and
-scoped credentials are revoked; issue fresh credentials after reconnecting.
-Offline CLI access is refused while an executing handoff still needs this fence;
-start the controller to complete recovery first. Offline directory restore
-preserves credentials and grants from the snapshot; inspect and revoke stale
-credentials/grants as needed before exposing the recovered installation.
-Use **Refresh status** after a disconnect, or retry the retained request with its
-original key. This never repeats an already completed restore.
-
-Retention runs only after a successful scheduled backup. Disabling the schedule
-preserves copies and runs no retention. Manual copies, pre-migration copies,
-unknown material, the latest recovery points and all admitted restore sources
-are protected. Retention refuses altered candidates. Operation records stay
-outside SQLite, capped at 1,024 per installation. Old service records without
-remaining copies are pruned beyond the last 50, with a durable deadline watermark
-preventing replay. Manual idempotency records remain; reaching the cap refuses new
-admission and requires operator review. Interrupted private staging and previous
-restore generations remain available for recovery and may consume disk.
+Also changed: a key may have at most 128 characters (it was 256); a stopped
+`backup create DIRECTORY` prints the status of the request, not the manifest;
+and `backup restore` answers with a request status instead of the text
+`Backup restored.`
 
 ## Roadmap
 
