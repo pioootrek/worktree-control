@@ -33,6 +33,8 @@ import { createCoordination, isCoordinationOperation, type CoordinationCredentia
 import { answerSubscription, installEventStreams, isEventSubscription, quiet, type FixtureEventSubscriptions } from "./event-fixture";
 import { answerSystem, createSystem, isSystemOperation, type FixtureSystem, type RetainedAnswers, type SystemCall, type SystemRegistration, type SystemStore } from "./system-fixture";
 import { answerBackups, createBackups, isBackupOperation, type BackupCall, type FixtureBackups } from "./backup-fixture";
+import { answerWorkers, createWorkers, isWorkerRegistration, workersOf, type FixtureWorkers, type WorkerCall, type WorkerStore } from "./worker-fixture";
+import type { ProjectWorker } from "../../src/shared/contracts/remote-results";
 import { answerUserBackups, createUserBackups, isUserBackupOperation, type FixtureUserBackups, type UserBackupCall } from "./user-backup-fixture";
 import { answerVault, createVault, isVaultOperation, type FixtureVault, type VaultCall } from "./vault-fixture";
 import {
@@ -271,6 +273,8 @@ export interface AccountFixture {
   userBackups: FixtureUserBackups;
   /** The installation backups (D3-11): what is stored, every call as it arrived, and a test's controls. */
   backups: FixtureBackups;
+  /** The workers (D3-12): what is registered, every registration as it arrived, and a test's controls. */
+  workers: FixtureWorkers;
   /** The event subscriptions as they arrived, and a test's refusal of the next ones. */
   events: FixtureEventSubscriptions;
   /** The installation's server limit and occupied slots. */
@@ -547,7 +551,7 @@ function answerMetrics(projects: readonly FixtureProject[], body: unknown): { st
  * (`p:<projectId>`); a cursor is the last key of the page before it.
  */
 export function answerProjectRead(projects: FixtureProject[], accountId: string, operation: string, body: Record<string, unknown>,
-  freshLogin: SessionDescription["freshLogin"] = STALE_LOGIN, installation: readonly InstallationPermission[] = []): { status: number; json: unknown } | null {
+  freshLogin: SessionDescription["freshLogin"] = STALE_LOGIN, installation: readonly InstallationPermission[] = [], workers?: (projectId: string) => ProjectWorker[]): { status: number; json: unknown } | null {
   const described = [...projects].sort((left, right) => (left.projectId < right.projectId ? -1 : 1));
   // The project reads release only projects the account may read; `session.describe` lists every grant, so a
   // project held through `secrets:*` alone is described but never listed or read.
@@ -594,6 +598,7 @@ export function answerProjectRead(projects: FixtureProject[], accountId: string,
         projectId: asProject(project.projectId), name: project.name, status: project.status, revision: project.revision ?? 1,
         writable: permissionsOf(project).includes("knowledge:write"), compact,
         registrations: registrations.map(entry => (compact ? summary(entry) : detail(entry, permissionsOf(project)))), registrationsTruncated: truncated,
+        ...(workers && !compact && permissionsOf(project).includes("tests:run") ? { workers: workers(project.projectId) } : {}),
       };
       return { status: 200, json };
     }
@@ -1281,6 +1286,16 @@ function systemStoreOf(fixture: AccountFixture): SystemStore {
 const cookieSessions = new WeakMap<object, string>();
 
 /** The operations the project store answers; everything else under `/api/operations/` is account administration. */
+/** The workers' view of the fixture: who may register them, and which agent account executes where. */
+const workerStoreOf = (fixture: AccountFixture): WorkerStore => ({
+  mode: "account", manages: fixture.installationPermissions.includes("workers:manage"), freshLogin: fixture.freshLogin.state === "satisfied",
+  status: projectId => fixture.projects.find(project => project.projectId === projectId)?.status ?? null,
+  executes(accountId) {
+    const account = fixture.accountOperations.accounts.get(accountId);
+    return account?.kind === "agent" && account.status === "active" ? account.roles.projects.filter(({ roles }) => (roles as readonly string[]).includes("executor")).map(({ projectId }) => projectId) : null;
+  },
+});
+
 const PROJECT_READS = new Set(["session.describe", "project.list", "project.status", "project.worktrees"]);
 
 /** Loads the real static export into Chromium against the closed account API fixture. */
@@ -1323,6 +1338,7 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     vault: { ...createVault(), actor: { kind: "account", accountId: "acct-1" } },
     userBackups: createUserBackups(),
     backups: createBackups(),
+    workers: createWorkers(),
     events: { calls: [], refusal: null },
     serverCapacity: { enabled: false, limit: 2, used: 0, available: null, holders: [] },
     testQueue: { limit: 1, running: 0, queued: 0 },
@@ -1433,6 +1449,11 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
         authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, coordination: headers["coordination-session"] ?? null,
       } : null;
       if (backupCall) fixture.backups.calls.push(backupCall);
+      const workerCall: WorkerCall | null = operation !== null && isWorkerRegistration(operation) ? {
+        body, idempotencyKey: headers["idempotency-key"] ?? null,
+        authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, coordination: headers["coordination-session"] ?? null,
+      } : null;
+      if (workerCall) fixture.workers.calls.push(workerCall);
       if (fixture.holds.has(url.pathname)) { held.push({ path: url.pathname, route }); return; }
       const fail = (status: number, code: string) => route.fulfill({ status, json: { code, error: `Fixture ${code}` } });
       const requireSession = () => {
@@ -1579,7 +1600,7 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
               const refused = fixture.coordination.admit(request, operation, cookieCredential());
               if (refused) return reply(refused);
               const answer = fixture.projectReadOverride?.(projectCall)
-                ?? answerProjectRead(fixture.projects, fixture.session!.principal.id, operation, projectCall.body, fixture.freshLogin, fixture.installationPermissions);
+                ?? answerProjectRead(fixture.projects, fixture.session!.principal.id, operation, projectCall.body, fixture.freshLogin, fixture.installationPermissions, projectId => workersOf(fixture.workers, projectId, workerStoreOf(fixture)));
               return reply(answer ?? publicError("not_found", 404, "operation_not_found", "none", null));
             }
             if (lifecycleCall) {
@@ -1713,6 +1734,15 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
               const refused = leaked ? publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null)
                 : fixture.coordination.admit(request, operation, cookieCredential());
               const answer = await answerBackups(fixture.backups, backupCall, refused, () => new Set(fixture.installationPermissions), retainedSystem, fixture.errors);
+              return (answer === "abort" ? route.abort("connectionreset")
+                : route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } })).catch(() => undefined);
+            }
+            if (workerCall) {
+              const leaked = workerCall.authorization !== null || workerCall.productToken !== null;
+              if (leaked) fixture.errors.push("A worker registration carried a credential header");
+              const refused = leaked ? publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null)
+                : fixture.coordination.admit(request, operation, cookieCredential());
+              const answer = await answerWorkers(fixture.workers, workerCall, refused, () => workerStoreOf(fixture), retainedSystem, fixture.errors);
               return (answer === "abort" ? route.abort("connectionreset")
                 : route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } })).catch(() => undefined);
             }

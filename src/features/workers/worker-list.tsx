@@ -41,11 +41,13 @@ export function WorkerStanding({ worker, mode, now }: { worker: ProjectWorker; m
 /** A withdrawal that was not confirmed; the same request is sent again while its outcome is open. */
 interface Withdrawal { worker: ProjectWorker; input: RegisterInput; key: string; failure: WorkersFailure }
 
-export function WorkerList({ session, workers, projectId, mode, editable, places, notify, onChanged, onEdit, onSetup }: {
+export function WorkerList({ session, workers, projectId, mode, manage, editable, places, notify, onChanged, onEdit, onSetup }: {
   session: WorkersSession;
   workers: readonly ProjectWorker[];
   projectId: string;
   mode: WorkerMode;
+  manage: boolean;
+  /** An archived project only lets its workers go. */
   editable: boolean;
   places: WorkerPlaces;
   notify: (message: string) => void;
@@ -108,10 +110,10 @@ export function WorkerList({ session, workers, projectId, mode, editable, places
                   {typeof worker.accountId === "string" && <p className="flex min-w-0 items-start gap-1.5 text-xs text-muted-foreground"><UserCog aria-hidden className="mt-px size-3.5 shrink-0" /><span className="min-w-0 wrap-anywhere">{t("workers.signsInAs", { account: worker.accountId })}</span></p>}
                 </div>
                 <Presets ids={worker.presetIds} />
-                {editable && (
+                {manage && (
                   <div className="flex flex-wrap items-center gap-2 @3xl:justify-end">
-                    <Button type="button" variant="outline" size="sm" aria-label={t("workers.setupOf", { name })} onClick={() => onSetup(worker)} data-worker-setup><Wrench aria-hidden />{t("workers.setup")}</Button>
-                    <Button type="button" variant="outline" size="sm" aria-label={t("workers.editOf", { name })} onClick={() => onEdit(worker)} data-worker-edit><Pencil aria-hidden />{t("workers.edit")}</Button>
+                    {editable && <Button type="button" variant="outline" size="sm" aria-label={t("workers.setupOf", { name })} onClick={() => onSetup(worker)} data-worker-setup><Wrench aria-hidden />{t("workers.setup")}</Button>}
+                    {editable && <Button type="button" variant="outline" size="sm" aria-label={t("workers.editOf", { name })} onClick={() => onEdit(worker)} data-worker-edit><Pencil aria-hidden />{t("workers.edit")}</Button>}
                     {withdrawable(worker, mode) && (
                       <Button type="button" variant="ghost" size="sm" aria-label={t("workers.withdrawOf", { name })} disabled={pending !== null} onClick={event => { opener.current = event.currentTarget; setAsked(worker); }} data-worker-withdraw>
                         {pending === workerId ? <Busy /> : <Trash2 aria-hidden />}{t("workers.withdraw")}

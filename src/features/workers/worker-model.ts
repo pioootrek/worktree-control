@@ -116,8 +116,13 @@ export function showsRegistered(workers: readonly ProjectWorker[], input: Regist
   return worker !== undefined && worker.name === input.name && samePresets(worker.presetIds, input.presetIds) && worker.accountId === executor && (executor !== null || worker.ready);
 }
 
-/** What the other machine has to do after a registration: everything, its new presets, its new token, or nothing. */
-export type SetupReason = "new" | "presets" | "executor";
+/** What the other machine has to do after a registration: everything, one more project, its new presets, its new token, or nothing. */
+export type SetupReason = "new" | "first" | "joined" | "presets" | "executor";
+/**
+ * What a new worker turns out to be once the list names it. A machine that has reported before works for another project
+ * already: it only lacks this one.
+ */
+export const setupOnceListed = ({ lastContactAt }: ProjectWorker, reason: SetupReason | null): SetupReason | null => (reason !== "new" ? reason : lastContactAt === null ? "first" : "joined");
 export function setupAfter(before: ProjectWorker | null, input: RegisterInput): SetupReason | null {
   if (before === null) return "new";
   if (changesExecutor(before, input) || !before.ready) return "executor";
@@ -134,16 +139,18 @@ export const presetOffers = (known: readonly string[], workers: readonly Project
 export const BLANKS = ["CONTROLLER_ADDRESS", "TOKEN_FILE", "WORKSPACE_DIRECTORY", "LOCAL_PROJECT_ID", "CLONE_DIRECTORY"] as const;
 export type Blank = (typeof BLANKS)[number];
 
+type Configured = Pick<ProjectWorker, "workerId" | "presetIds">;
+const mapping = ({ presetIds }: Configured, projectId: string) => ({ projectId, localProjectId: "LOCAL_PROJECT_ID", sourceCachePath: "/CLONE_DIRECTORY", sourceRemote: "origin", presetIds });
+/** What a machine that already has a configuration adds to its `mappings`. */
+export const workerMapping = (worker: Configured, projectId: string): string => JSON.stringify(mapping(worker, projectId), null, 2);
 /** The file the worker starts with (`remoteVerificationConfigSchema`). An open installation gives it no token file. */
-export function workerConfiguration({ workerId, presetIds }: Pick<ProjectWorker, "workerId" | "presetIds">, projectId: string, mode: WorkerMode): string {
-  return JSON.stringify({
-    version: 1,
-    worker: {
-      workerId, origin: "https://CONTROLLER_ADDRESS", ...(mode === "open" ? {} : { tokenFile: "/TOKEN_FILE" }), workspaceRoot: "/WORKSPACE_DIRECTORY",
-      mappings: [{ projectId, localProjectId: "LOCAL_PROJECT_ID", sourceCachePath: "/CLONE_DIRECTORY", sourceRemote: "origin", presetIds }],
-    },
-  }, null, 2);
-}
+export const workerConfiguration = (worker: Configured, projectId: string, mode: WorkerMode): string => JSON.stringify({
+  version: 1,
+  worker: {
+    workerId: worker.workerId, origin: "https://CONTROLLER_ADDRESS", ...(mode === "open" ? {} : { tokenFile: "/TOKEN_FILE" }), workspaceRoot: "/WORKSPACE_DIRECTORY",
+    mappings: [mapping(worker, projectId)],
+  },
+}, null, 2);
 
 /** `text` in pieces, each blank on its own so that the page can mark it. */
 export function withBlanks(text: string): { text: string; blank: Blank | null }[] {

@@ -1,7 +1,7 @@
 "use client";
 
 import { RefreshCw, ServerCog } from "lucide-react";
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Verdict } from "@/components/verdict";
@@ -16,7 +16,7 @@ import type { ProjectWorker } from "@/shared/contracts/remote-results";
 import type { SentRegistration } from "./saved-steps";
 import { useAgents } from "./use-agents";
 import { useRegistration } from "./use-registration";
-import { useWorkers } from "./use-workers";
+import { useWorkers, type ObserveWorkers } from "./use-workers";
 import { useWorkersSession } from "./use-workers-session";
 import { WorkerForm } from "./worker-form";
 import { WorkerList } from "./worker-list";
@@ -46,7 +46,8 @@ export function WorkersView({ credential, coordination, onSessionLost, owner, mo
   const { t } = useI18n();
   const { projectId } = project;
   const session = useWorkersSession({ credential, tab: coordination, onSessionLost });
-  const { value, askedAt, receivedAt, failure, loading, refresh } = useWorkers(session, projectId);
+  const observer = useRef<ObserveWorkers | null>(null);
+  const { value, receivedAt, failure, loading, refresh } = useWorkers(session, projectId, observer);
   const workers = value ?? NO_WORKERS;
   const { move } = useFocusPlace();
 
@@ -55,8 +56,9 @@ export function WorkersView({ credential, coordination, onSessionLost, owner, mo
     notify(t(reason === "new" ? "workers.saved.new" : "workers.saved.changed", { name: input.name }));
     move(...(reason === null ? [PLACES.edit(input.workerId), PLACES.register] : [PLACES.heading]));
   }, [move, notify, refresh, t]);
-  const registration = useRegistration({ session, owner, projectId, workers, askedAt, onAccepted: accepted });
-  const { step, edit, close, showSetup } = registration;
+  const registration = useRegistration({ session, owner, projectId, workers, onAccepted: accepted, onOpen: refresh });
+  const { step, edit, close, showSetup, observe } = registration;
+  useEffect(() => { observer.current = observe; }, [observe]);
   const editable = manage && !project.archived;
   const shown = editable ? step : null;
   const agents = useAgents(projectId, onSessionLost, editable && mode === "account" && shown !== null);
@@ -101,7 +103,7 @@ export function WorkersView({ credential, coordination, onSessionLost, owner, mo
   } else if (value.length === 0) {
     content = (
       <ViewEmpty title={t("workers.none")} action={register}
-        description={<>{t("workers.what")}{!editable && <span className="mt-1 block">{t(manage ? "workers.archived" : "workers.askAdministrator")}</span>}</>} />
+        description={<>{t("workers.what")}{!editable && <span className="mt-1 block">{t(manage ? "workers.archivedEmpty" : "workers.askAdministrator")}</span>}</>} />
     );
   } else {
     content = (
@@ -110,7 +112,7 @@ export function WorkersView({ credential, coordination, onSessionLost, owner, mo
           action={<div className="flex flex-wrap items-center gap-2"><Button type="button" variant="ghost" size="icon" aria-label={t("workers.refresh")} title={t("workers.refresh")} onClick={refresh}><RefreshCw aria-hidden /></Button>{register}</div>} />
         {blocked !== null && editable && <p id="workers-full" className="max-w-prose text-sm text-muted-foreground">{blocked}</p>}
         {manage && project.archived && <p className="max-w-prose text-sm text-muted-foreground">{t("workers.archived")}</p>}
-        <WorkerList session={session} workers={value} projectId={projectId} mode={mode} editable={editable} places={places} notify={notify} onChanged={refresh} onEdit={change} onSetup={setup} />
+        <WorkerList session={session} workers={value} projectId={projectId} mode={mode} manage={manage} editable={editable} places={places} notify={notify} onChanged={refresh} onEdit={change} onSetup={setup} />
         <p className="max-w-prose text-xs text-pretty text-muted-foreground">{t("workers.what")}</p>
       </>
     );

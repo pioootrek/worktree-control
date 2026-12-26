@@ -1,26 +1,29 @@
 import { FAILURE_KEYS, reasonKey, type FailureKind } from "@/features/projects/project-management-model";
 import type { Translate, TranslationKey } from "@/i18n/messages";
-import { INSTALLATION_MAX_WORKERS, PROJECT_MAX_WORKERS, WORKER_MAX_PRESETS } from "@/shared/contracts/remote-operations";
+import { INSTALLATION_MAX_WORKERS, PROJECT_MAX_WORKERS, WORKER_MAX_PRESETS, WORKER_MAX_PROJECTS } from "@/shared/contracts/remote-operations";
 import type { Standing, WorkerMode, WorkerProblem } from "./worker-model";
 
 const REASON_KEYS: Readonly<Record<string, TranslationKey>> = Object.freeze({
   worker_executor_differs: "workers.reason.executorDiffers",
-  worker_limit: "workers.reason.limit",
+  installation_worker_limit: "workers.reason.limit",
   project_worker_limit: "workers.reason.projectLimit",
-  account_not_found: "workers.reason.account",
-  account_disabled: "workers.reason.account",
-  account_not_agent: "workers.reason.account",
+  worker_project_limit: "workers.reason.workerLimit",
+  worker_account_unavailable: "workers.reason.account",
+  worker_account_required: "workers.reason.mode",
+  worker_account_not_supported: "workers.reason.mode",
+  worker_unavailable: "workers.reason.gone",
   project_archived: "workers.reason.archived",
   permission_denied: "workers.reason.denied",
   idempotency_conflict: "workers.reason.keyUsed",
   invalid_remote_input: "workers.reason.invalid",
 });
+const LIMITS: Readonly<Record<string, number>> = Object.freeze({ installation_worker_limit: INSTALLATION_MAX_WORKERS, project_worker_limit: PROJECT_MAX_WORKERS, worker_project_limit: WORKER_MAX_PROJECTS });
 
 /** What a refused registration says: its own reason where there is one, otherwise its kind and reason. */
 export function registrationFailureText(kind: Exclude<FailureKind, "session">, reason: string | null, t: Translate): string {
   if (kind === "committed" || kind === "unknown") return t("workers.open");
   if (kind === "freshLogin") return t("accountAdmin.error.loginStale");
-  if (reason !== null && Object.hasOwn(REASON_KEYS, reason)) return t(REASON_KEYS[reason]!, { most: reason === "worker_limit" ? INSTALLATION_MAX_WORKERS : PROJECT_MAX_WORKERS });
+  if (reason !== null && Object.hasOwn(REASON_KEYS, reason)) return t(REASON_KEYS[reason]!, { most: LIMITS[reason] ?? 0 });
   const other = reasonKey(reason);
   return other === null ? t(FAILURE_KEYS[kind]) : `${t(FAILURE_KEYS[kind])} ${t(other)}`;
 }

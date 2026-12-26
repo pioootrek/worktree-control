@@ -18,6 +18,8 @@ import type { TestRunOperationId } from "../../src/shared/contracts/test-run-ope
 import { answerSubscription, installEventStreams, isEventSubscription, quiet, type FixtureEventSubscriptions } from "./event-fixture";
 import { answerSystem, createSystem, disabledDiagnostics, isSystemOperation, type FixtureSystem, type SystemStore } from "./system-fixture";
 import { answerBackups, createBackups, isBackupOperation } from "./backup-fixture";
+import { answerWorkers, createWorkers, isWorkerRegistration, workersOf, type WorkerStore } from "./worker-fixture";
+import type { ProjectWorker } from "../../src/shared/contracts/remote-results";
 import { answerUserBackups, createUserBackups, isUserBackupOperation } from "./user-backup-fixture";
 import { answerVault, createVault, isVaultOperation, type FixtureVault } from "./vault-fixture";
 import {
@@ -233,7 +235,7 @@ function installationCredential(request: Request, openMode: boolean, accepted: r
  * `project.worktrees` answers one registration with its insights, 64 trees at a time in the fixture's order; a page
  * after a tree that is gone is `resource_changed`.
  */
-export function fixtureRegistryAnswer(request: Request, operation: string, data: FixtureDashboard, registry: FixtureRegistry, openMode: boolean): OperationAnswer {
+export function fixtureRegistryAnswer(request: Request, operation: string, data: FixtureDashboard, registry: FixtureRegistry, openMode: boolean, workers?: (projectId: string) => ProjectWorker[]): OperationAnswer {
   const headers = request.headers();
   if (!/^application\/json\b/i.test(headers["content-type"] ?? "")) return invalidRequest();
   let body: unknown;
@@ -289,7 +291,7 @@ export function fixtureRegistryAnswer(request: Request, operation: string, data:
     });
     return { status: 200, json: {
       projectId: entry.project.projectId, name: entry.project.name, status: entry.project.status ?? "active", revision: entry.project.revision ?? 1, writable: true,
-      compact: input.compact, registrations, registrationsTruncated: rest.length > MAX_PROJECT_REGISTRATIONS,
+      compact: input.compact, registrations, registrationsTruncated: rest.length > MAX_PROJECT_REGISTRATIONS, ...(input.compact || !workers ? {} : { workers: workers(entry.project.projectId) }),
     } };
   }
   if (operation === "project.worktrees") {
@@ -708,6 +710,11 @@ export async function mountDashboard(
   const vault = Object.assign(createVault(), options.vault);
   const userBackups = createUserBackups();
   const backups = createBackups();
+  const workers = createWorkers();
+  const workerStore = (): WorkerStore => ({
+    mode: openMode ? "open" : "token", manages: true, freshLogin: true, executes: () => null,
+    status: projectId => { const project = registry.projects?.find(entry => entry.projectId === projectId); return project ? project.status ?? "active" : null; },
+  });
   const systemStore = (): SystemStore => ({
     capacity: data.capacity, installationPermissions: new Set(installationPermissions),
     registrations: data.projects.filter(({ project }) => !registry.unlisted?.includes(project.id)).map(snapshot => {
@@ -1031,6 +1038,13 @@ export async function mountDashboard(
           const answer = await answerUserBackups(userBackups, call, coordination.admit(request, operation, credential), store, retained, errors);
           return (answer === "abort" ? route.abort("connectionreset") : route.fulfill({ status: answer.status, json: answer.json })).catch(() => undefined);
         }
+        // The registration of a worker (D3-12), recorded apart as well; `project.status` names the workers.
+        if (isWorkerRegistration(operation)) {
+          const call = callOf(request, operation, body);
+          workers.calls.push(call);
+          const answer = await answerWorkers(workers, call, coordination.admit(request, operation, credential), workerStore, retained, errors);
+          return (answer === "abort" ? route.abort("connectionreset") : route.fulfill({ status: answer.status, json: answer.json })).catch(() => undefined);
+        }
         // Installation backups (D3-11), recorded apart as well.
         if (isBackupOperation(operation)) {
           const call = { ...callOf(request, operation, body), operation };
@@ -1045,7 +1059,7 @@ export async function mountDashboard(
         const custom = refused ? null : await options.operationApi?.(request, operation) ?? null;
         // The browser may abort a superseded read before the fixture answers.
         if (custom === "abort") return route.abort("failed").catch(() => undefined);
-        const answer = refused ?? custom ?? fixtureRegistryAnswer(request, operation, data, registry, openMode);
+        const answer = refused ?? custom ?? fixtureRegistryAnswer(request, operation, data, registry, openMode, projectId => workersOf(workers, projectId, workerStore()));
         return route.fulfill({ status: answer.status, json: answer.json, ...(answer.headers ? { headers: answer.headers } : {}) }).catch(() => undefined);
       }
       // The registration configuration routes and the cookie configuration route are retired (D3-6): configuration uses the operations.
@@ -1096,7 +1110,7 @@ export async function mountDashboard(
   await page.goto(options.openWithToken === false ? `${origin}/` : `${origin}/#token=${accessToken}`);
   await quiet(page);
   return {
-    requests, errors, operations, scans, metricsCalls, coordination, mutations, configuration, tests, system, vault, userBackups, backups, events,
+    requests, errors, operations, scans, metricsCalls, coordination, mutations, configuration, tests, system, vault, userBackups, backups, workers, events,
     /** The installation runs in open mode from now on: a request with a credential is refused as such. */
     openInstallation: () => { openMode = true; },
   };

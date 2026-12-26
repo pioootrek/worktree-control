@@ -13,7 +13,7 @@ import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import type { ProjectWorker } from "@/shared/contracts/remote-results";
 import type { Agents } from "./use-agents";
-import { BLANKS, standingOf, withBlanks, workerConfiguration, type SetupReason, type WorkerMode } from "./worker-model";
+import { BLANKS, standingOf, withBlanks, workerConfiguration, workerMapping, type SetupReason, type WorkerMode } from "./worker-model";
 import type { WorkerPlaces } from "./worker-parts";
 import { hindranceText } from "./worker-texts";
 
@@ -47,7 +47,10 @@ export function WorkerSetup({ worker, reason, current, project, mode, agents, pl
     );
   }
   const { workerId, presetIds, accountId } = worker;
-  const configuration = workerConfiguration(worker, project.projectId, mode);
+  // A machine that works for another project keeps its token and its file.
+  const joined = reason === "joined";
+  const configuration = joined ? workerMapping(worker, project.projectId) : workerConfiguration(worker, project.projectId, mode);
+  const first = joined ? 1 : 2;
   const agent = typeof accountId === "string" ? agents.items.find(entry => entry.accountId === accountId) ?? null : null;
   const blanks = BLANKS.filter(blank => configuration.includes(blank));
 
@@ -56,15 +59,15 @@ export function WorkerSetup({ worker, reason, current, project, mode, agents, pl
       <div className="grid gap-1">
         {back}
         {heading}
-        <p className="max-w-prose text-sm text-muted-foreground">{t(reason === "presets" ? "workers.setup.presets" : reason === "executor" ? "workers.setup.executor" : "workers.setup.explain")}</p>
+        <p className="max-w-prose text-sm text-muted-foreground">{t(joined ? "workers.setup.joined" : reason === "presets" ? "workers.setup.presets" : reason === "executor" ? "workers.setup.executor" : "workers.setup.explain")}</p>
       </div>
-      <Contact worker={worker} mode={mode} places={places} />
+      <Contact worker={worker} joined={joined} mode={mode} places={places} />
 
       <ol className="grid min-w-0 gap-6">
         <Stage number={1} title={t("workers.setup.prepare")}>
-          <p className="max-w-prose text-sm">{t("workers.setup.prepareHint")}</p>
+          <p className="max-w-prose text-sm">{t(joined ? "workers.setup.prepareJoined" : "workers.setup.prepareHint")}</p>
         </Stage>
-        <Stage number={2} title={t("workers.setup.token")} name="token">
+        {!joined && <Stage number={2} title={t("workers.setup.token")} name="token">
           {mode === "open" ? <p className="max-w-prose text-sm">{t("workers.setup.tokenOpen")}</p> : (
             <>
               <p className="max-w-prose text-sm wrap-anywhere">{mode === "token" ? t("workers.setup.tokenInstallation") : t("workers.setup.tokenAccount", { account: accountId ?? "" })}</p>
@@ -74,12 +77,12 @@ export function WorkerSetup({ worker, reason, current, project, mode, agents, pl
               <Command value="install -m 600 /dev/null /TOKEN_FILE" />
             </>
           )}
-        </Stage>
-        <Stage number={3} title={t("workers.setup.file")}>
-          <p className="max-w-prose text-sm">{t("workers.setup.fileHint")}</p>
+        </Stage>}
+        <Stage number={first + 1} title={t(joined ? "workers.setup.fileJoined" : "workers.setup.file")}>
+          <p className="max-w-prose text-sm">{t(joined ? "workers.setup.fileJoinedHint" : "workers.setup.fileHint")}</p>
           <div className="grid min-w-0 overflow-hidden rounded-lg border">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/50 px-3 py-1.5">
-              <span className="font-mono text-xs text-muted-foreground">worker.json</span>
+              <span className="font-mono text-xs text-muted-foreground">{joined ? "mappings" : "worker.json"}</span>
               <CopyButton value={configuration} label={t("workers.setup.copy")} text={t("workers.setup.copy")} />
             </div>
             <pre tabIndex={0} aria-label={t("workers.setup.file")} className="min-w-0 overflow-x-auto p-3 text-xs leading-5 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset" data-worker-configuration>
@@ -94,13 +97,13 @@ export function WorkerSetup({ worker, reason, current, project, mode, agents, pl
               </div>
             ))}
           </dl>
-          <p className="max-w-prose text-sm text-muted-foreground">{t("workers.setup.more")}</p>
+          {!joined && <p className="max-w-prose text-sm text-muted-foreground">{t("workers.setup.more")}</p>}
         </Stage>
-        <Stage number={4} title={t("workers.setup.start")}>
-          <p className="max-w-prose text-sm">{t("workers.setup.startHint")}</p>
+        <Stage number={first + 2} title={t(joined ? "workers.setup.restart" : "workers.setup.start")}>
+          <p className="max-w-prose text-sm">{t(joined ? "workers.setup.restartHint" : "workers.setup.startHint")}</p>
           <Command value="worktree-control start --remote-verification-config /DIRECTORY/worker.json" />
         </Stage>
-        <Stage number={5} title={t("workers.setup.try")}>
+        <Stage number={first + 3} title={t("workers.setup.try")}>
           <p className="max-w-prose text-sm">{t("workers.setup.tryHint")}</p>
           <Command value={`worktree-control remote-verification submit ${project.projectId} --worker ${workerId} --commit COMMIT_SHA --preset ${presetIds[0]!}`} />
         </Stage>
@@ -111,7 +114,7 @@ export function WorkerSetup({ worker, reason, current, project, mode, agents, pl
 }
 
 /** Whether the other machine has reported, said again as soon as that changes. */
-function Contact({ worker, mode, places }: { worker: ProjectWorker; mode: WorkerMode; places: WorkerPlaces }) {
+function Contact({ worker, joined, mode, places }: { worker: ProjectWorker; joined: boolean; mode: WorkerMode; places: WorkerPlaces }) {
   const { t, locale } = useI18n();
   const now = useNow();
   const standing = standingOf(worker, mode);
@@ -123,8 +126,8 @@ function Contact({ worker, mode, places }: { worker: ProjectWorker; mode: Worker
       className={cn("flex min-w-0 items-start gap-3 rounded-lg border px-4 py-3 text-sm", good ? "border-success-foreground/30 bg-success text-success-foreground" : !waiting && "border-warning-foreground/25 bg-warning text-warning-foreground")}>
       <Icon aria-hidden className={cn("mt-0.5 size-5 shrink-0", waiting && "animate-spin motion-reduce:animate-none")} />
       <div className="grid min-w-0 justify-items-start gap-1">
-        <p className="font-medium">{t(good ? "workers.contact.working" : waiting ? "workers.contact.waiting" : standing === "silent" ? "workers.contact.silent" : "workers.contact.stopped", { age: worker.lastContactAt === null ? "" : formatAge(locale, Date.parse(worker.lastContactAt), now) })}</p>
-        <p className="max-w-prose wrap-anywhere">{why ?? t(good ? "workers.contact.workingHint" : waiting ? "workers.contact.waitingHint" : "workers.why.silent")}</p>
+        <p className="font-medium">{t(good ? joined ? "workers.contact.joined" : "workers.contact.working" : waiting ? "workers.contact.waiting" : standing === "silent" ? "workers.contact.silent" : "workers.contact.stopped", { age: worker.lastContactAt === null ? "" : formatAge(locale, Date.parse(worker.lastContactAt), now) })}</p>
+        <p className="max-w-prose wrap-anywhere">{why ?? t(good ? joined ? "workers.contact.joinedHint" : "workers.contact.workingHint" : waiting ? "workers.contact.waitingHint" : "workers.why.silent")}</p>
         {standing === "role" && places.roles && <Button type="button" variant="outline" size="sm" className="mt-1 text-foreground" onClick={places.roles}><UserCog aria-hidden />{t("workers.openRoles")}</Button>}
       </div>
     </div>

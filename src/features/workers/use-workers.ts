@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 
 import type { ProjectWorker } from "@/shared/contracts/remote-results";
 import { WorkersFailure, type WorkersSession } from "./use-workers-session";
@@ -9,12 +9,13 @@ import { nextReadIn } from "./worker-model";
 interface State {
   /** Undefined until the first answer; null when the session may not see them. */
   value: ProjectWorker[] | null | undefined;
-  /** When the read that gave `value` was sent. */
-  askedAt: number;
   receivedAt: number;
   failure: WorkersFailure | null;
 }
 export interface WorkersRead extends State { loading: boolean; refresh: () => void }
+
+/** Hears of every answer as it arrives. */
+export type ObserveWorkers = (workers: readonly ProjectWorker[], askedAt: number) => void;
 
 /** A regained focus and a tab shown again come together. */
 const FOCUS_REST_MS = 2_000;
@@ -25,8 +26,8 @@ const RETRY_MS = 5_000, RETRY_MAX_MS = 60_000;
  * is shown, more often while a worker has yet to report for the first time. A failure keeps what was read, as stale,
  * unless access itself was refused.
  */
-export function useWorkers(session: WorkersSession, projectId: string): WorkersRead {
-  const [state, setState] = useState<State>({ value: undefined, askedAt: 0, receivedAt: 0, failure: null });
+export function useWorkers(session: WorkersSession, projectId: string, observer: RefObject<ObserveWorkers | null>): WorkersRead {
+  const [state, setState] = useState<State>({ value: undefined, receivedAt: 0, failure: null });
   const [loading, setLoading] = useState(true);
   const reader = useRef<(() => void) | null>(null);
 
@@ -53,7 +54,8 @@ export function useWorkers(session: WorkersSession, projectId: string): WorkersR
           if (controller.signal.aborted) return;
           failures = 0;
           wait = nextReadIn(value ?? [], attempt);
-          setState({ value, askedAt, receivedAt: Date.now(), failure: null });
+          setState({ value, receivedAt: Date.now(), failure: null });
+          observer.current?.(value ?? [], askedAt);
         } catch (cause) {
           if (controller.signal.aborted) return;
           if (!(cause instanceof WorkersFailure)) throw cause;
@@ -77,7 +79,7 @@ export function useWorkers(session: WorkersSession, projectId: string): WorkersR
       window.removeEventListener("focus", returned);
       document.removeEventListener("visibilitychange", returned);
     };
-  }, [projectId, session]);
+  }, [observer, projectId, session]);
 
   return { ...state, loading, refresh: useCallback(() => reader.current?.(), []) };
 }

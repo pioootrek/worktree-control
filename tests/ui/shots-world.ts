@@ -4,7 +4,7 @@ import type { RuntimeResourceMetrics, WorktreeStorageSnapshot } from "../../src/
 import type { KnowledgeHistoryEntry, KnowledgeMemoryHistorySnapshot, KnowledgeTask, KnowledgeThread } from "../../src/shared/contracts/knowledge";
 import type { KnowledgeMemory, KnowledgeSearchHit } from "../../src/shared/contracts/knowledge-memory";
 import type { DiscoveredWorktree, RegistrationFailure, RegistrationPhase, WorktreeInsights } from "../../src/shared/contracts/operations";
-import { answerAttachmentRead, fixtureConfiguration, fixtureRegistration, mountAccount, type FixtureEnvironmentProfile, type FixtureProject, type FixtureTestProfile } from "./account-fixture";
+import { ADMIN_INSTALLATION_PERMISSIONS, answerAttachmentRead, fixtureConfiguration, fixtureRegistration, mountAccount, type FixtureEnvironmentProfile, type FixtureProject, type FixtureTestProfile } from "./account-fixture";
 import { accountOperationsFixture, publicError, SELF_ID, setProjectRoles } from "./account-operations-fixture";
 import { dashboardFixture, fixtureClaimId, fixtureRunId, mountDashboard, testRunFixture, type FixtureClaim, type FixtureSnapshot, type FixtureTestRun } from "./dashboard-fixture";
 import { createKnowledgeOperations } from "./knowledge-operations-fixture";
@@ -13,6 +13,7 @@ import type { InstallationPermission } from "../../src/shared/contracts/operatio
 import { backupCopy, backupJob, remoteOf, remoteTransfer, type FixtureBackups } from "./backup-fixture";
 import { executionId, exportResult, exportSchedule, type FixtureUserBackups } from "./user-backup-fixture";
 import { vaultEntry, type FixtureVault } from "./vault-fixture";
+import { storedWorker, type FixtureWorkers } from "./worker-fixture";
 
 /**
  * One invented installation for the screenshots, mounted for the installation and for a maintainer's account alike:
@@ -242,7 +243,7 @@ function knowledge(name: string, input: Record<string, unknown>): unknown {
 // The two sessions -------------------------------------------------------------------------------
 
 /** `manager`: the maintainer who also holds `backups:manage`. */
-export type SessionName = "installation" | "maintainer" | "manager";
+export type SessionName = "installation" | "maintainer" | "manager" | "administrator";
 const CAPACITY = { enabled: true, limit: 4, used: 2, available: 2, holders: [{ projectId: WEB, projectName: "storefront-web", phase: "running" as const }, { projectId: "storefront-api", projectName: "storefront-api", phase: "running" as const }] };
 
 /** A daily schedule and three copies, one of them never verified. */
@@ -347,8 +348,21 @@ function exportsWorld(): Partial<FixtureUserBackups> {
   };
 }
 
+/** Workers in every state: one at work, one silent, one that has never reported and two that cannot work. */
+const workersWorld = (accounts: boolean): FixtureWorkers["stored"] => {
+  const of = (accountId: string) => ({ accountId: accounts ? accountId : null });
+  return [
+    storedWorker("office-rack", STOREFRONT, { name: "Office rack", lastContactAt: ago(-HOUR), projects: { [STOREFRONT]: ["node:test", "node:test:e2e", "node:lint", "node:typecheck"] }, ...of("agent-ci") }),
+    storedWorker("studio-mac-mini", STOREFRONT, { name: "Mac mini in the studio, second shelf", lastContactAt: ago(3 * HOUR), projects: { [STOREFRONT]: ["node:test:e2e"] }, ...of("agent-ci") }),
+    storedWorker("night-runner", STOREFRONT, { name: "Night runner", lastContactAt: null, ...of("agent-ci") }),
+    storedWorker("old-laptop", STOREFRONT, { name: "Old laptop", lastContactAt: ago(9 * DAY), accountId: accounts ? null : "agent-ci" }),
+    ...(accounts ? [storedWorker("trial", STOREFRONT, { name: "Trial machine", lastContactAt: ago(-HOUR), accountId: "agent-trial" })] : []),
+    storedWorker("render-farm", PLATFORM, { name: "Render farm", lastContactAt: ago(-HOUR), ...of("agent-ci") }),
+  ];
+};
+
 /** What a picture may change afterwards, and what the fixture found wrong with the page's requests. */
-interface World { errors: string[]; vault: FixtureVault; userBackups: FixtureUserBackups; backups: FixtureBackups }
+interface World { errors: string[]; vault: FixtureVault; userBackups: FixtureUserBackups; backups: FixtureBackups; workers: FixtureWorkers }
 
 async function mountInstallation(page: Page): Promise<World> {
   const all = places();
@@ -370,11 +384,12 @@ async function mountInstallation(page: Page): Promise<World> {
   Object.assign(fixture.vault, vaultWorld());
   Object.assign(fixture.userBackups, exportsWorld());
   Object.assign(fixture.backups, backupsWorld());
+  fixture.workers.stored = workersWorld(false);
   operations.report(fixture.errors);
   return fixture;
 }
 
-async function mountMaintainer(page: Page, installationPermissions: InstallationPermission[] = []): Promise<World> {
+async function mountMaintainer(page: Page, installationPermissions: readonly InstallationPermission[] = [], administrator = false): Promise<World> {
   const all = places();
   const projects = PROJECTS.map(({ projectId, name }): FixtureProject => ({
     projectId, name, status: "active",
@@ -395,14 +410,18 @@ async function mountMaintainer(page: Page, installationPermissions: Installation
   }));
   // The roles of a project are read under its own ID; the account maintains it and administers nothing.
   const accountOperations = accountOperationsFixture();
-  accountOperations.mode = "denied";
   const self = accountOperations.accounts.get(SELF_ID)!;
-  accountOperations.accounts.set(SELF_ID, { ...self, roles: { installation: [], projects: [] } });
+  if (administrator) {
+    accountOperations.accounts.set("agent-trial", { ...accountOperations.accounts.get("agent-ci")!, accountId: "agent-trial" as never, tokens: [], tokensTruncated: false, roles: { installation: [], projects: [] } });
+  } else {
+    accountOperations.mode = "denied";
+    accountOperations.accounts.set(SELF_ID, { ...self, roles: { installation: [], projects: [] } });
+  }
   setProjectRoles(accountOperations, SELF_ID, STOREFRONT, ["maintainer"]);
   setProjectRoles(accountOperations, "agent-ci", STOREFRONT, ["operator", "executor"]);
   setProjectRoles(accountOperations, "user-02", STOREFRONT, ["reader", "secrets"]);
   const fixture = await mountAccount(page, {
-    preAuthenticated: true, projects, accountOperations, installationPermissions,
+    preAuthenticated: true, projects, accountOperations, installationPermissions: [...installationPermissions], ...(administrator ? { freshLogin: { state: "satisfied", validUntil: ago(-HOUR) } as const } : {}),
     knowledge: ({ operation, input }) => {
       const json = knowledge(operation, input);
       return json === undefined ? publicError("not_found", 404, "resource_not_found", "none", null) : { json };
@@ -413,8 +432,9 @@ async function mountMaintainer(page: Page, installationPermissions: Installation
   Object.assign(fixture.vault, vaultWorld());
   Object.assign(fixture.userBackups, exportsWorld());
   Object.assign(fixture.backups, backupsWorld());
+  fixture.workers.stored = workersWorld(true);
   return fixture;
 }
 
 /** Mounts the invented installation for one session. */
-export const mountWorld = (page: Page, session: SessionName): Promise<World> => (session === "installation" ? mountInstallation(page) : mountMaintainer(page, session === "manager" ? ["backups:manage"] : []));
+export const mountWorld = (page: Page, session: SessionName): Promise<World> => (session === "installation" ? mountInstallation(page) : session === "administrator" ? mountMaintainer(page, ADMIN_INSTALLATION_PERMISSIONS, true) : mountMaintainer(page, session === "manager" ? ["backups:manage"] : []));
