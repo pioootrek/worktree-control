@@ -76,7 +76,7 @@ async function world(mode: Mode, overrides: Partial<UserBackupOperationPorts> = 
   const clock = () => f.clock.now;
   const backups = new BackupOperations(backupPolicySchema.parse({ directory: join(f.root, "copies") }), {
     source: f.store, databasePath: f.paths.databasePath, attachmentDirectory: f.paths.knowledgeAttachmentDirectory, applicationVersion: "test",
-    estimateBytes: () => f.store.backupEstimateBytes(), authorize: () => false, maintenance: () => false, manageSchedule: false, clock, admission: f.store.admission,
+    estimateBytes: () => f.store.backupEstimateBytes(), permitted: () => false, maintenance: () => false, manageSchedule: false, clock, admission: f.store.admission,
   });
   cleanups.push(() => backups.close());
   const policy = userBackupPolicySchema.parse({ enabled: true, scopes: ["knowledge-discussions"], projects: ["project-a", "project-b"], targets: [{ id: "local", directory }], minIntervalSeconds: 60 });
@@ -192,7 +192,7 @@ describe("export schedules on the mounted transports (D3-10)", () => {
     expect(listed.map(tool => tool.name)).toEqual(USER_BACKUP_TOOLS);
     expect(listed.filter(tool => "idempotencyKey" in tool.inputSchema.properties).map(tool => tool.name)).toEqual(["user_backup_save", "user_export_recovery_cleanup"]);
     // The only destructive hints of the whole catalogue.
-    expect(all.filter(tool => tool.annotations).map(tool => [tool.name, tool.annotations])).toEqual(["storage_cache_delete", "user_export_recovery_cleanup"].map(name => [name, { destructiveHint: true }]));
+    expect(all.filter(tool => tool.annotations).map(tool => [tool.name, tool.annotations])).toEqual(["backup_restore", "storage_cache_delete", "user_export_recovery_cleanup"].map(name => [name, { destructiveHint: true }]));
     expect(listed.every(tool => tool.inputSchema.additionalProperties === false)).toBe(true);
     const w = await world("better-auth");
     expect((await tools(w, await w.agent("rob", ["reader", "project-a"]))).filter(ofExports)).toEqual(listed);

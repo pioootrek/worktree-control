@@ -244,18 +244,18 @@ describe("service install first-run token", () => {
     const appPaths = paths();
     const attachments = appPaths.knowledgeAttachmentDirectory;
     const store = new SqliteStateStore(appPaths.databasePath), authentication = new AuthenticationService(store);
-    const actor = authentication.authenticateInstallation(authentication.generateToken("fixture").token)!;
+    authentication.generateToken("fixture");
+    const owner = { kind: "installation" } as const;
     const policy = backupPolicySchema.parse({ directory: join(appPaths.dataDirectory, "..", "copies"), uiActions: ["create", "restore"] });
     let maintenance = false, work: (() => void) | null = null;
     const backups = new BackupOperations(policy, { databasePath: appPaths.databasePath, attachmentDirectory: attachments, applicationVersion: "fixture", source: store,
-      estimateBytes: () => store.backupEstimateBytes(), authorize: candidate => authentication.isCurrentInstallationActor(candidate), maintenance: () => maintenance });
+      estimateBytes: () => store.backupEstimateBytes(), permitted: () => true, maintenance: () => maintenance });
     try {
-      const backup = backups.create(actor, "copy"); await backups.drain();
+      const backup = backups.create(owner, "copy"); await backups.drain();
       const restores = new RestoreOperations(backups, appPaths.databasePath, attachments, { authentication: () => store.getAuthenticationPolicy(), executionMode: () => authentication.mode(),
-        enterMaintenance: () => { maintenance = true; }, restart: async execute => { work = execute; }, failure: vi.fn() });
-      const input = { action: "restore", backupId: backup.backupId, idempotencyKey: "restore-one", confirmation: "replace-entire-installation" };
-      await restores.admit(actor, input);
-      restores.launch(actor, input);
+        enterMaintenance: () => { maintenance = true; }, restart: async execute => { work = execute; }, refused: vi.fn(), failure: vi.fn() });
+      await restores.accept({ owner, backupId: backup.backupId, key: "restore-one" }, async () => {});
+      restores.launch();
       // The replacement needs the controller's restart; with the store open it stops at the pending handoff.
       const execute = () => { if (!work) throw new Error("No handoff was launched."); work(); };
       expect(execute).toThrow(/already running/);

@@ -92,7 +92,7 @@ describe("the owner of a schedule", () => {
 function fixture() {
   const f = openStore(); let now = Date.now(), maintenance = false;
   f.knowledge.createThread(f.project.id, { title: "Private topic", body: "Private content" }, { idempotencyKey: "thread" }, f.actor);
-  const backups = new BackupOperations(backupPolicySchema.parse({}), { databasePath: join(f.root, "state.sqlite3"), attachmentDirectory: join(f.root, "attachments"), applicationVersion: "test", source: f.store, estimateBytes: () => 1, authorize: () => true, maintenance: () => maintenance, clock: () => now });
+  const backups = new BackupOperations(backupPolicySchema.parse({}), { databasePath: join(f.root, "state.sqlite3"), attachmentDirectory: join(f.root, "attachments"), applicationVersion: "test", source: f.store, estimateBytes: () => 1, permitted: () => true, maintenance: () => maintenance, clock: () => now });
   const policy = userBackupPolicySchema.parse({ enabled: true, scopes: ["knowledge-discussions"], projects: [f.project.id, "unknown-project"], targets: [{ id: "local", directory: join(f.root, "exports") }], minIntervalSeconds: 60, maxSchedules: 2 });
   const schedules = new UserSchedules(policy, backups, { refusal: scheduleOwnerRefusal(f.store, () => "better-auth"), exportDiscussions: (id, budget) => f.store.exportUserDiscussions(id, budget), clock: () => now });
   cleanup.push(() => backups.close(), () => schedules.close());

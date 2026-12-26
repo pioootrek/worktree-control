@@ -349,7 +349,7 @@ describe("controller access boundary", () => {
     }
   });
 
-  it("refuses the retired system, dashboard, event, Vault and export schedule routes with a terminal 404 for every method and credential, before authentication or admission (D3-8 to D3-10)", async () => {
+  it("refuses the retired system, dashboard, event, Vault, export schedule and backup routes with a terminal 404 for every method and credential, before authentication or admission (D3-8 to D3-11)", async () => {
     const run = vi.fn(directAdmission.run);
     const f = await fixture({ admission: { ...directAdmission, run: run as DatabaseAdmission["run"] } });
     const credentials: Record<string, string>[] = [{}, { "X-Worktree-Control-Token": "test-access-token" }, { Authorization: `Bearer wsi_${"a".repeat(64)}` },
@@ -364,8 +364,10 @@ describe("controller access boundary", () => {
       ["/api/dashboard", {}], ["/api/dashboard/live?project=project-1&section=runtime", {}], ["/api/events", {}],
       ["/api/projects/project-1/metadata/refresh", {}], ["/api/dev-vault", { command: { projectId: "project-1", operation: "list" } }],
       ["/api/user-backups", { action: "status", idempotencyKey: "export-status" }],
+      ["/api/backups", { action: "create", idempotencyKey: "backup-create" }],
+      ["/api/backups", { action: "restore", backupId: "backup-11111111-1111-4111-8111-111111111111", idempotencyKey: "backup-restore", confirmation: "replace-entire-installation" }],
     ];
-    for (const [path, payload] of retired) for (const method of ["GET", "HEAD", "POST", "PUT", "DELETE"]) for (const headers of credentials) {
+    for (const [path, payload] of retired) for (const method of ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]) for (const headers of credentials) {
       const label = `${method} ${path} with ${Object.keys(headers).join("+")}`;
       const body = method === "GET" || method === "HEAD" ? undefined : JSON.stringify(payload);
       const response = await fetch(`${f.base}${path}`, { method, headers: { ...headers, ...(body ? { "Content-Type": "application/json" } : {}) }, body });

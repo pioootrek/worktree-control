@@ -140,7 +140,6 @@ describe("CLI help and version", () => {
     expect(lines.find(line => line.startsWith("  backup "))).not.toContain("user-cleanup");
     for (const rest of [[], ["list"], ["cleanup", "execution-id", "confirmation-id"]]) expect(removedCommandRefusal(["backup", "user-cleanup", ...rest])).toBe(USER_CLEANUP_REMOVED);
     for (const id of ["user_export.recovery_list", "user_export.recovery_preview", "user_export.recovery_cleanup"]) expect(USER_CLEANUP_REMOVED).toContain(id);
-    expect(removedCommandRefusal(["backup", "list"])).toBeNull();
   });
 
   it("lists the three transfer verbs, and answers the two backup commands they replace with the new name (D3-10b)", () => {
@@ -151,6 +150,18 @@ describe("CLI help and version", () => {
     expect(removedCommandRefusal(["backup", "export-project", "portable", "/bundle"])).toBe("backup export-project was removed. Use: transfer export PROJECT_ID DIRECTORY");
     expect(removedCommandRefusal(["backup", "import-project", "/bundle"])).toBe("backup import-project was removed. Use: transfer create DIRECTORY, or transfer import PROJECT_ID DIRECTORY");
     for (const args of [["backup"], ["backup", "create", "/backup"], ["backup", "constructor"], ["transfer", "export"]]) expect(removedCommandRefusal(args), args.join(" ")).toBeNull();
+  });
+
+  it("lists every backup command with its arguments, and answers the two it renames with the new name (D3-11)", () => {
+    const lines = CLI_HELP.split("\n"), start = lines.findIndex(line => line.startsWith("  backup "));
+    const section = lines.slice(start, lines.findIndex((line, index) => index > start && /^ {2}\S/.test(line))).join("\n");
+    for (const text of ["overview", "preview BACKUP_ID", "status OPERATION_ID", "status --idempotency-key KEY --request create|restore", "monitor", "remote status", "remote reupload BACKUP_ID",
+      "remote retry BACKUP_ID --generation N", "create [DIRECTORY] [--idempotency-key KEY]", "restore BACKUP_ID --confirm replace-entire-installation", "restore DIRECTORY --confirm replace-entire-installation",
+      "remote rebind --from DESTINATION_ID --target-config FILE --generation N: stopped controller"]) expect(section).toContain(text);
+    expect(section).not.toMatch(/\bbackup (?:now|list)\b/);
+    expect(removedCommandRefusal(["backup", "now", "--idempotency-key", "nightly"])).toBe("backup now was removed. Use: backup create");
+    expect(removedCommandRefusal(["backup", "list"])).toBe("backup list was removed. Use: backup overview");
+    for (const args of [["backup", "overview"], ["backup", "monitor"], ["backup", "remote", "status"], ["backup", "status", "now"], ["backup", "restore", "list"]]) expect(removedCommandRefusal(args), args.join(" ")).toBeNull();
   });
 
   it("lists as removed only identity commands the CLI really refuses, before any path or lock", () => {

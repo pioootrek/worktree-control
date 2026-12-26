@@ -3,7 +3,6 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { listenAdminSocket } from "@/server/admin-socket";
 import type { BackupMonitorMetadata } from "@/server/modules/backups";
 import { evaluateBackupMonitor, parseBackupMonitorOptions, probeBackupMonitor, runBackupMonitor } from "./backup-monitor";
 
@@ -16,6 +15,21 @@ function metadata(): BackupMonitorMetadata {
 }
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+/** The controller's answer to `backup.monitor` on the private socket; anything else is not found. */
+async function controller(answer: unknown, status = 200) {
+  const path = socket(), seen: unknown[] = [];
+  const server = createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => { chunks.push(chunk); });
+    request.on("end", () => {
+      seen.push([request.method, request.url, Buffer.concat(chunks).toString("utf8")]);
+      response.writeHead(status, { "Content-Type": "application/json" }); response.end(JSON.stringify(answer));
+    });
+  });
+  await new Promise<void>(resolve => server.listen(path, resolve));
+  cleanups.push(async () => { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
+  return { path, seen };
+}
 function socket() { const root = mkdtempSync(join(tmpdir(), "wts-monitor-")); cleanups.push(() => rmSync(root, { force: true, recursive: true })); return join(root, "admin.sock"); }
 
 describe("finite backup monitor", () => {
@@ -70,12 +84,19 @@ describe("finite backup monitor", () => {
     for (const value of [date(-60), date(60)]) { const data = metadata(); data.observedAt = value; expect(evaluateBackupMonitor(data, enabled, now)).toMatchObject({ severity: "unknown", alerts: ["clock_invalid"] }); }
     const data = metadata(); data.remote.dataAt = date(-60); expect(evaluateBackupMonitor(data, enabled, now).exitCode).toBe(3);
   });
-  it("consumes only a strict safe projection via the local admin channel", async () => {
-    const path = socket(), admin = await listenAdminSocket(path, body => { expect(body).toEqual({ command: "backup-monitor" }); return metadata(); }); cleanups.push(() => admin.close());
-    expect(await probeBackupMonitor(path, enabled, () => now)).toMatchObject({ severity: "healthy", exitCode: 0, controller: "available" });
+  it("asks the operation once over the private socket and consumes only its strict safe projection", async () => {
+    const { path, seen } = await controller(metadata());
+    expect(await probeBackupMonitor(path, enabled, () => now)).toMatchObject({ severity: "healthy", exitCode: 0, controller: "available", metadata: metadata() });
+    expect(seen).toEqual([["POST", "/api/operations/backup.monitor", "{}"]]);
+  });
+  it("reports a refusal as an unavailable controller, without its reason", async () => {
+    const { path } = await controller({ error: { category: "unavailable", status: 503, reason: "private-sentinel", retry: "retry", effect: null } }, 503);
+    const result = await probeBackupMonitor(path, enabled, () => now);
+    expect(result).toMatchObject({ severity: "unknown", exitCode: 3, controller: "unavailable", alerts: ["controller_unavailable"], metadata: null });
+    expect(JSON.stringify(result)).not.toContain("private-sentinel");
   });
   it("rejects incompatible or secret-bearing replies without echoing their content", async () => {
-    const path = socket(), admin = await listenAdminSocket(path, () => ({ ...metadata(), token: "private-sentinel" })); cleanups.push(() => admin.close());
+    const { path } = await controller({ ...metadata(), token: "private-sentinel" });
     const result = await probeBackupMonitor(path, enabled, () => now);
     expect(result).toMatchObject({ severity: "unknown", alerts: ["invalid_metadata"], metadata: null }); expect(JSON.stringify(result)).not.toContain("private-sentinel");
   });
