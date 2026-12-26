@@ -743,18 +743,18 @@ describe("real API and unix acceptance", () => {
     } finally { process.off("uncaughtExceptionMonitor", unhandled); }
   });
 
-  it("keeps legacy paths working in legacy mode, five per listener (unix executor stubbed)", async () => {
+  it("keeps the remaining legacy paths working in legacy mode (unix executor stubbed)", async () => {
     const f = await fixture("legacy");
     f.legacy.mockClear();
-    const supported = ["status", "backup", "auth-provider"];
+    const supported = ["status", "auth-provider"];
     for (const command of supported) {
       const reply = await f.send("unix", { path: "/auth", body: JSON.stringify({ command }) }).reply;
       expect(reply.status).toBe(200);
       expect(reply.body).toEqual({ result: { echo: { command } } });
     }
     expect(f.legacy.mock.calls.map(([body]) => body)).toEqual(supported.map(command => ({ command })));
-    // identity-admin was removed with owner sessions (D3-1a) and project with its dashboard read (D3-8b): the socket refuses both before the executor.
-    for (const command of ["identity-admin", "project"]) {
+    // Removed with owner sessions (D3-1a), the dashboard read (D3-8b) and the installation backups (D3-11): the socket refuses them before the executor.
+    for (const command of ["identity-admin", "project", "backup", "backup-remote", "backup-monitor"]) {
       const removed = await f.send("unix", { path: "/auth", body: JSON.stringify({ command }) }).reply;
       expect(removed.status).toBe(404);
       expect(removed.body).toEqual({ error: "Unknown admin operation." });

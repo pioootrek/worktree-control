@@ -151,7 +151,7 @@ describe("request-scoped MCP adapter", () => {
     // M†: the account, provider account, token, role, approval and Vault key recovery tools are listed for full authority (open and token) and never for an agent (better-auth).
     const full = mode !== "better-auth";
     checkKnowledgeExpectations();
-    expect(FULL_MCP_TOOLS).toHaveLength(122); expect(AGENT_MCP_TOOLS).toHaveLength(107);
+    expect(FULL_MCP_TOOLS).toHaveLength(131); expect(AGENT_MCP_TOOLS).toHaveLength(116);
     for (const id of EXPECTED_KNOWLEDGE_ATTACHMENT_IDS) expect(AGENT_MCP_TOOLS, id).toContain(`knowledge_${id.slice("knowledge.".length)}`);
     expect((await client.listTools()).tools.map(t => t.name)).toEqual(full ? FULL_MCP_TOOLS : AGENT_MCP_TOOLS);
     const result = await client.callTool({ name: "session_describe", arguments: {} });

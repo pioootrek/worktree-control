@@ -220,9 +220,9 @@ async function world(mode: Mode, { uiActions = ["create", "restore"], remote = f
   /** Long enough for a launch that must not happen: it needs one admitted phase. */
   const quiet = async () => { for (let turn = 0; turn < 5; turn++) { await new Promise(resolve => setTimeout(resolve, 10)); await f.admitted(() => undefined); } };
   const restarted = async () => { await vi.waitFor(() => { expect(restart).toHaveBeenCalled(); }); await quiet(); };
-  /** No answer, log line or receipt may hold a host path, a credential, the repository or a request's key. */
+  /** No answer, log line or receipt, beside its own key and principal columns, may hold a host path, a credential, the repository or a request's key. */
   const nothingLeaked = async (...keys: string[]) => {
-    const kept = (await receipts()).map(({ idempotency_key: key, ...rest }) => { void key; return rest; });
+    const kept = (await receipts()).map(({ idempotency_key: key, principal, ...rest }) => { void key; void principal; return rest; });
     const text = JSON.stringify([answered, f.logs.lines, printed, kept]);
     for (const secret of [f.root, REPOSITORY, "local-admin", "installation:", f.installationSecret, ...f.agents.values(), ...keys]) expect(text, secret).not.toContain(secret);
   };
@@ -256,7 +256,7 @@ describe("installation backups on the mounted transports (D3-11)", () => {
   it("lists nine tools, none of which takes a path, and serves the rebind and the worker's calls nowhere", async () => {
     const w = await world("open"), listed = (await w.tools({})).filter(tool => tool.name.startsWith("backup_"));
     expect(listed.map(tool => tool.name)).toEqual(BACKUP_TOOLS);
-    for (const tool of listed) expect(JSON.stringify(tool), tool.name).not.toMatch(/path/i);
+    for (const tool of listed) expect(JSON.stringify(tool.inputSchema), tool.name).not.toMatch(/path/i);
     expect(listed.filter(tool => "idempotencyKey" in tool.inputSchema.properties).map(tool => tool.name)).toEqual(["backup_create", "backup_remote_reupload", "backup_remote_retry", "backup_restore", "backup_status"]);
     expect(listed.filter(tool => tool.annotations).map(tool => [tool.name, tool.annotations])).toEqual([["backup_restore", { destructiveHint: true }]]);
     const rebind = { from: DESTINATION, targetConfigPath: "/FAKE/restic.json", generation: 1 };
@@ -389,7 +389,7 @@ describe("a host path (D3-11)", () => {
     const w = await world("token"), path = join(w.f.root, "operator-copy");
     const { value } = await w.cli("create", path, "--idempotency-key", "path-1");
     await w.backups.drain();
-    expect(readdirSync(path).sort()).toEqual(["manifest.json", "state.sqlite3"]);
+    expect(readdirSync(path).sort()).toEqual(["attachments", "manifest.json", "state.sqlite3"]);
     expect((await w.cli("status", String(value.operationId))).value).toMatchObject({ kind: "create", state: "succeeded" });
     expect((await w.ok("unix", "backup.overview", {})).copies).toEqual([]);
     expect(await w.call("unix", "backup.restore", { path, confirmation: RESTORE_CONFIRMATION })).toEqual(refusal("conflict", 409, "backup_offline_required", "not_started"));
@@ -531,17 +531,19 @@ describe("the answer to a restore and its launch", () => {
   }, 30_000);
 
   it("a refused restore starts nothing and leaves no request", async () => {
-    const w = await world("token"), backupId = await w.copy(), damaged = await w.copy();
+    const w = await world("token"), backupId = await w.copy(), damaged = await w.copy(), unreadable = await w.copy();
     writeFileSync(join(w.directory, damaged, "state.sqlite3"), "FAKE_DATABASE", { mode: 0o600 });
+    writeFileSync(join(w.directory, unreadable, "manifest.json"), "FAKE_MANIFEST", { mode: 0o600 });
     for (const listener of callers) {
       expect(await w.call(listener, "backup.restore", restoreInput(MISSING_COPY), w.full(listener)), listener).toEqual(refusal("not_found", 404, "backup_not_found", "not_started"));
-      expect(await w.call(listener, "backup.restore", restoreInput(damaged), w.full(listener)), listener).toEqual(refusal("conflict", 409, "backup_invalid", "not_started"));
+      expect(await w.call(listener, "backup.restore", restoreInput(damaged), w.full(listener)), listener).toEqual(refusal("unavailable", 503, "backup_failed", "not_started"));
+      expect(await w.call(listener, "backup.restore", restoreInput(unreadable), w.full(listener)), listener).toEqual(refusal("conflict", 409, "backup_invalid", "not_started"));
       expect((await w.call(listener, "backup.restore", { backupId, confirmation: "yes" }, w.full(listener))).status, listener).toBeGreaterThanOrEqual(400);
     }
     await w.quiet();
     expect(w.state.maintenance).toBe(false); expect(w.restart).not.toHaveBeenCalled(); expect(w.refused).not.toHaveBeenCalled();
     expect(existsSync(join(w.backups.recordDirectory, "handoff.json"))).toBe(false); expect(w.files().filter(line => /restore-requests\/.*json/.test(line))).toEqual([]);
-    await w.nothingLeaked("FAKE_DATABASE");
+    await w.nothingLeaked("FAKE_DATABASE", "FAKE_MANIFEST");
   }, 30_000);
 });
 
@@ -562,7 +564,7 @@ describe("the check of a whole copy", () => {
     await vi.waitFor(() => { expect(check.spy).toHaveBeenCalledOnce(); });
     w.f.clock.now += BACKUP_VERIFICATION_EXTENSION_MS + 11_000;
     check.release();
-    expect(await late.reply).toMatchObject({ status: 503, body: { error: { category: "unavailable", reason: "request_timed_out", effect: null } } });
+    expect(await late.reply).toMatchObject({ status: 503, body: { error: { category: "unavailable", reason: "release_timed_out", effect: null } } });
     expect(w.files()).toEqual(before); expect(await w.receipts()).toEqual(receipts); expect(existsSync(`${w.f.paths.databasePath}.restore-requests`)).toBe(false);
   }, 30_000);
 
@@ -573,7 +575,7 @@ describe("the check of a whole copy", () => {
     await vi.waitFor(() => { expect(check.spy).toHaveBeenCalledOnce(); });
     w.f.clock.now += BACKUP_VERIFICATION_EXTENSION_MS + 11_000;
     check.release();
-    expect(await late.reply).toMatchObject({ status: 503, body: { error: { reason: "request_timed_out", effect: "not_started" } } });
+    expect(await late.reply).toMatchObject({ status: 503, body: { error: { reason: "release_timed_out", effect: "not_started" } } });
     await w.quiet();
     expect(w.state.maintenance).toBe(false);
     check = heldVerification(w);
