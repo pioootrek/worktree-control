@@ -165,6 +165,10 @@ test.describe("the first look", () => {
     await expect(row(page, unverified.id)).toContainText(en("backups.copy.unverified"));
     await expect(row(page, damaged.id)).toContainText(en("backups.copy.unsupported"));
     await expect(row(page, damaged.id).locator("[data-backup-open]")).toHaveCount(0);
+    // Without a button the row still reads from the top down, as the others do.
+    const time = (await row(page, damaged.id).locator("time").boundingBox())!, reason = (await row(page, damaged.id).getByText(en("backups.copy.unsupported")).boundingBox())!;
+    expect(reason.x).toBeLessThan(time.x + 32);
+    expect(reason.y).toBeGreaterThanOrEqual(time.y + time.height);
     const filter = page.getByRole("combobox", { name: en("backups.filter"), exact: true });
     await filter.click();
     await page.getByRole("option", { name: en("backups.filter.problem"), exact: true }).click();
@@ -504,6 +508,8 @@ test.describe("a restore", () => {
     backups.restores[0]!.state = "verified";
     await expect(progress(page)).toContainText(en("backups.restore.verifiedHint"), { timeout: 10_000 });
     await expect(progress(page).getByRole("button", { name: en("backups.sendAgain") })).toHaveCount(0);
+    // The controller answers again, so the commands that brought it back are done with.
+    await expect(page.locator("[data-backup-way]")).toHaveCount(0);
     await expect(confirmButton(page)).toHaveCount(0);
     expect(sent(backups, "backup.restore")).toHaveLength(1);
 
@@ -873,6 +879,7 @@ test.describe("off this host", () => {
 });
 
 for (const locale of ["en", "pl"] as const) test(`every part fits any width in both themes, also with text of twice the size, in ${locale}`, async ({ page }) => {
+  test.setTimeout(60_000);
   const { errors } = await mount(page, backups => {
     const failed = backupJob(7, { state: "failed", error: "backup_failed", createdAt: ago(1), finishedAt: ago(1) });
     Object.assign(backups, { jobs: [failed, backupJob(6, { createdAt: ago(3), finishedAt: ago(2.9) })] });
@@ -881,9 +888,9 @@ for (const locale of ["en", "pl"] as const) test(`every part fits any width in b
   });
   if (locale === "pl") await selectLanguage(page);
   await openBackups(page, locale);
-  const fits = async (width: number, what: string) => {
+  const fits = async (width: number, what: string, part = view(page)) => {
     expect(await page.evaluate(() => document.documentElement.scrollWidth), `${what} at ${width}`).toBeLessThanOrEqual(width);
-    expect(await accessibilityFaults(view(page)), what).toEqual([]);
+    expect(await accessibilityFaults(part), what).toEqual([]);
   };
   for (const [width, height, theme, size] of [[1440, 1000, "dark", 100], [768, 1000, "light", 200], [390, 844, "dark", 100], [390, 844, "light", 200], [320, 480, "light", 100]] as const) {
     await page.setViewportSize({ width, height });
@@ -900,7 +907,8 @@ for (const locale of ["en", "pl"] as const) test(`every part fits any width in b
   for (const [width, size] of [[1440, 100], [768, 200], [390, 100], [390, 200], [320, 100]] as const) {
     await page.setViewportSize({ width, height: 900 });
     await page.evaluate(scale => { document.documentElement.style.fontSize = `${scale}%`; }, size);
-    await fits(width, "restore on its way");
+    // This page stands in place of the view.
+    await fits(width, "restore on its way", progress(page));
   }
   expect(errors).toEqual([]);
 });

@@ -62,6 +62,7 @@ export function RestoreDecision({ copy, newer, now, mode, check, allowed, curren
   const [hostReady, setHostReady] = useState(false);
   const date = moment(copy.createdAt);
   const passed = check?.phase === "passed" ? check.result : null;
+  const unread = check?.phase === "running" ? "…" : "—";
   const missing = passed === null ? "check" : !lossSeen || !hostReady ? "confirm" : null;
   return (
     <div className="@container grid min-w-0 gap-6" data-restore-page={copy.id}>
@@ -73,8 +74,8 @@ export function RestoreDecision({ copy, newer, now, mode, check, allowed, curren
             <Figures items={[
               { label: t("backups.holds.date"), value: <CopyDate at={copy.createdAt} now={now} /> },
               { label: t("backups.holds.size"), value: formatBytes(copy.sizeBytes) ?? t("backups.sizeUnknown") },
-              { label: t("backups.holds.version"), value: passed ? passed.applicationVersion : "…", ...(passed ? { note: t("backups.holds.schema", { version: passed.schemaVersion }) } : {}) },
-              { label: t("backups.holds.attachments"), value: passed ? passed.attachments : "…" },
+              { label: t("backups.holds.version"), value: passed ? passed.applicationVersion : unread, ...(passed ? { note: t("backups.holds.schema", { version: passed.schemaVersion }) } : {}) },
+              { label: t("backups.holds.attachments"), value: passed ? passed.attachments : unread },
             ]} />
             <Value kind="id" value={copy.id} label={t("backups.holds.id")} />
           </section>
@@ -206,7 +207,8 @@ export function RestoreProgress({ tracked, mode, onSendAgain, onDismiss, onBack 
         {ended === "failed" && <Notice icon={CircleAlert} tone="problem" title={t("backups.restore.failedShort")}>{t("backups.restore.failedHint")}</Notice>}
         {ended === "interrupted" && <Notice icon={TriangleAlert} tone="attention" title={t("backups.restore.interruptedShort")}>{t("backups.restore.interruptedHint")}</Notice>}
       </div>
-      {!absent && (ended === null || ended === "verified") && <WayBack mode={mode} />}
+      {/* A controller that tells the end of a restore runs again: the commands are done with, and would stop it. */}
+      {!absent && ended === null && <WayBack mode={mode} />}
       {ended !== null && <Button type="button" variant="outline" className="justify-self-start" onClick={onDismiss} data-restore-close>{t("backups.restore.close")}</Button>}
     </div>
   );

@@ -4,13 +4,13 @@ import { CalendarClock, ChevronRight, CloudUpload, HardDrive, TriangleAlert, typ
 import type { ReactNode } from "react";
 
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { formatAge } from "@/components/view-state";
 import { cadence, formatUntil } from "@/features/exports/exports-model";
 import { formatBytes } from "@/features/telemetry/telemetry-model";
 import { useI18n } from "@/i18n/provider";
 import type { TranslationKey } from "@/i18n/messages";
 import { cn } from "@/lib/utils";
 import { countForm, lastGoodCopy, offHostCopies, recoveryDays, sending, usedBytes, type BackupOverview, type Need, type RecoveryDay, type RemoteStatus } from "./backup-model";
+import { copyAge } from "./backup-texts";
 
 type Tone = "good" | "attention" | "idle";
 const DISCS: Record<Tone, string> = {
@@ -55,7 +55,7 @@ export function Protection({ overview, remote, unread, found, now, day, onDay }:
           detail={policy.intervalSeconds === null ? t("backups.layer.manualHint") : next === null ? t("backups.layer.noNext") : t("backups.layer.next", { when: formatUntil(locale, next, now) ?? t("backups.layer.anyMoment") })} />
         <Layer id="local" icon={HardDrive} title={t("backups.layer.local")} tone={last === null || has("late", "manualOnly", "space") ? "attention" : "good"} linked
           reasons={reasons({ late: "backups.layer.reason.old", manualOnly: "backups.layer.reason.old", space: "backups.layer.reason.space" })}
-          value={last ? <time dateTime={last.createdAt}>{formatAge(locale, Date.parse(last.createdAt), now)}</time> : t("backups.layer.noCopy")}
+          value={last ? <time dateTime={last.createdAt}>{copyAge(locale, last.createdAt, now)}</time> : t("backups.layer.noCopy")}
           detail={last ? moment(Date.parse(last.createdAt)) : t("backups.layer.noCopyHint")}>
           <div className="mt-2 grid gap-1">
             <div aria-hidden className="h-1.5 overflow-hidden rounded-full bg-muted"><div className={cn("h-full min-w-1 rounded-full", has("space") ? "bg-warning-foreground" : "bg-success-foreground")} style={{ width: `${share * 100}%` }} /></div>
@@ -64,7 +64,7 @@ export function Protection({ overview, remote, unread, found, now, day, onDay }:
         </Layer>
         <Layer id="offHost" icon={CloudUpload} title={t("backups.layer.offHost")} tone={remote === null || !remote.enabled ? "idle" : confirmed === null || has("remoteFailed", "remoteBehind", "remoteFull") ? "attention" : unread ? "idle" : "good"} linked
           reasons={[...(unread && remote !== null ? [t("backups.layer.stale")] : []), ...reasons({ remoteFailed: "backups.layer.reason.remoteFailed", remoteFull: "backups.layer.reason.remoteFull", remoteBehind: "backups.layer.reason.remoteBehind" })]}
-          value={remote === null ? t(unread ? "backups.layer.unread" : "backups.layer.reading") : !remote.enabled ? t("backups.layer.onlyHere") : confirmed ? <time dateTime={confirmed.dataAt}>{formatAge(locale, Date.parse(confirmed.dataAt), now)}</time> : t("backups.layer.nothingYet")}
+          value={remote === null ? t(unread ? "backups.layer.unread" : "backups.layer.reading") : !remote.enabled ? t("backups.layer.onlyHere") : confirmed ? <time dateTime={confirmed.dataAt}>{copyAge(locale, confirmed.dataAt, now)}</time> : t("backups.layer.nothingYet")}
           detail={remote === null ? unread ? t("backups.layer.unreadHint") : null : !remote.enabled ? t("backups.layer.onlyHereHint")
             : [...(confirmed ? [!unread && offHostCopies(remote).has(last?.id ?? "") ? t("backups.layer.newestIsOff") : moment(Date.parse(confirmed.dataAt))] : []), ...(onWay > 0 ? [t("backups.layer.onWay", { count: onWay })] : [])].join(" · ")} />
       </ol>

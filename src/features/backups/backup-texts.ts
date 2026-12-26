@@ -1,11 +1,22 @@
+import { formatAge } from "@/components/view-state";
 import { FAILURE_KEYS, reasonKey, type FailureKind, type ReadFailure } from "@/features/projects/project-management-model";
 import { formatBytes } from "@/features/telemetry/telemetry-model";
 import type { Locale, Translate, TranslationKey } from "@/i18n/messages";
 import type { BackupJobDto } from "@/shared/contracts/backup-results";
 import type { BackupLimit } from "@/shared/contracts/backups";
-import { limitInBytes, type Transfer } from "./backup-model";
+import { dayOf, limitInBytes, type Transfer } from "./backup-model";
 import type { RequestKind } from "./saved-request";
 import type { OpenRequest } from "./use-tracked";
+
+const DAY_MS = 24 * 3_600_000;
+/** The age of a copy: hours within a day, then calendar days, so that "yesterday" is the day the calendar and the headings of the list call so. */
+export function copyAge(locale: Locale, at: string, now: number): string {
+  const taken = Date.parse(at);
+  if (now - taken < DAY_MS) return formatAge(locale, taken, now);
+  // Rounded, because a day has an hour more or less when the clocks change.
+  const days = Math.round((dayOf(new Date(now).toISOString())! - dayOf(at)!) / DAY_MS);
+  return new Intl.RelativeTimeFormat(locale, { numeric: "auto" }).format(-Math.max(1, days), "day");
+}
 
 /** What the controller's fixed reasons about the backups mean: what happened and what to do. */
 

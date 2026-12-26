@@ -6,7 +6,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Verdict } from "@/components/verdict";
-import { formatAge, ViewEmpty, ViewFailed, ViewLoading, ViewStale } from "@/components/view-state";
+import { ViewEmpty, ViewFailed, ViewLoading, ViewStale } from "@/components/view-state";
 import { useCommands, type Command } from "@/features/commands";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import { useFocusPlace } from "@/features/exports/use-focus-place";
@@ -16,6 +16,7 @@ import type { ProjectReadCredential } from "@/features/projects/project-reads-cl
 import { useI18n } from "@/i18n/provider";
 import { Activity } from "./activity";
 import { backupVerdict, goodCopies, lastGoodCopy, needs, offHostCopies, restoreEnded, working, type BackupEntry, type CopyFilter, type SessionMode } from "./backup-model";
+import { copyAge } from "./backup-texts";
 import { CopyList } from "./copy-list";
 import { JobList } from "./job-list";
 import { Needs, type BackupTab } from "./needs";
@@ -190,7 +191,7 @@ export function BackupsView({ credential, coordination, onSessionLost, notify, m
   const last = lastGoodCopy(copies);
   const found = needs(overview, remote, now);
   const verdict = backupVerdict(overview, remote, now, { stale: failure !== null, remoteUnread: remoteFailure !== null });
-  const age = last ? formatAge(locale, Date.parse(last.createdAt), now) : "";
+  const age = last ? copyAge(locale, last.createdAt, now) : "";
   const checked = copies.find(({ id }) => id === check?.backupId) ?? null;
   const configured = policy.destinations.length > 0;
   const createButton = creatable && (

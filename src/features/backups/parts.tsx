@@ -4,12 +4,12 @@ import { CircleAlert, CircleCheck, CircleSlash, Hourglass, LoaderCircle, type Lu
 import { useEffect, useState, type ReactNode } from "react";
 
 import { CopyButton } from "@/components/copy-button";
-import { formatAge } from "@/components/view-state";
 import type { TranslationKey } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import type { BackupJobDto } from "@/shared/contracts/backup-results";
 import { formatElapsed } from "./backup-model";
+import { copyAge } from "./backup-texts";
 
 /** When a copy was taken, as people name it. */
 export function useMoment(): (at: string | null) => string {
@@ -24,7 +24,7 @@ export function CopyDate({ at, now, hour = false, className }: { at: string | nu
   return (
     <span className={cn("inline-flex min-w-0 flex-wrap items-baseline gap-x-2 font-sans", className)}>
       <time dateTime={at ?? undefined} className="font-medium tabular-nums">{hour && at !== null ? new Date(at).toLocaleTimeString(locale, { timeStyle: "short" }) : moment(at)}</time>
-      {at !== null && <span className="text-sm font-normal text-muted-foreground">{formatAge(locale, Date.parse(at), now)}</span>}
+      {at !== null && <span className="text-sm font-normal text-muted-foreground">{copyAge(locale, at, now)}</span>}
     </span>
   );
 }

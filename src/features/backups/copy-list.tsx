@@ -11,6 +11,7 @@ import { ViewEmpty } from "@/components/view-state";
 import { formatBytes } from "@/features/telemetry/telemetry-model";
 import { Disclosure } from "@/features/system/disclosure";
 import { useI18n } from "@/i18n/provider";
+import { cn } from "@/lib/utils";
 import { byDay, dayOf, filterCopies, takenBefore, type BackupEntry, type CopyFilter } from "./backup-model";
 import { Command, CopyDate, useMoment } from "./parts";
 
@@ -69,7 +70,7 @@ export function CopyList({ copies, newest, offHost, now, filter, onFilter, day, 
                   const usable = copy.compatibility === "supported";
                   return (
                     <li key={copy.id} className="grid min-w-0 items-center justify-items-start @xs:grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-1 px-3 py-2.5 @xl:px-4" data-backup-row={copy.id}>
-                      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+                      <div className={cn("flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1", !usable && "col-span-full")}>
                         <CopyDate at={copy.createdAt} now={now} hour />
                         {copy.id === newest && <Badge variant="outline" className="border-success-foreground/30 text-success-foreground">{t("backups.newest")}</Badge>}
                         {offHost?.has(copy.id) && <Badge variant="outline"><CloudUpload aria-hidden />{t("backups.offHost.badge")}</Badge>}
@@ -80,7 +81,7 @@ export function CopyList({ copies, newest, offHost, now, filter, onFilter, day, 
                           {restorable ? <RotateCcw aria-hidden /> : <ScanSearch aria-hidden />}{t(restorable ? "backups.restore" : "backups.check")}
                         </Button>
                       )}
-                      <div className="col-span-full grid min-w-0 gap-1 @xl:col-span-1">
+                      <div className={cn("col-span-full grid min-w-0 gap-1", usable && "@xl:col-span-1")}>
                         <div className="flex min-w-0 flex-wrap items-center gap-x-3 text-xs text-muted-foreground">
                           <span className="tabular-nums">{formatBytes(copy.sizeBytes) ?? t("backups.sizeUnknown")}</span>
                           <Value kind="id" value={copy.id} hideLabel className="max-w-56" />
