@@ -111,7 +111,7 @@ describe("schema step 58: role-set revisions", () => {
     expect(SUPPORTED_SCHEMA_VERSION).toBe(63);
     expect(schemaTarget(58)).toBe(58);
     expect(upgradeTarget(58)).toBe(58);
-    expect(() => schemaTarget(63)).toThrow("Unsupported schema target.");
+    expect(() => schemaTarget(64)).toThrow("Unsupported schema target.");
     expect(roleRevisionMigration.name).toBe("role-set-revisions");
     expect(roleRevisionChecksum).toBe(createHash("sha256").update(`58\0role-set-revisions\0${roleRevisionMigration.sql}`).digest("hex"));
     expect(structuralSteps(57, 58)).toEqual([{ version: 58, name: roleRevisionMigration.name, checksum: roleRevisionChecksum }]);

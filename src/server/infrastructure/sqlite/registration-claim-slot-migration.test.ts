@@ -120,7 +120,7 @@ describe("schema step 60: registration claim slots", () => {
     expect(schemaTarget(undefined)).toBe(63);
     expect(schemaTarget(60)).toBe(60);
     expect(upgradeTarget()).toBe(63);
-    expect(() => schemaTarget(63)).toThrow("Unsupported schema target.");
+    expect(() => schemaTarget(64)).toThrow("Unsupported schema target.");
     expect(claimSlotMigration.name).toBe("registration-claim-slots");
     expect(claimSlotChecksum).toBe(createHash("sha256").update(`60\0registration-claim-slots\0${claimSlotMigration.sql}`).digest("hex"));
     expect(structuralSteps(59, 60)).toEqual([{ version: 60, name: claimSlotMigration.name, checksum: claimSlotChecksum }]);

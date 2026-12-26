@@ -104,7 +104,7 @@ describe("schema step 57: owner accounts and the owner-continuity record", () =>
     expect(SUPPORTED_SCHEMA_VERSION).toBe(63);
     expect(schemaTarget(57)).toBe(57);
     expect(upgradeTarget(57)).toBe(57);
-    expect(() => schemaTarget(63)).toThrow("Unsupported schema target.");
+    expect(() => schemaTarget(64)).toThrow("Unsupported schema target.");
     expect([OWNER_CONTINUITY_FORMAT, OWNER_CONTINUITY_LIMIT]).toEqual([1, 64]);
     expect(ownerContinuityMigration.name).toBe("owner-account-continuity");
     expect(ownerContinuityChecksum).toBe(createHash("sha256").update(`57\0owner-account-continuity\0${ownerContinuityMigration.sql}`).digest("hex"));

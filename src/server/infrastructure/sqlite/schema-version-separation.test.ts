@@ -39,13 +39,13 @@ const freshAt = (target?: number) => {
 describe("the schema target with the supported version at 63", () => {
   it("keeps the fence base at 49, accepts the explicit targets 49 to 63, defaults to 63 and refuses outside them", () => {
     expect(SECURITY_FENCE_SCHEMA_VERSION).toBe(49);
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(62);
-    expect(schemaTarget()).toBe(62);
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(63);
+    expect(schemaTarget()).toBe(63);
     for (const target of [49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63]) expect(schemaTarget(target)).toBe(target);
     for (const invalid of [47, 48, 64, 49.5, Number.NaN, Number.POSITIVE_INFINITY, null as unknown as number]) expect(message(() => schemaTarget(invalid)), String(invalid)).toBe(UNSUPPORTED);
   });
 
-  it("plans the structural steps from the fence base 49 and from 50 to 62, not only from the supported version", () => {
+  it("plans the structural steps from the fence base 49 and from 50 to 63, not only from the supported version", () => {
     expect(structuralSteps(49, 63).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63]);
     expect(structuralSteps(62, 63).map(step => step.version)).toEqual([63]);
     expect(structuralSteps(49, 61).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61]);
@@ -80,9 +80,9 @@ describe("the schema target with the supported version at 63", () => {
     expect(() => structuralSteps(48, 55)).toThrowError(expect.objectContaining({ code: "upgrade_step_mismatch" }));
   });
 
-  it("defaults the upgrade to 63, accepts the explicit targets 50 to 62, refuses 49 and 64, and keeps the step domains available", () => {
-    expect(upgradeTarget()).toBe(62);
-    for (const target of [50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62]) expect(upgradeTarget(target)).toBe(target);
+  it("defaults the upgrade to 63, accepts the explicit targets 50 to 63, refuses 49 and 64, and keeps the step domains available", () => {
+    expect(upgradeTarget()).toBe(63);
+    for (const target of [50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63]) expect(upgradeTarget(target)).toBe(target);
     // Below the marker step the upgrade has nothing to do; above the supported version nothing is known.
     for (const target of [49, 64]) expect(() => upgradeTarget(target)).toThrowError(expect.objectContaining({ code: "upgrade_unsupported" }));
     // Each step's availability check passes the step's own version through schemaTarget.

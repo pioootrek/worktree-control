@@ -216,14 +216,14 @@ describe("controller backup", () => {
     }, 30_000);
   });
 
-  it("refuses a schema-63 manifest and snapshot at the default ceiling", async () => {
+  it("refuses a schema-64 manifest and snapshot at the default ceiling", async () => {
     const directory = root(), source = join(directory, "source.sqlite3"), backup = join(directory, "backup");
     versioned(source, 63);
     const reader = new Database(source, { readonly: true, fileMustExist: true }); cleanups.push(() => reader.close());
     const manifest = await createControllerBackup({ backup: async destination => { await reader.backup(destination); } }, backup, { applicationVersion: "test", attachmentDirectory: join(directory, "attachments") });
-    expect(() => parseManifest({ ...manifest, database: { ...manifest.database, schemaVersion: 63 } })).toThrow(/Unsupported or invalid backup manifest/);
+    expect(() => parseManifest({ ...manifest, database: { ...manifest.database, schemaVersion: 64 } })).toThrow(/Unsupported or invalid backup manifest/);
     const snapshot = unmanagedFixtureDatabase(join(backup, "state.sqlite3"));
-    try { snapshot.prepare("INSERT INTO schema_migrations(version,applied_at,name,checksum) VALUES(63,'2026-11-16T00:00:00.000Z','future','future')").run(); } finally { snapshot.close(); }
+    try { snapshot.prepare("INSERT INTO schema_migrations(version,applied_at,name,checksum) VALUES(64,'2026-11-16T00:00:00.000Z','future','future')").run(); } finally { snapshot.close(); }
     expect(() => validateSnapshot(join(backup, "state.sqlite3"), { ...manifest, database: { ...manifest.database } })).toThrow(/Unsupported or unrecognized database schema/);
     expect(() => restoreControllerBackup(backup, join(directory, "restored", "state.sqlite3"))).toThrow();
   }, 30_000);

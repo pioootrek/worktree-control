@@ -35,7 +35,7 @@ describe("schema step 54: transaction epoch triggers", () => {
     expect(fenceEpochMigration.name).toBe("security-fence-transaction-epoch");
     expect(fenceEpochChecksum).toBe(createHash("sha256").update(`54\0security-fence-transaction-epoch\0${fenceEpochMigration.sql}`).digest("hex"));
     expect(structuralSteps(53, 54)).toEqual([{ version: 54, name: fenceEpochMigration.name, checksum: fenceEpochChecksum }]);
-    expect(() => schemaTarget(63)).toThrow("Unsupported schema target.");
+    expect(() => schemaTarget(64)).toThrow("Unsupported schema target.");
   });
 
   it("replaces exactly every fence trigger of 53 by name, with one body that asks the transaction owner for its epoch", () => {

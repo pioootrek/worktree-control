@@ -383,6 +383,6 @@ describe("schema step 50: upgrade marker", () => {
     expect(() => validateBackup(current.root, parseManifest(current.manifest, 49), false, 49)).not.toThrow();
     expect(() => validateBackup(current.root, parseManifest(current.manifest, TARGET), false, TARGET)).not.toThrow();
     // The first target above the supported version.
-    expect(() => parseManifest(current.manifest, 63)).toThrow("Unsupported schema target.");
+    expect(() => parseManifest(current.manifest, 64)).toThrow("Unsupported schema target.");
   });
 });
