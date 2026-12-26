@@ -58,7 +58,7 @@ export async function runOfflineBackup(request: OfflineBackupRequest, key: strin
     }),
     overview: unserved, preview: unserved, status: unserved, monitor: unserved, remoteStatus: unserved, remoteReupload: unserved, remoteRetry: unserved,
   };
-  try {
+  const work = async (): Promise<OfflineBackupOutcome> => {
     const runner = new OperationRunner({
       admission: directAdmission, now: Date.now, observer: { streamDisposalFailed() { /* No stream runs here. */ } },
       resolver: { resolve: () => null, listProjects: () => [] }, grants: () => ({ accountKind: () => null, grantsFor: () => [] }),
@@ -77,9 +77,11 @@ export async function runOfflineBackup(request: OfflineBackupRequest, key: strin
     // A script goes on after a success, so a copy that was not made is a failure of the command.
     if (made.state !== "succeeded") throw new BackupError(made.error === "backup_limit" ? "backup_limit" : "backup_failed", 503, made.limit);
     return { ok: true, value: made };
-  } catch (error) {
-    return { ok: false, error: publicError(backupFailure(error)) };
-  } finally {
+  };
+  const outcome = await work().catch((error: unknown): OfflineBackupOutcome => ({ ok: false, error: publicError(backupFailure(error)) }));
+  // A failure to close names files of the host, like any other: only its code leaves.
+  try {
     try { await (backups as BackupOperations | null)?.close(); } finally { (source as OwnedSqliteDatabase | null)?.close(); }
-  }
+  } catch (error) { return outcome.ok ? { ok: false, error: publicError(backupFailure(error)) } : outcome; }
+  return outcome;
 }

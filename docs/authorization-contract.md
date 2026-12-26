@@ -3627,8 +3627,7 @@ is no longer eligible to answer:
    the answer is delivered.
 2. *Launch.* The transport reports the answer to `backup.restore` once its
    response has settled, delivered or not. Only the accepted request that was
-   answered starts, and once. An answer that has not settled after a minute no
-   longer holds it. One admitted phase then decides on the stored principal, reads the
+   answered starts, and once. An answer that has not settled after a minute, or that was a refusal after the commit point, no longer holds it then. One admitted phase then decides on the stored principal, reads the
    authentication policy, which checks the
    [security fence](authentication.md#after-an-unclean-stop-or-a-storage-failure),
    records `maintenance` and closes admission. A refusal ends the request as

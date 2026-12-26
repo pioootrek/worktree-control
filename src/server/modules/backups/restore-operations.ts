@@ -172,18 +172,18 @@ export class RestoreOperations {
       try { writeRecord(handoffPath(this.database), { format: 3, principal: owner, actor, operationId: status.operationId, createdAt: status.createdAt, state: "requested", executionMode, authentication: null } satisfies RestoreHandoff); }
       catch (error) { finishControllerRestoreRequest(this.database, actor, status.operationId, "failed"); throw error; }
       this.accepted = status.operationId; this.launched = false;
-      this.overdue = setTimeout(() => this.launch(), RESTORE_ANSWER_MS); this.overdue.unref?.();
+      this.overdue = setTimeout(() => this.launch(status.operationId), RESTORE_ANSWER_MS); this.overdue.unref?.();
       return restoreStatus(status);
     });
   }
   /**
-   * Starts the accepted restore, once. Its caller's answer has settled,
-   * delivered or not: acceptance is durable. `operationId` names the request
-   * that was answered; another one starts nothing. A controller that is
+   * Starts the accepted restore `operationId` names, once; another one starts
+   * nothing. Its caller's answer has settled, delivered or not, or is overdue:
+   * acceptance is durable. A controller that is
    * already stopping leaves the request to the next start, which ends it.
    */
-  launch(operationId?: string): void {
-    if (!this.accepted || this.launched || (operationId !== undefined && operationId !== this.accepted)) return;
+  launch(operationId: string): void {
+    if (operationId !== this.accepted || this.launched) return;
     this.launched = true;
     if (this.overdue) clearTimeout(this.overdue);
     this.overdue = null;

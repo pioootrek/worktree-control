@@ -23,7 +23,7 @@ import { PROJECT_WAIT_CURSOR_MAX, PROJECT_WAIT_DEFAULT_MS, PROJECT_WAIT_MAX_MS, 
 import { BoundaryError, parseStrictJson, readBoundedBody } from "./authentication-http-boundary";
 import { COORDINATION_OPERATOR_HEADER, COORDINATION_SESSION_HEADER, fallbackFailure, OPERATIONS_HTTP_LIMITS, operationsFailure, operationsLargeRequestCredentials, operationsRequestFailure,
   isOperationsWait, operationsWaitExtensionMs, operationsResponseLimit, presentedCredentials, terminateOperationsResponse, validateOperationsSingletonHeaders, writeOperationsResponse,
-  type OperationsCoordinationPresentation, type OperationsHttpRuntime, type OperationsJsonCeiling, type OperationsMintResult, type SettledAnswer } from "./operations-http";
+  type OperationsCoordinationPresentation, type OperationsHttpRuntime, type OperationsJsonCeiling, type OperationsMintResult } from "./operations-http";
 import { KNOWLEDGE_ATTACHMENT_MCP_TOOLS } from "./knowledge-attachment-mcp-tools";
 import { KNOWLEDGE_CONTENT_MCP_TOOLS } from "./knowledge-content-mcp-tools";
 import { acquireLargeOperation, isLargeOperation } from "./operations-large-body";
@@ -1016,8 +1016,8 @@ export function createOperationsMcp(options: {
     let qualified: HeldLease | undefined;
     // This request's own outstanding registration, removed only by this request after it fully settled.
     let registered: { readonly key: string; readonly entry: Outstanding } | undefined;
-    // What the runner answered to this request's mutation, reported once everything settled.
-    let settling: { readonly id: string; readonly answer: SettledAnswer } | undefined;
+    // The value this request's mutation was answered with, reported once everything settled.
+    let settling: { readonly id: string; readonly value: object } | undefined;
     try {
       const parsed = path(request);
       if (!parsed.claimed || parsed.surface !== "mcp" || request.url !== "/mcp/operations") {
@@ -1430,13 +1430,10 @@ export function createOperationsMcp(options: {
         // phase. Every refusal is a JSON-RPC error written synchronously inside the phase that established it. Called
         // outside admission with this request's signal, which the deadline timer and the caller's departure abort.
         const { input, key } = withoutIdempotencyArgument(first.arguments);
-        // A refusal counts by its effect, whoever writes it: the phase that established it, or the lines below.
-        const refused = (error: PublicOperationError) => { settling ??= { id: target.id, answer: { effect: error.effect ?? "unknown" } }; };
         const released = await runtime.runner.mutationRelease(target, minted.context, input, {
           ...releaseOptions, idempotencyKey: key as string | undefined,
-          refuse(error: PublicOperationError) { refused(error); releaseOptions.refuse(error); },
           deadline: deadline + (options.limits?.deadlineMs === undefined ? extendDeadline(runtimeExtensionMs(target.id, input)) : 0),
-          async stage(value) { settling = { id: target.id, answer: { value } }; await stageWithinCeiling(value); },
+          async stage(value) { settling = { id: target.id, value }; await stageWithinCeiling(value); },
           commit(value) {
             commitStaged();
             if (lease && (target.id === "claim.acquire" || target.id === "claim.release")) {
@@ -1444,7 +1441,6 @@ export function createOperationsMcp(options: {
             }
           },
         });
-        if (released.status !== "committed") refused(released.error);
         // The one delivery attempt failed: its outcome is unknown to the caller, and nothing more is written.
         if (released.status === "commit_failed") abandonDelivery();
         else if (released.status === "refused") refuse(released.error);
@@ -1538,7 +1534,7 @@ export function createOperationsMcp(options: {
           for (const give of leases.splice(0)) give();
           // The large slot last, once: the response and every piece of this request's work have settled.
           largeSlot?.(); largeSlot = undefined;
-          if (runtime.supported && settling) runtime.settled?.(settling.id, settling.answer);
+          if (runtime.supported && settling) runtime.settled?.(settling.id, settling.value);
           timer.stop(); cancellations.delete(cancel);
           request.off("aborted", cancel); request.off("error", cancel);
           response.off("finish", finish); response.off("close", closed);
