@@ -2,7 +2,7 @@
 
 ## Schema 57 integration build
 
-Only the local Linux crash test applies to D3-1a. Use the managed build and
+Only the local Linux crash test was run on this build. Use the managed build and
 `node:test:integration:remote-recovery` presets described below, with fresh
 synthetic broker and worker installations. The installation token provisions
 the worker. A scoped agent submits the request. The test checks broker replay,
@@ -159,15 +159,17 @@ delete receipts, or infer exit from a reused PID.
    Capture output privately. Confirm the boot and the retained paths of the
    provenance, `blocked: true`, `recoverable: false`, the code
    `recovery_same_boot_unconfirmed`, and `recovery: null`. Provenance is shown
-   only when its signature, host and path identities are valid. Record the refusal exit code.
+   only when its signature, host and path identities are valid. Record the
+   refusal exit code.
 5. After explicit consent, the operator performs one real reboot of that same
    Linux host. Do not include a reboot command in an automated crash test.
    Verify that the native kernel boot ID changed, the host identity stayed
    unchanged, and the original installation and root/cache identities survived.
    Keep the worker controller stopped. Repeat `inspect` with the original
    paths. It must now show `recovery_ready_after_reboot`, blocked and
-   recoverable, with the original boot and retained paths. A missing key, changed host/path, or invalid signature is
-   a failed gate; preserve state and stop.
+   recoverable, with the original boot and retained paths. A missing key,
+   changed host/path, or invalid signature is a failed gate; preserve state and
+   stop.
 6. Run the same `reconcile` command with the stable operation ID. Require a
    signed audit for the exact attempt with `processExit` equal to
    `same-host-different-boot`, `artifacts` equal to `retained-excluded`,
