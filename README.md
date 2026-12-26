@@ -882,8 +882,7 @@ worktree-control backup create /private/manual-copy --idempotency-key manual-1
 ```
 
 With the controller stopped, a directory is required. The command waits for the
-copy and prints how it ended. Check that `state` is `succeeded`; do not rely on
-the exit code.
+copy and prints how it ended. A copy that was not made is an error with exit code 1.
 
 ### Restore an installation
 
@@ -971,9 +970,9 @@ To go back, restore the copy you made before step 1 in the same way.
 | --- | --- | --- |
 | The answer was lost, or the command or a proxy timed out | It may or may not have been accepted. A connection that closes while the copy is still checked cancels the request | Ask by key: `backup status --idempotency-key KEY --request restore`. `backup_not_found` means nothing was accepted; wait a few minutes and repeat the restore with the same key. `backup_busy` means a check is still running |
 | The controller is gone when you look | It may have replaced the data | Read its log. An `auth fence inspect` that asks for `auth fence resume` confirms it: continue at step 5 |
-| `requested` or `maintenance` | Accepted, the controller still runs or drains | Wait. While it drains, requests are refused as `release_not_eligible` |
+| `requested` or `maintenance` | Accepted, the controller still runs or drains | Wait. It starts at the latest a minute after the request was accepted. While it drains, requests are refused as `release_not_eligible` |
 | `executing`, or the host or the controller died during the replacement | The data is the old or the new installation, never a mix | Start the controller with the same options. It finishes the restore and stops at the fence. Continue at step 4 |
-| `failed` | Nothing was replaced. The permission was gone, or the security state could not be read; or the drain failed and the controller exited | Read the log: `backup.restore_refused` with a reason, or `Restore handoff failed`. Fix the cause, then ask again with a **new** key |
+| `failed` | Nothing was replaced. The permission was gone, the copy was no longer usable, or the security state could not be read; or the drain failed and the controller exited | Read the log: `backup.restore_refused` with a reason, or `Restore handoff failed`. Fix the cause, then ask again with a **new** key |
 | `interrupted` | The controller stopped before the replacement began. The data is unchanged | Start it and ask again with a **new** key |
 | `verified` | The copy is installed | Finish the steps above |
 
