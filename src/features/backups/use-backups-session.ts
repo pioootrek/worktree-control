@@ -9,6 +9,7 @@ import { backupOperation, ProjectReadError, type ProjectReadCredential } from "@
 import { useI18n } from "@/i18n/provider";
 import type { BackupInput } from "@/shared/contracts/backup-operations";
 import type { BackupResult } from "@/shared/contracts/backup-results";
+import { contactOf, type Contact } from "./contact";
 import { readFailureText, writeFailureText } from "./backup-texts";
 
 type ReadId = "backup.overview" | "backup.preview" | "backup.status" | "backup.remote_status";
@@ -22,12 +23,15 @@ export class BackupsFailure extends Error {
   readonly read: ReadFailure | null;
   /** The outcome of the write is open: the controller may have accepted it. */
   readonly open: boolean;
-  constructor(message: string, { reason = null, read = null, open = false }: { reason?: string | null; read?: ReadFailure | null; open?: boolean } = {}) {
+  /** What it tells of the controller. */
+  readonly contact: Contact;
+  constructor(message: string, { reason = null, read = null, open = false, contact = "unclear" }: { reason?: string | null; read?: ReadFailure | null; open?: boolean; contact?: Contact } = {}) {
     super(message);
     this.name = "BackupsFailure";
     this.reason = reason;
     this.read = read;
     this.open = open;
+    this.contact = contact;
   }
 }
 
@@ -73,7 +77,7 @@ export function useBackupsSession({ credential, tab, onSessionLost }: {
         const read = classifyReadFailure(error);
         if (read === "session") throw lost(scope, false);
         const reason = error instanceof ProjectReadError ? error.reason : null;
-        throw new BackupsFailure(readFailureText(read, reason, latest.current.t), { reason, read });
+        throw new BackupsFailure(readFailureText(read, reason, latest.current.t), { reason, read, contact: contactOf(error) });
       }
     },
     async write(operation, input, idempotencyKey) {
@@ -82,7 +86,7 @@ export function useBackupsSession({ credential, tab, onSessionLost }: {
       } catch (error) {
         const { kind, reason, keepKey } = classifyMutationFailure(error);
         if (kind === "session") throw lost(scope, keepKey);
-        throw new BackupsFailure(writeFailureText(kind, reason, keepKey, latest.current.t), { reason, open: keepKey });
+        throw new BackupsFailure(writeFailureText(kind, reason, keepKey, latest.current.t), { reason, open: keepKey, contact: contactOf(error) });
       }
     },
   }), [lost, scope]);

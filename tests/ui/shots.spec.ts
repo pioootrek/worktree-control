@@ -359,8 +359,17 @@ for (const session of ["installation", "manager"] as const) for (const width of 
     await expect(progress).toContainText(t("backups.restore.interruptedHint"), later);
     await shoot("restore-interrupted");
     await page.locator("[data-restore-close]").click();
+    // The request is lost, so the controller has no record of it; sent again it is accepted, and then the question about it is denied.
     await decide();
+    backups.override = ({ operation }) => (operation === "backup.restore" ? "abort" : null);
     await page.locator("[data-restore-confirm]").click();
+    await expect(progress).toContainText(t("backups.restore.missing"), later);
+    await shoot("restore-no-record");
+    backups.override = ({ operation }) => (operation === "backup.status" ? systemRefusal("forbidden", 403, "permission_denied", null) : null);
+    await progress.getByRole("button", { name: t("backups.sendAgain") }).click();
+    await expect(progress).toContainText(t("backups.going.unclear"), later);
+    await shoot("restore-unclear");
+    backups.override = null;
     backups.restores[0]!.state = "verified";
     await expect(progress).toContainText(t("backups.restore.verifiedHint"), later);
     await shoot("restore-verified");

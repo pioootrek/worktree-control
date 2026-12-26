@@ -8,9 +8,9 @@ import { wayBack, type SessionMode } from "./backup-model";
 import { Command } from "./parts";
 
 /** The operator's commands after a restore: readable and copyable before it is confirmed, and still here once the controller is gone. */
-export function WayBack({ mode, accountId }: { mode: SessionMode; accountId: string | null }) {
+export function WayBack({ mode }: { mode: SessionMode }) {
   const { t } = useI18n();
-  const steps = wayBack(mode, accountId);
+  const steps = wayBack(mode);
   const all = [`# ${t("backups.way.dirs")}`, ...steps.map(({ id, command }) => `# ${t(`backups.way.${id}`)}\n${command}`)].join("\n\n");
   return (
     <section aria-labelledby="backup-way" className="grid min-w-0 gap-3" data-backup-way>

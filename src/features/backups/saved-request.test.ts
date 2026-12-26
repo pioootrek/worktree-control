@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { forgetRequest, readRequest, requestKey, saveRequest } from "./saved-request";
+import { forgetRequest, maybeUnderWay, newRequest, readRequest, requestKey, saveRequest } from "./saved-request";
 
 function memory(entries: Record<string, string> = {}) {
   const values = new Map(Object.entries(entries));
@@ -13,8 +13,8 @@ const copy = { id: "backup-00000000-0000-4000-8000-000000000001", createdAt: "20
 describe("the request kept in the tab", () => {
   it("comes back for the same owner only, each kind on its own", () => {
     const storage = memory();
-    const create = { key: requestKey(), sentAt: 1, copy: null };
-    const restore = { key: requestKey(), sentAt: 2, copy };
+    const create = newRequest(null);
+    const restore = { ...newRequest(copy, 300), triedAt: Date.now() + 5 };
     saveRequest(storage, "create", "installation", create);
     saveRequest(storage, "restore", "installation", restore);
     expect(readRequest(storage, "create", "installation")).toEqual(create);
@@ -35,10 +35,20 @@ describe("the request kept in the tab", () => {
     }
   });
 
+  it("grants a restore the time to check its copy before a missing record means anything", () => {
+    const restore = newRequest(copy, 300), create = newRequest(null);
+    expect([0, 300_000, 419_000, 421_000].map(ms => maybeUnderWay(restore, restore.triedAt + ms))).toEqual([true, true, true, false]);
+    expect([10_000, 31_000].map(ms => maybeUnderWay(create, create.triedAt + ms))).toEqual([true, false]);
+    // A request saved without its times gets the longest check an operator can allow.
+    const storage = memory();
+    storage.setItem("worktree-control-backup-restore", JSON.stringify({ owner: "installation", key: requestKey(), sentAt: 7, copyId: copy.id }));
+    expect(readRequest(storage, "restore", "installation")).toMatchObject({ sentAt: 7, triedAt: 7, patience: 3_720_000 });
+  });
+
   it("does without a storage that is blocked", () => {
     const refuse = () => { throw new Error("blocked"); };
     const storage = { getItem: refuse, setItem: refuse, removeItem: refuse };
     expect(readRequest(storage, "create", "installation")).toBeNull();
-    expect(() => { saveRequest(storage, "create", "installation", { key: requestKey(), sentAt: 1, copy: null }); forgetRequest(storage, "create"); }).not.toThrow();
+    expect(() => { saveRequest(storage, "create", "installation", newRequest(null)); forgetRequest(storage, "create"); }).not.toThrow();
   });
 });

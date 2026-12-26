@@ -1,11 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { RESTORE_CONFIRMATION } from "@/shared/contracts/backup-operations";
 import type { BackupJobDto, RestoreJobDto } from "@/shared/contracts/backup-results";
 import { repeatable, restoreEnded, slowing, working } from "./backup-model";
-import { forgetRequest, readRequest, requestKey, saveRequest, type RequestKind, type SavedRequest } from "./saved-request";
+import type { Contact } from "./contact";
+import { forgetRequest, maybeUnderWay, readRequest, requestKey, saveRequest, type RequestKind, type SavedRequest } from "./saved-request";
 import { BackupsFailure, type BackupsSession } from "./use-backups-session";
 
 interface Jobs { create: BackupJobDto; restore: RestoreJobDto }
@@ -13,12 +14,28 @@ interface Jobs { create: BackupJobDto; restore: RestoreJobDto }
 /** One request from the click to its end. */
 export type Tracked<K extends RequestKind> = { request: SavedRequest } & (
   | { phase: "sending" }
-  /** The answer was lost. `asking`: the controller is asked what became of it; `silent`: it does not answer; `absent`: it never accepted the request. */
-  | { phase: "open"; answer: "asking" | "silent" | "absent"; /** Its key answers for good that nobody knows. */ spent: boolean }
-  /** `silent`: the controller does not answer any more. */
-  | { phase: "accepted"; job: Jobs[K]; silent: boolean }
+  /** An answer was lost. Only an accepted answer or the state of the request settles it, never a later refusal. */
+  | { phase: "open" } & OpenRequest
+  /** `contact`: what the last question about it told of the controller; `trouble` says why that is unclear. */
+  | { phase: "accepted"; job: Jobs[K]; contact: Contact; trouble: string | null }
   | { phase: "refused"; message: string; reason: string | null }
 );
+
+/** A request whose outcome nobody knows yet. */
+export interface OpenRequest {
+  /**
+   * `asking`: the controller is asked what became of it; `missing`: it has no record yet and may still be at work on it;
+   * `absent`: it has none, and its time for that is over; `silent`: it does not answer; `unclear`: it does not say.
+   */
+  answer: "asking" | "missing" | "absent" | "silent" | "unclear";
+  /** Why the controller does not say. */
+  trouble: string | null;
+  /** Why it refused to have the request repeated, which says nothing of the attempt before. */
+  refusal: string | null;
+  /** Its key answers for good that nobody knows. */
+  spent: boolean;
+}
+const ASKED: OpenRequest = { answer: "asking", trouble: null, refusal: null, spent: false };
 
 export interface Tracking<K extends RequestKind> {
   tracked: Tracked<K> | null;
@@ -34,25 +51,25 @@ export interface Tracking<K extends RequestKind> {
   dismiss: () => void;
 }
 
-type Outcome<K extends RequestKind> = { job: Jobs[K] } | { failure: BackupsFailure };
+/** `open`: this or an earlier attempt under the key may have been accepted. */
+type Outcome<K extends RequestKind> = { job: Jobs[K] } | { failure: BackupsFailure; open: boolean };
 /** What is on its way, by its key: a view that opens again waits for the same answer instead of asking anew. */
 const flights = new Map<string, Promise<Outcome<RequestKind>>>();
 
-function launch(session: BackupsSession, kind: RequestKind, { key, copy }: SavedRequest): void {
+/** `repeated`: an earlier attempt under this key has an unknown outcome, which a refusal of this one does not settle. */
+function launch(session: BackupsSession, kind: RequestKind, { key, copy }: SavedRequest, repeated: boolean): void {
   if (flights.has(key)) return;
   const answer = kind === "create" ? session.write("backup.create", {}, key) : session.write("backup.restore", { backupId: copy!.id, confirmation: RESTORE_CONFIRMATION }, key);
   flights.set(key, answer.then<Outcome<RequestKind>, Outcome<RequestKind>>(job => ({ job }), (cause: unknown) => {
-    if (cause instanceof BackupsFailure) return { failure: cause };
+    if (cause instanceof BackupsFailure) return { failure: cause, open: cause.open || repeated };
     throw cause;
   }).then(outcome => {
-    // A definite refusal leaves nothing to ask about, also when no view waits for it any more.
-    if ("failure" in outcome && !outcome.failure.open) forgetRequest(window.sessionStorage, kind);
+    // A definite refusal of the only attempt leaves nothing to ask about, also when no view waits for it any more.
+    if ("failure" in outcome && !outcome.open) forgetRequest(window.sessionStorage, kind);
     return outcome;
   }).finally(() => { flights.delete(key); }));
 }
 
-/** The controller was asked for a request it may have accepted a moment ago: one answer that it has none proves nothing yet. */
-const ABSENT_AFTER = 2;
 /** The answer to a key whose request was being handled when the controller stopped. */
 export const SPENT_KEY = "previous_attempt_outcome_unknown";
 
@@ -64,7 +81,7 @@ export const SPENT_KEY = "previous_attempt_outcome_unknown";
 export function useTracked<K extends RequestKind>(session: BackupsSession, kind: K, owner: string, jobs: readonly BackupJobDto[] = []): Tracking<K> {
   const [state, setState] = useState<Tracked<K> | null>(() => {
     const request = readRequest(window.sessionStorage, kind, owner);
-    return request && (flights.has(request.key) ? { request, phase: "sending" } : { request, phase: "open", answer: "asking", spent: false });
+    return request && (flights.has(request.key) ? { request, phase: "sending" } : { request, phase: "open", ...ASKED });
   });
 
   const sending = state?.phase === "sending" ? state.request.key : null;
@@ -76,9 +93,9 @@ export function useTracked<K extends RequestKind>(session: BackupsSession, kind:
       setState(current => {
         if (current?.request.key !== sending) return current;
         const { request } = current;
-        if ("job" in outcome) return { request, phase: "accepted", job: outcome.job as Jobs[K], silent: false };
-        const { open, reason, message } = outcome.failure;
-        return open ? { request, phase: "open", answer: "asking", spent: reason === SPENT_KEY } : { request, phase: "refused", message, reason };
+        if ("job" in outcome) return { request, phase: "accepted", job: outcome.job as Jobs[K], contact: "serving", trouble: null };
+        const { failure: { open, reason, message } } = outcome;
+        return outcome.open ? { request, phase: "open", ...ASKED, refusal: open ? null : message, spent: reason === SPENT_KEY } : { request, phase: "refused", message, reason };
       });
     });
     return () => { left = true; };
@@ -88,14 +105,16 @@ export function useTracked<K extends RequestKind>(session: BackupsSession, kind:
   const question = state === null ? null
     : state.phase === "open" && state.answer !== "absent" ? JSON.stringify({ request: kind, idempotencyKey: state.request.key })
       : state.phase === "accepted" && kind === "restore" && !restoreEnded(state.job as RestoreJobDto) ? JSON.stringify({ operationId: state.job.operationId }) : null;
-  const byKey = state?.phase === "open";
+  /** The request asked about by its key; the same one as long as only the answers about it change. */
+  const request = state?.phase === "open" ? state.request : null;
+  const spent = state?.phase === "open" && state.spent;
+  const asked = useMemo(() => (request === null ? null : { request, spent }), [request, spent]);
   useEffect(() => {
     if (question === null) return;
     const controller = new AbortController();
     const { signal } = controller;
     let timer: number | null = null;
     let attempt = 0;
-    let missing = 0;
     const ask = async () => {
       timer = null;
       // Nobody waits for the answer; the page asks when it is shown again.
@@ -103,31 +122,40 @@ export function useTracked<K extends RequestKind>(session: BackupsSession, kind:
       try {
         const { kind: _, ...job } = await session.read("backup.status", JSON.parse(question) as object, signal);
         if (signal.aborted) return;
-        setState(current => current && { request: current.request, phase: "accepted", job: job as Jobs[K], silent: false });
+        setState(current => current && { request: current.request, phase: "accepted", job: job as Jobs[K], contact: "serving", trouble: null });
       } catch (cause) {
         if (signal.aborted) return;
         if (!(cause instanceof BackupsFailure)) throw cause;
-        const unknown = cause.reason === "backup_not_found";
-        if (byKey && unknown && ++missing >= ABSENT_AFTER) {
+        if (asked !== null && cause.reason === "backup_not_found") {
+          // No record: it may still check the copy, unless it stopped since or its time for that is over.
+          const over = asked.spent || !maybeUnderWay(asked.request, Date.now());
           // Nothing to say of a request whose key has expired: the controller has none, and it cannot be repeated.
-          const kept = readRequest(window.sessionStorage, kind, owner);
-          if (kept && !repeatable(kept, Date.now())) forgetRequest(window.sessionStorage, kind);
-          setState(current => (current?.phase !== "open" ? current : repeatable(current.request, Date.now()) ? { ...current, answer: "absent" } : null));
-          return;
+          const expired = over && !repeatable(asked.request, Date.now());
+          if (expired) forgetRequest(window.sessionStorage, kind);
+          setState(current => (current?.phase !== "open" ? current : expired ? null : { ...current, answer: over ? "absent" : "missing", trouble: null }));
+          if (over) return;
+        } else {
+          const { contact, message } = cause;
+          // Only a denied access has something to add; "not found" would speak of a copy and not of the request.
+          const trouble = cause.read === "access" && cause.reason !== "backup_not_found" ? message : null;
+          setState(current => {
+            if (current?.phase === "accepted") return { ...current, contact, trouble };
+            if (current?.phase !== "open") return current;
+            return { ...current, answer: contact === "lost" ? "silent" : contact === "unclear" ? "unclear" : current.answer === "missing" ? "missing" : "asking", trouble };
+          });
         }
-        setState(current => (current === null || unknown ? current : current.phase === "open" ? { ...current, answer: "silent" } : current.phase === "accepted" ? { ...current, silent: true } : current));
       }
       timer = window.setTimeout(ask, slowing(attempt++));
     };
     const shown = () => { if (!document.hidden && timer === null) { attempt = 0; timer = window.setTimeout(ask, 0); } };
-    timer = window.setTimeout(ask, byKey ? 0 : slowing(0));
+    timer = window.setTimeout(ask, asked !== null ? 0 : slowing(0));
     document.addEventListener("visibilitychange", shown);
     return () => {
       controller.abort();
       if (timer !== null) window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", shown);
     };
-  }, [byKey, kind, owner, question, session]);
+  }, [asked, kind, question, session]);
 
   // The list of requests is newer than the answer that accepted this one.
   const listed = kind === "create" && state?.phase === "accepted" ? jobs.find(({ operationId }) => operationId === state.job.operationId) : undefined;
@@ -135,11 +163,12 @@ export function useTracked<K extends RequestKind>(session: BackupsSession, kind:
   const made = kind === "create" && tracked?.phase === "accepted" && !working(tracked.job as BackupJobDto);
   useEffect(() => { if (made) forgetRequest(window.sessionStorage, kind); }, [kind, made]);
 
-  const send = useCallback((request: SavedRequest) => {
+  const deliver = useCallback((request: SavedRequest, repeated: boolean) => {
     saveRequest(window.sessionStorage, kind, owner, request);
-    launch(session, kind, request);
+    launch(session, kind, request, repeated);
     setState({ request, phase: "sending" });
   }, [kind, owner, session]);
+  const send = useCallback((request: SavedRequest) => deliver(request, false), [deliver]);
   const dismiss = useCallback(() => {
     forgetRequest(window.sessionStorage, kind);
     setState(null);
@@ -148,9 +177,10 @@ export function useTracked<K extends RequestKind>(session: BackupsSession, kind:
   const repeat = useCallback(() => {
     if (open === null) return;
     const { request, answer, spent } = open;
-    if (!repeatable(request, Date.now())) dismiss();
-    else if (!spent) send(request);
-    else if (answer === "absent") send({ ...request, key: requestKey(), sentAt: Date.now() });
-  }, [dismiss, open, send]);
+    const now = Date.now();
+    if (!repeatable(request, now)) dismiss();
+    else if (!spent) deliver({ ...request, triedAt: now }, true);
+    else if (answer === "absent") send({ ...request, key: requestKey(), sentAt: now, triedAt: now });
+  }, [deliver, dismiss, open, send]);
   return { tracked, send, repeat, dismiss };
 }

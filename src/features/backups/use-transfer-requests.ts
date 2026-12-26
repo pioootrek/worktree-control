@@ -14,7 +14,7 @@ export interface TransferRequest {
   backupId: string;
   /** The generation a retry asks for; null for a re-upload. */
   generation: number | null;
-  /** `open`: the answer was lost; the next read of the transfers settles it, and until then it is repeated under its key. */
+  /** `open`: an answer was lost. Only an accepted answer or a read of the transfers settles it, never a later refusal; until then it is repeated under its key. */
   phase: "sending" | "open" | "refused";
   message: string | null;
 }
@@ -26,7 +26,8 @@ export function useTransferRequests(session: BackupsSession, remote: RemoteStatu
   const requests = useMemo(() => sent.filter(request => request.phase !== "open" || !settles(remote, request)), [remote, sent]);
   const send = useCallback(async (backupId: string, generation: number | null): Promise<boolean> => {
     const put = (request: TransferRequest | null) => setSent(current => [...current.filter(entry => entry.backupId !== backupId), ...(request ? [request] : [])]);
-    const key = requests.find(entry => entry.phase === "open" && entry.backupId === backupId && entry.generation === generation)?.key ?? requestKey();
+    const before = requests.find(entry => entry.phase === "open" && entry.backupId === backupId && entry.generation === generation);
+    const key = before?.key ?? requestKey();
     put({ key, backupId, generation, phase: "sending", message: null });
     try {
       if (generation === null) await session.write("backup.remote_reupload", { backupId }, key);
@@ -37,7 +38,8 @@ export function useTransferRequests(session: BackupsSession, remote: RemoteStatu
       if (!(cause instanceof BackupsFailure)) throw cause;
       const unknown = generation === null && cause.reason === "backup_not_found";
       // Repeating a transfer is harmless: its generation, and not its key, keeps it from starting twice.
-      put({ key: cause.reason === SPENT_KEY ? requestKey() : key, backupId, generation, phase: cause.open ? "open" : "refused", message: unknown ? t("backups.reason.notInFormer") : cause.message });
+      put({ key: cause.reason === SPENT_KEY ? requestKey() : key, backupId, generation, phase: cause.open || before ? "open" : "refused",
+        message: cause.open ? cause.message : before ? t("backups.open.refused", { reason: unknown ? t("backups.reason.notInFormer") : cause.message }) : unknown ? t("backups.reason.notInFormer") : cause.message });
       return false;
     } finally {
       refresh();

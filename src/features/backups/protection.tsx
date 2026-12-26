@@ -10,7 +10,7 @@ import { formatBytes } from "@/features/telemetry/telemetry-model";
 import { useI18n } from "@/i18n/provider";
 import type { TranslationKey } from "@/i18n/messages";
 import { cn } from "@/lib/utils";
-import { lastGoodCopy, offHostCopies, recoveryDays, sending, usedBytes, type BackupOverview, type Need, type RecoveryDay, type RemoteStatus } from "./backup-model";
+import { countForm, lastGoodCopy, offHostCopies, recoveryDays, sending, usedBytes, type BackupOverview, type Need, type RecoveryDay, type RemoteStatus } from "./backup-model";
 
 type Tone = "good" | "attention" | "idle";
 const DISCS: Record<Tone, string> = {
@@ -21,7 +21,7 @@ const DISCS: Record<Tone, string> = {
 export function Protection({ overview, remote, unread, found, now, day, onDay }: {
   overview: BackupOverview;
   remote: RemoteStatus | null;
-  /** The transfers could not be read. */
+  /** The transfers could not be read; what `remote` holds then is from an earlier read. */
   unread: boolean;
   /** What needs the user. */
   found: readonly Need[];
@@ -62,11 +62,11 @@ export function Protection({ overview, remote, unread, found, now, day, onDay }:
             <p className="text-xs text-muted-foreground tabular-nums">{t("backups.layer.room", { count: copies.length.toLocaleString(locale), size: formatBytes(used) ?? "", budget: formatBytes(policy.maxBytes) ?? "" })}</p>
           </div>
         </Layer>
-        <Layer id="offHost" icon={CloudUpload} title={t("backups.layer.offHost")} tone={remote === null || !remote.enabled ? "idle" : confirmed === null || has("remoteFailed", "remoteBehind", "remoteFull") ? "attention" : "good"} linked
-          reasons={reasons({ remoteFailed: "backups.layer.reason.remoteFailed", remoteFull: "backups.layer.reason.remoteFull", remoteBehind: "backups.layer.reason.remoteBehind" })}
+        <Layer id="offHost" icon={CloudUpload} title={t("backups.layer.offHost")} tone={remote === null || !remote.enabled ? "idle" : confirmed === null || has("remoteFailed", "remoteBehind", "remoteFull") ? "attention" : unread ? "idle" : "good"} linked
+          reasons={[...(unread && remote !== null ? [t("backups.layer.stale")] : []), ...reasons({ remoteFailed: "backups.layer.reason.remoteFailed", remoteFull: "backups.layer.reason.remoteFull", remoteBehind: "backups.layer.reason.remoteBehind" })]}
           value={remote === null ? t(unread ? "backups.layer.unread" : "backups.layer.reading") : !remote.enabled ? t("backups.layer.onlyHere") : confirmed ? <time dateTime={confirmed.dataAt}>{formatAge(locale, Date.parse(confirmed.dataAt), now)}</time> : t("backups.layer.nothingYet")}
           detail={remote === null ? unread ? t("backups.layer.unreadHint") : null : !remote.enabled ? t("backups.layer.onlyHereHint")
-            : [...(confirmed ? [offHostCopies(remote).has(last?.id ?? "") ? t("backups.layer.newestIsOff") : moment(Date.parse(confirmed.dataAt))] : []), ...(onWay > 0 ? [t("backups.layer.onWay", { count: onWay })] : [])].join(" · ")} />
+            : [...(confirmed ? [!unread && offHostCopies(remote).has(last?.id ?? "") ? t("backups.layer.newestIsOff") : moment(Date.parse(confirmed.dataAt))] : []), ...(onWay > 0 ? [t("backups.layer.onWay", { count: onWay })] : [])].join(" · ")} />
       </ol>
       {copies.length > 0 && <RecoveryDays days={recoveryDays(copies, now)} chosen={day} onChoose={onDay} />}
     </section>
@@ -109,7 +109,7 @@ function RecoveryDays({ days, chosen, onChoose }: { days: readonly RecoveryDay[]
   const { t, locale } = useI18n();
   const covered = days.filter(({ good }) => good > 0).length;
   const name = (start: number) => new Date(start).toLocaleDateString(locale, { day: "numeric", month: "short" });
-  const saying = ({ good, other }: RecoveryDay) => (good > 0 ? t("backups.days.good", { count: good }) : other > 0 ? t("backups.days.other", { count: other }) : t("backups.days.none"));
+  const saying = ({ good, other }: RecoveryDay) => (good > 0 ? t(`backups.days.good.${countForm(locale, good)}`, { count: good }) : other > 0 ? t(`backups.days.other.${countForm(locale, other)}`, { count: other }) : t("backups.days.none"));
   return (
     <div className="grid gap-2 border-t px-4 py-3" data-backup-days>
       <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5">

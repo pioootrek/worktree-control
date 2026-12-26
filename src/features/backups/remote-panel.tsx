@@ -13,7 +13,7 @@ import { Disclosure, Figures } from "@/features/system/disclosure";
 import { formatBytes } from "@/features/telemetry/telemetry-model";
 import type { TranslationKey } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";
-import { reuploadable, type BackupOverview, type RemoteStatus, type Transfer } from "./backup-model";
+import { countForm, reuploadable, type BackupOverview, type RemoteStatus, type Transfer } from "./backup-model";
 import { TRANSFER_ERROR_KEYS } from "./backup-texts";
 import { Command, CopyDate, State, useMoment } from "./parts";
 import type { BackupsFailure } from "./use-backups-session";
@@ -98,7 +98,7 @@ function TransferRow({ transfer, now, allowed, request, onSend }: {
         <div className="flex min-w-0 flex-wrap items-center gap-x-3 text-xs text-muted-foreground tabular-nums">
           <span>{formatBytes(sizeBytes)}</span>
           {confirmedAt !== null && <span>{t("backups.remote.confirmedAt", { when: moment(confirmedAt) })}</span>}
-          {state !== "confirmed" && attempts > 0 && <span>{t("backups.transfer.attempts", { count: attempts })}</span>}
+          {state !== "confirmed" && attempts > 0 && <span>{t(`backups.transfer.attempts.${countForm(locale, attempts)}`, { count: attempts })}</span>}
           {later !== null && <span>{t("backups.transfer.next", { when: later })}</span>}
         </div>
         {error !== null && state !== "confirmed" && <p className="max-w-prose text-pretty">{t(TRANSFER_ERROR_KEYS[error])}</p>}

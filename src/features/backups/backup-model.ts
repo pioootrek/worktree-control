@@ -123,15 +123,22 @@ export function needs({ copies, policy, schedule }: BackupOverview, remote: Remo
 export interface BackupVerdict {
   tone: VerdictTone;
   /** `offHost`: the newest good copy is confirmed off this host; `local`: no transfer is set up; `sending`: the transfer is on its way or unread. */
-  text: "none" | "unusable" | "attention" | "offHost" | "local" | "sending";
+  text: "none" | "unusable" | "attention" | "offHost" | "local" | "sending" | "reading" | "unread";
 }
 
-export function backupVerdict(overview: BackupOverview, remote: RemoteStatus | null, now: number): BackupVerdict {
+/**
+ * Whether the copies keep the data safe. Good is said only of what the last reads brought: `remoteUnread` when the
+ * transfers could not be read, whatever is left of an earlier read, and `stale` when the copies themselves could not.
+ */
+export function backupVerdict(overview: BackupOverview, remote: RemoteStatus | null, now: number, { stale = false, remoteUnread = false }: { stale?: boolean; remoteUnread?: boolean } = {}): BackupVerdict {
   const last = lastGoodCopy(overview.copies);
   if (!last) return { tone: "problem", text: overview.copies.length > 0 ? "unusable" : "none" };
   if (needs(overview, remote, now).length > 0) return { tone: "attention", text: "attention" };
-  if (remote && !remote.enabled) return { tone: "good", text: "local" };
-  return { tone: "good", text: offHostCopies(remote).has(last.id) ? "offHost" : "sending" };
+  if (remoteUnread) return { tone: "unknown", text: "unread" };
+  if (remote === null) return { tone: "unknown", text: "reading" };
+  const tone = stale ? "unknown" : "good";
+  if (!remote.enabled) return { tone, text: "local" };
+  return { tone, text: offHostCopies(remote).has(last.id) ? "offHost" : "sending" };
 }
 
 // What goes on, and when to read again --------------------------------------------------
@@ -195,16 +202,16 @@ export function nextReadIn(overview: BackupOverview, remote: RemoteStatus | null
 
 // The operator's side ---------------------------------------------------------------------
 
-export type WayBackStep = { id: "stop" | "inspect" | "resume" | "upgradeInspect" | "upgrade" | "token" | "account" | "admin" | "recover" | "start"; command: string };
+export type WayBackStep = { id: "stop" | "inspect" | "resume" | "upgradeInspect" | "upgrade" | "token" | "accounts" | "account" | "admin" | "recover" | "start"; command: string };
 export type SessionMode = "token" | "open" | "better-auth";
 
 /**
  * The commands that bring the controller back after a restore, in the order of the README. What the operator reads from a
  * command stands in capitals. Lifting the fence always leaves the upgrade pending, and it goes before any credential. An
- * account installation opens with its people locked out and without roles, so one of them gets both back first.
+ * account installation opens with its people locked out and without roles, so one of them gets both back first: one the
+ * copy holds, which the account on screen may be younger than.
  */
-export function wayBack(mode: SessionMode, accountId: string | null): WayBackStep[] {
-  const account = accountId ?? "ACCOUNT_ID";
+export function wayBack(mode: SessionMode): WayBackStep[] {
   return [
     { id: "stop", command: "worktree-control service stop" },
     { id: "inspect", command: "worktree-control auth fence inspect" },
@@ -213,9 +220,10 @@ export function wayBack(mode: SessionMode, accountId: string | null): WayBackSte
     { id: "upgrade", command: "worktree-control upgrade apply --expect PLAN_HASH --backup-dir DIRECTORY" },
     ...(mode === "token" ? [{ id: "token" as const, command: "worktree-control auth token generate" }] : []),
     ...(mode === "better-auth" ? [
-      { id: "account" as const, command: `worktree-control account get ${account}` },
-      { id: "admin" as const, command: `worktree-control admin-role grant ${account} --expected-revision REVISION` },
-      { id: "recover" as const, command: `worktree-control account recover ${account} --input-file FILE` },
+      { id: "accounts" as const, command: "worktree-control account list" },
+      { id: "account" as const, command: "worktree-control account get ACCOUNT_ID" },
+      { id: "admin" as const, command: "worktree-control admin-role grant ACCOUNT_ID --expected-revision REVISION" },
+      { id: "recover" as const, command: "worktree-control account recover ACCOUNT_ID --input-file FILE" },
     ] : []),
     { id: "start", command: "worktree-control service start" },
   ];
@@ -233,6 +241,12 @@ export function policyOptions({ intervalSeconds, retainCount, retainDays, maxByt
 export const limitInBytes = ({ reason }: BackupLimit): boolean => reason === "catalog_bytes" || reason === "filesystem_space" || reason === "snapshot_bytes";
 
 const UNITS = [["day", 86_400], ["hour", 3_600], ["minute", 60], ["second", 1]] as const;
+
+/** The form a counted noun takes: "one", "few" as in Polish for 2 to 4, or "many" for the rest. */
+export function countForm(locale: Locale, count: number): "one" | "few" | "many" {
+  const form = new Intl.PluralRules(locale).select(count);
+  return form === "one" || form === "few" ? form : "many";
+}
 
 /** An interval in the largest unit that keeps it whole, for example "6 hr" or "90 min", or in full words. */
 export function formatInterval(locale: Locale, seconds: number, unitDisplay: "short" | "long" = "short"): string {

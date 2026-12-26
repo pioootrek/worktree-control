@@ -4,6 +4,8 @@ import type { Locale, Translate, TranslationKey } from "@/i18n/messages";
 import type { BackupJobDto } from "@/shared/contracts/backup-results";
 import type { BackupLimit } from "@/shared/contracts/backups";
 import { limitInBytes, type Transfer } from "./backup-model";
+import type { RequestKind } from "./saved-request";
+import type { OpenRequest } from "./use-tracked";
 
 /** What the controller's fixed reasons about the backups mean: what happened and what to do. */
 
@@ -64,6 +66,17 @@ export function writeFailureText(kind: Exclude<FailureKind, "session">, reason: 
   if (own !== null) return t(own);
   const other = reasonKey(reason);
   return other === null ? t(FAILURE_KEYS[kind]) : `${t(FAILURE_KEYS[kind])} ${t(other)}`;
+}
+
+const OPEN_KEYS = Object.freeze({
+  create: { asking: "backups.open.asking", missing: "backups.create.missingHint", absent: "backups.create.absentHint", silent: "backups.open.silent" },
+  restore: { asking: "backups.open.asking", missing: "backups.restore.missingHint", absent: "backups.restore.absentHint", silent: "backups.restore.openSilent" },
+} as const satisfies Record<RequestKind, Record<Exclude<OpenRequest["answer"], "unclear">, TranslationKey>>);
+
+/** What is known of a request whose answer was lost, and what goes on. */
+export function openText(kind: RequestKind, { answer, trouble, refusal, spent }: OpenRequest, t: Translate): string {
+  const now = answer === "unclear" ? [t("backups.open.unclear"), trouble].filter(Boolean).join(" ") : t(answer === "absent" && spent ? "backups.open.spent" : OPEN_KEYS[kind][answer]);
+  return refusal === null ? now : `${t("backups.open.refused", { reason: refusal })} ${now}`;
 }
 
 /** Which limit stopped a copy, with what it needed and had. */

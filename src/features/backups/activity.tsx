@@ -8,7 +8,7 @@ import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import type { BackupJobDto } from "@/shared/contracts/backup-results";
 import { formatElapsed, lastDuration, restoreEnded, sending, working, type BackupOverview, type RemoteStatus } from "./backup-model";
-import { jobFailureText } from "./backup-texts";
+import { jobFailureText, openText } from "./backup-texts";
 import { Elapsed, useMoment } from "./parts";
 import type { CopyCheck } from "./use-check";
 import type { Tracking } from "./use-tracked";
@@ -43,9 +43,10 @@ export function Activity({ overview, remote, now, creation, restoration, check, 
   return (
     <div role="status" className="grid min-w-0 gap-2 not-empty:mt-4" data-backup-activity>
       {made?.phase === "sending" && <Line id="create" icon={LoaderCircle} spin title={t("backups.create.sending")} aside={<Elapsed since={made.request.sentAt} />} />}
-      {made?.phase === "open" && (made.answer === "absent"
-        ? <Line id="create" icon={CircleHelp} tone="attention" title={t("backups.create.absent")} detail={t("backups.create.absentHint")} aside={<>{again}{close(creation)}</>} />
-        : <Line id="create" icon={CircleHelp} tone="attention" title={t("backups.create.open")} detail={t(made.answer === "silent" ? "backups.open.silent" : "backups.open.asking")} aside={made.spent ? undefined : again} />)}
+      {made?.phase === "open" && (
+        <Line id="create" icon={CircleHelp} tone="attention" title={t(made.answer === "absent" ? "backups.create.absent" : made.answer === "missing" ? "backups.create.missing" : "backups.create.open")} detail={openText("create", made, t)}
+          aside={<>{(made.answer === "absent" || !made.spent) && again}{made.answer === "absent" && close(creation)}</>} />
+      )}
       {made?.phase === "refused" && <Line id="create" icon={TriangleAlert} tone="problem" title={t("backups.create.refused")} detail={made.message} aside={close(creation)} />}
       {own && !working(own) && <Made job={own} aside={close(creation)} />}
 
@@ -60,7 +61,7 @@ export function Activity({ overview, remote, now, creation, restoration, check, 
       {check?.phase === "failed" && <Line id="check" icon={TriangleAlert} tone="problem" title={t("backups.check.failed", { date: moment(checked) })} detail={check.failure.message} aside={<Button type="button" variant="outline" size="sm" onClick={onOpenCheck}>{t("backups.restore.show")}<ArrowRight aria-hidden /></Button>} />}
 
       {restoration && restore?.phase === "sending" && <Line id="restore" icon={LoaderCircle} spin title={t("backups.restore.sending", { date: moment(restore.request.copy!.createdAt) })} aside={<><Elapsed since={restore.request.sentAt} />{show}</>} />}
-      {restoration && restore?.phase === "open" && <Line id="restore" icon={CircleHelp} tone="attention" title={t(restore.answer === "absent" ? "backups.restore.absent" : "backups.restore.open")} detail={t(restore.answer === "absent" ? "backups.restore.absentHint" : "backups.open.asking")} aside={<>{show}{restore.answer === "absent" && close(restoration)}</>} />}
+      {restoration && restore?.phase === "open" && <Line id="restore" icon={CircleHelp} tone="attention" title={t(restore.answer === "absent" ? "backups.restore.absent" : restore.answer === "missing" ? "backups.restore.missing" : "backups.restore.open")} detail={openText("restore", restore, t)} aside={<>{show}{restore.answer === "absent" && close(restoration)}</>} />}
       {restoration && restore?.phase === "refused" && <Line id="restore" icon={TriangleAlert} tone="problem" title={t("backups.restore.refused")} detail={restore.message} aside={close(restoration)} />}
       {restoration && restore?.phase === "accepted" && restoreEnded(restore.job) && (
         <Line id="restore" icon={restore.job.state === "verified" ? CircleCheck : TriangleAlert} tone={restore.job.state === "verified" ? "good" : "problem"}

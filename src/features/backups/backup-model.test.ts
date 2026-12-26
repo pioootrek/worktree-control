@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { BackupJobDto } from "@/shared/contracts/backup-results";
 import {
-  backupVerdict, byDay, dayOf, filterCopies, formatElapsed, formatInterval, lastGoodCopy, needs, nextReadIn, policyOptions, recoveryDays, repeatable, takenBefore, wayBack, type BackupEntry, type BackupOverview, type RemoteStatus, type Transfer,
+  backupVerdict, byDay, countForm, dayOf, filterCopies, formatElapsed, formatInterval, lastGoodCopy, needs, nextReadIn, policyOptions, recoveryDays, repeatable, takenBefore, wayBack, type BackupEntry, type BackupOverview, type RemoteStatus, type Transfer,
 } from "./backup-model";
 
 const now = Date.parse("2026-12-24T12:00:00Z");
@@ -43,12 +43,11 @@ describe("the last good backup", () => {
 });
 
 describe("the verdict on backups", () => {
-  it("tells a copy that is also off this host from one that is only here, and from one whose transfer is not confirmed or not known", () => {
+  it("tells a copy that is also off this host from one that is only here, and from one whose transfer is not confirmed", () => {
     const state = overview([copy("good")]);
     expect(backupVerdict(state, off, now)).toEqual({ tone: "good", text: "local" });
     expect(backupVerdict(state, remote([transfer("good")]), now)).toEqual({ tone: "good", text: "offHost" });
     expect(backupVerdict(state, remote([transfer("good", { state: "running" }), transfer("older")]), now)).toEqual({ tone: "good", text: "sending" });
-    expect(backupVerdict(state, null, now)).toEqual({ tone: "good", text: "sending" });
   });
 
   it("is a problem without a verified copy, whatever else is on the list", () => {
@@ -109,6 +108,22 @@ it("counts the good and the other copies of each day, today last", () => {
   expect(days.map(({ start, good, other }) => [new Date(start).getDate(), good, other])).toEqual([[22, 0, 1], [23, 0, 0], [24, 2, 0]]);
 });
 
+it("calls nothing good that the last reads did not bring", () => {
+  const state = overview([copy("new", { createdAt: "2026-12-24T11:30:00Z" })]);
+  const confirmed = remote([transfer("new", { dataAt: "2026-12-24T11:30:00Z" })]);
+  expect(backupVerdict(state, confirmed, now)).toEqual({ tone: "good", text: "offHost" });
+  expect(backupVerdict(state, null, now)).toEqual({ tone: "unknown", text: "reading" });
+  expect(backupVerdict(state, null, now, { remoteUnread: true })).toEqual({ tone: "unknown", text: "unread" });
+  // What an earlier read brought does not stand for the present state.
+  expect(backupVerdict(state, confirmed, now, { remoteUnread: true })).toEqual({ tone: "unknown", text: "unread" });
+  expect(backupVerdict(state, confirmed, now, { stale: true })).toEqual({ tone: "unknown", text: "offHost" });
+});
+
+it("picks the form of a counted noun", () => {
+  expect([1, 2, 5, 12, 22, 25].map(count => countForm("pl", count))).toEqual(["one", "few", "many", "many", "few", "many"]);
+  expect([0, 1, 2].map(count => countForm("en", count))).toEqual(["many", "one", "many"]);
+});
+
 it("groups the copies by the day they were taken, in their order, and the undated ones apart", () => {
   const at = (day: number, hour: number) => new Date(2026, 11, day, hour).toISOString();
   const copies = [copy("a", { createdAt: at(24, 23) }), copy("b", { createdAt: at(24, 0) }), copy("c", { createdAt: at(22, 1) }), copy("d", { createdAt: null })];
@@ -127,12 +142,14 @@ it("reads again soon while something runs, after the next term otherwise, and ne
 });
 
 it("ends the way back with an access of the session's own mode", () => {
-  const steps = (mode: Parameters<typeof wayBack>[0]) => wayBack(mode, "acct-1").map(({ id }) => id);
+  const steps = (mode: Parameters<typeof wayBack>[0]) => wayBack(mode).map(({ id }) => id);
   const common = ["stop", "inspect", "resume", "upgradeInspect", "upgrade"];
   expect(steps("token")).toEqual([...common, "token", "start"]);
   expect(steps("open")).toEqual([...common, "start"]);
-  expect(steps("better-auth")).toEqual([...common, "account", "admin", "recover", "start"]);
-  expect(wayBack("better-auth", "acct-1").find(({ id }) => id === "resume")!.command).toBe("worktree-control auth fence resume --expect PREFLIGHT --mode better-auth");
+  expect(steps("better-auth")).toEqual([...common, "accounts", "account", "admin", "recover", "start"]);
+  // The account on screen may be younger than the copy, so none is named.
+  expect(wayBack("better-auth").filter(({ id }) => id === "admin" || id === "recover").every(({ command }) => command.includes(" ACCOUNT_ID "))).toBe(true);
+  expect(wayBack("better-auth").find(({ id }) => id === "resume")!.command).toBe("worktree-control auth fence resume --expect PREFLIGHT --mode better-auth");
 });
 
 it("says the policy as the options that set it", () => {

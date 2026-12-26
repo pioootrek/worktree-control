@@ -167,7 +167,9 @@ each of the last 14 days whether there is a good backup to return to. Select a
 day to see its backups alone in the list.
 
 - **Back up now** makes a copy. You can leave the view meanwhile; the tab
-  remembers the request until its outcome is known, also after a reload.
+  remembers the request until its outcome is known, also after a reload. If the
+  answer was lost, the page asks for the request until the controller has a
+  record of it, and lets you send the same one again.
 - **Off this host** shows the encrypted transfers. A failed one can be tried
   again. A confirmed transfer is not proof that a restore works.
 - **Restore…** opens a page for one backup. The controller reads the whole copy
@@ -177,11 +179,13 @@ A restore replaces every project, account and record, stops all servers and
 tests, and ends every session, token and password. The controller then stays
 stopped until someone runs a few commands on the host. The page lists them
 before you confirm: copy them first, because the page cannot be opened again
-until the controller runs. After you confirm, a controller that does not answer
-is expected. If the controller refuses the backup itself, because it is damaged,
-changed or gone, check it again or choose another. If the restore could not
-start, the page says that it failed or was interrupted; the data are then
-unchanged.
+until the controller runs. After the restore is accepted, a controller that does
+not answer is expected. If something answers but does not say what became of the
+restore, the page says so and names the commands to check it on the host. If the
+controller refuses the backup itself, because it is damaged, changed or gone,
+check it again or choose another. If the restore could not start, the page says
+that it failed or was interrupted; the data are then unchanged, but check on the
+host whether the controller still runs.
 
 ## Copy and compare
 

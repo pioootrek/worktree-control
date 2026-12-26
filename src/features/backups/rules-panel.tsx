@@ -4,7 +4,7 @@ import { cadence } from "@/features/exports/exports-model";
 import { Disclosure, Figures } from "@/features/system/disclosure";
 import { formatBytes } from "@/features/telemetry/telemetry-model";
 import { useI18n } from "@/i18n/provider";
-import { formatInterval, policyOptions, type BackupOverview } from "./backup-model";
+import { countForm, formatInterval, policyOptions, type BackupOverview } from "./backup-model";
 import { Command } from "./parts";
 
 /** What the operator of the host has set, and how they change it: nothing here can be changed from the browser. */
@@ -15,7 +15,7 @@ export function RulesPanel({ overview: { policy, schedule } }: { overview: Backu
     <div className="grid min-w-0 gap-5" data-backup-rules>
       <Figures items={[
         { label: t("backups.layer.schedule"), value: intervalSeconds === null ? t("backups.rules.off") : <span className="inline-block first-letter:uppercase">{cadence(intervalSeconds, t, locale)}</span> },
-        { label: t("backups.rules.keeps"), value: t("backups.rules.keepsValue", { count: retainCount.toLocaleString(locale), days: retainDays.toLocaleString(locale) }), note: t(intervalSeconds === null ? "backups.rules.keepsOff" : `backups.rules.clean.${schedule.retention}`) },
+        { label: t("backups.rules.keeps"), value: t(`backups.rules.keepsValue.${countForm(locale, retainDays)}`, { count: retainCount.toLocaleString(locale), days: retainDays.toLocaleString(locale) }), note: t(intervalSeconds === null ? "backups.rules.keepsOff" : `backups.rules.clean.${schedule.retention}`) },
         { label: t("backups.rules.space"), value: formatBytes(maxBytes) ?? "" },
         { label: t("backups.rules.time"), value: formatInterval(locale, timeoutSeconds, "long") },
         { label: t("backups.rules.queue"), value: queueLimit.toLocaleString(locale), note: t("backups.rules.queueNote") },

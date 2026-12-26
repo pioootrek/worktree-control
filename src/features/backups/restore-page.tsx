@@ -14,7 +14,8 @@ import { formatBytes } from "@/features/telemetry/telemetry-model";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import type { RestoreJobDto } from "@/shared/contracts/backup-results";
-import { restoreEnded, type BackupEntry, type SessionMode } from "./backup-model";
+import { countForm, restoreEnded, type BackupEntry, type SessionMode } from "./backup-model";
+import { openText } from "./backup-texts";
 import { Command, CopyDate, Elapsed, useMoment } from "./parts";
 import type { CopyCheck } from "./use-check";
 import type { Tracked } from "./use-tracked";
@@ -35,13 +36,12 @@ const SOLID = "bg-destructive text-white hover:bg-[color-mix(in_oklch,var(--dest
 const EFFECTS = [["replaces", Database], ["stops", Power], ["revokes", KeyRound], ["waits", ServerOff]] as const;
 
 /** One copy before it is restored: what comes back, what is lost, what happens to the installation and how to get it going again. */
-export function RestoreDecision({ copy, newer, now, mode, accountId, check, allowed, current, refusal, onCheck, onRestore, onBack }: {
+export function RestoreDecision({ copy, newer, now, mode, check, allowed, current, refusal, onCheck, onRestore, onBack }: {
   copy: BackupEntry;
   /** How many good copies are newer than this one. */
   newer: number;
   now: number;
   mode: SessionMode;
-  accountId: string | null;
   /** The check of this copy; null before it starts, and once the controller refused the copy it had passed. */
   check: CopyCheck | null;
   /** Whether the operator allows a restore from here. */
@@ -54,7 +54,7 @@ export function RestoreDecision({ copy, newer, now, mode, accountId, check, allo
   onRestore: () => void;
   onBack: () => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const moment = useMoment();
   const id = useId();
   const [lossSeen, setLossSeen] = useState(false);
@@ -80,7 +80,7 @@ export function RestoreDecision({ copy, newer, now, mode, accountId, check, allo
 
           <section aria-labelledby={`${id}-loses`} className="grid min-w-0 gap-3 rounded-lg border border-warning-foreground/25 bg-warning p-3 sm:p-4">
             <h3 id={`${id}-loses`} className="flex items-center gap-2 font-semibold text-warning-foreground"><TriangleAlert aria-hidden className="size-4 shrink-0" />{t("backups.loses", { date })}</h3>
-            <p className="max-w-prose text-sm">{t("backups.loses.what")}{newer > 0 && ` ${t("backups.loses.newer", { count: newer })}`}</p>
+            <p className="max-w-prose text-sm">{t("backups.loses.what")}{newer > 0 && ` ${t(`backups.loses.newer.${countForm(locale, newer)}`, { count: newer })}`}</p>
             {allowed && current}
           </section>
 
@@ -95,7 +95,7 @@ export function RestoreDecision({ copy, newer, now, mode, accountId, check, allo
               ))}
             </ul>
           </section>
-          <WayBack mode={mode} accountId={accountId} />
+          <WayBack mode={mode} />
         </div>
 
         <section aria-labelledby={`${id}-decide`} className="grid min-w-0 gap-4 rounded-xl border bg-card p-4 @5xl:sticky @5xl:top-18" data-restore-decision>
@@ -157,10 +157,9 @@ function stageOf(job: RestoreJobDto, silent: boolean): { at: number; seen: boole
 }
 
 /** A restore that has been confirmed: on its way, unanswered or accepted. It needs nothing from the controller, which stops meanwhile. */
-export function RestoreProgress({ tracked, mode, accountId, onSendAgain, onDismiss, onBack }: {
+export function RestoreProgress({ tracked, mode, onSendAgain, onDismiss, onBack }: {
   tracked: Exclude<Tracked<"restore">, { phase: "refused" }>;
   mode: SessionMode;
-  accountId: string | null;
   onSendAgain: () => void;
   /** Ends a request that came to its end or never began. */
   onDismiss: () => void;
@@ -172,6 +171,9 @@ export function RestoreProgress({ tracked, mode, accountId, onSendAgain, onDismi
   const date = moment(tracked.request.copy!.createdAt);
   const ended = tracked.phase === "accepted" && restoreEnded(tracked.job) ? tracked.job.state : null;
   const absent = tracked.phase === "open" && tracked.answer === "absent";
+  const lost = tracked.phase === "accepted" && tracked.contact === "lost";
+  const unclear = tracked.phase === "accepted" && ended === null && tracked.contact === "unclear" ? tracked : null;
+  const again = (variant: "destructive" | "outline") => <Button type="button" variant={variant} size="sm" className="h-auto min-h-7 max-w-full shrink whitespace-normal" onClick={onSendAgain}><RotateCcw aria-hidden />{t("backups.sendAgain")}</Button>;
   return (
     <div className="@container grid min-w-0 gap-6" data-restore-progress={tracked.phase}>
       <Heading title={t(ended === "verified" ? "backups.restore.verified" : ended === "failed" ? "backups.restore.failed" : ended === "interrupted" ? "backups.restore.interrupted" : "backups.restore.going", { date })} onBack={onBack} />
@@ -179,18 +181,28 @@ export function RestoreProgress({ tracked, mode, accountId, onSendAgain, onDismi
         {tracked.phase === "sending" && (
           <Notice icon={LoaderCircle} spin title={t("backups.sending.title")} aside={<Elapsed since={tracked.request.sentAt} />}>{t("backups.sending.what")}</Notice>
         )}
-        {tracked.phase === "open" && (absent
-          ? <Notice icon={CircleHelp} tone="attention" title={t("backups.restore.absent")} aside={<><Button type="button" variant="destructive" size="sm" className="h-auto min-h-7 max-w-full shrink whitespace-normal" onClick={onSendAgain}><RotateCcw aria-hidden />{t("backups.sendAgain")}</Button><Button type="button" variant="outline" size="sm" onClick={onDismiss}>{t("backups.restore.leaveIt")}</Button></>}>{t("backups.restore.absentHint")}</Notice>
-          : <Notice icon={tracked.answer === "silent" ? Unplug : CircleHelp} tone="attention" title={t("backups.restore.open")}>{t(tracked.answer === "silent" ? "backups.restore.openSilent" : "backups.open.asking")}</Notice>)}
-        {tracked.phase === "accepted" && ended === null && <>
-          <Notice icon={tracked.silent ? Unplug : LoaderCircle} spin={!tracked.silent} tone={tracked.silent ? "good" : "idle"} title={t(tracked.silent ? "backups.going.silent" : "backups.going.title")}>{t(tracked.silent ? "backups.going.silentWhat" : "backups.going.what")}</Notice>
-          <Stages {...stageOf(tracked.job, tracked.silent)} />
+        {tracked.phase === "open" && (absent || tracked.answer === "missing"
+          ? <Notice icon={CircleHelp} tone="attention" title={t(absent ? "backups.restore.absent" : "backups.restore.missing")}
+              aside={absent ? <>{again("destructive")}<Button type="button" variant="outline" size="sm" onClick={onDismiss}>{t("backups.restore.leaveIt")}</Button></> : !tracked.spent && again("outline")}>{openText("restore", tracked, t)}</Notice>
+          : <Notice icon={tracked.answer === "silent" ? Unplug : CircleHelp} tone="attention" title={t("backups.restore.open")}>{openText("restore", tracked, t)}</Notice>)}
+        {tracked.phase === "accepted" && ended === null && !unclear && <>
+          <Notice icon={lost ? Unplug : LoaderCircle} spin={!lost} tone={lost ? "good" : "idle"} title={t(lost ? "backups.going.silent" : "backups.going.title")}>{t(lost ? "backups.going.silentWhat" : "backups.going.what")}</Notice>
+          <Stages {...stageOf(tracked.job, lost)} />
+        </>}
+        {unclear && <>
+          <Notice icon={CircleHelp} tone="attention" title={t("backups.going.unclear")}>{t("backups.going.unclearWhat")}{unclear.trouble !== null && ` ${unclear.trouble}`}</Notice>
+          <div className="grid min-w-0 gap-2 text-sm" data-restore-inspect>
+            <p className="max-w-prose">{t("backups.going.askRunning")}</p>
+            <Command className="max-w-3xl" value={`worktree-control backup status ${unclear.job.operationId}`} />
+            <p className="max-w-prose">{t("backups.going.askStopped")}</p>
+            <Command className="max-w-3xl" value="worktree-control auth fence inspect" />
+          </div>
         </>}
         {ended === "verified" && <Notice icon={CircleCheck} tone="good" title={t("backups.restore.verifiedShort")}>{t("backups.restore.verifiedHint")}</Notice>}
         {ended === "failed" && <Notice icon={CircleAlert} tone="problem" title={t("backups.restore.failedShort")}>{t("backups.restore.failedHint")}</Notice>}
         {ended === "interrupted" && <Notice icon={TriangleAlert} tone="attention" title={t("backups.restore.interruptedShort")}>{t("backups.restore.interruptedHint")}</Notice>}
       </div>
-      {!absent && (ended === null || ended === "verified") && <WayBack mode={mode} accountId={accountId} />}
+      {!absent && (ended === null || ended === "verified") && <WayBack mode={mode} />}
       {ended !== null && <Button type="button" variant="outline" className="justify-self-start" onClick={onDismiss} data-restore-close>{t("backups.restore.close")}</Button>}
     </div>
   );

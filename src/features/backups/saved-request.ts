@@ -8,7 +8,11 @@ import { backupIdSchema } from "@/shared/contracts/backups";
  */
 export interface SavedRequest {
   key: string;
+  /** When its key was used first. */
   sentAt: number;
+  /** When it was sent last, and for how long from then on (ms) the controller may work on it before it records it. */
+  triedAt: number;
+  patience: number;
   /** The copy a restore installs, and when it was taken. */
   copy: { id: string; createdAt: string | null } | null;
 }
@@ -21,6 +25,22 @@ const FORMER_NAME = "backup-operation";
 // The local dashboard also runs over HTTP, where randomUUID is unavailable.
 export const requestKey = (): string => Array.from(crypto.getRandomValues(new Uint8Array(24)), byte => byte.toString(16).padStart(2, "0")).join("");
 
+/** A copy is requested at once. Before a restore is recorded, the whole copy is checked, for as long as the operator allows. */
+const CREATE_PATIENCE_MS = 30_000;
+const RESTORE_MARGIN_MS = 120_000;
+/** The longest check an operator can allow. */
+const LONGEST_CHECK_SECONDS = 3_600;
+const patienceFor = (copy: SavedRequest["copy"], checkSeconds: number): number => (copy === null ? CREATE_PATIENCE_MS : checkSeconds * 1_000 + RESTORE_MARGIN_MS);
+
+/** A new decision, under a key of its own. `checkSeconds`: how long the check of a copy may take. */
+export function newRequest(copy: SavedRequest["copy"], checkSeconds = LONGEST_CHECK_SECONDS): SavedRequest {
+  const now = Date.now();
+  return { key: requestKey(), sentAt: now, triedAt: now, patience: patienceFor(copy, checkSeconds), copy };
+}
+
+/** Whether the controller may still be at work on a request it has no record of: that it has none proves nothing until then. */
+export const maybeUnderWay = ({ triedAt, patience }: Pick<SavedRequest, "triedAt" | "patience">, now: number): boolean => now - triedAt < patience;
+
 type TabStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 /** Storage may be blocked or full: then only a reload loses the request. */
 const attempt = <T>(work: () => T, otherwise: T): T => { try { return work(); } catch { return otherwise; } };
@@ -32,17 +52,23 @@ export function readRequest(storage: TabStorage, kind: RequestKind, owner: strin
     const raw = readStoredValue(storage, NAMES[kind]);
     const value = raw === null ? null : JSON.parse(raw) as Record<string, unknown> | null;
     if (value === null || typeof value !== "object" || value.owner !== owner) return null;
-    const { key, sentAt, copyId, copyAt } = value;
+    const { key, sentAt, triedAt, patience, copyId, copyAt } = value;
     if (typeof key !== "string" || !/^[a-f0-9]{48}$/.test(key) || typeof sentAt !== "number" || !Number.isFinite(sentAt)) return null;
-    if (kind === "create") return { key, sentAt, copy: null };
+    const timing = (copy: SavedRequest["copy"]) => ({
+      sentAt, triedAt: typeof triedAt === "number" && Number.isFinite(triedAt) ? triedAt : sentAt,
+      patience: typeof patience === "number" && Number.isFinite(patience) ? patience : patienceFor(copy, LONGEST_CHECK_SECONDS),
+    });
+    if (kind === "create") return { key, ...timing(null), copy: null };
     const id = backupIdSchema.safeParse(copyId);
     const createdAt = typeof copyAt === "string" && Number.isFinite(Date.parse(copyAt)) ? copyAt : null;
-    return id.success ? { key, sentAt, copy: { id: id.data, createdAt } } : null;
+    if (!id.success) return null;
+    const copy = { id: id.data, createdAt };
+    return { key, ...timing(copy), copy };
   }, null);
 }
 
-export function saveRequest(storage: TabStorage, kind: RequestKind, owner: string, { key, sentAt, copy }: SavedRequest): void {
-  attempt(() => writeStoredValue(storage, NAMES[kind], JSON.stringify({ owner, key, sentAt, ...(copy ? { copyId: copy.id, copyAt: copy.createdAt } : {}) })), undefined);
+export function saveRequest(storage: TabStorage, kind: RequestKind, owner: string, { copy, ...request }: SavedRequest): void {
+  attempt(() => writeStoredValue(storage, NAMES[kind], JSON.stringify({ owner, ...request, ...(copy ? { copyId: copy.id, copyAt: copy.createdAt } : {}) })), undefined);
 }
 
 export function forgetRequest(storage: TabStorage, kind: RequestKind): void {
