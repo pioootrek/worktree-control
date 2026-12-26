@@ -12,7 +12,7 @@ function fixture(phase: "assigned" | "preparing" | "running" = "assigned") {
     failureKind: null, errorCode: null, acceptedAt: AT, lastReportedAt: AT, finishedAt: null });
   return { broker, attempts: new RemoteVerificationAttemptService(broker, broker, () => AT) };
 }
-const preparing = { attemptId: "attempt", sequence: 1, phase: "preparing" as const, localRunId: "run-1" };
+const preparing = { attemptId: "attempt", sequence: 1, phase: "preparing" as const, localRunId: "run-1", logs: [] };
 
 describe("the reports of an attempt", () => {
   it.each(["assigned", "preparing", "running"] as const)("makes an execution that was %s at a restart uncertain, and takes its next report", phase => {
