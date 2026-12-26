@@ -1,6 +1,6 @@
 // test-tier: heavy (durable SQLite stores)
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statfsSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -13,9 +13,9 @@ import { findControllerRestoreRequest, requestControllerRestore } from "../resto
 import { SqliteStateStore } from "../sqlite-store";
 import { runOfflineBackup, type OfflineBackupRequest } from "./offline-backups";
 
-vi.mock("node:fs", async original => { const actual = await original<typeof import("node:fs")>(); return { ...actual, statfsSync: vi.fn(actual.statfsSync) }; });
+vi.mock("node:fs", async original => { const actual = await original<typeof import("node:fs")>(); return { ...actual, statfsSync: vi.fn(actual.statfsSync), renameSync: vi.fn(actual.renameSync) }; });
 const roots: string[] = [];
-afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+afterEach(() => { vi.mocked(renameSync).mockReset(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 const SECRET = "secret-host-name";
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), `backup-offline-${SECRET}-`)); roots.push(root);
@@ -81,14 +81,28 @@ describe("the backups of a stopped installation", () => {
     expect(occupied).toMatchObject({ ok: false, error: { category: "unavailable", reason: "backup_failed" } }); clean(occupied); expect(readdirSync(backup)).toEqual([]);
     expect(await run(paths, create(join(root, "second")))).toMatchObject({ ok: true, value: { state: "succeeded" } });
   });
-  it.each(["create", "restore"] as const)("refuses to %s without the held lock, and writes nothing", async operation => {
+  it.each(["running", "succeeded"])("names no file when its record directory can no longer be written once the copy is %s", async state => {
+    const { paths, backup } = fixture(), records = `${paths.databasePath}.backup-operations`, { renameSync: rename } = await vi.importActual<typeof import("node:fs")>("node:fs");
+    vi.mocked(renameSync).mockImplementation((from, to) => {
+      rename(from, to);
+      if (String(to).startsWith(`${records}/`) && JSON.parse(readFileSync(to, "utf8")).payload.operations?.[0]?.state === state) chmodSync(records, 0o500);
+    });
+    try {
+      const outcome = await run(paths, create(backup), "create-key");
+      expect(outcome).toMatchObject({ ok: false, error: { category: "unavailable", reason: "backup_failed" } }); clean(outcome, "create-key", "EACCES");
+    } finally { chmodSync(records, 0o700); }
+    expect(existsSync(`${paths.databasePath}.owner.lock`)).toBe(false); expect(projects(paths)).toEqual(["Kept"]);
+  });
+  it.each(["create", "restore", "rebind"] as const)("refuses to %s without the held lock, and writes nothing", async operation => {
     const { paths, backup, root } = fixture(); expect(await run(paths, create(backup))).toMatchObject({ ok: true });
     const before = readFileSync(paths.databasePath), target = join(root, "second"), state = readdirSync(paths.dataDirectory).sort();
     const released = acquireControllerLock(paths.controllerLockPath); released.release();
     const never: ControllerLock = { held: () => false, release() {} };
     for (const lock of [released, never]) {
-      const outcome = await runOfflineBackup(operation === "create" ? create(target) : restore(backup), "k", { paths, lock, applicationVersion: "test" });
+      const outcome = await runOfflineBackup(operation === "create" ? create(target) : operation === "restore" ? restore(backup) : { operation: "backup.remote_rebind", input: { from: "a".repeat(64), targetConfigPath: join(root, "none.json"), generation: 1 } }, "k", { paths, lock, applicationVersion: "test" });
       expect(outcome.ok).toBe(false); clean(outcome);
+      // Refused before the configuration of the new repository is even read.
+      expect(JSON.stringify(outcome)).not.toContain("remote_configuration_invalid");
     }
     expect(readFileSync(paths.databasePath)).toEqual(before); expect(existsSync(target)).toBe(false); expect(readdirSync(paths.dataDirectory).sort()).toEqual(state);
   });
