@@ -1,0 +1,202 @@
+"use client";
+
+import { Archive, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Verdict } from "@/components/verdict";
+import { formatAge, ViewEmpty, ViewFailed, ViewLoading, ViewStale } from "@/components/view-state";
+import { useCommands, type Command } from "@/features/commands";
+import type { TabCoordination } from "@/features/coordination/tab-coordination";
+import { useFocusPlace } from "@/features/exports/use-focus-place";
+import { useNow } from "@/features/exports/when";
+import { useUnsavedChanges, type LeaveQuestion } from "@/features/navigation/unsaved-changes";
+import type { ProjectReadCredential } from "@/features/projects/project-reads-client";
+import { useI18n } from "@/i18n/provider";
+import { Activity } from "./activity";
+import { backupVerdict, goodCopies, lastGoodCopy, needs, offHostCopies, restoreEnded, working, type BackupEntry, type CopyFilter, type SessionMode } from "./backup-model";
+import { CopyList } from "./copy-list";
+import { JobList } from "./job-list";
+import { Needs, type BackupTab } from "./needs";
+import { PLACES } from "./parts";
+import { Protection } from "./protection";
+import { RemotePanel } from "./remote-panel";
+import { CurrentFirst, RestoreDecision, RestoreProgress } from "./restore-page";
+import { RulesPanel, Setup } from "./rules-panel";
+import { requestKey } from "./saved-request";
+import { useBackups } from "./use-backups";
+import { useBackupsSession } from "./use-backups-session";
+import { useCheck } from "./use-check";
+import { useTracked } from "./use-tracked";
+import { useTransferRequests } from "./use-transfer-requests";
+
+const TABS = ["copies", "requests", "offHost", "rules"] as const satisfies readonly BackupTab[];
+
+/**
+ * The copies of the whole installation: whether they keep the data safe, what goes on, what needs the user, and the
+ * restore of one of them, which ends the work of this controller. A create or a restore stays known to the tab until
+ * its end, whatever the user does meanwhile.
+ */
+export function BackupsView({ credential, coordination, onSessionLost, notify, mode, accountId, onRestoring }: {
+  credential: ProjectReadCredential;
+  coordination: TabCoordination;
+  onSessionLost: () => void;
+  notify: (message: string) => void;
+  /** How people sign in to this installation, which decides how it is opened again after a restore. */
+  mode: SessionMode;
+  accountId: string | null;
+  /** Tells the shell that the controller stops because a restore was accepted, or that this is over. */
+  onRestoring: (restoring: boolean) => void;
+}) {
+  const { t, locale } = useI18n();
+  const now = useNow();
+  const session = useBackupsSession({ credential, tab: coordination, onSessionLost });
+  const owner = mode === "better-auth" ? `account:${accountId ?? ""}` : "installation";
+  const restoration = useTracked(session, "restore", owner);
+  const restore = restoration.tracked;
+  /** Accepted and not at its end: the controller stops, and nothing is asked of it but the state of the restore. */
+  const restoring = restore?.phase === "accepted" && !restoreEnded(restore.job);
+  const { overview, remote, receivedAt, failure, remoteFailure, loading, refresh } = useBackups(session, restoring);
+  const creation = useTracked(session, "create", owner, overview?.operations);
+  const transfers = useTransferRequests(session, remote, refresh);
+  const { check, start: startCheck, stop: stopCheck } = useCheck(session);
+  const [tab, setTab] = useState<BackupTab>("copies");
+  const [filter, setFilter] = useState<CopyFilter>("all");
+  /** The copy whose page is open, as it was listed, and since when. */
+  const [page, setPage] = useState<{ copy: BackupEntry; openedAt: number } | null>(null);
+  const { keep, move } = useFocusPlace();
+
+  /** Whether the restore was accepted is being asked, as after a return to this view: the shell keeps what it was told. */
+  const undecided = restore?.phase === "open" && restore.answer !== "absent";
+  useEffect(() => { if (!undecided) onRestoring(restoring); }, [onRestoring, restoring, undecided]);
+  // The commands for the way back are on this page, and the controller that serves it is gone: say so before it closes.
+  useEffect(() => {
+    if (!restoring) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [restoring]);
+
+  const { send: sendCreate } = creation;
+  const { send: sendRestore, dismiss: dismissRestore } = restoration;
+  const made = creation.tracked;
+  const making = made?.phase === "sending" || (made?.phase === "open" && made.answer !== "absent") || (made?.phase === "accepted" && working(made.job));
+  const creatable = overview !== null && overview.policy.destinations.length > 0 && overview.policy.networkActions.includes("create");
+  const blocked = making ? t("backups.create.already") : restoring ? t("backups.create.restoring") : null;
+
+  // The end of the followed copy, and an accepted one, are news for the lists.
+  const progress = made?.phase === "accepted" ? `${made.job.operationId} ${made.job.state}` : made?.phase === "refused" ? made.request.key : null;
+  useEffect(() => { if (progress !== null) refresh(); }, [progress, refresh]);
+
+  const create = useCallback(() => sendCreate({ key: requestKey(), sentAt: Date.now(), copy: null }), [sendCreate]);
+  const open = useCallback((copy: BackupEntry) => {
+    // A page opened anew starts without the refusal of an earlier decision.
+    if (restore?.phase === "refused") dismissRestore();
+    if (check?.backupId !== copy.id || check.phase === "failed") void startCheck(copy.id);
+    setPage({ copy, openedAt: Date.now() });
+    move(PLACES.heading);
+  }, [check, dismissRestore, move, restore, startCheck]);
+  const back = useCallback(() => {
+    setPage(null);
+    if (check?.phase !== "running") stopCheck();
+    if (restore?.phase === "refused") dismissRestore();
+    move(...(page ? [PLACES.copy(page.copy.id)] : []), PLACES.tab("copies"));
+  }, [check, dismissRestore, move, page, restore, stopCheck]);
+  const confirm = useCallback(({ id, createdAt }: BackupEntry) => {
+    sendRestore({ key: requestKey(), sentAt: Date.now(), copy: { id, createdAt } });
+    move(PLACES.heading);
+  }, [move, sendRestore]);
+  const endRestore = useCallback(() => {
+    dismissRestore();
+    stopCheck();
+    setPage(null);
+    refresh();
+    move(PLACES.tab("copies"));
+  }, [dismissRestore, move, refresh, stopCheck]);
+  const showTab = useCallback((next: BackupTab) => { setTab(next); move(PLACES.tab(next)); }, [move]);
+  const sendTransfer = useCallback(async (backupId: string, generation: number | null) => {
+    keep(PLACES.transfer(backupId), PLACES.tab("offHost"));
+    if (await transfers.send(backupId, generation)) notify(t(generation === null ? "backups.reupload.accepted" : "backups.transfer.accepted"));
+  }, [keep, notify, t, transfers]);
+
+  /** What leaving the view asks about: an outcome that is not known yet. */
+  const question = useMemo<LeaveQuestion | null>(() => {
+    const ask = (what: "create" | "restore" | "transfer") => ({ title: t("backups.leave.title"), description: t(`backups.leave.${what}`), confirmLabel: t("backups.leave.confirm") });
+    if (restore?.phase === "sending" || (restore?.phase === "open" && restore.answer !== "absent")) return ask("restore");
+    if (made?.phase === "sending" || (made?.phase === "open" && made.answer !== "absent")) return ask("create");
+    return transfers.requests.some(({ phase }) => phase !== "refused") ? ask("transfer") : null;
+  }, [made, restore, t, transfers.requests]);
+  useUnsavedChanges(question !== null, useCallback(() => {}, []), question);
+
+  useCommands("view", useMemo<Command[]>(() => [
+    ...(creatable ? [{ id: "backups.create", title: t("backups.create"), icon: Archive, run: create, ...(blocked === null ? {} : { disabled: blocked }) }] : []),
+    { id: "backups.refresh", title: t("backups.refresh"), icon: RefreshCw, run: refresh, ...(restoring ? { disabled: t("backups.create.restoring") } : {}) },
+  ], [blocked, creatable, create, refresh, restoring, t]));
+
+  // A restore on its way or unanswered keeps its page; the controller may be gone, so it does not wait for the lists.
+  const followed = restore !== null && restore.phase !== "refused" ? restore : null;
+  const unattended = followed !== null && (restoring || (followed.phase === "open" && followed.answer === "silent") || (followed.phase === "open" && overview === null && failure !== null));
+  if (followed && (unattended || page !== null)) {
+    const ended = followed.phase === "accepted" && !restoring;
+    return <RestoreProgress tracked={followed} mode={mode} accountId={accountId} onSendAgain={restoration.repeat} onDismiss={endRestore} onBack={unattended || ended || overview === null ? null : back} />;
+  }
+
+  if (overview === null) return failure ? <ViewFailed title={t("backups.unread")} detail={failure.message} onRetry={refresh} /> : <ViewLoading shape="figures" />;
+  const stale = failure && <div className="grid gap-1"><ViewStale at={receivedAt} onRefresh={refresh} /><p className="text-xs text-muted-foreground">{failure.message}</p></div>;
+
+  if (page !== null) {
+    const { copy, openedAt } = page;
+    const since = made?.phase === "accepted" && made.job.state === "succeeded" && Date.parse(made.job.createdAt) >= openedAt - 60_000;
+    return (
+      <div className="grid min-w-0 gap-5" data-backups-view>
+        {stale}
+        <RestoreDecision key={copy.id} copy={copy} newer={goodCopies(overview.copies).filter(({ createdAt }) => copy.createdAt !== null && Date.parse(createdAt) > Date.parse(copy.createdAt)).length} now={now} mode={mode} accountId={accountId}
+          check={check?.backupId === copy.id ? check : null} allowed={overview.policy.networkActions.includes("restore")} refusal={restore?.phase === "refused" ? restore.message : null}
+          current={<>{creatable && <CurrentFirst running={making} made={since} onCreate={create} />}{made?.phase === "refused" && <p role="alert" className="text-sm text-destructive">{made.message}</p>}</>}
+          onCheck={() => void startCheck(copy.id)} onRestore={() => confirm(copy)} onBack={back} />
+      </div>
+    );
+  }
+
+  const { copies, operations, policy } = overview;
+  const last = lastGoodCopy(copies);
+  const found = needs(overview, remote, now);
+  const verdict = backupVerdict(overview, remote, now);
+  const checked = copies.find(({ id }) => id === check?.backupId) ?? null;
+  const configured = policy.destinations.length > 0;
+  const createButton = (primary: boolean) => creatable && (
+    <Button type="button" variant={primary ? "default" : "outline"} aria-disabled={blocked !== null || undefined} title={blocked ?? undefined} onClick={() => { if (blocked === null) create(); }} data-backup-create><Archive aria-hidden />{t("backups.create")}</Button>
+  );
+  return (
+    <div className="grid min-w-0 gap-5" aria-busy={loading || undefined} data-backups-view>
+      {stale}
+      <div className="min-w-0">
+        <Verdict tone={!configured ? "problem" : verdict.tone} text={t(configured ? `backups.verdict.${verdict.text}` : "backups.verdict.off", { age: last ? formatAge(locale, Date.parse(last.createdAt), now) : "" })}
+          action={<div className="flex flex-wrap items-center gap-2">
+            <Button type="button" variant="ghost" size="icon" aria-label={t("backups.refresh")} title={t("backups.refresh")} onClick={refresh}><RefreshCw aria-hidden className={loading ? "animate-spin motion-reduce:animate-none" : undefined} /></Button>
+            {copies.length > 0 && createButton(true)}
+          </div>} />
+        <Activity overview={overview} remote={remote} now={now} creation={creation} restoration={restoration} check={followed ? null : check} checked={checked?.createdAt ?? null} onOpenCheck={() => { if (checked) open(checked); }}
+          onOpenRestore={() => { const copy = copies.find(({ id }) => id === restore?.request.copy?.id); if (copy) { setPage({ copy, openedAt: Date.now() }); move(PLACES.heading); } }} />
+      </div>
+      {!configured && <Setup />}
+      {configured && copies.length > 0 && <Needs found={found} onCreate={creatable && blocked === null ? create : null} onTab={showTab} />}
+      {configured && <Protection overview={overview} remote={remote} unread={remoteFailure !== null} found={found} now={now} />}
+      {configured && !creatable && <p className="max-w-prose text-sm text-muted-foreground" data-backup-create-off>{t("backups.create.notAllowed")}</p>}
+      {(configured || copies.length > 0 || operations.length > 0) && (
+        <Tabs value={tab} onValueChange={value => setTab(value as BackupTab)} className="min-w-0 gap-4">
+          <TabsList aria-label={t("backups.title")} className="min-h-8 max-w-full flex-wrap justify-start group-data-horizontal/tabs:h-auto">{TABS.map(id => <TabsTrigger key={id} value={id} className="h-6.5 flex-none" data-backup-tab={id}>{t(`backups.tab.${id}`)}</TabsTrigger>)}</TabsList>
+          <TabsContent value="copies" className="min-w-0">
+            <h2 className="sr-only">{t("backups.copies")}</h2>
+            {copies.length === 0 ? <ViewEmpty title={t("backups.empty")} description={t("backups.emptyHint")} action={createButton(true)} />
+              : <CopyList copies={copies} newest={last?.id ?? null} offHost={remote?.enabled ? offHostCopies(remote) : null} now={now} filter={filter} onFilter={setFilter} restorable={policy.networkActions.includes("restore")} onOpen={open} />}
+          </TabsContent>
+          <TabsContent value="requests" className="min-w-0"><h2 className="sr-only">{t("backups.tab.requests")}</h2><JobList jobs={operations} now={now} /></TabsContent>
+          <TabsContent value="offHost" className="min-w-0"><h2 className="sr-only">{t("backups.tab.offHost")}</h2><RemotePanel overview={overview} remote={remote} failure={remoteFailure} now={now} requests={transfers.requests} onSend={(backupId, generation) => void sendTransfer(backupId, generation)} onRetry={refresh} /></TabsContent>
+          <TabsContent value="rules" className="min-w-0"><h2 className="sr-only">{t("backups.tab.rules")}</h2><RulesPanel overview={overview} /></TabsContent>
+        </Tabs>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,45 @@
+"use client";
+
+import { useCallback, useMemo, useState } from "react";
+
+import { useI18n } from "@/i18n/provider";
+import { settles, type RemoteStatus } from "./backup-model";
+import { requestKey } from "./saved-request";
+import { BackupsFailure, type BackupsSession } from "./use-backups-session";
+
+/** A re-upload or a retry the user asked for. */
+export interface TransferRequest {
+  key: string;
+  backupId: string;
+  /** The generation a retry asks for; null for a re-upload. */
+  generation: number | null;
+  /** `open`: the answer was lost; the next read of the transfers settles it, and until then it is repeated under its key. */
+  phase: "sending" | "open" | "refused";
+  message: string | null;
+}
+
+/** Sends re-uploads and retries, at most one per copy, and forgets each as soon as the transfers show that it was accepted. */
+export function useTransferRequests(session: BackupsSession, remote: RemoteStatus | null, refresh: () => void) {
+  const { t } = useI18n();
+  const [sent, setSent] = useState<readonly TransferRequest[]>([]);
+  const requests = useMemo(() => sent.filter(request => request.phase !== "open" || !settles(remote, request)), [remote, sent]);
+  const send = useCallback(async (backupId: string, generation: number | null): Promise<boolean> => {
+    const put = (request: TransferRequest | null) => setSent(current => [...current.filter(entry => entry.backupId !== backupId), ...(request ? [request] : [])]);
+    const key = requests.find(entry => entry.phase === "open" && entry.backupId === backupId && entry.generation === generation)?.key ?? requestKey();
+    put({ key, backupId, generation, phase: "sending", message: null });
+    try {
+      if (generation === null) await session.write("backup.remote_reupload", { backupId }, key);
+      else await session.write("backup.remote_retry", { backupId, generation }, key);
+      put(null);
+      return true;
+    } catch (cause) {
+      if (!(cause instanceof BackupsFailure)) throw cause;
+      const unknown = generation === null && cause.reason === "backup_not_found";
+      put({ key, backupId, generation, phase: cause.open ? "open" : "refused", message: unknown ? t("backups.reason.notInFormer") : cause.message });
+      return false;
+    } finally {
+      refresh();
+    }
+  }, [refresh, requests, session, t]);
+  return { requests, send };
+}

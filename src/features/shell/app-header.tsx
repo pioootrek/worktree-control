@@ -1,6 +1,6 @@
 "use client";
 
-import { ShieldOff, Unplug, type LucideIcon } from "lucide-react";
+import { RotateCcw, ShieldOff, Unplug, type LucideIcon } from "lucide-react";
 import type { ReactNode, Ref } from "react";
 
 import { Badge } from "@/components/ui/badge";
@@ -11,7 +11,7 @@ import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 
 /** Where the user is, what must not be missed, and the way to everything else. */
-export function AppHeader({ title, titleRef, project, open, failure, menu }: {
+export function AppHeader({ title, titleRef, project, open, failure, restoring, menu }: {
   title: string;
   titleRef: Ref<HTMLHeadingElement>;
   /** The project choice, for a view it applies to. */
@@ -19,6 +19,8 @@ export function AppHeader({ title, titleRef, project, open, failure, menu }: {
   /** The installation asks nobody to sign in. */
   open: boolean;
   failure: RefreshFailure | null;
+  /** An accepted restore stops the controller. */
+  restoring: boolean;
   menu: ReactNode;
 }) {
   const { t } = useI18n();
@@ -32,6 +34,7 @@ export function AppHeader({ title, titleRef, project, open, failure, menu }: {
       <div className="flex shrink-0 items-center gap-1.5">
         {open && <StateBadge icon={ShieldOff} text={t("shell.openMode")} />}
         {failure && <StateBadge icon={Unplug} text={t(failure === "connectionLost" ? "shell.disconnected" : "shell.outOfDate")} />}
+        {restoring && <Badge variant="outline"><RotateCcw aria-hidden /><span className="max-md:sr-only">{t("backups.restoring.badge")}</span></Badge>}
         <CommandPaletteButton />
         {menu}
       </div>
