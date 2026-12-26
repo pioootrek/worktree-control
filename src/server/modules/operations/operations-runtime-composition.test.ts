@@ -752,7 +752,7 @@ describe("worker recovery in the composition (D3-12)", () => {
     const inputs: Record<string, unknown> = { "worker.recovery_inspect": {}, "worker.recovery_reconcile": { attemptId: "attempt", operationId: "operation" } };
     expect(Object.keys(inputs)).toEqual(EXPECTED_WORKER_RECOVERY_IDS);
     for (const [id, input] of Object.entries(inputs)) {
-      const operation = c.registry.get(id)!, effect = operation.kind === "mutation" ? "not_started" : null;
+      const operation = c.registry.get(id) as Operation<unknown, unknown, object>, effect = operation.kind === "mutation" ? "not_started" : null;
       expect(await c.runner.run(operation, context, input), id).toMatchObject({ ok: false, error: { category: "not_found", reason: "operation_not_registered", effect } });
       expect(await c.runner.run(operation, mintOfflineContext({ mode: "open", lockHeld: () => true }), input), id).toMatchObject({ ok: false, error: { category: "unavailable", reason: "worker_recovery_unavailable", effect } });
     }

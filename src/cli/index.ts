@@ -18,6 +18,7 @@ import { scheduleOwnerRefusal, userBackupPorts } from "../server/bootstrap/user-
 import { runUserBackupCommand, userBackupWrite } from "./user-backup-commands";
 import { runTransferCommand } from "./transfer-commands";
 import { loadRemoteVerificationConfig, runRemoteVerificationCommand } from "./remote-verification";
+import { isWorkerRecoveryCommand, runWorkerRecoveryCommand, workerRecoveryWrite } from "./worker-recovery-commands";
 import { LinuxWorkerRecoveryHost } from "../server/infrastructure/git";
 import { hasUnconfirmedRemoteExecution, WorkerRecoveryService } from "../server/modules/remote-verification";
 import { createRemoteVerificationRuntime } from "./remote-verification-runtime";
