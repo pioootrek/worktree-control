@@ -322,6 +322,18 @@ syncBuiltinESMExports();
     await expectCompleted(f, marked, answer.body.operationId);
   });
 
+  it("keeps the current installation when the copy is gone before anything was replaced", async () => {
+    const f = await start(), marked = await markedCopy(f);
+    await writeFile(join(hooks, "armed"), JSON.stringify({ file: "handoff.json", field: "state", value: "executing" }));
+    const answer = await requestRestore(f, marked.copy.backupId, "copy-lost");
+    expect(answer).toMatchObject({ status: 200, body: { state: "requested" } });
+    await killed(f); await rm(join(f.paths.base, "backups", marked.copy.backupId), { recursive: true });
+    await f.restart();
+    expect(await f.operation("backup.status", { operationId: answer.body.operationId })).toMatchObject({ status: 200, body: { kind: "restore", state: "failed" } });
+    expect(await describeSession(f, f.installationToken)).toMatchObject(installationDescribed);
+    await expectData(f, marked, "current");
+  });
+
   it("is interrupted or completed, never a mix, when it is killed right after the accepted answer", async () => {
     const f = await start(), marked = await markedCopy(f);
     const answer = await requestRestore(f, marked.copy.backupId, "killed");
@@ -470,6 +482,10 @@ describe("offline backups of the operator", () => {
     expect(created).toMatchObject({ code: 0, stderr: expect.stringMatching(/^Idempotency key: [0-9a-f-]{36}\n$/) });
     expect(JSON.parse(created.stdout)).toMatchObject({ operationId: expect.any(String), backupId: expect.stringMatching(/^backup-/), state: "succeeded", error: null });
     expect(JSON.parse(await readFile(join(directory, "manifest.json"), "utf8"))).toMatchObject({ formatVersion: 1 });
+    // A copy that was not made is a failed command, so a script does not go on without it.
+    const manifest = await readFile(join(directory, "manifest.json"));
+    expect(await cliRefusal(f, ["create", directory, "--idempotency-key", "occupied"])).toMatchObject({ category: "unavailable", reason: "backup_failed" });
+    expect(await readFile(join(directory, "manifest.json"))).toEqual(manifest);
     await f.restart(); await f.createProject("After the copy"); await f.stop();
     const args = ["backup", "restore", directory, ...CONFIRMED, "--idempotency-key", "offline-path"];
     const restored = await f.cliResult(args);
@@ -477,6 +493,8 @@ describe("offline backups of the operator", () => {
     expect(JSON.parse(restored.stdout)).toEqual({ operationId: expect.any(String), backupId: null, state: "verified", createdAt: expect.any(String) });
     // The same key finds the finished restore instead of replacing the installation again.
     expect(JSON.parse(await f.cli(args))).toEqual(JSON.parse(restored.stdout));
+    // Another copy under that key is another request.
+    expect(await cliRefusal(f, ["restore", running, ...CONFIRMED, "--idempotency-key", "offline-path"])).toMatchObject({ category: "conflict", reason: "backup_request_conflict" });
     await expect(f.restart()).rejects.toThrow(/security_fence_recovery_required/);
     await f.recoverRestore();
     expect((await f.operation<ProjectListResult>("project.list", {})).body.items.map(item => item.name)).toEqual(["Before the copy"]);
