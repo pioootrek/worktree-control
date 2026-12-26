@@ -1,34 +1,24 @@
 import { createHash } from "node:crypto";
-import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { promisify } from "node:util";
 import Database from "better-sqlite3";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import type { BackupOperation } from "../../src/shared/contracts/backups";
+import type { BackupJobDto } from "../../src/shared/contracts/backup-results";
 import { SqliteStateStore } from "../../src/server/infrastructure/sqlite";
 import { acquireControllerLock } from "../../src/server/controller-lock";
-import { startControllerFixture, waitFor, type ControllerFixture, type FixtureCliResult } from "../support/controller-fixture";
+import { emitAuthenticationProvider, startControllerFixture, waitFor, type ControllerFixture, type FixtureCliResult } from "../support/controller-fixture";
 
 const root = resolve(import.meta.dirname, "../..");
-const exec = promisify(execFile);
 const password = "fixture-private-main-password-123";
 const replacement = "fixture-private-main-recovered-456";
 const faultHook = join(root, "tests/support/provider-driver-close-fault.mjs");
 let emitted: string, entry: string, observedEntry: string, fixture: ControllerFixture | undefined;
 
 beforeAll(async () => {
-  emitted = await mkdtemp(join(tmpdir(), "provider-main-emitted-"));
-  await symlink(join(root, "packages/auth-provider-better-auth-proof/node_modules"), join(emitted, "node_modules"), "dir");
-  await exec(process.execPath, ["node_modules/tsup/dist/cli-default.js", "packages/auth-provider-better-auth-proof/src/index.ts",
-    "--format", "esm", "--platform", "node", "--target", "node22", "--out-dir", emitted,
-    "--external", "better-auth", "--external", "@better-auth/core", "--external", "kysely",
-    "--external", "@better-auth/passkey", "--external", "@better-auth/utils"], { cwd: root, timeout: 20_000 });
-  entry = join(emitted, "index.js");
+  ({ directory: emitted, entry } = await emitAuthenticationProvider("provider-main-emitted-"));
   observedEntry = join(emitted, "observed.mjs");
   await writeFile(observedEntry, `import { authenticationProvider as provider } from ${JSON.stringify(pathToFileURL(entry).href)};
 export const authenticationProvider = { ...provider, async create(host, options) {
@@ -507,12 +497,12 @@ describe("actual built CLI provider administration (isolated controller, zero ma
       expect(await provider(f, ["status"])).toMatchObject({ activeMode: "better-auth", configuredMode: "better-auth", modeRestartRequired: false, maintenance: "ready" });
       const disposed = `fixture.provider_disposed pid=${f.processState().pid}`;
       expect(f.diagnostics()).not.toContain(disposed);
-      const copy = body(await f.cliResult(["backup", "now", "--idempotency-key", "provider-restore-copy"])) as BackupOperation;
+      const copy = body(await f.cliResult(["backup", "create", "--idempotency-key", "provider-restore-copy"])) as BackupJobDto;
       expect(copy.backupId).toMatch(/^backup-/);
-      await waitFor(async () => (body(await f.cliResult(["backup", "status", "--idempotency-key", "provider-restore-copy"])) as BackupOperation).state === "succeeded" || null,
+      await waitFor(async () => (body(await f.cliResult(["backup", "status", "--idempotency-key", "provider-restore-copy", "--request", "create"])) as BackupJobDto).state === "succeeded" || null,
         10_000, () => "Pre-fault backup did not complete.");
       await writeFile(join(f.paths.data, "fixture-driver-close-failure"), "armed");
-      expect(body(await f.cliResult(["backup", "restore", copy.backupId, "--idempotency-key", "provider-restore-failure"])))
+      expect(body(await f.cliResult(["backup", "restore", copy.backupId, "--confirm", "replace-entire-installation", "--idempotency-key", "provider-restore-failure"])))
         .toEqual({ operationId: expect.any(String), backupId: copy.backupId, createdAt: expect.any(String), state: "requested" });
       await waitFor(() => f.diagnostics().includes("Restore cleanup is unconfirmed; ownership retained.") || null, 10_000, () => "Actual restore-failure callback did not run.");
       expect(f.diagnostics()).toContain("fixture.driver_close_refused");

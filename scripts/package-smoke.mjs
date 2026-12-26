@@ -212,6 +212,18 @@ function resolvedDependencies(tree) {
   return resolved;
 }
 
+/** One complete copy of the installation behind `paths`, through the installed CLI and its running controller. */
+async function installedCopy(cli, paths, options, key) {
+  const accepted = JSON.parse((await run(cli, ["backup", "create", "--idempotency-key", key, ...paths], options)).stdout);
+  const terminal = await waitFor(async () => {
+    const status = JSON.parse((await run(cli, ["backup", "status", "--idempotency-key", key, "--request", "create", ...paths], options)).stdout);
+    if (status.state === "queued" || status.state === "running") throw new Error("Backup is still executing.");
+    return status;
+  }, "Installed backup did not reach a terminal state");
+  check(terminal.kind === "create" && terminal.state === "succeeded" && terminal.operationId === accepted.operationId, "Installed backup failed.");
+  return terminal;
+}
+
 async function stopController() {
   if (!controller || controller.exitCode !== null) return;
   controller.kill("SIGTERM");
@@ -584,6 +596,7 @@ async function main() {
       ["GET", `/api/projects/${project.id}/test-metrics`, undefined], ["GET", `/api/projects/${project.id}/test-run-comparison`, undefined],
       ["GET", `/api/test-runs/${randomUUID()}`, undefined], ["POST", `/api/test-runs/${randomUUID()}/cancel`, {}],
       ["GET", "/api/dashboard", undefined], ["GET", "/api/dashboard/live", undefined], ["GET", "/api/events", undefined],
+      ["GET", "/api/backups", undefined], ["POST", "/api/backups", { action: "create", idempotencyKey: "retired" }],
       ["POST", `/api/projects/${project.id}/metadata/refresh`, {}]]) {
       const retired = await fetch(`http://127.0.0.1:${dashboardPort}${path}`, { method, headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(10_000) });
@@ -605,16 +618,27 @@ async function main() {
   });
 
   await step("installation-backup-verifier", async () => {
-    const accepted = JSON.parse((await run(cliCommand, ["backup", "now", "--idempotency-key", "package-copy", ...common], { cwd: root, env: runtimeEnv })).stdout);
-    const terminal = await waitFor(async () => {
-      const status = JSON.parse((await run(cliCommand, ["backup", "status", "--idempotency-key", "package-copy", ...common], { cwd: root, env: runtimeEnv })).stdout);
-      if (status.state === "queued" || status.state === "running") throw new Error("Backup is still executing.");
-      return status;
-    }, "Installed backup did not reach a terminal state");
-    check(terminal.state === "succeeded" && terminal.operationId === accepted.operationId, "Installed backup failed.");
-    const response = await fetch(`http://127.0.0.1:${dashboardPort}/api/backups`, { method: "POST", headers: { "Content-Type": "application/json", Origin: publicOrigin, "X-Worktree-Control-Token": token }, body: JSON.stringify({ action: "preview", backupId: accepted.backupId }), signal: AbortSignal.timeout(STEP_TIMEOUT) });
-    const preview = await response.json();
-    check(response.ok && preview.scope === "entire-installation" && preview.backup?.verification === "verified", "Installed verifier could not validate its backup clone.");
+    const copy = await installedCopy(cliCommand, common, { cwd: root, env: runtimeEnv }, "package-copy");
+    const operation = async (id, input) => {
+      const response = await fetch(`http://127.0.0.1:${dashboardPort}/api/operations/${id}`, { method: "POST", headers: { "Content-Type": "application/json", Origin: publicOrigin, "X-Worktree-Control-Token": token }, body: JSON.stringify(input), signal: AbortSignal.timeout(STEP_TIMEOUT) });
+      return { status: response.status, body: await response.json() };
+    };
+    const local = async (...args) => JSON.parse((await run(cliCommand, ["backup", ...args, ...common], { cwd: root, env: runtimeEnv })).stdout);
+    const preview = await operation("backup.preview", { backupId: copy.backupId });
+    check(preview.status === 200 && preview.body.scope === "entire-installation" && preview.body.backup?.id === copy.backupId && preview.body.backup.verification === "verified"
+      && preview.body.applicationVersion === metadata.version && preview.body.invalidatesCredentials === true && preview.body.needsOperatorOnHost === true, "Installed verifier could not validate its backup clone.");
+    const overview = await operation("backup.overview", {});
+    check(overview.status === 200 && overview.body.copies.some(entry => entry.id === copy.backupId) && JSON.stringify(overview.body.policy.destinations) === JSON.stringify([{ id: "default" }])
+      && JSON.stringify(overview.body.policy.networkActions) === JSON.stringify(["create", "restore"]), "Installed overview does not list the copy and its destination.");
+    const cli = { overview: await local("overview"), preview: await local("preview", copy.backupId), status: await local("status", copy.operationId) };
+    check(JSON.stringify(cli.overview) === JSON.stringify(overview.body) && JSON.stringify(cli.preview) === JSON.stringify(preview.body), "The installed CLI differs from the backup operations.");
+    check(cli.status.kind === "create" && cli.status.backupId === copy.backupId && cli.status.state === "succeeded", "Installed status by operation ID failed.");
+    // No answer names a path of this host.
+    check(!JSON.stringify([copy, preview.body, overview.body, cli]).includes(root), "An installed backup answer carries a host path.");
+    for (const [verb, successor] of [["now", "create"], ["list", "overview"]]) {
+      const removed = await runWithInput(cliCommand, ["backup", verb, ...common], {}, { cwd: root, env: runtimeEnv });
+      check(removed.code === 1 && removed.stdout === "" && removed.stderr.includes(`backup ${verb} was removed. Use: backup ${successor}`), `The removed backup ${verb} command was not refused.`);
+    }
   });
 
   const unauthorized = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
@@ -633,9 +657,11 @@ async function main() {
       // (D3-2b), knowledge_approve_memory among them for full authority only, and the five Knowledge attachment tools
       // (D3-2c), the six project and registration mutations (D3-3b) and project_wait right after project_status
       // (D3-3c), plus the eight ordinary claim and runtime tools (D3-4/5), 19 configuration tools (D3-6), 14 test-run and queue
-      // tools (D3-7), 12 system tools (D3-8a), seven export schedule tools (D3-10) and six Vault tools (D3-9), for 122 in all. The order is that of the operation IDs.
+      // tools (D3-7), 12 system tools (D3-8a), seven export schedule tools (D3-10), nine installation backup tools (D3-11; the offline-only
+      // rebind has none) and six Vault tools (D3-9), for 131 in all. The order is that of the operation IDs.
       check((await operations.listTools()).tools.map(tool => tool.name).join(",") === ["account_create", "account_disable", "account_enroll", "account_get", "account_list",
         "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
+        "backup_create", "backup_monitor", "backup_overview", "backup_preview", "backup_remote_retry", "backup_remote_reupload", "backup_remote_status", "backup_restore", "backup_status",
         "capacity_detail_read", "capacity_read", "capacity_set", "claim_acquire", "claim_release", "claim_renew",
         "config_environment_structure_set", "config_environment_values_read", "config_environment_values_set", "config_read", "config_tls_set",
         "diagnostics_mcp", "directory_browse", "godot_web_configure", "godot_web_rebuild", "godot_web_status",
@@ -1168,6 +1194,67 @@ async function main() {
     const statusAfter = JSON.parse((await run(cliCommand, ["projects", "status", parent.id, ...common], { cwd: root, env: runtimeEnv })).stdout);
     check(statusAfter.projectId === parent.id && statusAfter.status === "active" && statusAfter.revision === statusBefore.revision && statusAfter.registrations.length === 0,
       "The detach changed the fixture project's revision or kept its registration.");
+  });
+
+  // D3-11: a whole restore with the installed CLI, in an installation of its own, and the operator's way back.
+  await step("installation-restore-and-recovery", async () => {
+    const own = join(root, "restore-installation"), directory = name => join(own, name), options = { cwd: root, env: runtimeEnv };
+    const paths = ["--data-dir", directory("data"), "--state-dir", directory("state")];
+    await mkdir(own, { mode: 0o700 }); await mkdir(directory("data"), { mode: 0o700 }); await mkdir(directory("state"), { mode: 0o700 });
+    const local = async (...args) => JSON.parse((await run(cliCommand, [...args, ...paths], options)).stdout);
+    const names = async () => (await local("projects", "list")).items.map(item => item.name);
+    const start = async () => {
+      const port = await freePort(), output = { text: "" };
+      controller = spawn(cliCommand, ["start", "--service-mode", "--no-open", "--no-mcp", "--host", "127.0.0.1", "--port", String(port), "--backup-dir", directory("backups"), "--backup-ui-actions", "create,restore", ...paths], { ...options, stdio: ["ignore", "pipe", "pipe"] });
+      const child = controller;
+      for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => { output.text = (output.text + chunk.toString()).slice(-16 * 1024); });
+      await waitFor(async () => {
+        check(child.exitCode === null, `The restore controller exited early: ${redact(output.text)}`);
+        check(JSON.parse(await readFile(join(directory("state"), "service-access.json"), "utf8")).pid === child.pid, "The restore controller has not published its access.");
+      }, "The restore controller did not become ready");
+      const describe = async secret => (await fetch(`http://127.0.0.1:${port}/api/operations/session.describe`, { method: "POST", headers: { "Content-Type": "application/json", "X-Worktree-Control-Token": secret }, body: "{}", signal: AbortSignal.timeout(10_000) })).status;
+      return { child, output, describe };
+    };
+    const { token: oldToken } = await local("auth", "token", "generate");
+    const running = await start();
+    await local("projects", "create", "--name", "Before the copy");
+    const copy = await installedCopy(cliCommand, paths, options, "restore-copy");
+    await local("projects", "create", "--name", "After the copy");
+    const restore = ["backup", "restore", copy.backupId, "--idempotency-key", "installed-restore"];
+    const unconfirmed = await runWithInput(cliCommand, [...restore, ...paths], {}, options);
+    check(unconfirmed.code === 1 && unconfirmed.stdout === "" && JSON.parse(unconfirmed.stderr.trim().split("\n").at(-1)).error?.reason === "invalid_backup_input", "An unconfirmed restore was not refused.");
+    check(await running.describe(oldToken) === 200, "The refused restore changed the installation token.");
+    const accepted = await local(...restore, "--confirm", "replace-entire-installation");
+    check(accepted.state === "requested" && accepted.backupId === copy.backupId && !JSON.stringify(accepted).includes(root), "The installed restore was not accepted.");
+    // The controller drains, replaces the installation and refuses to serve it: exit 1 at the fence.
+    await waitFor(async () => check(running.child.exitCode !== null, "The restoring controller still runs."), "The restoring controller did not stop");
+    check(running.child.exitCode === 1 && running.output.text.includes("security_fence_recovery_required"), "The restored controller did not stop at its security fence.");
+    controller = undefined;
+    const refusedStart = await runWithInput(cliCommand, ["start", "--service-mode", "--no-open", "--no-mcp", "--host", "127.0.0.1", "--port", String(await freePort()), "--backup-dir", directory("backups"), ...paths], {}, options);
+    check(refusedStart.code === 1 && refusedStart.stderr.includes("security_fence_recovery_required"), "A restored installation started before its recovery.");
+    const fence = await local("auth", "fence", "inspect");
+    check(fence.trusted === false, "The restored installation is trusted before its recovery.");
+    const resumed = await local("auth", "fence", "resume", "--expect", fence.preflight, "--mode", "token");
+    check(resumed.trusted === true && resumed.quarantined === true, "The protected recovery did not complete.");
+    const upgrade = await local("upgrade", "inspect");
+    check(upgrade.state === "upgrade_needed", "The resumed installation does not ask for the upgrade.");
+    await local("upgrade", "apply", "--expect", upgrade.planHash, "--backup-dir", directory("maintenance"));
+    const { token: newToken } = await local("auth", "token", "generate");
+    const recovered = await start();
+    check(await recovered.describe(oldToken) === 401 && await recovered.describe(newToken) === 200, "The recovered installation does not serve exactly its new token.");
+    check(JSON.stringify(await names()) === JSON.stringify(["Before the copy"]), "The restored projects are not those of the copy.");
+    for (const request of [[accepted.operationId], ["--idempotency-key", "installed-restore", "--request", "restore"]]) {
+      const status = await local("backup", "status", ...request);
+      check(status.kind === "restore" && status.operationId === accepted.operationId && status.state === "verified", "The outcome of the restore is not readable afterwards.");
+    }
+    await stopController();
+    check(!forcedCleanup, "Forced cleanup of the recovered controller was required.");
+    // Offline, by a path of the operator: a copy, then its restore, which is fenced again.
+    const offline = await local("backup", "create", directory("offline-copy"), "--idempotency-key", "offline-copy");
+    check(offline.state === "succeeded" && existsSync(join(directory("offline-copy"), "manifest.json")) && !JSON.stringify(offline).includes(root), "The installed offline copy failed.");
+    const replaced = await local("backup", "restore", directory("offline-copy"), "--confirm", "replace-entire-installation", "--idempotency-key", "offline-restore");
+    check(replaced.state === "verified" && replaced.backupId === null && !JSON.stringify(replaced).includes(root), "The installed offline restore failed.");
+    check((await local("auth", "fence", "inspect")).trusted === false, "An offline restore left the installation trusted.");
   });
 
   const oldArtifact = argument("--verification-old-artifact"), oldProvenance = argument("--verification-old-provenance");
