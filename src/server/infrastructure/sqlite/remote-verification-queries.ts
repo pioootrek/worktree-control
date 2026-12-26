@@ -86,7 +86,8 @@ export class RemoteVerificationQueries implements RemoteVerificationStore {
   }
 
   countRemoteWorkers(): number {
-    return this.database.prepare("SELECT count(*) FROM remote_workers").pluck().get() as number;
+    return this.database.prepare(`SELECT count(*) FROM remote_workers w WHERE status = 'active' AND generation > 0
+      AND EXISTS (SELECT 1 FROM remote_worker_projects p WHERE p.worker_id = w.id)`).pluck().get() as number;
   }
 
   listRemoteWorkerProjects(by: { workerId: string } | { projectId: string }): RemoteWorkerProject[] {

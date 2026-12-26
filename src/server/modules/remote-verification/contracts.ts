@@ -71,6 +71,7 @@ export interface RemoteVerificationAttempt {
  */
 export interface RemoteVerificationStore {
   getRemoteWorker(id: string): RemoteWorkerRegistration | null;
+  /** Workers that are registered now and have a project. No row of a worker is ever deleted, so the others do not count. */
   countRemoteWorkers(): number;
   /** By worker ID. */
   listRemoteWorkerProjects(by: { workerId: string } | { projectId: string }): RemoteWorkerProject[];

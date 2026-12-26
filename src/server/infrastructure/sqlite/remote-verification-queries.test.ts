@@ -100,6 +100,22 @@ describe("remote worker registrations", () => {
     expect(store.listRemoteWorkerProjects({ projectId: "project-a" }).map(entry => entry.workerId)).toEqual(["worker-a", "worker-c"]);
   });
 
+  it("counts the workers that are registered now and have a project", () => {
+    const { database, store } = world(), old = legacyRemote(database);
+    database.exec("INSERT INTO remote_principals(id,kind,status) VALUES('old-principal','worker','active')");
+    old.worker("old", "old-principal");
+    expect(store.countRemoteWorkers()).toBe(0);
+    for (const id of ["one", "two", "three"]) for (const projectId of ["project-a", "project-b"]) store.saveRemoteWorkerRegistration(worker({ id }), project({ workerId: id, projectId }), "installation");
+    expect(store.countRemoteWorkers()).toBe(3);
+    store.saveRemoteWorkerRegistration(worker({ id: "two" }), project({ workerId: "two", presetIds: [] }), "installation");
+    expect(store.countRemoteWorkers()).toBe(3);
+    store.saveRemoteWorkerRegistration(worker({ id: "two" }), project({ workerId: "two", projectId: "project-b", presetIds: [] }), "installation");
+    expect(store.countRemoteWorkers()).toBe(2);
+    store.saveRemoteWorkerRegistration(worker({ id: "three", status: "revoked" }), project({ workerId: "three" }), "installation");
+    expect(store.countRemoteWorkers()).toBe(1);
+    expect(database.prepare("SELECT count(*) FROM remote_workers").pluck().get()).toBe(4);
+  });
+
   it("changes the name, presets, status and projects without a new generation, and refuses another executor or a returning worker without one", () => {
     const { database, store } = world();
     store.saveRemoteWorkerRegistration(worker(), project(), "installation");

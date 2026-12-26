@@ -187,9 +187,9 @@ export class RemoteVerificationService {
   }
 
   private limits(workerId: string, projectId: string, registered: boolean): void {
-    if (!registered && this.records.getRemoteWorker(workerId) === null && this.records.countRemoteWorkers() >= INSTALLATION_MAX_WORKERS) throw refuse("installation_worker_limit");
     // A revoked worker starts again without the projects it had.
     const own = registered ? this.records.listRemoteWorkerProjects({ workerId }) : [];
+    if (own.length === 0 && this.records.countRemoteWorkers() >= INSTALLATION_MAX_WORKERS) throw refuse("installation_worker_limit");
     if (own.some(project => project.projectId === projectId)) return;
     if (own.length >= WORKER_MAX_PROJECTS) throw refuse("worker_project_limit");
     if (this.workers(projectId).length >= PROJECT_MAX_WORKERS) throw refuse("project_worker_limit");

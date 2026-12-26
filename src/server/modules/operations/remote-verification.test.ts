@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { remoteVerificationPorts } from "@/server/bootstrap/remote-verification";
 import { MemoryRemoteBroker } from "@/server/modules/remote-verification/fixtures/memory-broker";
 import type { AccountId, AuthenticationMode, PublicOperationError, Role } from "@/shared/contracts/operations";
-import { PROJECT_MAX_WORKERS, remoteMutationIds, remoteOperationIds, WORKER_CONTACT_MS, WORKER_MAX_PROJECTS, workerProtocolIds, type RemoteOperationId } from "@/shared/contracts/remote-operations";
+import { INSTALLATION_MAX_WORKERS, PROJECT_MAX_WORKERS, remoteMutationIds, remoteOperationIds, WORKER_CONTACT_MS, WORKER_MAX_PROJECTS, workerProtocolIds, type RemoteOperationId } from "@/shared/contracts/remote-operations";
 import type { RemoteResult } from "@/shared/contracts/remote-results";
 import { SqliteResourceResolver } from "./adapters/sqlite-resolver";
 import { mintOfflineContext, type AuthenticationContext } from "./authentication-context";
@@ -287,8 +287,26 @@ describe.each(modes)("a verification from its request to its result in %s mode",
     expect(await f.register({ workerId: "worker-0", presetIds: ["node:lint"] })).toMatchObject({ generation: 1 });
     f.broker.state.projects = Array.from({ length: WORKER_MAX_PROJECTS }, (_, index) => ({ workerId: "worker-0", projectId: `other-${index}`, presetIds: [PRESET] }));
     await unchanged(f, () => f.call("worker.register", f.admin, f.registration({ workerId: "worker-0" })), refusal("conflict", "worker_project_limit"));
-    f.broker.countRemoteWorkers = () => 64;
-    await unchanged(f, () => f.call("worker.register", f.admin, f.registration()), refusal("conflict", "installation_worker_limit"));
+  });
+
+  it("counts against the installation's limit only registered workers with a project, when a worker gets its first one", async () => {
+    const f = fixture(mode), limited = refusal("conflict", "installation_worker_limit");
+    await f.register({ workerId: "template", projectId: "project-b" });
+    const template = f.broker.state.workers.template!;
+    const add = (id: string, change: object = {}, projects = [`other-${id}`]) => {
+      f.broker.state.workers[id] = { ...template, id, ...change };
+      f.broker.state.projects.push(...projects.map(projectId => ({ workerId: id, projectId, presetIds: [PRESET] })));
+    };
+    // None of these serves anything, and none of them can ever be deleted.
+    for (let index = 0; index < INSTALLATION_MAX_WORKERS; index++) { add(`revoked-${index}`, { status: "revoked" }); add(`old-${index}`, { status: "revoked", generation: 0 }); add(`withdrawn-${index}`, {}, []); }
+    for (let index = 2; index < INSTALLATION_MAX_WORKERS; index++) add(`live-${index}`);
+    expect(await f.register()).toMatchObject({ generation: 1 });
+    for (const workerId of ["one-too-many", "revoked-0", "old-0", "withdrawn-0"]) await unchanged(f, () => f.call("worker.register", f.admin, f.registration({ workerId })), limited, workerId);
+    // A worker that counts already takes another project, and one that leaves its last makes room.
+    await f.register({ projectId: "project-b" });
+    for (const projectId of ["project-a", "project-b"]) await f.register({ projectId, presetIds: [] });
+    expect(await f.register({ workerId: "withdrawn-0" })).toMatchObject({ generation: 1 });
+    await unchanged(f, () => f.call("worker.register", f.admin, f.registration()), limited);
   });
 
   it("registers a revoked worker for the project named now alone, whatever it served before", async () => {
