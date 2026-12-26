@@ -406,6 +406,26 @@ describe("handoffs of released versions", () => {
   });
 });
 
+describe("request files of released versions", () => {
+  // Byte for byte what 0.1.0, 0.1.1 and 0.2.0 published: the private socket, the installation token over HTTP and the offline CLI.
+  it.each(["local-admin", "installation:3b241101-e2bb-4255-8caf-4136c566a962", "local-uid:1000"])("of %s are read in every state, by full authority alone", async actorId => {
+    const f = await fixture(); mkdirSync(`${f.database}.restore-requests`, { mode: 0o700 });
+    const manifestHash = createHash("sha256").update(readFileSync(join(f.policy.directory!, f.backupId, "manifest.json"))).digest("hex"), written = new Map<string, { path: string; text: string; operationId: string }>();
+    for (const state of ["requested", "verified", "failed", "interrupted"]) {
+      const operationId = randomUUID(), payload = { formatVersion: 1, operationId, actor: { actorId, backupId: f.backupId, idempotencyKey: state }, createdAt: "2026-10-08T06:38:00.000Z", source: join(f.policy.directory!, f.backupId), manifestHash, state };
+      const path = join(`${f.database}.restore-requests`, `${createHash("sha256").update(JSON.stringify([actorId, state])).digest("hex")}.json`), text = JSON.stringify({ payload, sha256: createHash("sha256").update(JSON.stringify(payload)).digest("hex") });
+      writeFileSync(path, text, { mode: 0o600 }); written.set(state, { path, text, operationId });
+    }
+    for (const [state, { operationId }] of written) {
+      for (const owner of [INSTALLATION, OPERATOR]) expect(f.restores.status({ owner, key: state })).toEqual({ operationId, backupId: f.backupId, state, createdAt: "2026-10-08T06:38:00.000Z" });
+      for (const accountId of ["alice", actorId]) expect(() => f.restores.status({ owner: { kind: "account", accountId }, key: state })).toThrow("backup_missing");
+    }
+    expect(recoverBackupHandoff(f.database, f.attachments, f.policy)).toBeNull();
+    for (const [state, { path, text, operationId }] of written) { if (state === "requested") expect(requestState(f, operationId)).toBe("interrupted"); else expect(readFileSync(path, "utf8")).toBe(text); }
+    expect(f.projects()).toEqual(live);
+  });
+});
+
 describe("damaged records at the next start", () => {
   it.each(["unknown mode", "old mode", "future format", "another principal", "missing principal", "missing policy", "extra field"])("refuse a handoff with %s even under a valid checksum", async invalid => {
     const f = await fixture(); await f.restores.accept(f.request(), noCommit); f.restores.launch(); const record = f.record();
