@@ -1,10 +1,10 @@
 # Angular cross-host acceptance
 
-**Use the recorded WTC revision for this trial.** Provisioning and the MCP
-client depend on an owner session. The [schema 57 integration build](../docs/authentication.md#retire-owner-sessions-integration-branch)
-cannot issue that credential. Its Linux crash test uses a scoped agent and
-checks that worker recovery is refused. That local test supplies no cross-host
-or reboot evidence.
+The tools follow the D3-12 commands: the broker registers the worker with
+`worker register`, the worker presents the broker's installation token, and the
+MCP client uses `/mcp/operations`. **No cross-host trial has run on this
+version.** The evidence below belongs to the recorded WTC revision, whose
+provisioning and worker tokens no longer exist.
 
 The finite Angular trial completed on two Linux machines on 2026-10-26. It
 exercised failed/fixed commits, real disconnection, offline cancellation and
@@ -38,8 +38,8 @@ by the worker policy. Existing `allowBuilds` and `onlyBuiltDependencies` setting
 remained; actual frozen dependency installation passed with `scripts: "ignore"`
 and the test imported installed RxJS.
 
-The scripts invoke the real CLI's offline owner bootstrap, project registration,
-remote grants and runtime bootstrap. The CLI owns each database, queue, worker,
+The scripts invoke the real CLI: the installation token, token mode and the
+project offline, the worker registration through the running broker. The CLI owns each database, queue, worker,
 transport and process tree. The audit takes that installation's singleton lock
 only after shutdown and uses public store/recovery APIs. It does not implement a
 second queue or worker protocol and never signals a PID from a file.
@@ -146,12 +146,11 @@ Prepare these before starting either foreground process:
    policy. If an ancestor is unsafe, choose a compliant trial parent rather
    than changing an unrelated directory.
 
-Transport supports a real external MCP caller. The four remote tools appear only
-when the broker is started with its explicit remote configuration. The existing
+Transport supports a real external MCP caller. The existing
 production MCP connection is not repointed. The driver below is a real SDK client
 of the disposable broker, not a direct application-service call. To demonstrate
 the user's existing interactive client too, add a separate temporary MCP
-connection to the broker's loopback endpoint with its private owner credential;
+connection to the broker's loopback `/mcp/operations` with its installation token;
 confirm the same tool list and retain that client's calls separately. No T3
 integration or currently connected tool catalog is claimed by this script.
 
@@ -224,19 +223,20 @@ Provision the **broker first**:
 "$trial_node" scripts/remote-worker-acceptance.mjs provision --root "$trial_root"
 ```
 
-It saves owner, installation and worker credentials privately without printing
-them, registers one verification-only project, grants its owner submit/read, and
-creates the runtime configuration. Offline `auth token generate` and token mode
-allow the later non-TTY foreground start without a first-run token prompt. Owner
-sessions last one hour; provision shortly before the trial. A failed CLI step
-leaves bounded diagnostics in `provision-failure-private.json`, separate from
-the structured evidence. Both remain private. Transfer broker
-`provision-result.json` privately to worker `broker-provision.json`, and broker
-`worker.token` to worker `worker.token`,
-both `0600`. Run the same provision command on the worker. It imports the stable
-broker worker principal ID, creates its own project mapping and local owner,
-and issues no replacement broker credential. Never retry partial provisioning
-by clearing a database. Preserve the root and diagnose the failed operation.
+It issues the installation token without printing it, selects token mode, which
+allows the later non-TTY foreground start without a first-run token prompt,
+creates one verification-only project and writes the runtime configuration. A
+failed CLI step leaves bounded diagnostics in `provision-failure-private.json`,
+separate from the structured evidence. Both remain private.
+
+Transfer broker `provision-result.json` privately to worker
+`broker-provision.json`, and broker `installation.token` to worker
+`worker.token`, both `0600`. That token is the broker's full authority: keep it
+on these two hosts and discard it with the trial roots. Run the same provision
+command on the worker. It maps the broker's project to its own local
+registration and has an installation token of its own. Never retry partial
+provisioning by clearing a database. Preserve the root and diagnose the failed
+operation.
 
 ## Run separate foreground processes
 
@@ -268,7 +268,14 @@ the run failed and remains attached until the child exits. It never escalates
 to force kill, abandons a running child or restarts the CLI. Such a shutdown
 timeout also fails the later audit, even if the child eventually exits.
 
-On the broker, confirm readiness/capabilities:
+On the broker, register the worker once its controller serves the private
+socket. Until then the worker's polls are refused, and it keeps asking:
+
+```bash
+"$trial_node" scripts/remote-worker-acceptance.mjs register --root "$trial_root"
+```
+
+Then confirm readiness/capabilities:
 
 ```bash
 "$trial_node" scripts/remote-worker-acceptance.client.mjs --root "$trial_root" --action capabilities

@@ -3,10 +3,9 @@ import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { acquireControllerLock } from '../src/server/controller-lock.ts';
 import { SqliteStateStore } from '../src/server/sqlite-store.ts';
-import { IdentityService } from '../src/server/modules/identity/index.ts';
-import { WorkerRecoveryService } from '../src/server/modules/remote-verification/index.ts';
+import { hasUnconfirmedRemoteExecution } from '../src/server/modules/remote-verification/index.ts';
 import { LinuxWorkerRecoveryHost } from '../src/server/infrastructure/git/index.ts';
-import { assert, failureDiagnostic, fixedSha, failedSha, hostIdentity, json, load, markers, privateFile, processIdentity, save } from './remote-worker-acceptance.mjs';
+import { assert, failureDiagnostic, fixedSha, failedSha, hostIdentity, json, load, markers, processIdentity, save, workerId } from './remote-worker-acceptance.mjs';
 
 function exited(root) {
   const owned = json(join(root, 'controller-process.json'));
@@ -40,13 +39,15 @@ async function main() {
       save(join(config.root, 'evidence', 'broker-exit.json'), { identity, controllerExit, requestIds: evidence.map(item => item.requestId), at: new Date().toISOString() });
       return;
     }
-    const service = new IdentityService(store);
-    const actor = service.authenticateBearer(privateFile(join(config.root, 'owner.token')).trim());
-    const recovery = new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(join(config.root, 'data', 'state.sqlite3')), service);
-    const assessment = recovery.inspectAll(actor);
     const receipts = store.remoteConnection.receipts();
     const runs = store.listTestRuns(undefined, 100);
-    assert(receipts.length === 4 && runs.length === 4 && assessment.length === 4, 'extra_or_missing_execution');
+    // The read-only assessment behind `remote-verification inspect`; it reconciles nothing.
+    const host = new LinuxWorkerRecoveryHost(join(config.root, 'data', 'state.sqlite3'));
+    const assessment = receipts.map(receipt => {
+      const { provenance, reconciled } = host.assess(receipt);
+      return { attemptId: receipt.assignment.attemptId, provenance, blocked: hasUnconfirmedRemoteExecution([receipt], id => store.getTestRun(id), () => reconciled) };
+    });
+    assert(receipts.length === 4 && runs.length === 4, 'extra_or_missing_execution');
     const rows = [];
     for (const name of ['failed', 'fixed', 'disconnect', 'cancel']) {
       const evidence = json(join(config.root, 'broker-evidence', `${name}-wait.json`));
@@ -58,7 +59,7 @@ async function main() {
       const sha = name === 'failed' ? failedSha : fixedSha;
       const phase = name === 'failed' ? 'failed' : name === 'cancel' ? 'cancelled' : 'succeeded';
       const preset = ['cancel', 'disconnect'].includes(name) ? 'node:test:remote:slow' : 'node:test:remote';
-      assert(receipt.assignment.commitSha === sha && receipt.assignment.presetId === preset && receipt.assignment.workerId === 'acceptance-worker', 'assignment_mismatch');
+      assert(receipt.assignment.commitSha === sha && receipt.assignment.presetId === preset && receipt.assignment.workerId === workerId, 'assignment_mismatch');
       const body = store.remoteConnection.receipt(receipt.assignment.attemptId);
       const report = body?.reports.at(-1);
       const run = store.getTestRun(receipt.localRunId);
