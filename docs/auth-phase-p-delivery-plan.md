@@ -731,7 +731,7 @@ past this checkpoint is implied by approving P.
 | No project grant writer / no installed authorized agent write | D3-1b, use the public new operation then the retained Knowledge write |
 | Project-ID grammar create/Hub import and manual nonconforming-ID migration | D3-2; inspect before release, explicit operator mapping, never silently rename |
 | Vault ciphertext embeds grants | Closed in D3-9: the service reads only entries and audit events, and the next write drops the rest. The upgrade test opens a released state that holds an approved grant. |
-| Open worker listener off loopback | D3-12: explicit operator acknowledgement or refusal; no synthetic test certifies live exposure |
+| Open worker listener off loopback | D3-12, owner decision 4(b) of 2026-12-26: refused at start unless the operator sets `listener.acknowledgeOpenModeExposure`. No synthetic test certifies live exposure |
 | Live-credential in-place upgrade not rehearsed | isolated synthetic live-credential rehearsal after D3-1, full released-baseline matrix at F; any real-backup inspection requires its own owner-named source and current AGENTS exception |
 | HTTP read/query refusal outside admission (D2b-1) | D3-1e part 1, the runner delivers operation refusals inside admission. The adapter handles refused admission and release-policy failures. |
 | Already-aborted signal at re-admission (D2b-1) | D3-1a before its first mutation, with exact cancellation and no-effect assertions |
