@@ -45,6 +45,10 @@ const SYSTEM_PORTS = "src/server/bootstrap/system.ts";
 const VAULT_PORTS = "src/server/bootstrap/vault.ts";
 /** D3-10 ports of the seven export schedule operations. The composition receives them from controller start and never imports them. */
 const USER_BACKUP_PORTS = "src/server/bootstrap/user-backups.ts";
+/** D3-11 ports of the installation backups on a running controller. The composition receives them from controller start and never imports them. */
+const BACKUP_PORTS = "src/server/bootstrap/backups.ts";
+/** D3-11 copy, restore and remote rebind of a stopped installation: the one other builder of the backup operations. */
+const OFFLINE_BACKUPS = "src/server/bootstrap/offline-backups.ts";
 /** D3-10b ports of the three project transfers. The composition alone builds them. */
 const PROJECT_TRANSFER_PORTS = "src/server/bootstrap/project-transfer.ts";
 /** Untracked build and dependency trees; never scanned, so the inventory does not depend on local builds. */
@@ -324,6 +328,9 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   [SYSTEM_PORTS]: "D3-8a ports of the system operations over the storage manager, the process manager, Godot Web and the lifecycle hold, passed to the composition by controller start and never constructing the operations: the module's public index and the shared contract's projectId brand only",
   [VAULT_PORTS]: "D3-9 ports of the Vault operations over the encrypted Vault and its key files, passed to the composition by controller start and never constructing the operations: the module's public index only",
   [USER_BACKUP_PORTS]: "D3-10 ports of the export schedule operations over the schedules, their files and the decision about a stored owner, passed to the composition by controller start and never constructing the operations: the module's public index and the shared contract's types only",
+  [BACKUP_PORTS]: "D3-11 ports of the installation backups over the copies, the restore requests and the decision about a stored principal, passed to the composition by controller start and never constructing the operations: the module's public index and the shared contract's types",
+  [OFFLINE_BACKUPS]: "D3-11 runs the three backup operations of a stopped installation through the module's own runner and definitions, for the operator that holds the controller lock: the module's public index and the shared contract's PublicOperationError",
+  "packages/auth-provider-better-auth-proof/test/http-admission.test.ts": "D3-11 provider proof types the backup port it holds open through the module's public index; not a production importer",
   [PROJECT_TRANSFER_PORTS]: "D3-10b ports of the project transfers over the store, the attachment storage and the host's files, imported by the composition alone and never constructing the operations: the module's public index only",
   "src/server/directory-browser.ts": "D3-8a directory browser raises its refusals through the module's public OperationError only",
   "src/server/bootstrap/user-backups.test.ts": "D3-10 export schedule ports test checks refusals with the module's public OperationError and names stored owners; not a production importer",
@@ -485,6 +492,9 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   [SYSTEM_PORTS]: ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   [VAULT_PORTS]: ["src/server/modules/operations/index.ts"],
   [USER_BACKUP_PORTS]: ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
+  [BACKUP_PORTS]: ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
+  [OFFLINE_BACKUPS]: ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
+  "packages/auth-provider-better-auth-proof/test/http-admission.test.ts": ["src/server/modules/operations/index.ts"],
   [PROJECT_TRANSFER_PORTS]: ["src/server/modules/operations/index.ts"],
   "src/server/directory-browser.ts": ["src/server/modules/operations/index.ts"],
   "src/server/bootstrap/user-backups.test.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
@@ -788,7 +798,7 @@ interface FactorySpec {
   readonly from: string;
   /** Whether the composition imports and calls the factory (mounted). */
   readonly composed: boolean;
-  /** An unmounted bootstrap adapter that may import the factory once and call it once inside its exported function. */
+  /** A bootstrap file that may import the factory once and call it once inside its exported function: an unmounted adapter, or beside the composition the offline one (D3-11). */
   readonly adapter?: { readonly file: string; readonly function: string };
 }
 const PROJECT_MUTATIONS_FACTORY_SPEC: FactorySpec = Object.freeze({
@@ -808,11 +818,10 @@ function factoryMentions(root: string, spec: FactorySpec = PROJECT_MUTATIONS_FAC
   const found: string[] = [];
   const composition = COMPOSITION;
   const { factory, definition, adapter } = spec;
-  /** The file that may import and call the factory, and the exported function the call must sit in. */
-  const builder = spec.composed ? { file: composition, function: COMPOSITION_FUNCTION } : adapter;
-  const slots: ReadonlyArray<readonly [string, string]> = builder
-    ? [[definition, "declaration"], [OPERATIONS_INDEX, "re-export"], [builder.file, "import"], [builder.file, "call"]]
-    : [[definition, "declaration"], [OPERATIONS_INDEX, "re-export"]];
+  /** The files that may import and call the factory, and the exported function each call must sit in. */
+  const builders = [...(spec.composed ? [{ file: composition, function: COMPOSITION_FUNCTION }] : []), ...(adapter ? [adapter] : [])];
+  const slots: ReadonlyArray<readonly [string, string]> = [[definition, "declaration"], [OPERATIONS_INDEX, "re-export"],
+    ...builders.flatMap(({ file }): [string, string][] => [[file, "import"], [file, "call"]])];
   const allowed = new Map<string, number>(slots.map(([name, kind]): [string, number] => [`${name} ${kind}`, 0]));
   /** The innermost function-like node around `node`, if any. */
   const enclosingFunction = (node: ts.Node): ts.SignatureDeclaration | undefined => {
@@ -823,6 +832,7 @@ function factoryMentions(root: string, spec: FactorySpec = PROJECT_MUTATIONS_FAC
     const name = relative(root, file).split(sep).join("/");
     const text = readFileSync(file, "utf8");
     if (!text.includes(factory)) continue;
+    const builder = builders.find(each => each.file === name);
     const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKind(file));
     const declaration = (node: ts.Identifier) => name === definition && ts.isFunctionDeclaration(node.parent) && node.parent.name === node
       && (node.parent.modifiers ?? []).some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword);
@@ -832,12 +842,12 @@ function factoryMentions(root: string, spec: FactorySpec = PROJECT_MUTATIONS_FAC
       return !statement.isTypeOnly && !!statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text === spec.from;
     };
     const imported = (node: ts.Identifier) => {
-      if (!builder || name !== builder.file || !ts.isImportSpecifier(node.parent) || node.parent.propertyName || node.parent.name !== node || node.parent.isTypeOnly) return false;
+      if (!builder || !ts.isImportSpecifier(node.parent) || node.parent.propertyName || node.parent.name !== node || node.parent.isTypeOnly) return false;
       const clause = node.parent.parent.parent, statement = clause.parent;
       return clause.phaseModifier === undefined && ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text === "../modules/operations";
     };
     const called = (node: ts.Identifier) => {
-      if (!builder || name !== builder.file || !ts.isCallExpression(node.parent) || node.parent.expression !== node) return false;
+      if (!builder || !ts.isCallExpression(node.parent) || node.parent.expression !== node) return false;
       const around = enclosingFunction(node);
       return !!around && ts.isFunctionDeclaration(around) && around.name?.text === builder.function && ts.isSourceFile(around.parent)
         && (around.modifiers ?? []).some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword);
@@ -1345,6 +1355,27 @@ describe("authorization contract stays unmounted", () => {
       expect(readFileSync(join(repository, name), "utf8").includes("bootstrap/user-backups"), name).toBe(false);
     }
     expect(guard.invalidImporters(importers)).toEqual([]);
+  }, 30_000);
+
+  it("mounts the installation backup factory once in the composition and once over the offline ports, and its ports only from controller start (D3-11)", () => {
+    expect(factoryMentions(repository, {
+      factory: "createBackupOperations", definition: "src/server/modules/operations/backups.ts", from: "./backups", composed: true,
+      adapter: { file: OFFLINE_BACKUPS, function: "runOfflineBackup" },
+    })).toEqual([]);
+    for (const [target, importers] of [
+      [BACKUP_PORTS, {
+        "src/cli/index.ts": "controller start builds the ports over the one store, its copies and its restore requests and passes them to the composition",
+        [OFFLINE_BACKUPS]: "the offline operations translate a failure to the same fixed codes",
+      }],
+      [OFFLINE_BACKUPS, { "src/cli/backup-commands.ts": "the CLI command runs a stopped installation's copy, restore and rebind under the lock it holds" }],
+    ] as const) {
+      const guard = createGuard(repository, false, target), name = target.slice("src/server/".length, -".ts".length);
+      // The allowlist scan is textual and matches "backups" in files that never name the target's path.
+      const found = guard.violations(ALLOWLIST, importers), textScan = found.filter(line => line.endsWith(": target name in allowlisted text scan"));
+      expect(found.filter(line => !textScan.includes(line)), target).toEqual([]);
+      for (const line of textScan) expect(readFileSync(join(repository, line.slice(0, line.indexOf(":"))), "utf8").includes(name), line).toBe(false);
+      expect(guard.invalidImporters(importers), target).toEqual([]);
+    }
   }, 30_000);
 
   it("mounts the project transfer factory and its ports only once in the operations composition", () => {
