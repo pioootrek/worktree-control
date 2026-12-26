@@ -107,24 +107,25 @@ export class RemoteConnectionQueries implements RemoteConnectionStore {
       substr(json_extract(payload_json, '$.recovery'),1,32769) recovery_json,
       substr(json_extract(payload_json, '$.assignment'),1,4097) assignment_json,
       json_extract(payload_json, '$.localRunId') localRunId,
+      json_type(payload_json, '$.handedOver') handedOver,
       json_extract(payload_json, '$.cancellationRequested') cancellationRequested,
       json_extract(payload_json, '$.acknowledgedSequence') acknowledgedSequence,
       json_array_length(payload_json, '$.reports') reportCount,
       json_extract(payload_json, '$.reports[#-1].phase') lastPhase,
       json_extract(payload_json, '$.reports[#-1].execution.cleanup') cleanup
-      FROM remote_worker_receipts LIMIT 1001`).all() as Array<Omit<WorkerReceiptSummary, "assignment" | "cancellationRequested"> & { assignment_json: string; recovery_json: string | null; cancellationRequested: number }>;
+      FROM remote_worker_receipts LIMIT 1001`).all() as Array<Omit<WorkerReceiptSummary, "assignment" | "cancellationRequested" | "handedOver"> & { assignment_json: string; recovery_json: string | null; handedOver: string | null; cancellationRequested: number }>;
     if (rows.length > 1000) throw new Error("worker_receipt_capacity_exhausted");
     try {
-      return rows.map(({ assignment_json, recovery_json, cancellationRequested, ...row }) => {
+      return rows.map(({ assignment_json, recovery_json, handedOver, cancellationRequested, ...row }) => {
         if (assignment_json?.length > 4096 || recovery_json && recovery_json.length > 32768
           || typeof row.localRunId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(row.localRunId)
           || !Number.isInteger(row.reportCount) || row.reportCount < 0 || row.reportCount > 8
           || !Number.isInteger(row.acknowledgedSequence) || row.acknowledgedSequence < 0 || row.acknowledgedSequence > row.reportCount
-          || ![0, 1].includes(cancellationRequested)
+          || ![0, 1].includes(cancellationRequested) || ![null, "true", "false"].includes(handedOver)
           || row.lastPhase !== null && !["preparing", "running", "succeeded", "failed", "cancelled", "uncertain"].includes(row.lastPhase)
           || row.reportCount === 0 && row.lastPhase !== null || row.reportCount > 0 && row.lastPhase === null
           || row.cleanup !== null && (typeof row.cleanup !== "string" || row.cleanup.length > 64)) throw new Error("metadata_invalid");
-        return { ...row, ...(recovery_json ? { recovery: JSON.parse(recovery_json) } : {}),
+        return { ...row, ...(recovery_json ? { recovery: JSON.parse(recovery_json) } : {}), ...(handedOver === null ? {} : { handedOver: handedOver === "true" }),
           assignment: remoteAssignmentSchema.parse(JSON.parse(assignment_json)), cancellationRequested: cancellationRequested === 1 };
       });
     } catch { throw new Error("worker_receipt_metadata_invalid"); }
