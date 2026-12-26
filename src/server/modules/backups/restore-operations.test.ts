@@ -2,7 +2,7 @@
 import { resumeFixtureSecurity } from "../../infrastructure/sqlite/fixtures/protected-security";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -127,10 +127,21 @@ describe("the acceptance of a restore", () => {
     const data = join(f.policy.directory!, f.backupId, "state.sqlite3"), bytes = readFileSync(data);
     for (const damage of [() => writeFileSync(data, bytes.subarray(0, bytes.length - 4096)), () => { rmSync(data); symlinkSync(f.database, data); }, () => { rmSync(data); linkSync(f.handoff + "x", data); }, () => chmodSync(join(f.policy.directory!, f.backupId), 0o755)]) {
       writeFileSync(f.handoff + "x", bytes, { mode: 0o600 }); damage();
-      await expect(f.restores.accept(f.request(), commit)).rejects.toThrow(/^backup_(invalid|failed)$/);
+      await expect(f.restores.preview(f.backupId)).rejects.toThrow("backup_invalid"); await expect(f.restores.accept(f.request(), commit)).rejects.toThrow("backup_invalid");
       chmodSync(join(f.policy.directory!, f.backupId), 0o700); rmSync(data, { force: true }); rmSync(f.handoff + "x"); writeFileSync(data, bytes, { mode: 0o600 });
     }
     expect(commit).not.toHaveBeenCalled(); nothingRecorded(f); expect(f.projects()).toEqual(live);
+  });
+  it("refuses a valid copy that took the place of the recorded one, and takes the recorded one back", async () => {
+    const f = await fixture(), commit = vi.fn(noCommit), copy = join(f.policy.directory!, f.backupId), aside = `${copy}.aside`;
+    renameSync(copy, aside); cpSync(aside, copy, { recursive: true });
+    const file = join(copy, "manifest.json"), manifest = JSON.parse(readFileSync(file, "utf8")); manifest.createdAt = "2026-01-01T00:00:00.000Z"; writeFileSync(file, JSON.stringify(manifest));
+    expect((await f.backups.catalog.verifyAsync(f.backupId)).createdAt).toBe("2026-01-01T00:00:00.000Z");
+    expect(f.backups.overview().copies.find(({ id }) => id === f.backupId)).toMatchObject({ verification: "failed" });
+    await expect(f.restores.preview(f.backupId)).rejects.toThrow("backup_invalid"); await expect(f.restores.accept(f.request(), commit)).rejects.toThrow("backup_invalid");
+    expect(commit).not.toHaveBeenCalled(); nothingRecorded(f);
+    rmSync(copy, { recursive: true }); renameSync(aside, copy);
+    await f.restores.preview(f.backupId); expect((await f.restores.accept(f.request(), commit)).state).toBe("requested");
   });
   it("stops the verification nobody waits for, before the commit, and frees its slot", async () => {
     const f = await fixture(), commit = vi.fn(noCommit), scratch = () => readdirSync(`${f.database}.backup-operations`).filter(name => name.startsWith(".verify-"));

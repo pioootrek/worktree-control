@@ -2,7 +2,7 @@ import { lstatSync, mkdtempSync, opendirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { backupIdSchema, isMaintenanceBackupId } from "@/shared/contracts/backups";
 import type { BackupCopyDto } from "@/shared/contracts/backup-results";
-import { BACKUP_LIMITS, parseManifest, readBoundedJson, verifyBackupSnapshot, type ControllerBackupManifest } from "@/server/infrastructure/sqlite";
+import { BACKUP_LIMITS, backupCheckUnfinished, parseManifest, readBoundedJson, verifyBackupSnapshot, type ControllerBackupManifest } from "@/server/infrastructure/sqlite";
 import { privateDirectory } from "@/server/private-storage";
 import { BackupError } from "./policy";
 import { SnapshotVerifier } from "./snapshot-verifier";
@@ -46,7 +46,7 @@ export class BackupCatalog {
     if (this.verifyingIds.has(id)) throw new BackupError("backup_busy", 503);
     this.verifyingIds.add(id);
     try { return await this.verifyPathAsync(this.path(id), signal); }
-    catch (error) { throw error instanceof BackupError ? error : new BackupError("backup_invalid", 409); }
+    catch (error) { throw error instanceof BackupError ? error : backupCheckUnfinished(error) ? new BackupError("backup_failed") : new BackupError("backup_invalid", 409); }
     finally { this.verifyingIds.delete(id); }
   }
   async verifyPathAsync(source: string, signal?: AbortSignal): Promise<ControllerBackupManifest> {

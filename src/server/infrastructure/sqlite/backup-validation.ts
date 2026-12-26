@@ -186,7 +186,16 @@ export function syncTree(root: string): void {
 export function ensureStagingCapacity(parent: string, manifest: ControllerBackupManifest): void {
   const total = manifest.database.size + manifest.attachments.reduce((sum, entry) => sum + entry.size, 0);
   const space = statfsSync(parent);
-  if (space.bavail * space.bsize < total + 16 * 1024 * 1024) throw new Error("Insufficient free space for restore staging and journal reserve.");
+  if (space.bavail * space.bsize < total + 16 * 1024 * 1024) throw Object.assign(new Error("Insufficient free space for restore staging and journal reserve."), { code: "ENOSPC" });
+}
+/**
+ * Whether a check of a copy stopped at the host, not at the copy: no space, no
+ * memory, a failing disk, a file it may not read. Such an end says nothing
+ * about the copy; every other refusal does.
+ */
+export function backupCheckUnfinished(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^(ENOSPC|EDQUOT|ENOMEM|EMFILE|ENFILE|EIO|EROFS|EACCES|EPERM|SQLITE_(FULL|IOERR|NOMEM|CANTOPEN|BUSY|LOCKED|READONLY)(_.*)?)$/.test(code);
 }
 
 /** Normalize only verified private bytes. Never open the external source in SQLite. */

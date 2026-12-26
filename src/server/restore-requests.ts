@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fsyncSync, linkSync, lstatSync, mkdtempSync, openSync, opendirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
-import { BACKUP_LIMITS, parseManifest, readBoundedJson, sha256Schema, validateBackup, validateBackupFiles, ensureStagingCapacity, stageVerifiedBackup, type ControllerBackupManifest } from "./infrastructure/sqlite";
+import { BACKUP_LIMITS, parseManifest, readBoundedJson, sha256Schema, validateBackup, validateBackupFiles, backupCheckUnfinished, ensureStagingCapacity, stageVerifiedBackup, type ControllerBackupManifest } from "./infrastructure/sqlite";
 import { acquireDatabaseOwnership } from "./infrastructure/sqlite";
 import { durableJson, privateDirectory, syncDirectory } from "./private-storage";
 import { getOwnedRestoreStatus, prepareOwnedRestore, recoverOwnedRestore, restoreActorSchema, type RestoreActor } from "./infrastructure/sqlite";
@@ -17,7 +17,7 @@ const recordSchema = z.object({
 }).strict();
 /** A refusal of the request itself, before anything was written. */
 export class RestoreRequestError extends Error {
-  constructor(readonly code: "conflict" | "changed" | "limit", message: string) { super(message); this.name = "RestoreRequestError"; }
+  constructor(readonly code: "conflict" | "changed" | "invalid" | "limit", message: string) { super(message); this.name = "RestoreRequestError"; }
 }
 const checksum = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 type Record = z.infer<typeof recordSchema>;
@@ -71,6 +71,10 @@ const live = (record: Record) => record.state === "requested" || record.state ==
 
 /** Verification in this process, for a command that holds the controller lock and serves nothing meanwhile. */
 function verifyHere(source: string, directory: string): ControllerBackupManifest {
+  try { return checkedHere(source, directory); }
+  catch (error) { throw backupCheckUnfinished(error) ? error : new RestoreRequestError("invalid", "The copy does not pass its checks."); }
+}
+function checkedHere(source: string, directory: string): ControllerBackupManifest {
   const manifest = parseManifest(readBoundedJson(join(source, "manifest.json"), BACKUP_LIMITS.manifestBytes));
   validateBackupFiles(source, manifest); ensureStagingCapacity(directory, manifest);
   const preview = mkdtempSync(join(directory, ".preview-"));

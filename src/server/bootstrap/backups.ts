@@ -27,7 +27,7 @@ const FAILURE = {
   backup_invalid: ["conflict", "backup_invalid"], backup_failed: ["unavailable", "backup_failed"], backup_missing: ["not_found", "backup_not_found"],
   backup_destination: ["conflict", "backup_destination_not_configured"],
 } as const satisfies Record<BackupError["code"], readonly [ErrorCategory, string]>;
-const REQUEST = { conflict: "backup_request_conflict", changed: "backup_changed", limit: "backup_limit_restore_history" } as const satisfies Record<RestoreRequestError["code"], string>;
+const REQUEST = { conflict: "backup_request_conflict", changed: "backup_changed", invalid: "backup_invalid", limit: "backup_limit_restore_history" } as const satisfies Record<RestoreRequestError["code"], string>;
 
 /** Only fixed codes leave the backups: a failure of a file, of SQLite or of the remote repository names host data. */
 export function backupFailure(error: unknown): unknown {

@@ -150,7 +150,7 @@ export class RestoreOperations {
   }) {}
   async preview(id: string, signal?: AbortSignal): Promise<{ backup: BackupCopyDto; manifest: ControllerBackupManifest }> {
     return this.exclusive(async () => {
-      const manifest = await this.backups.catalog.verifyAsync(id, signal);
+      const manifest = await this.backups.verifyCopy(id, signal);
       if (recordHash(manifest) !== recordHash(this.backups.catalog.manifest(id))) throw new BackupError("backup_invalid");
       const backup = this.backups.catalog.list().find(copy => copy.id === id);
       if (!backup) throw new BackupError("backup_missing", 404);
@@ -167,7 +167,7 @@ export class RestoreOperations {
       const actor: RestoreActor = { actorId: ownerKey(owner), backupId, idempotencyKey: key };
       const status = await requestControllerRestore(this.database, actor.actorId, { backupId, idempotencyKey: key, confirmation: RESTORE_CONFIRMATION }, {
         authorize: () => this.backups.assertAdmission(), resolveBackup: id => this.backups.catalog.path(id), commit,
-      }, () => this.backups.catalog.verifyAsync(backupId, signal));
+      }, () => this.backups.verifyCopy(backupId, signal));
       if (status.state === "verified") return restoreStatus(status);
       try { writeRecord(handoffPath(this.database), { format: 3, principal: owner, actor, operationId: status.operationId, createdAt: status.createdAt, state: "requested", executionMode, authentication: null } satisfies RestoreHandoff); }
       catch (error) { finishControllerRestoreRequest(this.database, actor, status.operationId, "failed"); throw error; }

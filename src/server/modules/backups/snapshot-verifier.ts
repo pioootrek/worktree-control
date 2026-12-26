@@ -33,18 +33,20 @@ export class SnapshotVerifier {
       const manifest = await new Promise<ControllerBackupManifest>((accept, reject) => {
         const child = fork(entry, [], { execArgv: sourceMode ? ["--import", "tsx"] : [], cwd: sourceMode ? resolve(dirname(entry), "../..") : undefined, env: { ...inheritedRuntimeEnvironment(), NODE_ENV: "production" }, stdio: ["ignore", "ignore", "ignore", "ipc"] });
         this.child = child;
-        let result: ControllerBackupManifest | null = null, failed = false;
+        let result: ControllerBackupManifest | null = null, failed = false, invalid = false;
         const stop = () => { failed = true; child.kill("SIGKILL"); };
         const timeout = setTimeout(stop, this.timeoutSeconds * 1000);
         signal?.addEventListener("abort", stop, { once: true });
         child.once("message", value => {
+          if ((value as { invalid?: unknown } | null)?.invalid === true) { invalid = true; return; }
           try { result = parseManifest((value as { manifest?: unknown })?.manifest); }
           catch { failed = true; child.kill("SIGKILL"); }
         });
         child.once("error", () => { failed = true; });
         child.once("close", code => {
           clearTimeout(timeout); signal?.removeEventListener("abort", stop); this.child = null;
-          if (code !== 0 || failed || this.closed || !result) reject(new BackupError("backup_failed"));
+          if (invalid && !failed && !this.closed) reject(new BackupError("backup_invalid", 409));
+          else if (code !== 0 || failed || this.closed || !result) reject(new BackupError("backup_failed"));
           else accept(result);
         });
         child.send({ source, scratch: this.scratch, temporary, maxBytes: this.maxBytes }, error => { if (error) { failed = true; child.kill("SIGKILL"); } });

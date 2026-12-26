@@ -2,7 +2,7 @@ export { SqliteStateStore } from "./sqlite-state-store";
 export { verifyBackupSnapshot } from "./verify-backup-snapshot";
 export { OwnedSqliteDatabase, acquireDatabaseOwnership } from "./owned-database";
 export { inspectSchema, snapshotAttachments, SUPPORTED_SCHEMA_VERSION } from "./schema-inspection";
-export { hashFile, parseManifest, readBoundedJson, syncTree, validateBackup, validateBackupFiles, ensureStagingCapacity, stageVerifiedBackup, BACKUP_LIMITS, sha256Schema, type ControllerBackupManifest } from "./backup-validation";
+export { hashFile, parseManifest, readBoundedJson, syncTree, validateBackup, validateBackupFiles, ensureStagingCapacity, backupCheckUnfinished, stageVerifiedBackup, BACKUP_LIMITS, sha256Schema, type ControllerBackupManifest } from "./backup-validation";
 export { getOwnedRestoreStatus, prepareOwnedRestore, recoverOwnedRestore, restoreActorSchema, restoreRoot, type RestoreActor } from "./restore-recovery";
 export { BACKUP_RECORD_LIMIT, FINISHED_RESTORE_HANDOFF_STATES, parseBackupRecord, recordHash, restoreHandoffSchema, storedPrincipalKey, type RestoreHandoff } from "./restore-handoff-record";
 export { openRemoteRecoveryInspection } from "./remote-connection-inspection";
