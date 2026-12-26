@@ -319,13 +319,15 @@ export class RemoteVerificationWorker {
     if (run.phase === "interrupted" || !["confirmed", "not_required"].includes(run.telemetry.cleanup)) phase = "uncertain";
     if (run.telemetry?.spawnedAt && !executed) phase = "uncertain";
     if (run.phase === "cancelled") phase = receipt.cancellationRequested && ["confirmed", "not_required"].includes(run.telemetry.cleanup) ? "cancelled" : "uncertain";
+    const reason = run.error && /^[a-z][a-z0-9_]{0,127}$/.test(run.error) ? run.error : null;
     this.append(receipt, {
       ...(executed ? { executedCommitSha: executed.executedCommitSha, presetFingerprint: executed.presetFingerprint, environmentFingerprint: executed.environmentFingerprint } : {}),
       phase,
-      ...(run.error && /^[a-z][a-z0-9_]{0,127}$/.test(run.error) ? { failureKind: executed ? "execution" as const : "setup" as const, errorCode: run.error } : phase === "failed" ? { failureKind: executed ? "execution" as const : "setup" as const, errorCode: executed ? "test_failed" : "preparation_failed" } : {}),
+      // The broker takes these two only with `failed`; any other end names its reason in the source codes.
+      ...(phase === "failed" ? { failureKind: executed ? "execution" as const : "setup" as const, errorCode: reason ?? (executed ? "test_failed" : "preparation_failed") } : {}),
       exitCode: run.exitCode, signal: run.signal,
       execution: { queuedAt: run.queuedAt, startedAt: run.startedAt, finishedAt: run.finishedAt, termination: run.telemetry?.termination ?? "unknown", cleanup: run.telemetry?.cleanup ?? "unknown" },
-      source: { attribution: run.source.attribution, finishCommitSha: run.source.finish?.head ?? null, queueComparison: run.source.queueComparison, executionComparison: run.source.executionComparison, reasonCodes: run.source.reasonCodes.slice(0, 12) },
+      source: { attribution: run.source.attribution, finishCommitSha: run.source.finish?.head ?? null, queueComparison: run.source.queueComparison, executionComparison: run.source.executionComparison, reasonCodes: [...new Set([...(reason && phase !== "failed" ? [reason] : []), ...run.source.reasonCodes])].slice(0, 12) },
       logs: run.logs.slice(-200).map(line => line.slice(0, 2000)),
     });
     this.active.delete(receipt.assignment.attemptId);

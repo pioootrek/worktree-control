@@ -559,6 +559,28 @@ it.each([
   } finally { await worker.close(); store.close(); }
 });
 
+it.each([
+  ["interrupted", "workspace_cleanup_failed", "failed", "uncertain", true],
+  ["interrupted", "Error: open '/home/someone/private'", "failed", "uncertain", false],
+  ["cancelled", "preparation_cancelled", "confirmed", "cancelled", true],
+  ["failed", "preparation_timeout", "confirmed", "failed", false],
+] as const)("a run that ended as %s with %s and cleanup %s is reported as %s, with a failure only for a failed one", async (runPhase, error, cleaned, phase, named) => {
+  const f = fixture(), store = new SqliteStateStore(f.workerPath), reasonCodes = Array.from({ length: 14 }, (_, index) => `reason_${index}`);
+  const run = localRun("local-project", "/fixture", { phase: runPhase, startedAt: null, error, source: { ...legacySourceEvidence(), reasonCodes },
+    telemetry: { ...emptyTelemetry("observed"), cleanup: cleaned, finalizedAt: "2026-10-23T00:00:03.000Z" } });
+  store.remoteConnection.accept({ ...f.receipt, mayHaveStarted: true, cancellationRequested: runPhase === "cancelled", reports: [report(f.receipt.assignment, 1, "preparing")] });
+  const worker = new RemoteVerificationWorker("worker", store.remoteConnection, { enqueue: vi.fn(), cancel: vi.fn(), blockAdmission: vi.fn() }, () => run, { resolve: vi.fn() },
+    { poll: async () => ({ version: 2, assignments: [], cancellations: [] }), report: async () => undefined });
+  try {
+    await worker.tick();
+    const end = store.remoteConnection.receipt("attempt")!.reports.at(-1)!;
+    expect(end.phase).toBe(phase);
+    expect([end.failureKind, end.errorCode]).toEqual(phase === "failed" ? ["setup", error] : [undefined, undefined]);
+    // The reason comes first, so the limit of twelve codes cannot cut it.
+    expect(end.source!.reasonCodes).toEqual((named ? [error, ...reasonCodes] : reasonCodes).slice(0, 12));
+  } finally { await worker.close(); store.close(); }
+});
+
 it("merges an ACK with execution evidence appended while the upload was in flight", async () => {
   const f = fixture(), workerStore = new SqliteStateStore(f.workerPath);
   let running!: (evidence: Partial<RemoteWorkerReport>) => void;

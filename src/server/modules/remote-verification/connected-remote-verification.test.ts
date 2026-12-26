@@ -12,7 +12,7 @@ import { acquireControllerLock, ControllerAlreadyRunningError } from "@/server/c
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { execFileSync, fork } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -23,6 +23,7 @@ import { ProjectLifecycle } from "@/server/modules/lifecycle";
 import { GitCommandAdmission, SystemGitWorktreeReader } from "@/server/git-worktrees";
 import { LinuxWorkerRecoveryHost, SystemRemoteVerificationWorkspacePreparer, SystemRemoteWorkerExecution } from "@/server/infrastructure/git";
 import { ProcessManager } from "@/server/process-manager";
+import { OwnedProcessGroup } from "@/server/owned-process-group";
 import { TestJobManager } from "@/server/test-job-manager";
 import { nullLogWriter } from "@/server/log-writer";
 import { NodeTestCommandAdapter, ProjectTestCommandResolver } from "@/server/test-command";
@@ -118,8 +119,11 @@ async function fixture(realCommands = false) {
   const admission = new GitCommandAdmission();
   const reader = new SystemGitWorktreeReader(admission);
   const jobs = new TestJobManager(workerStore, nullLogWriter);
-  let workerRetired = false;
-  cleanup.push(async () => { if (!workerRetired) await jobs.shutdown(); reader.close(); });
+  let workerRetired = false, unknownCleanup = false;
+  cleanup.push(async () => {
+    if (unknownCleanup) await expect(jobs.shutdown()).rejects.toThrow(); else if (!workerRetired) await jobs.shutdown();
+    reader.close();
+  });
   const mappings = [{ projectId: "remote-project", localProjectId: local.id, sourceCachePath: cache, sourceRemote: "origin", presetIds: ["node:test"] }];
   const execution = new SystemRemoteWorkerExecution("worker", mappings, workerStore, lifecycle, reader, new ProjectTestCommandResolver([realCommands ? new NodeTestCommandAdapter() : new FixtureNodeAdapter()]), new SystemRemoteVerificationWorkspacePreparer(workspaces, admission), workspaces, new WorkerRecoveryService(workerStore.remoteConnection, new LinuxWorkerRecoveryHost(join(root, "worker.sqlite3"))));
   let disconnected = false;
@@ -161,7 +165,7 @@ async function fixture(realCommands = false) {
     cleanup.push(() => client.close());
     return client;
   };
-  return { root, seed, human, workspaces, failedSha, fixedSha, connectMcp, retireWorker, get controllerStore() { return controller.store; }, workerStore, identity, installation, installationToken,
+  return { root, seed, human, workspaces, failedSha, fixedSha, connectMcp, retireWorker, expectUnknownCleanup: () => { unknownCleanup = true; }, jobs, get controllerStore() { return controller.store; }, workerStore, identity, installation, installationToken,
     rotate: () => { token = authentication.rotateToken("fixture").token; }, post, call, register, status, recover, restart, get origin() { return controller.origin; }, worker, transport, execution, mappings, submit, finish,
     disconnect: (value: boolean) => { disconnected = value; }, disconnectPoll: (value: boolean) => { pollDisconnected = value; }, loseAck: () => { loseAck = true; }, commit };
 }
@@ -553,6 +557,35 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
       expect(readFileSync(`/proc/${descendant}/stat`, "utf8").split(") ")[1]?.startsWith("Z ")).toBe(true);
     }, { timeout: 5000 });
     expect(f.workerStore.listTestRuns()).toHaveLength(1);
+  }, 30_000);
+
+  it.each([
+    { end: "uncertain", reason: "preparation_cleanup_unconfirmed", cleanup: "failed" },
+    { end: "cancelled", reason: "preparation_cancelled", cleanup: "confirmed" },
+  ] as const)("the broker takes the end of a preparation stopped by a cancellation: $end, with its reason", async ({ end, reason, cleanup: confirmed }) => {
+    const f = await fixture(), helper = join(f.root, "upload-pack.cjs"), fetching = join(f.root, "fetching");
+    writeFileSync(helper, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(fetching)},'1');setInterval(()=>{},1000)`); chmodSync(helper, 0o755);
+    git(join(f.root, "cache"), "config", "remote.origin.uploadpack", helper);
+    const request = await f.submit(f.fixedSha);
+    await f.worker.tick();
+    await vi.waitFor(() => expect(existsSync(fetching)).toBe(true), { timeout: 10_000 });
+    let stopOwned: (() => Promise<void>) | undefined;
+    const original = OwnedProcessGroup.prototype.stop, stop = vi.spyOn(OwnedProcessGroup.prototype, "stop");
+    if (end === "uncertain") {
+      f.expectUnknownCleanup();
+      stop.mockImplementationOnce(function (this: OwnedProcessGroup) { stopOwned = original.bind(this); return Promise.reject(new Error("fixture cleanup unavailable")); });
+    }
+    try {
+      await f.call("remote_verification.cancel", { requestId: request.id });
+      await vi.waitFor(async () => { await f.worker.tick(); expect((await f.status(request.id)).attempt?.phase).toBe(end); }, { timeout: 10_000, interval: 40 });
+      const { attempt, result, executionUncertain } = await f.status(request.id);
+      expect(attempt).toMatchObject({ failureKind: null, errorCode: null });
+      expect(executionUncertain).toBe(end === "uncertain");
+      expect(result).toMatchObject({ phase: end, sequence: 2, source: { reasonCodes: expect.arrayContaining([reason]) }, execution: { startedAt: null, cleanup: confirmed } });
+      // Acknowledged, so the worker does not send it for ever.
+      expect(f.workerStore.remoteConnection.receipts()).toMatchObject([{ lastPhase: end, reportCount: 2, acknowledgedSequence: 2, mayHaveStarted: true }]);
+      expect(f.jobs.status().admissionBlockReason).toBe(end === "uncertain" ? "remote_execution_cleanup_unconfirmed" : undefined);
+    } finally { stop.mockRestore(); await stopOwned?.(); }
   }, 30_000);
 
   it("reaches a valid request behind any number of submitters who may not run tests, in its page and in the next", async () => {
