@@ -5,14 +5,14 @@ import { establishSecurityFenceWithBackup, maintainSecurityFence } from "@/serve
 import { fork } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { resolveAppPaths } from "@/server/paths";
-import { runBackupCommand } from "@/cli/backup-management";
+import { runOfflineBackup } from "@/server/bootstrap/offline-backups";
 import { runAuthCommand } from "@/cli/auth-management";
 import { createControllerBackup, restoreControllerBackup } from "@/server/controller-backup";
 import { openControllerStore } from "@/server/controller-storage";
@@ -44,6 +44,15 @@ function fixture(version: 12 | 24 | 26 = 24) {
   db.close();
   return {root,paths,sha256};
 }
+/** The offline create of the operator, as the CLI runs it: under the controller lock, which it then releases. */
+async function offlineCreate(paths: ReturnType<typeof resolveAppPaths>, path: string, applicationVersion = "test") {
+  const lock = acquireControllerLock(paths.controllerLockPath);
+  try { return await runOfflineBackup({ operation: "backup.create", input: { path } }, `create-${randomUUID()}`, { paths, lock, applicationVersion }); }
+  finally { lock.release(); }
+}
+const copied = { ok: true, value: { state: "succeeded", error: null } };
+/** A failure names no file, schema or exception of the host. */
+const unavailable = { ok: false, error: { category: "unavailable", reason: "backup_failed" } };
 function raw(path: string, fn: (db: Database.Database) => void) {
   const db=unmanagedFixtureDatabase(path); try { fn(db); } finally { db.close(); }
 }
@@ -94,7 +103,7 @@ describe("SQLite storage safety", () => {
       expect(inspected.database.prepare("SELECT name FROM projects").get()).toEqual({ name: "Committed in WAL" });
     } finally { inspected.close(); }
     const backup = join(f.root, "backup");
-    await runBackupCommand(["create", backup], f.paths, "test", () => {});
+    expect(await offlineCreate(f.paths, backup)).toMatchObject(copied);
     expect(readFileSync(f.paths.databasePath)).toEqual(before);
     expect(readFileSync(`${f.paths.databasePath}-wal`)).toEqual(walBefore);
     const snapshot = unmanagedFixtureDatabase(join(backup, "state.sqlite3"), { readonly: true });
@@ -119,7 +128,7 @@ describe("SQLite storage safety", () => {
     expect(() => new SqliteStateStore(f.paths.databasePath)).toThrow(/Unsupported/);
     expect(() => { const lock = acquireControllerLock(f.paths.controllerLockPath); try { openControllerStore(f.paths.databasePath, lock); } finally { lock.release(); } }).toThrow(/Unsupported/);
     await expect(runAuthCommand(["mode", "set", "open"], f.paths, { write: () => {} })).rejects.toThrow(/Unsupported/);
-    await expect(runBackupCommand(["create", join(f.root, "backup")], f.paths, "test", () => {})).rejects.toThrow(/Unsupported/);
+    expect(await offlineCreate(f.paths, join(f.root, "backup"))).toMatchObject(unavailable);
     expect(readFileSync(f.paths.databasePath)).toEqual(before);
     expect(readFileSync(`${f.paths.databasePath}-wal`)).toEqual(walBefore);
     expect(existsSync(join(f.root, "backup"))).toBe(false);
@@ -130,7 +139,7 @@ describe("SQLite storage safety", () => {
   it.each([12,24,26] as const)("manual backup preserves raw schema v%s, rows and referenced attachments", async version => {
     const f=fixture(version); const before=readFileSync(f.paths.databasePath);
     const destination=join(f.root,"backup");
-    await runBackupCommand(["create",destination],f.paths,"isolated-test",()=>{});
+    expect(await offlineCreate(f.paths,destination,"isolated-test")).toMatchObject(copied);
     expect(readFileSync(f.paths.databasePath)).toEqual(before);
     const snapshot=unmanagedFixtureDatabase(join(destination,"state.sqlite3"),{readonly:true});
     try {
@@ -197,7 +206,7 @@ describe("SQLite storage safety", () => {
     expect(()=>new SqliteStateStore(f.paths.databasePath)).toThrow(/Unsupported|unrecognized/);
     expect(()=>{ const lock=acquireControllerLock(f.paths.controllerLockPath); try { openControllerStore(f.paths.databasePath,lock); } finally { lock.release(); } }).toThrow(/Unsupported|unrecognized/);
     await expect(runAuthCommand(["mode","set","open"],f.paths,{write:()=>{}})).rejects.toThrow(/Unsupported|unrecognized/);
-    await expect(runBackupCommand(["create",join(f.root,"backup")],f.paths,"test",()=>{})).rejects.toThrow(/Unsupported|unrecognized/);
+    expect(await offlineCreate(f.paths,join(f.root,"backup"))).toMatchObject(unavailable);
     expect(readFileSync(f.paths.databasePath)).toEqual(before);
     expect(existsSync(`${f.paths.databasePath}-wal`)).toBe(false);
     expect(existsSync(join(f.root,"backups"))).toBe(false);
@@ -211,7 +220,7 @@ describe("SQLite storage safety", () => {
   });
 
   it("restores a supported pre-knowledge schema and refuses a future snapshot before replacing the target",async()=>{
-    const f=fixture(12); const backup=join(f.root,"backup"); await runBackupCommand(["create",backup],f.paths,"test",()=>{});
+    const f=fixture(12); const backup=join(f.root,"backup"); expect(await offlineCreate(f.paths,backup)).toMatchObject(copied);
     const target=join(f.root,"restored.sqlite3"); restoreControllerBackup(backup,target);
     const inspected=new OwnedSqliteDatabase(target); expect(inspected.schemaVersion()).toBe(12); inspected.close();
     raw(join(backup,"state.sqlite3"),db=>db.exec("INSERT INTO schema_migrations(version,applied_at) VALUES(32,'future')"));
@@ -228,7 +237,7 @@ describe("SQLite storage safety", () => {
     const f=fixture(); const owner=new OwnedSqliteDatabase(f.paths.databasePath);
     const before=readFileSync(`${f.paths.databasePath}.owner.lock`);
     try {
-      await expect(runBackupCommand(["create",join(f.root,"backup")],f.paths,"test",()=>{})).rejects.toThrow("already running");
+      expect(await offlineCreate(f.paths,join(f.root,"backup"))).toMatchObject(unavailable);
       expect(readFileSync(`${f.paths.databasePath}.owner.lock`)).toEqual(before);
       expect(existsSync(f.paths.controllerLockPath)).toBe(false);
       expect(()=>restoreControllerBackup(join(f.root,"missing"),f.paths.databasePath)).toThrow("already running");
@@ -247,9 +256,9 @@ describe("SQLite storage safety", () => {
   });
 
   it("releases state and database ownership when opening or manual backup fails",async()=>{
-    const f=fixture(); await expect(runBackupCommand(["create",join(f.root,"missing-parent","backup")],f.paths,"test",()=>{})).resolves.toBeUndefined();
+    const f=fixture(); expect(await offlineCreate(f.paths,join(f.root,"missing-parent","backup"))).toMatchObject(copied);
     rmSync(f.paths.knowledgeAttachmentDirectory,{recursive:true});
-    await expect(runBackupCommand(["create",join(f.root,"failed")],f.paths,"test",()=>{})).rejects.toThrow();
+    expect(await offlineCreate(f.paths,join(f.root,"failed"))).toMatchObject({ok:true,value:{state:"failed",error:"backup_failed"}});
     expect(existsSync(f.paths.controllerLockPath)).toBe(false); expect(existsSync(`${f.paths.databasePath}.owner.lock`)).toBe(false);
     const other=join(f.root,"missing.sqlite3");expect(()=>new OwnedSqliteDatabase(other)).toThrow();expect(existsSync(`${other}.owner.lock`)).toBe(false);
     const state=acquireControllerLock(f.paths.controllerLockPath); state.release();

@@ -18,7 +18,7 @@ import { KnowledgeAttachmentService } from "./modules/knowledge/legacy-attachmen
 import { LegacyKnowledgeContentService } from "./modules/knowledge/legacy-content-fixture";
 import { BACKUP_LIMITS, hashFile } from "./infrastructure/sqlite";
 import { getOwnedRestoreStatus, prepareOwnedRestore, recoverOwnedRestore, restoreRoot } from "./infrastructure/sqlite";
-import { executeControllerRestoreRequest, getControllerRestoreRequestStatus, requestControllerRestore } from "./restore-requests";
+import { executeControllerRestoreRequest, findControllerRestoreRequest, interruptUnpreparedRestoreRequests, requestControllerRestore } from "./restore-requests";
 import { createFencedDatabase, openStoreAt } from "./infrastructure/sqlite/fixtures/released-schema";
 import { legacyOwnerActor, legacyOwnerAuthority, seedLegacyOwner, seedLegacyOwnerKnowledge, TRUSTED_INSTALLATION, type LegacyOwnerSession } from "./infrastructure/sqlite/fixtures/legacy-identity";
 
@@ -26,6 +26,7 @@ vi.mock("node:fs", async importOriginal => ({ ...await importOriginal<typeof imp
 const roots: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })); });
 const actor = { actorId: "operator", backupId: "catalog-one", idempotencyKey: "confirmed-one" };
+const recordedRequest = (database: string) => findControllerRestoreRequest(database, request => request.actor.actorId === actor.actorId && request.actor.idempotencyKey === actor.idempotencyKey)!;
 const bytes = Buffer.from("new attachment bytes"), sha = createHash("sha256").update(bytes).digest("hex");
 async function fixture() {
   const root = mkdtempSync(join(tmpdir(), ".restore-crash-")); roots.push(root);
@@ -113,18 +114,18 @@ describe("recoverable multi-file restore", { timeout: 20_000 }, () => {
   it("requires verified-marker directory synchronization again before reopening after its fsync failure", async () => {
     const f = await fixture(), root = restoreRoot(f.database), original = fs.fsyncSync;
     const policy = { authorize: () => {}, resolveBackup: () => f.backup };
-    requestControllerRestore(f.database, actor.actorId, { backupId: actor.backupId, idempotencyKey: actor.idempotencyKey, confirmation: "replace-entire-installation" }, policy);
+    await requestControllerRestore(f.database, actor.actorId, { backupId: actor.backupId, idempotencyKey: actor.idempotencyKey, confirmation: "replace-entire-installation" }, policy);
     vi.spyOn(fs, "fsyncSync").mockImplementation(fd => {
       if (fs.realpathSync(`/proc/self/fd/${fd}`) === root && existsSync(join(root, "journal.json")) && JSON.parse(readFileSync(join(root, "journal.json"), "utf8")).payload.state === "verified") throw Object.assign(new Error("commit marker sync refused"), { code: "EIO" });
       return original(fd);
     });
     expect(() => executeControllerRestoreRequest(f.database, f.attachments, actor, policy)).toThrow(/commit marker sync refused/);
-    expect(getControllerRestoreRequestStatus(f.database, actor, policy).state).toBe("requested");
+    expect(recordedRequest(f.database).state).toBe("requested");
     const installed = readFileSync(f.database);
     expect(() => new SqliteStateStore(f.database)).toThrow(/commit marker sync refused/);
     expect(readFileSync(f.database)).toEqual(installed); expect(existsSync(`${f.database}.owner.lock`)).toBe(false);
     vi.restoreAllMocks(); executeControllerRestoreRequest(f.database, f.attachments, actor, policy); await assertNew(f);
-    expect(getControllerRestoreRequestStatus(f.database, actor, policy).state).toBe("verified");
+    expect(recordedRequest(f.database).state).toBe("verified");
   }, 20_000);
   it("restores an initially absent target, including a crash after new database rename", async () => {
     const f = await fixture(); rmSync(f.database); for (const suffix of ["-wal", "-shm", "-journal", ".initializing"]) rmSync(`${f.database}${suffix}`); rmSync(f.attachments, { recursive: true });
@@ -253,38 +254,38 @@ describe("controlled restore request handoff", { timeout: 20_000 }, () => {
       if (fs.realpathSync(`/proc/self/fd/${fd}`) === directory && fs.readdirSync(directory).some(name => name.endsWith(".json"))) throw Object.assign(new Error("request sync refused"), { code: "EIO" });
       return original(fd);
     });
-    expect(() => requestControllerRestore(f.database, actor.actorId, input, policy)).toThrow(/request sync refused/);
-    const visible = getControllerRestoreRequestStatus(f.database, actor, policy);
-    expect(() => requestControllerRestore(f.database, actor.actorId, input, policy)).toThrow(/request sync refused/);
+    await expect(requestControllerRestore(f.database, actor.actorId, input, policy)).rejects.toThrow(/request sync refused/);
+    const visible = recordedRequest(f.database);
+    await expect(requestControllerRestore(f.database, actor.actorId, input, policy)).rejects.toThrow(/request sync refused/);
     expect(() => executeControllerRestoreRequest(f.database, f.attachments, actor, policy)).toThrow(/request sync refused/);
     expect(readFileSync(f.database)).toEqual(f.before); expect(existsSync(restoreRoot(f.database))).toBe(false);
-    vi.restoreAllMocks(); expect(requestControllerRestore(f.database, actor.actorId, input, policy).operationId).toBe(visible.operationId);
+    vi.restoreAllMocks(); expect((await requestControllerRestore(f.database, actor.actorId, input, policy)).operationId).toBe(visible.operationId);
     expect(executeControllerRestoreRequest(f.database, f.attachments, actor, policy)).toMatchObject({ operationId: visible.operationId, state: "verified" }); await assertNew(f);
   });
   it("admits without replacing an open database, requires lock handoff, persists status and deduplicates retries", async () => {
     const f = await fixture(); for (const suffix of ["-wal", "-shm", "-journal", ".initializing"]) rmSync(`${f.database}${suffix}`);
     const store = new SqliteStateStore(f.database), policy = { authorize: vi.fn(), resolveBackup: () => f.backup };
     const input = { backupId: actor.backupId, idempotencyKey: actor.idempotencyKey, confirmation: "replace-entire-installation" };
-    const accepted = requestControllerRestore(f.database, actor.actorId, input, policy);
+    const accepted = await requestControllerRestore(f.database, actor.actorId, input, policy);
     expect(accepted.state).toBe("requested"); expect(store.listProjects()[0]?.name).toBe("Old runtime");
     expect(() => executeControllerRestoreRequest(f.database, f.attachments, actor, policy)).toThrow("already running"); store.close();
-    expect(requestControllerRestore(f.database, actor.actorId, input, policy)).toEqual(accepted);
+    expect(await requestControllerRestore(f.database, actor.actorId, input, policy)).toEqual(accepted);
     const result = executeControllerRestoreRequest(f.database, f.attachments, actor, policy); expect(result).toMatchObject({ operationId: accepted.operationId, state: "verified" });
     const before = readFileSync(f.database); expect(executeControllerRestoreRequest(f.database, f.attachments, actor, policy)).toEqual(result); expect(readFileSync(f.database)).toEqual(before);
     expect(JSON.stringify(result)).not.toContain(f.root);
   });
   it("rejects missing confirmation, client paths, denied operators and idempotency conflicts", async () => {
     const f = await fixture(), policy = { authorize: () => {}, resolveBackup: () => f.backup }, input = { backupId: actor.backupId, idempotencyKey: actor.idempotencyKey, confirmation: "replace-entire-installation" };
-    expect(() => requestControllerRestore(f.database, actor.actorId, { ...input, confirmation: undefined }, policy)).toThrow();
-    expect(() => requestControllerRestore(f.database, actor.actorId, { ...input, source: f.backup }, policy)).toThrow();
-    expect(() => requestControllerRestore(f.database, actor.actorId, input, { ...policy, authorize: () => { throw new Error("denied"); } })).toThrow("denied");
-    requestControllerRestore(f.database, actor.actorId, input, policy);
-    expect(() => requestControllerRestore(f.database, actor.actorId, { ...input, backupId: "different" }, policy)).toThrow(/conflict/);
+    await expect(requestControllerRestore(f.database, actor.actorId, { ...input, confirmation: undefined }, policy)).rejects.toThrow();
+    await expect(requestControllerRestore(f.database, actor.actorId, { ...input, source: f.backup }, policy)).rejects.toThrow();
+    await expect(requestControllerRestore(f.database, actor.actorId, input, { ...policy, authorize: () => { throw new Error("denied"); } })).rejects.toThrow("denied");
+    await requestControllerRestore(f.database, actor.actorId, input, policy);
+    await expect(requestControllerRestore(f.database, actor.actorId, { ...input, backupId: "different" }, policy)).rejects.toThrow(/conflict/);
     expect(() => executeControllerRestoreRequest(f.database, f.attachments, actor, { ...policy, authorize: () => { throw new Error("revoked"); } })).toThrow("revoked"); expect(readFileSync(f.database)).toEqual(f.before);
   });
   it("rejects a changed catalog snapshot after confirmation", async () => {
     const f = await fixture(), policy = { authorize: () => {}, resolveBackup: () => f.backup };
-    requestControllerRestore(f.database, actor.actorId, { backupId: actor.backupId, idempotencyKey: actor.idempotencyKey, confirmation: "replace-entire-installation" }, policy);
+    await requestControllerRestore(f.database, actor.actorId, { backupId: actor.backupId, idempotencyKey: actor.idempotencyKey, confirmation: "replace-entire-installation" }, policy);
     changeManifest(f, manifest => { manifest.applicationVersion = "different"; });
     expect(() => executeControllerRestoreRequest(f.database, f.attachments, actor, policy)).toThrow(/changed since confirmation/); expect(readFileSync(f.database)).toEqual(f.before);
   });
@@ -343,7 +344,7 @@ describe("restore durability and historical snapshots", { timeout: 20_000 }, () 
   }, 20_000);
   it("uses an archived verification receipt after a later restore and never reapplies an old request", async () => {
     const f = await fixture(), policy = { authorize: () => {}, resolveBackup: () => f.backup };
-    const accepted = requestControllerRestore(f.database, actor.actorId, { backupId: actor.backupId, idempotencyKey: actor.idempotencyKey, confirmation: "replace-entire-installation" }, policy);
+    const accepted = await requestControllerRestore(f.database, actor.actorId, { backupId: actor.backupId, idempotencyKey: actor.idempotencyKey, confirmation: "replace-entire-installation" }, policy);
     // Simulate death after the restore's verified marker but before updating request status.
     const ownership = acquireDatabaseOwnership(f.database);
     try {
@@ -351,7 +352,7 @@ describe("restore durability and historical snapshots", { timeout: 20_000 }, () 
       prepareOwnedRestore(f.backup, ownership.path, f.attachments, actor, { operationId: accepted.operationId, manifestHash: createHash("sha256").update(JSON.stringify(manifest)).digest("hex") });
       recoverOwnedRestore(ownership.path);
     } finally { ownership.lock.release(); }
-    expect(getControllerRestoreRequestStatus(f.database, actor, policy).state).toBe("requested");
+    expect(recordedRequest(f.database).state).toBe("requested");
     restoreControllerBackup(f.backup, f.database, f.attachments);
     await resumeFixtureSecurity(f.database, "token", { attachmentDirectory: f.attachments });
   const store = new SqliteStateStore(f.database); store.addProject({ name: "After", repositoryPath: join(f.root, "after"), port: 5678, executable: "pnpm", args: ["dev"] }); store.close();
@@ -375,11 +376,11 @@ it.each(["permissions", "extra-file", "changed-manifest"])("refuses private stag
 
 it("repairs only its own interrupted request publication alias and rejects unknown hardlinks", async () => {
   const f = await fixture(), policy = { authorize: () => {}, resolveBackup: () => f.backup };
-  const accepted = requestControllerRestore(f.database, actor.actorId, { backupId: actor.backupId, idempotencyKey: actor.idempotencyKey, confirmation: "replace-entire-installation" }, policy);
+  const accepted = await requestControllerRestore(f.database, actor.actorId, { backupId: actor.backupId, idempotencyKey: actor.idempotencyKey, confirmation: "replace-entire-installation" }, policy);
   const directory = `${f.database}.restore-requests`, path = join(directory, fs.readdirSync(directory)[0]);
   const temporary = join(directory, `.request-${accepted.operationId}`); fs.linkSync(path, temporary);
-  expect(getControllerRestoreRequestStatus(f.database, actor, policy)).toEqual(accepted); expect(existsSync(temporary)).toBe(false); expect(lstatSync(path).nlink).toBe(1);
-  fs.linkSync(path, join(directory, "unknown-alias")); expect(() => getControllerRestoreRequestStatus(f.database, actor, policy)).toThrow(); expect(readFileSync(f.database)).toEqual(f.before);
+  expect(recordedRequest(f.database)).toEqual(accepted); expect(existsSync(temporary)).toBe(false); expect(lstatSync(path).nlink).toBe(1);
+  fs.linkSync(path, join(directory, "unknown-alias")); expect(() => recordedRequest(f.database)).toThrow(); expect(readFileSync(f.database)).toEqual(f.before);
 }, 20_000);
 
 it("refuses a different mount ID even when device numbers match", async () => {

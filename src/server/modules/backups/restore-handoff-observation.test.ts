@@ -31,6 +31,10 @@ function database(): string {
 const handoffFile = (path: string) => join(privateDirectory(`${path}.backup-operations`), "handoff.json");
 const payload = (state: string, operationId: string = randomUUID()): Record<string, unknown> => ({ format: 1,
   actor: { actorId: "local-admin", backupId: "fixture-backup", idempotencyKey: "fixture" }, operationId, createdAt: "2026-12-17T00:00:00.000Z", state, authentication: null, local: true });
+/** The record this release writes (D3-11). */
+const format3 = (state: string, principal: Record<string, unknown> = { kind: "account", accountId: "alice" }): Record<string, unknown> => ({ format: 3, principal,
+  actor: { actorId: principal.kind === "account" ? `account:${principal.accountId}` : principal.kind, backupId: "fixture-backup", idempotencyKey: "fixture" }, operationId: randomUUID(), createdAt: "2026-12-26T00:00:00.000Z", state,
+  executionMode: principal.kind === "installation" ? "token" : "better-auth", authentication: state === "requested" ? null : { mode: "better-auth", generation: 1, token: null } });
 function write(path: string, state: string, operationId: string): void { writeRecord(handoffFile(path), payload(state, operationId)); }
 /** The handoff file's exact bytes: `record` as JSON, private. */
 function writeBytes(path: string, record: unknown): void {
@@ -62,6 +66,14 @@ describe("the fence's observation of the restore handoff", () => {
       authentication: { mode: "token", generation: 1, token: null } });
     expect(observeRestoreHandoff(path).pending).toBe(false);
     expect(unfinished(path)).toBe(false);
+  });
+
+  it.each(["requested", "maintenance", "executing", "verified", "interrupted", "failed"])("agrees with this module on a %s format 3 record of every principal", state => {
+    for (const principal of [{ kind: "installation" }, { kind: "operator" }, { kind: "account", accountId: "alice" }]) {
+      const path = database(); writeRecord(handoffFile(path), format3(state, principal));
+      expect(observeRestoreHandoff(path).pending, String(principal.kind)).toBe(["requested", "maintenance", "executing"].includes(state));
+      expect(unfinished(path)).toBe(observeRestoreHandoff(path).pending); expect(moduleRefuses(path)).toBe(false);
+    }
   });
 
   it("changes its digest when the record changes under the same operation, and is passive", () => {
@@ -99,7 +111,13 @@ describe("the fence's observation of the restore handoff", () => {
       writeBytes(path, { payload: p, sha256: recordHash(p) });
     },
     "a verified format 2 state without authentication, rehashed": path => { const p = { ...payload("verified"), format: 2, executionMode: "token" }; writeBytes(path, { payload: p, sha256: recordHash(p) }); },
-    "a finished state in an unknown format, rehashed": path => { const p = { ...payload("interrupted"), format: 3 }; writeBytes(path, { payload: p, sha256: recordHash(p) }); },
+    "a finished state in an unknown format, rehashed": path => { const p = { ...format3("interrupted"), format: 4 }; writeBytes(path, { payload: p, sha256: recordHash(p) }); },
+    "a format 1 record that claims format 3, rehashed": path => { const p = { ...payload("interrupted"), format: 3 }; writeBytes(path, { payload: p, sha256: recordHash(p) }); },
+    ...Object.fromEntries(Object.entries({
+      "another principal than its actor": { principal: { kind: "operator" } }, "an account ID as the kind": { principal: { kind: "alice" } }, "a principal with a credential": { principal: { kind: "account", accountId: "alice", token: "x" } },
+      "an account in token mode": { executionMode: "token" }, "the installation in the account mode": { principal: { kind: "installation" }, actor: { actorId: "installation", backupId: "fixture-backup", idempotencyKey: "fixture" } },
+      "legacy execution": { executionMode: "legacy" }, "no captured policy": { authentication: null }, "the old local flag": { local: true }, "no principal": { principal: undefined },
+    }).map(([name, patch]) => [`a verified format 3 record with ${name}, rehashed`, (path: string) => { const p = JSON.parse(JSON.stringify({ ...format3("verified"), ...patch })); writeBytes(path, { payload: p, sha256: recordHash(p) }); }])),
     "an unknown state, rehashed": path => { const p = payload("done"); writeBytes(path, { payload: p, sha256: recordHash(p) }); },
   };
   it.each(Object.keys(corrupt))("refuses %s, as this module does", name => {

@@ -16,7 +16,7 @@ for (const expired of [false, true]) for (const boundary of ["staged", "publishe
       child.once("error", reject); child.once("exit", (code, signal) => resolve({ code, signal, output }));
     });
     expect(outcome, outcome.output).toMatchObject({ code: null, signal: "SIGKILL" });
-    backups = new BackupOperations(backupPolicySchema.parse({}), { databasePath: join(root, "state.sqlite3"), attachmentDirectory: join(root, "attachments"), applicationVersion: "test", source: { backup: async () => {} }, estimateBytes: () => 1, authorize: () => true, maintenance: () => false });
+    backups = new BackupOperations(backupPolicySchema.parse({}), { databasePath: join(root, "state.sqlite3"), attachmentDirectory: join(root, "attachments"), applicationVersion: "test", source: { backup: async () => {} }, estimateBytes: () => 1, permitted: () => true, maintenance: () => false });
     const restartTime = Date.now() + (expired ? 600_000 : 60_000);
     schedules = new UserSchedules(userBackupPolicySchema.parse({ enabled: true, scopes: ["knowledge-discussions"], projects: ["project"], targets: [{ id: "local", directory: join(root, "exports") }], minIntervalSeconds: 60 }), backups, { refusal: () => null, exportDiscussions: () => { throw new Error("Restart must not recreate queued work."); }, clock: () => restartTime });
     const result = schedules.executions()[0]!;

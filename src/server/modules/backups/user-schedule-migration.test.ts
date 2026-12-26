@@ -55,7 +55,7 @@ const envelope = (path: string): unknown => JSON.parse(readFileSync(path, "utf8"
 function released(format: 1 | 2, change: (ledger: { schedules: ReturnType<typeof legacySchedule>[]; executions: LegacyExecution[] }) => void = () => {}) {
   const root = mkdtempSync(join(tmpdir(), "user-schedule-migration-"));
   let now = LAST.dueAt + 10_000;
-  const backups = new BackupOperations(backupPolicySchema.parse({}), { databasePath: join(root, "state.sqlite3"), attachmentDirectory: join(root, "attachments"), applicationVersion: "test", source: { backup: async () => {} }, estimateBytes: () => 1, authorize: () => true, maintenance: () => false, clock: () => now });
+  const backups = new BackupOperations(backupPolicySchema.parse({}), { databasePath: join(root, "state.sqlite3"), attachmentDirectory: join(root, "attachments"), applicationVersion: "test", source: { backup: async () => {} }, estimateBytes: () => 1, permitted: () => true, maintenance: () => false, clock: () => now });
   const policy = userBackupPolicySchema.parse({ enabled: true, scopes: ["knowledge-discussions"], projects: ["project"], targets: [{ id: "local", directory: join(root, "exports") }], minIntervalSeconds: 60 });
   mkdirSync(join(root, "exports"), { mode: 0o700 });
   const executions = RUNS.map(run => legacyExecution(root, run));
