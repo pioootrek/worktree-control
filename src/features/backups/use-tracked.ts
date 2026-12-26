@@ -6,7 +6,7 @@ import { RESTORE_CONFIRMATION } from "@/shared/contracts/backup-operations";
 import type { BackupJobDto, RestoreJobDto } from "@/shared/contracts/backup-results";
 import { repeatable, restoreEnded, slowing, working } from "./backup-model";
 import type { Contact } from "./contact";
-import { forgetRequest, maybeUnderWay, readRequest, requestKey, saveRequest, type RequestKind, type SavedRequest } from "./saved-request";
+import { forgetRequest, maybeUnderWay, readRequest, requestKey, saveRequest, type OpenRequest, type RequestKind, type SavedRequest } from "./saved-request";
 import { BackupsFailure, type BackupsSession } from "./use-backups-session";
 
 interface Jobs { create: BackupJobDto; restore: RestoreJobDto }
@@ -21,20 +21,6 @@ export type Tracked<K extends RequestKind> = { request: SavedRequest } & (
   | { phase: "refused"; message: string; reason: string | null }
 );
 
-/** A request whose outcome nobody knows yet. */
-export interface OpenRequest {
-  /**
-   * `asking`: the controller is asked what became of it; `missing`: it has no record yet and may still be at work on it;
-   * `absent`: it has none, and its time for that is over; `silent`: it does not answer; `unclear`: it does not say.
-   */
-  answer: "asking" | "missing" | "absent" | "silent" | "unclear";
-  /** Why the controller does not say. */
-  trouble: string | null;
-  /** Why it refused to have the request repeated, which says nothing of the attempt before. */
-  refusal: string | null;
-  /** Its key answers for good that nobody knows. */
-  spent: boolean;
-}
 const ASKED: OpenRequest = { answer: "asking", trouble: null, refusal: null, spent: false };
 
 export interface Tracking<K extends RequestKind> {

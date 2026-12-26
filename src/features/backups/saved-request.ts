@@ -19,6 +19,21 @@ export interface SavedRequest {
   /** The copy a restore installs, and when it was taken. */
   copy: { id: string; createdAt: string | null } | null;
 }
+
+/** A request whose outcome nobody knows yet. */
+export interface OpenRequest {
+  /**
+   * `asking`: the controller is asked what became of it; `missing`: it has no record yet and may still be at work on it;
+   * `absent`: it has none, and its time for that is over; `silent`: it does not answer; `unclear`: it does not say.
+   */
+  answer: "asking" | "missing" | "absent" | "silent" | "unclear";
+  /** Why the controller does not say. */
+  trouble: string | null;
+  /** Why it refused to have the request repeated, which says nothing of the attempt before. */
+  refusal: string | null;
+  /** Its key answers for good that nobody knows. */
+  spent: boolean;
+}
 export type RequestKind = "create" | "restore";
 
 const NAMES = { create: "backup-create", restore: "backup-restore" } as const satisfies Record<RequestKind, string>;
