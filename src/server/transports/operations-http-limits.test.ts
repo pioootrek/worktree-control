@@ -4,6 +4,7 @@ import {
 } from "@/shared/contracts/knowledge-content";
 import { RUNTIME_METRICS_MAX_LIMIT } from "@/shared/contracts/runtime-operations";
 import { runtimeResultOf, RUNTIME_METRICS_HISTORY_MAX } from "@/shared/contracts/runtime-results";
+import { backupOperationIds } from "@/shared/contracts/backup-operations";
 import { userBackupOperationIds } from "@/shared/contracts/user-backup-operations";
 import { TASK_STATE_MAX_BYTES, TASK_STATE_MAX_SOURCES } from "@/shared/contracts/knowledge-task-state";
 import { parseStrictJson } from "./authentication-http-boundary";
@@ -120,7 +121,7 @@ describe("operations HTTP per-operation request allowances", () => {
     expect(OPERATIONS_HTTP_LIMITS.responseBytes).toBe(256 * KIB);
     expect(OPERATIONS_HTTP_LIMITS.deadlineMs).toBe(10_000);
     expect(OPERATIONS_HTTP_LIMITS.json).toEqual({ maxDepth: 8, maxFields: 128 });
-    for (const operation of ["session.describe", "project.status", "project.list", "account.create", "role.grant", "vault.read", "vault.recover_key", ...userBackupOperationIds, ...reads,
+    for (const operation of ["session.describe", "project.status", "project.list", "account.create", "role.grant", "vault.read", "vault.recover_key", ...userBackupOperationIds, ...backupOperationIds, ...reads,
       "knowledge.attachments", "knowledge.attachment", "knowledge.attachment_policy"]) {
       expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "api", operation), operation).toBe(64 * KIB);
       expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "unix", operation), operation).toBe(16 * KIB);
@@ -253,11 +254,12 @@ describe("operations HTTP per-operation request allowances", () => {
       }
     });
 
-    it("declares larger responses for the download, the listing, the manifest report, runtime metrics, test history, and the schedules and one export of a user", () => {
-      expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationResponseBytes).sort()).toEqual([...Object.keys(attachmentResponses), "runtime.metrics", "test_run.history_list", "user_backup.artifact", "user_backup.overview", ...valueReads].sort());
+    it("declares larger responses for the download, the listing, the manifest report, runtime metrics, test history, the schedules and one export of a user, and the copies of the installation", () => {
+      expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationResponseBytes).sort()).toEqual([...Object.keys(attachmentResponses), "backup.overview", "runtime.metrics", "test_run.history_list", "user_backup.artifact", "user_backup.overview", ...valueReads].sort());
       expect(operationsResponseLimit(OPERATIONS_HTTP_LIMITS, "runtime.metrics")).toBe(MIB);
       expect(operationsResponseLimit(OPERATIONS_HTTP_LIMITS, "test_run.history_list")).toBe(MIB);
       expect(operationsResponseLimit(OPERATIONS_HTTP_LIMITS, "user_backup.overview")).toBe(MIB);
+      expect(operationsResponseLimit(OPERATIONS_HTTP_LIMITS, "backup.overview")).toBe(512 * KIB);
       // A file of 4 MiB and its envelope.
       expect(operationsResponseLimit(OPERATIONS_HTTP_LIMITS, "user_backup.artifact")).toBe(4 * MIB + 64 * KIB);
       expect(Object.isFrozen(OPERATIONS_HTTP_LIMITS.operationResponseBytes)).toBe(true);

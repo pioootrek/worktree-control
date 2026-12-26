@@ -1,4 +1,5 @@
 // test-tier: heavy (network listeners, durable SQLite stores)
+import { BACKUP_TOOLS } from "@/server/transports/backup-expectations-fixture";
 import { CAPACITY_TOOLS, DIAGNOSTIC_TOOLS, RUNTIME_LOGS_TOOLS, STORAGE_TOOLS } from "@/server/transports/system-expectations-fixture";
 import { TEST_RUN_TOOLS } from "@/server/transports/test-run-expectations-fixture";
 import { USER_BACKUP_TOOLS } from "@/server/transports/user-backup-expectations-fixture";
@@ -527,7 +528,7 @@ describe("knowledge.create_thread on MCP", () => {
     // attachment tools) from the independent fixture list, and the project reads beside the six project and registration mutations (D3-3b)
     // and the project wait after project_status (D3-3c), and the three claim and five runtime tools (D3-5; no forced release or stop on MCP).
     expect((await c.listTools()).tools.map(each => each.name)).toEqual(["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
-      ...CAPACITY_TOOLS, "claim_acquire", "claim_release", "claim_renew",
+      ...BACKUP_TOOLS, ...CAPACITY_TOOLS, "claim_acquire", "claim_release", "claim_renew",
       ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, ...EXPECTED_KNOWLEDGE_TOOLS, ...PROFILE_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait", "project_worktrees",
       "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke",
       "runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch", ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS, ...USER_BACKUP_TOOLS, ...VAULT_TOOLS]);

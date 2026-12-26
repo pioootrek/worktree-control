@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { backupMutationIds, backupOperationIds, RESTORE_CONFIRMATION, type BackupOperationId } from "@/shared/contracts/backup-operations";
 import type { BackupResult } from "@/shared/contracts/backup-results";
+import { BACKUP_VERIFICATION_EXTENSION_MS } from "@/server/transports/runtime-limits";
 import { roleDefinitions, type AccountId, type PublicOperationError, type Role } from "@/shared/contracts/operations";
 import { mintOfflineContext, type AuthenticationContext } from "./authentication-context";
 import type { BackupOperationPorts, BackupRequestIdentity } from "./backup-ports";
@@ -373,7 +374,7 @@ describe("the preview", () => {
   it("is bounded by its own ten minutes, not by the runtime's deadline of an ordinary query", async () => {
     const f = fixture({ queryDeadlineMs: 10 }), { context } = f.admin();
     f.hooks.verifying = () => new Promise(resolve => setTimeout(resolve, 60));
-    expect(f.definitions["backup.preview"].timeoutMs).toBe(BACKUP_PREVIEW_MS); expect(BACKUP_PREVIEW_MS).toBe(600_000);
+    expect(f.definitions["backup.preview"].timeoutMs).toBe(BACKUP_PREVIEW_MS); expect(BACKUP_PREVIEW_MS).toBe(BACKUP_VERIFICATION_EXTENSION_MS);
     expect(await f.call("backup.preview", context, inputs["backup.preview"])).toMatchObject({ ok: true });
     // Its own limit still ends it, and any other query keeps the runtime's.
     const preview = f.definitions["backup.preview"] as unknown as QueryOperation<unknown, unknown, object, unknown>;
