@@ -13,7 +13,7 @@ interface Jobs { create: BackupJobDto; restore: RestoreJobDto }
 
 /** One request from the click to its end. */
 export type Tracked<K extends RequestKind> = { request: SavedRequest } & (
-  | { phase: "sending" }
+  | { phase: "sending"; flight: Flight }
   /** An answer was lost. Only an accepted answer or the state of the request settles it, never a later refusal. */
   | { phase: "open" } & OpenRequest
   /** `contact`: what the last question about it told of the controller; `trouble` says why that is unclear. */
@@ -51,23 +51,27 @@ export interface Tracking<K extends RequestKind> {
   dismiss: () => void;
 }
 
-/** `open`: this or an earlier attempt under the key may have been accepted. */
-type Outcome<K extends RequestKind> = { job: Jobs[K] } | { failure: BackupsFailure; open: boolean };
+/** `openedAt`: since when nobody knows whether this or an earlier attempt under the key was accepted; null if none was. */
+type Outcome<K extends RequestKind> = { job: Jobs[K] } | { failure: BackupsFailure; openedAt: number | null };
+type Flight = Promise<Outcome<RequestKind>>;
 /** What is on its way, by its key: a view that opens again waits for the same answer instead of asking anew. */
-const flights = new Map<string, Promise<Outcome<RequestKind>>>();
+const flights = new Map<string, Flight>();
 
-/** `repeated`: an earlier attempt under this key has an unknown outcome, which a refusal of this one does not settle. */
-function launch(session: BackupsSession, kind: RequestKind, { key, copy }: SavedRequest, repeated: boolean): void {
-  if (flights.has(key)) return;
+/** `earlier`: since when the outcome of an earlier attempt under this key is open, which a refusal of this one does not settle. */
+function launch(session: BackupsSession, kind: RequestKind, { key, copy }: SavedRequest, earlier: number | null): Flight {
+  const known = flights.get(key);
+  if (known) return known;
   const answer = kind === "create" ? session.write("backup.create", {}, key) : session.write("backup.restore", { backupId: copy!.id, confirmation: RESTORE_CONFIRMATION }, key);
-  flights.set(key, answer.then<Outcome<RequestKind>, Outcome<RequestKind>>(job => ({ job }), (cause: unknown) => {
-    if (cause instanceof BackupsFailure) return { failure: cause, open: cause.open || repeated };
+  const flight: Flight = answer.then<Outcome<RequestKind>, Outcome<RequestKind>>(job => ({ job }), (cause: unknown) => {
+    if (cause instanceof BackupsFailure) return { failure: cause, openedAt: cause.open ? Date.now() : earlier };
     throw cause;
   }).then(outcome => {
     // A definite refusal of the only attempt leaves nothing to ask about, also when no view waits for it any more.
-    if ("failure" in outcome && !outcome.open) forgetRequest(window.sessionStorage, kind);
+    if ("failure" in outcome && outcome.openedAt === null) forgetRequest(window.sessionStorage, kind);
     return outcome;
-  }).finally(() => { flights.delete(key); }));
+  }).finally(() => { flights.delete(key); });
+  flights.set(key, flight);
+  return flight;
 }
 
 /** The answer to a key whose request was being handled when the controller stopped. */
@@ -81,25 +85,28 @@ export const SPENT_KEY = "previous_attempt_outcome_unknown";
 export function useTracked<K extends RequestKind>(session: BackupsSession, kind: K, owner: string, jobs: readonly BackupJobDto[] = []): Tracking<K> {
   const [state, setState] = useState<Tracked<K> | null>(() => {
     const request = readRequest(window.sessionStorage, kind, owner);
-    return request && (flights.has(request.key) ? { request, phase: "sending" } : { request, phase: "open", ...ASKED });
+    if (request === null) return null;
+    const flight = flights.get(request.key);
+    // A reload cuts an answer off: from now on the outcome is open, unless it has been since before.
+    return flight ? { request, phase: "sending", flight } : { request: { ...request, openedAt: request.openedAt ?? Date.now() }, phase: "open", ...ASKED };
   });
 
-  const sending = state?.phase === "sending" ? state.request.key : null;
+  const flight = state?.phase === "sending" ? state.flight : null;
   useEffect(() => {
-    if (sending === null) return;
+    if (flight === null) return;
     let left = false;
-    void flights.get(sending)?.then(outcome => {
+    void flight.then(outcome => {
       if (left) return;
       setState(current => {
-        if (current?.request.key !== sending) return current;
+        if (current?.phase !== "sending" || current.flight !== flight) return current;
         const { request } = current;
         if ("job" in outcome) return { request, phase: "accepted", job: outcome.job as Jobs[K], contact: "serving", trouble: null };
-        const { failure: { open, reason, message } } = outcome;
-        return outcome.open ? { request, phase: "open", ...ASKED, refusal: open ? null : message, spent: reason === SPENT_KEY } : { request, phase: "refused", message, reason };
+        const { failure: { open, reason, message }, openedAt } = outcome;
+        return openedAt !== null ? { request: { ...request, openedAt }, phase: "open", ...ASKED, refusal: open ? null : message, spent: reason === SPENT_KEY } : { request, phase: "refused", message, reason };
       });
     });
     return () => { left = true; };
-  }, [sending]);
+  }, [flight]);
 
   /** What the controller is asked: the request by its key while its outcome is open, then a restore by its ID. */
   const question = state === null ? null
@@ -107,6 +114,10 @@ export function useTracked<K extends RequestKind>(session: BackupsSession, kind:
       : state.phase === "accepted" && kind === "restore" && !restoreEnded(state.job as RestoreJobDto) ? JSON.stringify({ operationId: state.job.operationId }) : null;
   /** The request asked about by its key; the same one as long as only the answers about it change. */
   const request = state?.phase === "open" ? state.request : null;
+  // Later reloads do not move the moment from which its outcome is open.
+  useEffect(() => {
+    if (request !== null && readRequest(window.sessionStorage, kind, owner)?.key === request.key) saveRequest(window.sessionStorage, kind, owner, request);
+  }, [kind, owner, request]);
   const spent = state?.phase === "open" && state.spent;
   const asked = useMemo(() => (request === null ? null : { request, spent }), [request, spent]);
   useEffect(() => {
@@ -115,10 +126,12 @@ export function useTracked<K extends RequestKind>(session: BackupsSession, kind:
     const { signal } = controller;
     let timer: number | null = null;
     let attempt = 0;
+    let asking = false;
     const ask = async () => {
       timer = null;
       // Nobody waits for the answer; the page asks when it is shown again.
       if (document.hidden) return;
+      asking = true;
       try {
         const { kind: _, ...job } = await session.read("backup.status", JSON.parse(question) as object, signal);
         if (signal.aborted) return;
@@ -127,10 +140,10 @@ export function useTracked<K extends RequestKind>(session: BackupsSession, kind:
         if (signal.aborted) return;
         if (!(cause instanceof BackupsFailure)) throw cause;
         if (asked !== null && cause.reason === "backup_not_found") {
-          // No record: it may still check the copy, unless it stopped since or its time for that is over.
-          const over = asked.spent || !maybeUnderWay(asked.request, Date.now());
           // Nothing to say of a request whose key has expired: the controller has none, and it cannot be repeated.
-          const expired = over && !repeatable(asked.request, Date.now());
+          const expired = !repeatable(asked.request, Date.now());
+          // No record: it may still check the copy, unless it stopped since or its time for that is over.
+          const over = asked.spent || expired || !maybeUnderWay(asked.request, Date.now());
           if (expired) forgetRequest(window.sessionStorage, kind);
           setState(current => (current?.phase !== "open" ? current : expired ? null : { ...current, answer: over ? "absent" : "missing", trouble: null }));
           if (over) return;
@@ -145,9 +158,10 @@ export function useTracked<K extends RequestKind>(session: BackupsSession, kind:
           });
         }
       }
+      asking = false;
       timer = window.setTimeout(ask, slowing(attempt++));
     };
-    const shown = () => { if (!document.hidden && timer === null) { attempt = 0; timer = window.setTimeout(ask, 0); } };
+    const shown = () => { if (!document.hidden && !asking && timer === null) { attempt = 0; timer = window.setTimeout(ask, 0); } };
     timer = window.setTimeout(ask, asked !== null ? 0 : slowing(0));
     document.addEventListener("visibilitychange", shown);
     return () => {
@@ -163,12 +177,11 @@ export function useTracked<K extends RequestKind>(session: BackupsSession, kind:
   const made = kind === "create" && tracked?.phase === "accepted" && !working(tracked.job as BackupJobDto);
   useEffect(() => { if (made) forgetRequest(window.sessionStorage, kind); }, [kind, made]);
 
-  const deliver = useCallback((request: SavedRequest, repeated: boolean) => {
+  const deliver = useCallback((request: SavedRequest, earlier: number | null) => {
     saveRequest(window.sessionStorage, kind, owner, request);
-    launch(session, kind, request, repeated);
-    setState({ request, phase: "sending" });
+    setState({ request, phase: "sending", flight: launch(session, kind, request, earlier) });
   }, [kind, owner, session]);
-  const send = useCallback((request: SavedRequest) => deliver(request, false), [deliver]);
+  const send = useCallback((request: SavedRequest) => deliver(request, null), [deliver]);
   const dismiss = useCallback(() => {
     forgetRequest(window.sessionStorage, kind);
     setState(null);
@@ -179,8 +192,8 @@ export function useTracked<K extends RequestKind>(session: BackupsSession, kind:
     const { request, answer, spent } = open;
     const now = Date.now();
     if (!repeatable(request, now)) dismiss();
-    else if (!spent) deliver({ ...request, triedAt: now }, true);
-    else if (answer === "absent") send({ ...request, key: requestKey(), sentAt: now, triedAt: now });
+    else if (!spent) deliver({ ...request, openedAt: null }, request.openedAt);
+    else if (answer === "absent") send({ ...request, key: requestKey(), sentAt: now, openedAt: null });
   }, [deliver, dismiss, open, send]);
   return { tracked, send, repeat, dismiss };
 }

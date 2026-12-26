@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { BackupJobDto } from "@/shared/contracts/backup-results";
 import {
-  backupVerdict, byDay, countForm, dayOf, filterCopies, formatElapsed, formatInterval, lastGoodCopy, needs, nextReadIn, policyOptions, recoveryDays, repeatable, takenBefore, wayBack, type BackupEntry, type BackupOverview, type RemoteStatus, type Transfer,
+  backupVerdict, byDay, countForm, dayOf, filterCopies, formatElapsed, formatInterval, lastGoodCopy, needs, nextReadIn, policyOptions, recoveryDays, repeatable, settles, takenBefore, wayBack, type BackupEntry, type BackupOverview, type RemoteStatus, type Transfer,
 } from "./backup-model";
 
 const now = Date.parse("2026-12-24T12:00:00Z");
@@ -172,4 +172,14 @@ it("formats an interval in the largest unit that keeps it whole, and a duration 
 it("lets a request be sent again only while the controller still knows its key", () => {
   expect(repeatable({ sentAt: now - 23 * 3_600_000 }, now)).toBe(true);
   expect(repeatable({ sentAt: now - 24 * 3_600_000 }, now)).toBe(false);
+});
+
+it("takes a request for a transfer as settled once the transfers show it, or nothing is left to retry", () => {
+  const backupId = "good";
+  const state = (change: Partial<Transfer>) => remote([transfer(backupId, change)]);
+  expect(settles(state({ state: "failed", retryGeneration: 0 }), { backupId, generation: 1 })).toBe(false);
+  expect(settles(state({ state: "pending", retryGeneration: 1 }), { backupId, generation: 1 })).toBe(true);
+  expect(settles(state({ state: "confirmed", retryGeneration: 0 }), { backupId, generation: 1 })).toBe(true);
+  expect(settles(remote([]), { backupId, generation: null })).toBe(false);
+  expect(settles(null, { backupId, generation: 1 })).toBe(false);
 });

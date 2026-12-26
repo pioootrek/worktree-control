@@ -898,8 +898,9 @@ managed servers, replaces the data and **exits. It stays stopped until someone
 with a shell on the host resumes it.** Do not start without that shell.
 
 The dashboard can restore a catalogued copy when `--backup-ui-actions` includes
-`restore`. It lists the host commands before you confirm; copy them, because the
-page is gone while the controller is stopped.
+`restore`. It lists the host commands before you confirm; copy them. The open tab
+keeps them, but while the controller is stopped the page cannot be opened or
+reloaded.
 
 **Before you start.** If the installation still works, make a copy of it and
 wait for `succeeded`. That copy is your way back.

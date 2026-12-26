@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { mountAccount } from "./account-fixture";
 import { backupCopy, backupId, backupJob, remoteOf, remoteTransfer, requestId, type FixtureBackups } from "./backup-fixture";
-import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard, openedStreams } from "./dashboard-fixture";
+import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard, openedStreams, quiet } from "./dashboard-fixture";
 import { mainNavigation, openView, selectLanguage } from "./shell-actions";
 import { systemRefusal } from "./system-fixture";
 import { accessibilityFaults, keptByBrowser } from "./view-checks";
@@ -598,10 +598,68 @@ test.describe("a restore", () => {
     expect(errors).toEqual([]);
   });
 
+  test("the time to record a restore counts from the lost answer and not from the click, up to its end, and a reload does not move it", async ({ page }) => {
+    test.setTimeout(60_000);
+    const { backups } = await mount(page, undefined, { beforeGoto: async () => { await page.clock.install(); } });
+    page.on("dialog", dialog => void dialog.accept());
+    await openBackups(page);
+    let lose = () => {};
+    once(backups, "backup.restore", new Promise<Outcome>(resolve => { lose = () => resolve("abort"); }));
+    await restore(page);
+    await expect(progress(page)).toHaveAttribute("data-restore-progress", "sending");
+    // The answer is lost long after the click, later than the controller would take for its check.
+    await page.clock.fastForward(10 * 60_000);
+    lose();
+    await expect(progress(page)).toContainText(en("backups.restore.missing"), { timeout: 10_000 });
+    await expect(progress(page)).not.toContainText(en("backups.restore.absent"));
+    const kept = () => page.evaluate(() => (JSON.parse(sessionStorage.getItem("worktree-control-backup-restore")!) as { openedAt: number }).openedAt);
+    const openedAt = await kept();
+    await page.clock.fastForward(60_000);
+    await page.reload();
+    await expect(line(page, "restore")).toContainText(en("backups.restore.missing"), { timeout: 10_000 });
+    expect(await kept()).toBe(openedAt);
+    // Five minutes of the check and two more: just before their end a missing record still says nothing, just after it does.
+    const asked = () => sent(backups, "backup.status").length;
+    const before = asked();
+    await page.clock.fastForward(openedAt + 420_000 - 15_000 - await page.evaluate(() => Date.now()));
+    await expect.poll(asked).toBeGreaterThan(before);
+    await quiet(page);
+    await expect(line(page, "restore")).toContainText(en("backups.restore.missingHint"));
+    await page.clock.fastForward(60_000);
+    await expect(line(page, "restore")).toContainText(en("backups.restore.absentHint"));
+  });
+
+  test("a refused repeat of a restore stays on its page and never leads back to the decision", async ({ page }) => {
+    const { backups, errors } = await mount(page);
+    await openBackups(page);
+    once(backups, "backup.restore", "abort");
+    await restore(page);
+    await expect(progress(page)).toContainText(en("backups.restore.missing"), { timeout: 10_000 });
+    // A decision shown even for a moment could be confirmed again, under a new key.
+    await page.evaluate(() => {
+      const seen = window as unknown as { decisions: number };
+      seen.decisions = 0;
+      new MutationObserver(() => { if (document.querySelector("[data-restore-decision]")) seen.decisions += 1; }).observe(document.body, { childList: true, subtree: true });
+    });
+    once(backups, "backup.restore", systemRefusal("conflict", 409, "backup_changed"));
+    await button(page, "backups.sendAgain").click();
+    await expect(progress(page)).toContainText(en("backups.open.refused", { reason: en("backups.reason.changed") }));
+    await expect(progress(page)).toContainText(en("backups.restore.missing"), { timeout: 10_000 });
+    await expect(progress(page)).toHaveAttribute("data-restore-progress", "open");
+    await expect(page.locator("[data-restore-refused]")).toHaveCount(0);
+    await button(page, "backups.sendAgain").click();
+    await expect(progress(page)).toContainText(en("backups.going.title"));
+    const keys = sent(backups, "backup.restore").map(({ idempotencyKey }) => idempotencyKey);
+    expect(keys).toHaveLength(3);
+    expect(new Set(keys).size).toBe(1);
+    expect(await page.evaluate(() => (window as unknown as { decisions: number }).decisions)).toBe(0);
+    expect(errors).toEqual([]);
+  });
+
   test("a restore whose time to be recorded is over may be sent again under its key, or let go", async ({ page }) => {
     const { backups } = await mount(page);
     await openBackups(page);
-    await page.evaluate(({ copy, at }) => sessionStorage.setItem("worktree-control-backup-restore", JSON.stringify({ owner: "installation", key: "b".repeat(48), sentAt: at, triedAt: at, patience: 420_000, copyId: copy, copyAt: null })), { copy: id, at: Date.now() - 600_000 });
+    await page.evaluate(({ copy, at }) => sessionStorage.setItem("worktree-control-backup-restore", JSON.stringify({ owner: "installation", key: "b".repeat(48), sentAt: at, openedAt: at, patience: 420_000, copyId: copy, copyAt: null })), { copy: id, at: Date.now() - 600_000 });
     await page.reload();
     await expect(line(page, "restore")).toContainText(en("backups.restore.absentHint"), { timeout: 10_000 });
     await line(page, "restore").getByRole("button", { name: en("backups.restore.show") }).click();
@@ -715,14 +773,58 @@ test.describe("off this host", () => {
     once(backups, "backup.remote_retry", "abort");
     await transfer.getByRole("button").click();
     await expect(transfer.getByRole("alert")).toHaveText(en("backups.open"));
-    once(backups, "backup.remote_retry", systemRefusal("busy", 503, "backup_busy"));
+    // As long as the transfers cannot be read, nothing tells what became of the first attempt.
+    backups.override = ({ operation }) => (operation === "backup.remote_retry" ? systemRefusal("busy", 503, "backup_busy") : operation === "backup.remote_status" ? "abort" : null);
     await transfer.getByRole("button").click();
     await expect(transfer.getByRole("alert")).toHaveText(en("backups.open.refused", { reason: en("backups.reason.busy") }));
+    backups.override = null;
     await transfer.getByRole("button").click();
     await expect(transfer).toContainText(en("backups.transfer.pending"));
     const keys = sent(backups, "backup.remote_retry").map(({ idempotencyKey }) => idempotencyKey);
     expect(keys).toHaveLength(3);
     expect(new Set(keys).size).toBe(1);
+  });
+
+  test("a refused repeat of a re-upload ends with a read of the transfers that does not show it: nothing is asked on leaving", async ({ page }) => {
+    const { backups } = await mount(page, state => { state.remote = remoteOf([], { rebindGeneration: 1, archives: [{ destinationId: "a".repeat(64), receipts: 1, pinned: 0, lastConfirmed: null }] }); });
+    await openBackups(page);
+    await tab(page, "offHost").click();
+    const part = page.locator("[data-backup-reupload]");
+    const send = part.locator("[data-backup-reupload-send]");
+    once(backups, "backup.remote_reupload", "abort");
+    await send.click();
+    await expect(part.getByRole("alert")).toHaveText(en("backups.open"));
+    // The controller has no receipt of the copy and refuses.
+    await send.click();
+    await expect(part.getByRole("alert")).toHaveText(en("backups.reason.notInFormer"));
+    await send.click();
+    await expect.poll(() => sent(backups, "backup.remote_reupload").length).toBe(3);
+    const keys = sent(backups, "backup.remote_reupload").map(({ idempotencyKey }) => idempotencyKey);
+    expect(keys[1]).toBe(keys[0]);
+    expect(keys[2]).not.toBe(keys[0]);
+    await expect(part.getByRole("alert")).toHaveText(en("backups.reason.notInFormer"));
+    await openView(page, "dashboard.navTests");
+    await expect(page.getByRole("alertdialog")).toHaveCount(0);
+    await expect(view(page)).toHaveCount(0);
+  });
+
+  test("a transfer confirmed by its own attempt has no retry left, whatever became of the one that was asked for", async ({ page }) => {
+    const { backups } = await mount(page, state => { state.remote = remoteOf([remoteTransfer(2, { state: "failed", error: "remote_failed", attempts: 3 })]); });
+    await openBackups(page);
+    await tab(page, "offHost").click();
+    const transfer = page.locator(`[data-backup-transfer="${id}"]`);
+    once(backups, "backup.remote_retry", "abort");
+    await transfer.getByRole("button").click();
+    await expect(transfer.getByRole("alert")).toHaveText(en("backups.open"));
+    await quiet(page);
+    backups.remote = remoteOf([remoteTransfer(2)]);
+    once(backups, "backup.remote_retry", systemRefusal("busy", 503, "backup_busy"));
+    await transfer.getByRole("button").click();
+    await expect(transfer).toContainText(en("backups.transfer.confirmed"));
+    await expect(transfer.getByRole("button")).toHaveCount(0);
+    await openView(page, "dashboard.navTests");
+    await expect(page.getByRole("alertdialog")).toHaveCount(0);
+    await expect(view(page)).toHaveCount(0);
   });
 
   test("after a change of repository an older copy can be sent to the new one", async ({ page }) => {

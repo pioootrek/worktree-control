@@ -14,7 +14,7 @@ describe("the request kept in the tab", () => {
   it("comes back for the same owner only, each kind on its own", () => {
     const storage = memory();
     const create = newRequest(null);
-    const restore = { ...newRequest(copy, 300), triedAt: Date.now() + 5 };
+    const restore = { ...newRequest(copy, 300), openedAt: Date.now() + 5 };
     saveRequest(storage, "create", "installation", create);
     saveRequest(storage, "restore", "installation", restore);
     expect(readRequest(storage, "create", "installation")).toEqual(create);
@@ -36,13 +36,16 @@ describe("the request kept in the tab", () => {
   });
 
   it("grants a restore the time to check its copy before a missing record means anything", () => {
-    const restore = newRequest(copy, 300), create = newRequest(null);
-    expect([0, 300_000, 419_000, 421_000].map(ms => maybeUnderWay(restore, restore.triedAt + ms))).toEqual([true, true, true, false]);
-    expect([10_000, 31_000].map(ms => maybeUnderWay(create, create.triedAt + ms))).toEqual([true, false]);
+    const openedAt = Date.now() + 600_000;
+    const restore = { ...newRequest(copy, 300), openedAt }, create = { ...newRequest(null), openedAt };
+    expect([0, 300_000, 419_000, 421_000].map(ms => maybeUnderWay(restore, openedAt + ms))).toEqual([true, true, true, false]);
+    expect([10_000, 31_000].map(ms => maybeUnderWay(create, openedAt + ms))).toEqual([true, false]);
+    // On its way it takes the time it takes.
+    expect(maybeUnderWay(newRequest(copy, 300), openedAt * 2)).toBe(true);
     // A request saved without its times gets the longest check an operator can allow.
     const storage = memory();
     storage.setItem("worktree-control-backup-restore", JSON.stringify({ owner: "installation", key: requestKey(), sentAt: 7, copyId: copy.id }));
-    expect(readRequest(storage, "restore", "installation")).toMatchObject({ sentAt: 7, triedAt: 7, patience: 3_720_000 });
+    expect(readRequest(storage, "restore", "installation")).toMatchObject({ sentAt: 7, openedAt: null, patience: 3_720_000 });
   });
 
   it("does without a storage that is blocked", () => {

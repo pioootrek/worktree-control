@@ -155,10 +155,10 @@ export const sending = ({ state, nextAt }: Transfer, now: number): boolean => st
 /** A restore that will not change any more. */
 export const restoreEnded = ({ state }: Pick<RestoreJobDto, "state">): boolean => state === "verified" || state === "failed" || state === "interrupted";
 
-/** Whether the transfers show that the controller accepted a re-upload (`generation` null) or a retry. */
+/** Whether the transfers show that the controller accepted a re-upload (`generation` null) or a retry, or that there is nothing left to retry. */
 export function settles(remote: RemoteStatus | null, { backupId, generation }: { backupId: string; generation: number | null }): boolean {
   const transfer = remote?.transfers.find(entry => entry.backupId === backupId);
-  return transfer !== undefined && transfer.retryGeneration >= (generation ?? 0);
+  return transfer !== undefined && (transfer.retryGeneration >= (generation ?? 0) || transfer.state === "confirmed");
 }
 
 /** The copies that could be sent to the repository in use, once an earlier one holds a receipt of them; the controller alone knows which do. */

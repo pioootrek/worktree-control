@@ -10,8 +10,11 @@ export interface SavedRequest {
   key: string;
   /** When its key was used first. */
   sentAt: number;
-  /** When it was sent last, and for how long from then on (ms) the controller may work on it before it records it. */
-  triedAt: number;
+  /**
+   * Since when nobody knows its outcome; null while it is on its way. The controller may still work on it for `patience`
+   * (ms) from then on before it records it. The click does not count: the request may leave the browser long after it.
+   */
+  openedAt: number | null;
   patience: number;
   /** The copy a restore installs, and when it was taken. */
   copy: { id: string; createdAt: string | null } | null;
@@ -34,12 +37,11 @@ const patienceFor = (copy: SavedRequest["copy"], checkSeconds: number): number =
 
 /** A new decision, under a key of its own. `checkSeconds`: how long the check of a copy may take. */
 export function newRequest(copy: SavedRequest["copy"], checkSeconds = LONGEST_CHECK_SECONDS): SavedRequest {
-  const now = Date.now();
-  return { key: requestKey(), sentAt: now, triedAt: now, patience: patienceFor(copy, checkSeconds), copy };
+  return { key: requestKey(), sentAt: Date.now(), openedAt: null, patience: patienceFor(copy, checkSeconds), copy };
 }
 
 /** Whether the controller may still be at work on a request it has no record of: that it has none proves nothing until then. */
-export const maybeUnderWay = ({ triedAt, patience }: Pick<SavedRequest, "triedAt" | "patience">, now: number): boolean => now - triedAt < patience;
+export const maybeUnderWay = ({ openedAt, patience }: Pick<SavedRequest, "openedAt" | "patience">, now: number): boolean => openedAt === null || now - openedAt < patience;
 
 type TabStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 /** Storage may be blocked or full: then only a reload loses the request. */
@@ -52,10 +54,10 @@ export function readRequest(storage: TabStorage, kind: RequestKind, owner: strin
     const raw = readStoredValue(storage, NAMES[kind]);
     const value = raw === null ? null : JSON.parse(raw) as Record<string, unknown> | null;
     if (value === null || typeof value !== "object" || value.owner !== owner) return null;
-    const { key, sentAt, triedAt, patience, copyId, copyAt } = value;
+    const { key, sentAt, openedAt, patience, copyId, copyAt } = value;
     if (typeof key !== "string" || !/^[a-f0-9]{48}$/.test(key) || typeof sentAt !== "number" || !Number.isFinite(sentAt)) return null;
     const timing = (copy: SavedRequest["copy"]) => ({
-      sentAt, triedAt: typeof triedAt === "number" && Number.isFinite(triedAt) ? triedAt : sentAt,
+      sentAt, openedAt: typeof openedAt === "number" && Number.isFinite(openedAt) ? openedAt : null,
       patience: typeof patience === "number" && Number.isFinite(patience) ? patience : patienceFor(copy, LONGEST_CHECK_SECONDS),
     });
     if (kind === "create") return { key, ...timing(null), copy: null };

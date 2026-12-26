@@ -62,9 +62,9 @@ export function BackupsView({ credential, coordination, onSessionLost, notify, m
   const restoring = underway !== null && underway.contact !== "unclear";
   /** Something answers, but not what became of the accepted restore: the controller may just as well go on. */
   const unclear = underway?.contact === "unclear";
-  const { overview, remote, receivedAt, failure, remoteFailure, loading, refresh } = useBackups(session, restoring);
+  const { overview, remote, remoteAskedAt, receivedAt, failure, remoteFailure, loading, refresh } = useBackups(session, restoring);
   const creation = useTracked(session, "create", owner, overview?.operations);
-  const transfers = useTransferRequests(session, remote, refresh);
+  const transfers = useTransferRequests(session, remote, remoteAskedAt, refresh);
   const { check, start: startCheck, stop: stopCheck } = useCheck(session);
   const [tab, setTab] = useState<BackupTab>("copies");
   const [filter, setFilter] = useState<CopyFilter>("all");

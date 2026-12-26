@@ -168,8 +168,9 @@ day to see its backups alone in the list.
 
 - **Back up now** makes a copy. You can leave the view meanwhile; the tab
   remembers the request until its outcome is known, also after a reload. If the
-  answer was lost, the page asks for the request until the controller has a
-  record of it, and lets you send the same one again.
+  answer was lost, the page keeps asking for the request and lets you send the
+  same one again. If the controller has no record of it once the time for making
+  one is over, the page says that the request was not accepted.
 - **Off this host** shows the encrypted transfers. A failed one can be tried
   again. A confirmed transfer is not proof that a restore works.
 - **Restore…** opens a page for one backup. The controller reads the whole copy

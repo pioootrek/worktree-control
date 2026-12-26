@@ -10,6 +10,8 @@ interface State {
   overview: BackupOverview | null;
   /** The transfers off this host; null while they were never read. */
   remote: RemoteStatus | null;
+  /** When the read that brought them was sent, on the clock of `performance.now()`. */
+  remoteAskedAt: number;
   receivedAt: number;
   failure: BackupsFailure | null;
   /** The transfers alone could not be read. */
@@ -33,7 +35,7 @@ const failureOf = (cause: unknown): BackupsFailure => { if (cause instanceof Bac
  * `paused`: the controller stops for a restore, so nothing is asked by itself.
  */
 export function useBackups(session: BackupsSession, paused: boolean): BackupsRead {
-  const [state, setState] = useState<State>({ overview: null, remote: null, receivedAt: 0, failure: null, remoteFailure: null });
+  const [state, setState] = useState<State>({ overview: null, remote: null, remoteAskedAt: 0, receivedAt: 0, failure: null, remoteFailure: null });
   const [loading, setLoading] = useState(true);
   const reader = useRef<((priority: LargeRequestPriority) => void) | null>(null);
   /** Reads in a row that no one asked for, while something is going on or the controller refuses. */
@@ -55,6 +57,7 @@ export function useBackups(session: BackupsSession, paused: boolean): BackupsRea
       while (next !== null) {
         again = null;
         startedAt = Date.now();
+        const askedAt = performance.now();
         const [overview, remote] = await Promise.allSettled([session.read("backup.overview", {}, signal, next), session.read("backup.remote_status", {}, signal)]);
         if (signal.aborted) return;
         const failure = overview.status === "rejected" ? failureOf(overview.reason) : null;
@@ -63,6 +66,7 @@ export function useBackups(session: BackupsSession, paused: boolean): BackupsRea
         setState(current => ({
           overview: overview.status === "fulfilled" ? overview.value : refused ? null : current.overview,
           remote: remote.status === "fulfilled" ? remote.value : refused || remoteFailure?.read === "access" ? null : current.remote,
+          remoteAskedAt: remote.status === "fulfilled" ? askedAt : current.remoteAskedAt,
           receivedAt: overview.status === "fulfilled" ? Date.now() : current.receivedAt, failure, remoteFailure,
         }));
         next = again;
