@@ -90,7 +90,7 @@ it("uses a simulated same-host reboot to release admission after reopen, retaini
   if (f.blocked()) jobs.blockAdmission("remote_execution_cleanup_unconfirmed");
   const execution = { resolve: vi.fn() };
   const worker = new RemoteVerificationWorker("worker", f.store.remoteConnection, jobs, () => null, execution,
-    { poll: async () => ({ version: 1, assignments: [receipt.assignment], cancellations: [] }), report: async () => undefined }, summary => f.recovery.isReconciled(summary));
+    { poll: async () => ({ version: 2, assignments: [receipt.assignment], cancellations: [] }), report: async () => undefined }, summary => f.recovery.isReconciled(summary));
   try {
     await worker.tick(); expect(execution.resolve).not.toHaveBeenCalled();
     expect(() => jobs.enqueue(f.input(f.cache))).toThrow("recovery_artifacts_excluded");
