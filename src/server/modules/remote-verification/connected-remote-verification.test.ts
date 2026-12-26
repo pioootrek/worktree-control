@@ -542,6 +542,23 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
     expect(f.workerStore.listTestRuns()).toHaveLength(1);
   }, 30_000);
 
+  it("reaches a valid request behind any number of submitters who may not run tests, in its page and in the next", async () => {
+    const f = await fixture(), valid = ["valid-in-first-page", "valid-in-second-page"];
+    const order = [...Array.from({ length: 40 }, (_, index) => `refused-${index}`), valid[0]!, ...Array.from({ length: 100 }, (_, index) => `refused-${index + 40}`), valid[1]!];
+    f.controllerStore.remoteConnection.atomic(() => order.forEach((id, index) => {
+      const at = new Date(Date.parse("2026-12-26T10:00:00.000Z") + index * 1000).toISOString(), own = valid.includes(id);
+      // An agent account without a role: every submitter is another one.
+      if (!own) f.controllerStore.savePrincipal({ id: `agent-${id}`, kind: "agent", status: "active" }, "fixture");
+      f.controllerStore.createRemoteVerificationRequest({ id, projectId: "remote-project", workerId: "worker", requestedBy: own ? "installation" : `agent-${id}`,
+        commitSha: f.fixedSha, presetId: "node:test", phase: "pending", createdAt: at, updatedAt: at });
+    }));
+    const reached = new Set<string>();
+    // Two pages of waiting requests, each seen twice.
+    for (let poll = 0; poll < 4; poll++) for (const { requestId } of (await f.transport.poll()).assignments) reached.add(requestId);
+    expect([...reached].sort()).toEqual([...valid].sort());
+    for (const id of order) expect(f.controllerStore.getRemoteVerificationRequest(id)?.phase, id).toBe(valid.includes(id) ? "assigned" : "pending");
+  }, 30_000);
+
   it("fails closed on protocol, credential, worker, assignment, preset, withdrawal and token rotation", async () => {
     const f = await fixture(), waiting = await f.submit(f.failedSha);
     const poll = async (bearer: string | null, version = 2, workerId = "worker") => {
