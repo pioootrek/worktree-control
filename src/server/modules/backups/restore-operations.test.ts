@@ -2,7 +2,7 @@
 import { resumeFixtureSecurity } from "../../infrastructure/sqlite/fixtures/protected-security";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -28,7 +28,7 @@ const INSTALLATION = { kind: "installation" } as const, OPERATOR = { kind: "oper
 const noCommit = async () => {};
 const live = ["After", "Before"], copied = ["Before"];
 
-async function fixture(options: { mode?: string; restartFailure?: string; admission?: DatabaseAdmission; uiActions?: Array<"create" | "restore"> } = {}) {
+async function fixture(options: { mode?: string; restartFailure?: string; admission?: DatabaseAdmission; uiActions?: Array<"create" | "restore">; verifierProcess?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), ".s4a-restore-")), database = join(root, "state.sqlite3"), attachments = join(root, "attachments");
   const store = new SqliteStateStore(database), authentication = new AuthenticationService(store);
   const oldToken = authentication.generateToken("fixture").token;
@@ -42,6 +42,8 @@ async function fixture(options: { mode?: string; restartFailure?: string; admiss
   const state = { mode: options.mode ?? "token", maintenance: false };
   const backups = new BackupOperations(policy, { databasePath: database, attachmentDirectory: attachments, applicationVersion: "fixture", source: store, estimateBytes: () => store.backupEstimateBytes(),
     permitted: backupOwnerPermitted(store, () => state.mode), maintenance: () => state.maintenance, admission: options.admission });
+  // The check runs in a process of its own, which costs most of a second. Only the cases about the check itself start it.
+  if (!options.verifierProcess) vi.spyOn(backups.catalog, "verifyPathAsync").mockImplementation(async source => backups.catalog.verifyPath(source));
   const make = async (key: string) => { const copy = backups.create(OPERATOR, key); await backups.drain(); return copy.backupId; };
   const backupId = await make("copy");
   const newToken = authentication.rotateToken("fixture").token;
@@ -88,7 +90,7 @@ function failWriteOf(name: string, matches: (payload: { state: string }) => bool
 
 describe("the acceptance of a restore", () => {
   it("previews one verified copy and records nothing", async () => {
-    const f = await fixture(), preview = await f.restores.preview(f.backupId);
+    const f = await fixture({ verifierProcess: true }), preview = await f.restores.preview(f.backupId);
     expect(preview.backup).toMatchObject({ id: f.backupId, verification: "verified" });
     expect(preview.manifest.applicationVersion).toBe("fixture");
     nothingRecorded(f);
@@ -118,7 +120,7 @@ describe("the acceptance of a restore", () => {
     expect((await f.restores.accept(f.request(), noCommit)).state).toBe("requested");
   });
   it("never reaches the commit with a missing, damaged or changing copy", async () => {
-    const f = await fixture(), commit = vi.fn(noCommit), manifest = join(f.policy.directory!, f.backupId, "manifest.json"), good = readFileSync(manifest, "utf8");
+    const f = await fixture({ verifierProcess: true }), commit = vi.fn(noCommit), manifest = join(f.policy.directory!, f.backupId, "manifest.json"), good = readFileSync(manifest, "utf8");
     await expect(f.restores.accept(f.request(undefined, "k", `backup-${randomUUID()}`), commit)).rejects.toThrow("backup_missing");
     const verify = f.backups.catalog.verifyAsync.bind(f.backups.catalog);
     const during = vi.spyOn(f.backups.catalog, "verifyAsync").mockImplementationOnce(async id => { const result = await verify(id); writeFileSync(manifest, good.replace('"fixture"', '"changed"')); return result; });
@@ -127,13 +129,24 @@ describe("the acceptance of a restore", () => {
     const data = join(f.policy.directory!, f.backupId, "state.sqlite3"), bytes = readFileSync(data);
     for (const damage of [() => writeFileSync(data, bytes.subarray(0, bytes.length - 4096)), () => { rmSync(data); symlinkSync(f.database, data); }, () => { rmSync(data); linkSync(f.handoff + "x", data); }, () => chmodSync(join(f.policy.directory!, f.backupId), 0o755)]) {
       writeFileSync(f.handoff + "x", bytes, { mode: 0o600 }); damage();
-      await expect(f.restores.accept(f.request(), commit)).rejects.toThrow(/^backup_(invalid|failed)$/);
+      await expect(f.restores.preview(f.backupId)).rejects.toThrow("backup_invalid"); await expect(f.restores.accept(f.request(), commit)).rejects.toThrow("backup_invalid");
       chmodSync(join(f.policy.directory!, f.backupId), 0o700); rmSync(data, { force: true }); rmSync(f.handoff + "x"); writeFileSync(data, bytes, { mode: 0o600 });
     }
     expect(commit).not.toHaveBeenCalled(); nothingRecorded(f); expect(f.projects()).toEqual(live);
   });
+  it("refuses a valid copy that took the place of the recorded one, and takes the recorded one back", async () => {
+    const f = await fixture({ verifierProcess: true }), commit = vi.fn(noCommit), copy = join(f.policy.directory!, f.backupId), aside = `${copy}.aside`;
+    renameSync(copy, aside); cpSync(aside, copy, { recursive: true });
+    const file = join(copy, "manifest.json"), manifest = JSON.parse(readFileSync(file, "utf8")); manifest.createdAt = "2026-01-01T00:00:00.000Z"; writeFileSync(file, JSON.stringify(manifest));
+    expect((await f.backups.catalog.verifyAsync(f.backupId)).createdAt).toBe("2026-01-01T00:00:00.000Z");
+    expect(f.backups.overview().copies.find(({ id }) => id === f.backupId)).toMatchObject({ verification: "failed" });
+    await expect(f.restores.preview(f.backupId)).rejects.toThrow("backup_invalid"); await expect(f.restores.accept(f.request(), commit)).rejects.toThrow("backup_invalid");
+    expect(commit).not.toHaveBeenCalled(); nothingRecorded(f);
+    rmSync(copy, { recursive: true }); renameSync(aside, copy);
+    await f.restores.preview(f.backupId); expect((await f.restores.accept(f.request(), commit)).state).toBe("requested");
+  });
   it("stops the verification nobody waits for, before the commit, and frees its slot", async () => {
-    const f = await fixture(), commit = vi.fn(noCommit), scratch = () => readdirSync(`${f.database}.backup-operations`).filter(name => name.startsWith(".verify-"));
+    const f = await fixture({ verifierProcess: true }), commit = vi.fn(noCommit), scratch = () => readdirSync(`${f.database}.backup-operations`).filter(name => name.startsWith(".verify-"));
     for (const verification of [(signal: AbortSignal) => f.restores.preview(f.backupId, signal), (signal: AbortSignal) => f.restores.accept(f.request(), commit, signal)]) {
       await expect(verification(AbortSignal.abort())).rejects.toThrow("backup_failed");
       const caller = new AbortController(), pending = verification(caller.signal), refusal = expect(pending).rejects.toThrow("backup_failed");

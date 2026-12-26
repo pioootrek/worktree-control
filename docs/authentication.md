@@ -3372,7 +3372,9 @@ controller with the same database, state directory and witness. If it opens
 normally, leave the credentials and grants in place. If it refuses with
 `security_fence_recovery_required`, stop the controller and run
 `auth fence inspect` before deciding whether to resume. Inspection alone
-does not confirm a write. In the inspection result, `witness.phase` names
+does not confirm a write. After a full disk the controller may ignore the
+first SIGTERM and print `Controller shutdown did not complete cleanly.`; send
+a second one. In the inspection result, `witness.phase` names
 the last recorded stage and `witness.reason` identifies a mismatch without
 exposing credential values. Check `witness.recovery` before taking action.
 

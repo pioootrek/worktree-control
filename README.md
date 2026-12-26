@@ -968,7 +968,7 @@ To go back, restore the copy you made before step 1 in the same way.
 
 | What you see | What happened | What to do |
 | --- | --- | --- |
-| The answer was lost, or the command or a proxy timed out | It may or may not have been accepted. A connection that closes while the copy is still checked cancels the request | Ask by key: `backup status --idempotency-key KEY --request restore`. `backup_not_found` means nothing was accepted; wait a few minutes and repeat the restore with the same key. `backup_busy` means a check is still running |
+| The answer was lost, or the command or a proxy timed out | It may or may not have been accepted. A connection that closes while the copy is still checked cancels the request | Ask by key: `backup status --idempotency-key KEY --request restore`. `backup_not_found` means nothing was accepted; wait a few minutes and repeat the restore with the same key. If that answers `previous_attempt_outcome_unknown`, the controller stopped before it recorded anything: use a **new** key. `backup_busy` means a check is still running |
 | The controller is gone when you look | It may have replaced the data | Read its log. An `auth fence inspect` that asks for `auth fence resume` confirms it: continue at step 5 |
 | `requested` or `maintenance` | Accepted, the controller still runs or drains | Wait. It starts at the latest a minute after the request was accepted. While it drains, requests are refused as `release_not_eligible` |
 | `executing`, or the host or the controller died during the replacement | The data is the old or the new installation, never a mix | Start the controller with the same options. It finishes the restore and stops at the fence. Continue at step 4 |
@@ -1020,10 +1020,13 @@ same key resumes. A running controller answers `backup_offline_required`.
 | `backup_busy` | Another check or restore is under way, or the controller is stopping. Try again later |
 | `backup_limit`, `backup_limit_<reason>` | A limit of space, history or queue. `<reason>` is for example `queue` or `manual_history` |
 | `backup_limit_restore_history` | 1,024 restore requests are recorded; they need operator review |
-| `backup_invalid` | The copy does not pass its checks, or a retry names the wrong generation |
+| `backup_invalid` | The copy does not pass its checks or is not the one recorded under its ID: choose another copy. Or a retry names the wrong generation |
 | `backup_changed` | The copy changed while it was checked |
 | `backup_request_conflict`, `idempotency_conflict` | The key was used for something else. Use a new one |
-| `backup_failed`, `backups_unavailable` | The controller could not finish. Check the files, the space and the log |
+| `backup_failed`, `backups_unavailable` | The work could not finish, which says nothing about the copy. Check the files, the space and the log |
+| `offline_lock_unavailable` | The command could not take the lock of the installation, for example because the disk is full |
+| `request_in_progress` | The first request with this key is still being handled. Ask by key |
+| `previous_attempt_outcome_unknown` | The controller stopped while it handled this key. Ask by key what was recorded; for a new attempt use a new key |
 | `release_not_eligible` | The controller is draining or stopping |
 | `remote_configuration_invalid`, `remote_repository_unverified` | `rebind` cannot use the new repository |
 | `admin_outcome_unknown` | The request was sent and no answer came. Ask by key before you repeat it |
@@ -1164,8 +1167,10 @@ yet.
 The private JSON has the restic configuration fields `executable`, `repository`,
 `repositoryId`, `passwordFile`, `credentialsFile`, optionally `caFile`,
 `uploadKiBPerSecond` and `policy`. The command checks the target with a
-read-only repository read under the controller lock and the database lock. An
-unfinished restore refuses the rebind. One atomic write archives all old
+read-only repository read under the controller lock and the database lock. It
+waits silently for a target that does not answer, up to `timeoutSeconds` of the
+target's `policy` (300 by default), and then answers
+`remote_repository_unverified`. An unfinished restore refuses the rebind. One atomic write archives all old
 receipts, confirmations and pins of uncertain sources. The new target starts
 with no confirmed protection. A matching retry returns the accepted generation;
 a stale or conflicting one is refused. Never delete the ledger to retarget.
@@ -1179,6 +1184,10 @@ themselves. To send one archived source that is still in the catalogue:
 ```sh
 worktree-control backup remote reupload BACKUP_ID
 ```
+
+A controller killed during a transfer leaves a restic lock in the repository.
+Transfers and retries go on, but your own `restic check` refuses until you run
+`restic unlock`.
 
 It needs the running controller and verifies the archived manifest and the
 original data age. Asking twice changes nothing; a failed transfer needs an

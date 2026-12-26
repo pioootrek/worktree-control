@@ -594,7 +594,7 @@ describe("the answer to a restore and its launch", () => {
     writeFileSync(join(w.directory, unreadable, "manifest.json"), "FAKE_MANIFEST", { mode: 0o600 });
     for (const listener of callers) {
       expect(await w.call(listener, "backup.restore", restoreInput(MISSING_COPY), w.full(listener)), listener).toEqual(refusal("not_found", 404, "backup_not_found", "not_started"));
-      expect(await w.call(listener, "backup.restore", restoreInput(damaged), w.full(listener)), listener).toEqual(refusal("unavailable", 503, "backup_failed", "not_started"));
+      expect(await w.call(listener, "backup.restore", restoreInput(damaged), w.full(listener)), listener).toEqual(refusal("conflict", 409, "backup_invalid", "not_started"));
       expect(await w.call(listener, "backup.restore", restoreInput(unreadable), w.full(listener)), listener).toEqual(refusal("conflict", 409, "backup_invalid", "not_started"));
       expect((await w.call(listener, "backup.restore", { backupId, confirmation: "yes" }, w.full(listener))).status, listener).toBeGreaterThanOrEqual(400);
     }

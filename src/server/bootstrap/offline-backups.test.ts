@@ -112,8 +112,14 @@ describe("the backups of a stopped installation", () => {
     if (damage === "truncated") { const file = join(backup, "state.sqlite3"); writeFileSync(file, readFileSync(file).subarray(0, 4096)); }
     if (damage === "swapped database") writeFileSync(join(backup, "state.sqlite3"), readFileSync(paths.databasePath));
     if (damage === "changed manifest") { const file = join(backup, "manifest.json"), manifest = JSON.parse(readFileSync(file, "utf8")); manifest.database.schemaVersion -= 1; writeFileSync(file, JSON.stringify(manifest)); }
-    const outcome = await run(paths, restore(backup)); expect(outcome.ok).toBe(false); clean(outcome);
+    const outcome = await run(paths, restore(backup)); expect(outcome).toMatchObject({ ok: false, error: { category: "conflict", reason: "backup_invalid" } }); clean(outcome);
     expect(projects(paths)).toEqual(["Kept", "Later"]);
+  });
+  it("does not blame the copy when the host has no room to check it", async () => {
+    const { paths, backup, root } = fixture(); expect(await run(paths, create(backup))).toMatchObject({ ok: true });
+    vi.mocked(statfsSync).mockReturnValueOnce({ ...statfsSync(root), bavail: 0 });
+    const outcome = await run(paths, restore(backup)); expect(outcome).toMatchObject({ ok: false, error: { category: "unavailable", reason: "backup_failed" } }); clean(outcome);
+    expect(await run(paths, restore(backup))).toMatchObject({ ok: true, value: { state: "verified" } });
   });
   it("needs the path of a copy: the catalogue is an option of the running controller", async () => {
     const { paths } = fixture();

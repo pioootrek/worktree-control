@@ -13,7 +13,6 @@ import { resolveControllerAuthentication, type ControllerAuthenticationDependenc
 import { databaseAdmissionFailure, directAdmission, type DatabaseAdmission } from "./database-admission";
 import { IdentityError, type AuthenticatedPrincipal, type ControllerAuthentication, type IdentityService } from "./modules/identity";
 
-const JSON_LIMIT = 64 * 1024;
 const MIME_TYPES: Record<string, string> = {
   ".css": "text/css; charset=utf-8",
   ".html": "text/html; charset=utf-8",
@@ -25,23 +24,6 @@ const MIME_TYPES: Record<string, string> = {
   ".svg": "image/svg+xml",
   ".woff2": "font/woff2",
 };
-
-async function readRequestJson(request: IncomingMessage, limit = JSON_LIMIT): Promise<unknown> {
-  let size = 0;
-  const chunks: Buffer[] = [];
-  for await (const chunk of request) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    size += buffer.length;
-    if (size > limit) throw new Error("Żądanie jest zbyt duże.");
-    chunks.push(buffer);
-  }
-  if (chunks.length === 0) return {};
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  } catch {
-    throw new Error("Nieprawidłowy JSON.");
-  }
-}
 
 function json(response: ServerResponse, status: number, body: unknown): void {
   response.writeHead(status, {

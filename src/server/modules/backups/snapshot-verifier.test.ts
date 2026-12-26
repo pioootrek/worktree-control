@@ -41,6 +41,13 @@ it.each(["timeout", "shutdown", "a caller that left"])("kills only its own verif
   expect(readdirSync(f.root)).toEqual([]);
   await f.verifier.close(); await expect(f.verifier.verify("/server/catalog/id")).rejects.toThrow("backup_busy");
 });
+it("answers the child's verdict on the copy, and nothing it says once it was stopped", async () => {
+  const f = fixture(), judged = expect(f.verifier.verify("/server/catalog/id")).rejects.toThrow("backup_invalid");
+  await vi.waitFor(() => expect(fork).toHaveBeenCalledOnce()); f.child.emit("message", { invalid: true }); f.child.emit("close", 1); await judged;
+  const caller = new AbortController(), stopped = expect(f.verifier.verify("/server/catalog/id", caller.signal)).rejects.toThrow("backup_failed");
+  await vi.waitFor(() => expect(fork).toHaveBeenCalledTimes(2)); caller.abort(); f.child.emit("message", { invalid: true }); f.child.emit("close", null); await stopped;
+  expect(readdirSync(f.root)).toEqual([]);
+});
 it("starts no child for a caller that has left, and ignores one that leaves afterwards", async () => {
   const f = fixture(); await expect(f.verifier.verify("/server/catalog/id", AbortSignal.abort())).rejects.toThrow("backup_failed");
   expect(fork).not.toHaveBeenCalled(); expect(readdirSync(f.root)).toEqual([]);

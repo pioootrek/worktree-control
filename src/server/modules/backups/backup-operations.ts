@@ -132,13 +132,20 @@ export class BackupOperations {
     const { directory, ...policy } = this.policy;
     const protectedIds = this.protectedIds();
     const copies = this.catalog.list().map(copy => {
-      const record = this.ledger.operations.find(operation => operation.backupId === copy.id && operation.state === "succeeded");
+      const record = this.recorded(copy.id);
       if (!record) return { ...copy, protected: true };
       try { if (record.manifestHash !== recordHash(this.catalog.manifest(copy.id))) return { ...copy, verification: "failed" as const, protected: true }; }
       catch { return { ...copy, verification: "failed" as const, protected: true }; }
       return { ...copy, verification: "verified" as const, protected: isMaintenanceBackupId(copy.id) || !record.scheduled || protectedIds.has(copy.id) };
     });
     return { policy: { ...policy, destinationConfigured: Boolean(directory) }, schedule: { nextAt: this.ledger.nextAt === null ? null : new Date(this.ledger.nextAt).toISOString(), lastOperation: this.lastScheduled(), error: this.ledger.scheduleError, ...(this.ledger.scheduleLimit ? { limit: { ...this.ledger.scheduleLimit } } : {}), retention: this.ledger.retention }, copies, operations: this.ledger.operations.slice(-50).reverse().map(publicOperation) };
+  }
+  private recorded(backupId: string): Operation | undefined { return this.ledger.operations.find(operation => operation.backupId === backupId && operation.state === "succeeded"); }
+  /** Checks a copy of the catalogue and that it is still the one recorded under its ID. A copy without a record has only its own checks. */
+  async verifyCopy(backupId: string, signal?: AbortSignal): Promise<ControllerBackupManifest> {
+    const manifest = await this.catalog.verifyAsync(backupId, signal), record = this.recorded(backupId);
+    if (record && record.manifestHash !== recordHash(manifest)) throw new BackupError("backup_invalid", 409);
+    return manifest;
   }
   /** No catalog scan, manifest hydration, paths, identities or keys. */
   monitorMetadata(): BackupMonitorMetadata {
