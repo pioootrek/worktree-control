@@ -77,8 +77,10 @@ export class RemoteBackups {
     if (!this.transport || this.ledger!.receipts.some(receipt => receipt.backupId === backupId)) return;
     const manifest = this.deps.catalog.manifest(backupId);
     if (recordHash(manifest) !== manifestHash) throw new BackupError("backup_invalid");
+    const manifestSha256 = hashFile(join(this.deps.catalog.path(backupId), "manifest.json")).sha256;
+    // Nothing may fail between making room and the push: the receipts it drops come back only on its own refusal.
     this.makeRoom();
-    this.ledger!.receipts.push({ backupId, manifestHash, manifestSha256: hashFile(join(this.deps.catalog.path(backupId), "manifest.json")).sha256, dataAt, sizeBytes: manifest.database.size + manifest.attachments.reduce((sum, file) => sum + file.size, 0), state: "pending", attempts: 0, nextAt: this.deps.now(), confirmedAt: null, snapshotId: null, error: null, retryGeneration: 0 });
+    this.ledger!.receipts.push({ backupId, manifestHash, manifestSha256, dataAt, sizeBytes: manifest.database.size + manifest.attachments.reduce((sum, file) => sum + file.size, 0), state: "pending", attempts: 0, nextAt: this.deps.now(), confirmedAt: null, snapshotId: null, error: null, retryGeneration: 0 });
     this.save();
   }
   /** The transfer of `backupId` to the current repository. */
