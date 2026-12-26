@@ -52,7 +52,12 @@ export interface RemoteConnectionStore {
   report(attemptId: string, sequence: number): RemoteWorkerReport | null;
   latestReport(attemptId: string): RemoteWorkerReport | null;
   saveReport(report: RemoteWorkerReport): void;
-  accept(receipt: WorkerReceipt): WorkerReceipt;
+  /**
+   * Stores a new receipt, or returns the stored one of the same attempt. At the
+   * limit it first removes the oldest receipt that is no longer needed, whose
+   * attempt `removed` is given; without one it refuses.
+   */
+  accept(receipt: WorkerReceipt, removed?: (attemptId: string) => void): WorkerReceipt;
   /** Bounded metadata only; never hydrates report bodies. */
   receipts(): WorkerReceiptSummary[];
   /** Read one durable outbox on demand, including immutable acknowledged evidence. */
