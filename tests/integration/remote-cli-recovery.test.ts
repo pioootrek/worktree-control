@@ -5,8 +5,9 @@ import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { ConfigurationResult } from "../../src/shared/contracts/configuration-results";
 import type { RemoteResult } from "../../src/shared/contracts/remote-results";
 import type { TestRunQueue } from "../../src/shared/contracts/test-run-results";
+import type { WorkerRecoveryResult } from "../../src/shared/contracts/worker-recovery-results";
 import { waitFor } from "../support/controller-fixture";
-import { identityEnded, observeWorkerTicks, recoveryCommand, RECOVERY_INSPECT_REFUSAL, RECOVERY_RECONCILE_REFUSAL, RemoteCliRecoveryFixture, type RecoveryJournal, type RecoveryMcp } from "../support/remote-cli-recovery-fixture";
+import { identityEnded, observeWorkerTicks, recoveryCommand, RECOVERY_INSPECT_RUNNING, RECOVERY_RECONCILE_RUNNING, RECOVERY_SAME_BOOT, RemoteCliRecoveryFixture, type RecoveryJournal, type RecoveryMcp } from "../support/remote-cli-recovery-fixture";
 
 type Status = RemoteResult<"remote_verification.get">;
 type Request = RemoteResult<"remote_verification.submit">;
@@ -52,19 +53,34 @@ async function submitter(f: RemoteCliRecoveryFixture) {
 const submit = (client: RecoveryMcp, input: ReturnType<typeof submission>) => client.call<Request>("remote_verification_submit", input);
 
 /**
- * Worker recovery inspection and reconciliation were owner-only. D3-1a retired
- * the owner session and D3-12 owns the replacement, so the strongest current
- * credential, the worker's installation token, must be refused exactly, and
- * the durable journal read without credentials must not change.
+ * The recovery commands of the stopped worker. The controller lock is their
+ * authority, so the credential of the environment plays no part. Inspection
+ * answers from the durable journal; this boot is the one of the crash, so
+ * reconciling is refused exactly. Neither changes the journal.
  */
-async function recoveryRefused(f: RemoteCliRecoveryFixture, attemptId: string, operationId: string, before: RecoveryJournal) {
-  const refusals = {
-    inspectAttempt: await f.worker.refusal(["remote-verification", "inspect", "--attempt-id", attemptId], RECOVERY_INSPECT_REFUSAL),
-    inspectAll: await f.worker.refusal(["remote-verification", "inspect"], RECOVERY_INSPECT_REFUSAL),
-    reconcile: await f.worker.refusal(["remote-verification", "reconcile", "--attempt-id", attemptId, "--operation-id", operationId], RECOVERY_RECONCILE_REFUSAL),
-  };
-  expect(refusals).toEqual({ inspectAttempt: { code: 1, exact: true }, inspectAll: { code: 1, exact: true }, reconcile: { code: 1, exact: true } });
+async function recoveryInSameBoot(f: RemoteCliRecoveryFixture, attemptId: string, operationId: string, before: RecoveryJournal) {
+  const inspections = [];
+  for (const args of [["--attempt-id", attemptId], []]) {
+    const { stdout, stderr } = await f.worker.cli(["remote-verification", "inspect", ...args]);
+    expect(stderr).toBe("");
+    for (const hidden of [before.provenance.signature, before.provenance.host, before.provenance.installation, before.provenance.assignmentDigest]) expect(stdout.includes(hidden)).toBe(false);
+    inspections.push(JSON.parse(stdout) as WorkerRecoveryResult<"worker.recovery_inspect">);
+  }
+  for (const inspection of inspections) expect(inspection).toEqual({ truncated: false, attempts: [{
+    attemptId, localRunId: before.localRunId, workerId: before.workerId, lastPhase: before.lastPhase, cleanup: before.cleanup, acknowledgedSequence: before.acknowledgedSequence,
+    blocked: true, recoverable: false, code: "recovery_same_boot_unconfirmed", provenance: { boot: before.provenance.boot, retainedPaths: before.provenance.retainedPaths }, recovery: null }] });
+  const reconcile = await f.worker.refusal(["remote-verification", "reconcile", "--attempt-id", attemptId, "--operation-id", operationId], RECOVERY_SAME_BOOT);
+  expect(reconcile).toEqual({ code: 1, exact: true });
   expect(await f.worker.journal(attemptId)).toEqual(before);
+  return { inspection: inspections[0], reconcile };
+}
+/** While the worker's controller holds the lock, both commands are refused exactly. */
+async function recoveryWhileRunning(f: RemoteCliRecoveryFixture, attemptId: string, operationId: string) {
+  const refusals = {
+    inspect: await f.worker.refusal(["remote-verification", "inspect"], RECOVERY_INSPECT_RUNNING),
+    reconcile: await f.worker.refusal(["remote-verification", "reconcile", "--attempt-id", attemptId, "--operation-id", operationId], RECOVERY_RECONCILE_RUNNING),
+  };
+  expect(refusals).toEqual({ inspect: { code: 1, exact: true }, reconcile: { code: 1, exact: true } });
   return refusals;
 }
 async function singleExecution(f: RemoteCliRecoveryFixture, attemptId: string) {
@@ -111,7 +127,7 @@ it("recovers a full broker CLI SIGKILL, replays the exact request and receives t
   await f.evidence("broker-cli-crash", { requestId: request.requestId, attemptId, localRunId, executedCommitSha: completed.report!.executedCommitSha, phase: completed.report!.phase });
 }, 180_000);
 
-it("quarantines a full worker CLI SIGKILL, refuses the retired owner recovery exactly and blocks finite admission without remote configuration", async () => {
+it("quarantines a full worker CLI SIGKILL, inspects it under the lock alone, refuses to reconcile it in the same boot and blocks finite admission without remote configuration", async () => {
   const f = await RemoteCliRecoveryFixture.create(value => { fixture = value; });
   // Keep original signed installation, artifacts and private diagnostics for independent review.
   f.preserve = true;
@@ -132,9 +148,9 @@ it("quarantines a full worker CLI SIGKILL, refuses the retired owner recovery ex
   expect(before.provenance.signature).toMatch(/^[a-f0-9]{64}$/);
   expect(before.provenance.retainedPaths).toEqual([join(f.workspaces, attemptId), join(f.workspaces, `.home-${attemptId}`), join(f.workspaces, `.tmp-${attemptId}`), f.cache]);
   const operationId = "worker-cli-crash-same-boot";
-  // Exact refusals plus an unchanged journal, not any CLI failure, prove that recovery stayed unreachable.
-  const refusedBefore = await recoveryRefused(f, attemptId, operationId, before);
+  const recoveryBefore = await recoveryInSameBoot(f, attemptId, operationId, before);
   await f.worker.start(false);
+  const whileRunning = await recoveryWhileRunning(f, attemptId, operationId);
   const local = await f.worker.mcp("/mcp");
   expect(await local.refused("get_test_queue", {}, "Tool get_test_queue not found")).toBe(true);
   // list_worktrees left /mcp with the project family (D3-1e). The fixture knows the human
@@ -167,14 +183,13 @@ it("quarantines a full worker CLI SIGKILL, refuses the retired owner recovery ex
   const after = await f.worker.journal(attemptId);
   expect(after).toMatchObject({ blocked: true, recoverable: false, reconciled: false, code: "recovery_same_boot_unconfirmed", lastPhase: "uncertain", audit: null,
     provenance: before.provenance, journal: before.journal, anchorSha256: before.anchorSha256 });
-  const refusedAfter = await recoveryRefused(f, attemptId, operationId, after);
+  const recoveryAfter = await recoveryInSameBoot(f, attemptId, operationId, after);
   for (const path of before.provenance.retainedPaths) expect((await f.pathIdentity(path)).path).toBe(path);
   await singleExecution(f, attemptId);
   await f.save(join(f.root, "worker-recovery.json"), { requestId: request.requestId, attemptId, operationId, before, after, uncertain, events: await f.events(),
-    refusals: { before: refusedBefore, after: refusedAfter, inspect: RECOVERY_INSPECT_REFUSAL, reconcile: RECOVERY_RECONCILE_REFUSAL },
-    ownerRecoveryAvailable: false, actualRebootExecuted: false, interactiveT3AcceptanceExecuted: false });
+    recovery: { before: recoveryBefore, whileRunning, after: recoveryAfter }, actualRebootExecuted: false, interactiveT3AcceptanceExecuted: false });
   await f.evidence("worker-cli-crash", { requestId: request.requestId, attemptId, localRunId: running.report!.localRunId, executedCommitSha: f.sha,
-    phase: uncertain.report!.phase, admissionAvailable: false, recovery: "refused_owner_retired_d3_12", actualRebootExecuted: false });
+    phase: uncertain.report!.phase, admissionAvailable: false, recovery: "refused_same_boot", actualRebootExecuted: false });
 }, 180_000);
 it("refuses a pending controller restart once fixture teardown begins", async () => {
   const f = await RemoteCliRecoveryFixture.create(value => { fixture = value; });

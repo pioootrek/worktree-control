@@ -5,6 +5,7 @@ import { isConfigurationOperationId } from "@/shared/contracts/configuration-ope
 import { isSystemOperationId } from "@/shared/contracts/system-operations";
 import { isUserBackupOperationId } from "@/shared/contracts/user-backup-operations";
 import { isBackupOperationId } from "@/shared/contracts/backup-operations";
+import { isWorkerRecoveryOperationId } from "@/shared/contracts/worker-recovery-operations";
 import { BACKUP_OVERVIEW_BYTES } from "@/shared/contracts/backup-results";
 import { USER_BACKUP_OVERVIEW_BYTES, USER_EXPORT_RESPONSE_BYTES } from "@/shared/contracts/user-backup-results";
 import { isRemoteOperationId, workerProtocolIds } from "@/shared/contracts/remote-operations";
@@ -636,7 +637,8 @@ export function createOperationsHttp(options: {
       // either human-only force operation to the worker listener.
       if (listener === "worker" && (parsed.operation === "project.wait" || isTestRunOperationId(parsed.operation) || isConfigurationOperationId(parsed.operation)
         || isSystemOperationId(parsed.operation) || isVaultOperationId(parsed.operation) || isUserBackupOperationId(parsed.operation) || isBackupOperationId(parsed.operation)
-        || (isRemoteOperationId(parsed.operation) && !isWorkerProtocol(parsed.operation)) || parsed.operation.startsWith("claim.") || parsed.operation.startsWith("runtime."))) {
+        || (isRemoteOperationId(parsed.operation) && !isWorkerProtocol(parsed.operation))
+        || isWorkerRecoveryOperationId(parsed.operation) || parsed.operation.startsWith("claim.") || parsed.operation.startsWith("runtime."))) {
         writeRefusal(failure("not_found", "operation_not_found")); return;
       }
       if (request.method !== "POST") {

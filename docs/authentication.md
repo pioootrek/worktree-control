@@ -1668,9 +1668,11 @@ Update scripts when moving from the release candidate to the integration branch.
 
 The upgrade revokes the old runtime delegations and the credentials they
 depended on, even if the former sponsor retains an active human account.
-Operations that required a live owner session for runtime delegation or worker
-recovery remain unavailable until their respective authorization changes land.
+Runtime delegation, which required a live owner session, remains unavailable.
 Creating a human or holding the controller lock does not supply that proof.
+[Worker recovery](authorization-contract.md#worker-recovery-d3-12) no longer
+needs an owner session: the operator that holds the lock of the stopped
+controller runs it.
 
 ## What this release provides
 

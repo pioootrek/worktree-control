@@ -114,6 +114,8 @@ export { createTestRunOperations, type TestRunOperations } from "./test-runs";
 export { createSystemOperations, type SystemOperations } from "./system";
 export { createBackupOperations } from "./backups";
 export type { BackupOperationPorts, BackupRequestIdentity } from "./backup-ports";
+export { createWorkerRecoveryOperations, type WorkerRecoveryOperations } from "./worker-recovery";
+export type { WorkerRecoveryOperationPorts } from "./worker-recovery-ports";
 export { createUserBackupOperations, type UserBackupOperations } from "./user-backups";
 export type { UserBackupOperationPorts, UserBackupResolutionPorts } from "./user-backup-ports";
 export { createRemoteOperations, type RemoteOperations } from "./remote-verification";

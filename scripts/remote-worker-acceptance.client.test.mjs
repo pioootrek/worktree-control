@@ -167,14 +167,14 @@ export class SqliteStateStore {
   getTestRun(id) { return fixture.runs.find(run => run.id === id); }
   close() {}
 }`,
-    'modules/remote-verification/index.ts': 'export const hasUnconfirmedRemoteExecution = ([receipt], run, reconciled) => !run(receipt.localRunId) || reconciled(receipt);',
-    'infrastructure/git/index.ts': `${loadFixture}
-export class LinuxWorkerRecoveryHost {
-  assess(receipt) {
+    'modules/remote-verification/index.ts': `${loadFixture}
+export class WorkerRecoveryService {
+  inspectAll() {
     if (${JSON.stringify(externalError)} !== null) throw Object.assign(new Error(${JSON.stringify(externalError)}), { name: 'LocalAssertionError', code: 'cleanup_unconfirmed' });
-    return fixture.assessment.find(item => item.attemptId === receipt.assignment.attemptId);
+    return fixture.assessment;
   }
 }`,
+    'infrastructure/git/index.ts': 'export class LinuxWorkerRecoveryHost {}',
   };
   for (const [name, source] of Object.entries(stubs)) {
     const path = join(root, 'src', 'server', name);

@@ -4,7 +4,9 @@ The tools follow the D3-12 commands: the broker registers the worker with
 `worker register`, the worker presents the broker's installation token, and the
 MCP client uses `/mcp/operations`. **No cross-host trial has run on this
 version.** The evidence below belongs to the recorded WTC revision, whose
-provisioning and worker tokens no longer exist.
+provisioning and worker tokens no longer exist. The Linux crash
+test on one machine checks that recovery is refused in the boot of the crash; it
+supplies no cross-host or reboot evidence.
 
 The finite Angular trial completed on two Linux machines on 2026-10-26. It
 exercised failed/fixed commits, real disconnection, offline cancellation and

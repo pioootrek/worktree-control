@@ -1,17 +1,9 @@
-import { LinuxWorkerRecoveryHost } from "@/server/infrastructure/git";
-import { openRemoteRecoveryInspection } from "@/server/infrastructure/sqlite";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { z } from "zod";
-import type { AppPaths } from "@/server/paths";
-import { acquireControllerLock } from "@/server/controller-lock";
-import { SqliteStateStore } from "@/server/sqlite-store";
-import { REMOTE_VERIFICATION_USAGE } from "./remote-operation-commands";
-import { cliCredential, OWNER_CREDENTIAL_VARIABLES, OWNER_CREDENTIAL_REQUIRED } from "./credentials";
-import { authenticateOfflineActor } from "./offline-actor";
 import { WORKER_CREDENTIAL_PATTERN } from "@/server/transports/remote-worker-http";
 import { remoteIdentifier as identifier, remoteProjectId } from "@/shared/contracts/remote-verification";
-import { WorkerRecoveryService, remoteDependencySetupSchema, remotePreparationTimeoutSchema } from "@/server/modules/remote-verification";
+import { remoteDependencySetupSchema, remotePreparationTimeoutSchema } from "@/server/modules/remote-verification";
 
 const remoteName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
 const absolutePath = z.string().refine(isAbsolute, "Absolute path required");
@@ -59,40 +51,4 @@ export function loadRemoteVerificationConfig(path: string | undefined): RemoteVe
   if (!path) return null;
   try { return remoteVerificationConfigSchema.parse(JSON.parse(readFileSync(path, "utf8"))); }
   catch { throw new Error("Invalid remote verification configuration."); }
-}
-
-/** Crash recovery of this machine's worker; the singleton lock refuses it while the controller runs. */
-export async function runRemoteVerificationCommand(args: string[], paths: AppPaths, write: (line: string) => void = console.log): Promise<void> {
-  const option = (name: string) => { const i = args.indexOf(name); if (i < 0 || !args[i + 1]) throw new Error(`Missing ${name}.`); return args[i + 1]!; };
-  const action = args[0];
-  if (!["inspect", "reconcile"].includes(action)) throw new Error(REMOTE_VERIFICATION_USAGE);
-  if (action === "inspect" || action === "reconcile") {
-    const expected = action === "inspect" ? ["--attempt-id"] : ["--attempt-id", "--operation-id"];
-    for (let i = 1; i < args.length; i += 2) {
-      if (!expected.includes(args[i]) || !args[i + 1] || args.indexOf(args[i]) !== i) throw new Error("invalid_recovery_arguments");
-    }
-    const attemptId = action === "reconcile" || args.includes("--attempt-id") ? identifier.parse(option("--attempt-id")) : null;
-    const operationId = action === "reconcile" ? identifier.parse(option("--operation-id")) : null;
-    const lock = acquireControllerLock(paths.controllerLockPath);
-    try {
-      if (action === "inspect") {
-        const inspection = openRemoteRecoveryInspection(paths.databasePath);
-        try {
-          const credential = cliCredential(process.env, OWNER_CREDENTIAL_VARIABLES);
-          if (!credential) throw new Error(OWNER_CREDENTIAL_REQUIRED);
-          const actor = inspection.identity.authenticateBearer(credential);
-          const recovery = new WorkerRecoveryService(inspection.connection, new LinuxWorkerRecoveryHost(paths.databasePath), inspection.identity);
-          write(JSON.stringify(attemptId ? recovery.inspect(attemptId, actor) : recovery.inspectAll(actor)));
-        } finally { inspection.close(); }
-      } else {
-        const store = SqliteStateStore.open(paths.databasePath, lock);
-        try {
-          const { identity, actor } = authenticateOfflineActor(store, cliCredential(process.env, OWNER_CREDENTIAL_VARIABLES), OWNER_CREDENTIAL_REQUIRED);
-          const recovery = new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(paths.databasePath), identity);
-          write(JSON.stringify(recovery.reconcile(attemptId!, operationId!, actor)));
-        } finally { store.close(); }
-      }
-    } finally { lock.release(); }
-    return;
-  }
 }

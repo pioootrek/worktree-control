@@ -216,8 +216,11 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
     const activeAgentToken = agentTokens.issue({ principalId: agent, label: "active" }).credential.id;
     const revokedAgentToken = agentTokens.issue({ principalId: agent, label: "revoked" }).credential.id;
     agentTokens.revoke(revokedAgentToken);
-    const workerPrincipal = identity.createWorker(owner).id;
-    const workerToken = identity.issueWorkerToken({ principalId: workerPrincipal, label: "worker" }, owner).credential.id;
+    // A worker principal and its token as the writers removed in D3-12 stored them.
+    const workerPrincipal = randomUUID(), workerToken = randomUUID();
+    store.savePrincipal({ id: workerPrincipal, kind: "worker", status: "active" }, owner.principalId);
+    store.saveCredential({ id: workerToken, principalId: workerPrincipal, kind: "worker_token", label: "worker", tokenPrefix: `wts_${workerToken}`,
+      verifierHash: sha(`wts_${workerToken}_${randomBytes(32).toString("hex")}`), status: "active", expiresAt: null, createdAt: PAST, revokedAt: null, lastUsedAt: null }, owner.principalId);
     const remote = legacyRemote(ownedFixtureDatabase(store));
     remote.worker("worker-a", workerPrincipal, "Worker A");
     store.humanAccounts().createHumanPrincipal({ id: "human-a", kind: "human", status: "active" }, "fixture");

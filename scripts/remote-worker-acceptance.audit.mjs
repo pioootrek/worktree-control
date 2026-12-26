@@ -3,7 +3,7 @@ import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { acquireControllerLock } from '../src/server/controller-lock.ts';
 import { SqliteStateStore } from '../src/server/sqlite-store.ts';
-import { hasUnconfirmedRemoteExecution } from '../src/server/modules/remote-verification/index.ts';
+import { WorkerRecoveryService } from '../src/server/modules/remote-verification/index.ts';
 import { LinuxWorkerRecoveryHost } from '../src/server/infrastructure/git/index.ts';
 import { assert, failureDiagnostic, fixedSha, failedSha, hostIdentity, json, load, markers, processIdentity, save, workerId } from './remote-worker-acceptance.mjs';
 
@@ -39,15 +39,11 @@ async function main() {
       save(join(config.root, 'evidence', 'broker-exit.json'), { identity, controllerExit, requestIds: evidence.map(item => item.requestId), at: new Date().toISOString() });
       return;
     }
+    const recovery = new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(join(config.root, 'data', 'state.sqlite3')));
+    const assessment = recovery.inspectAll();
     const receipts = store.remoteConnection.receipts();
     const runs = store.listTestRuns(undefined, 100);
-    // The read-only assessment behind `remote-verification inspect`; it reconciles nothing.
-    const host = new LinuxWorkerRecoveryHost(join(config.root, 'data', 'state.sqlite3'));
-    const assessment = receipts.map(receipt => {
-      const { provenance, reconciled } = host.assess(receipt);
-      return { attemptId: receipt.assignment.attemptId, provenance, blocked: hasUnconfirmedRemoteExecution([receipt], id => store.getTestRun(id), () => reconciled) };
-    });
-    assert(receipts.length === 4 && runs.length === 4, 'extra_or_missing_execution');
+    assert(receipts.length === 4 && runs.length === 4 && assessment.length === 4, 'extra_or_missing_execution');
     const rows = [];
     for (const name of ['failed', 'fixed', 'disconnect', 'cancel']) {
       const evidence = json(join(config.root, 'broker-evidence', `${name}-wait.json`));

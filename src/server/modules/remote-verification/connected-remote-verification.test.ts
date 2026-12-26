@@ -31,7 +31,6 @@ import { createRemoteVerificationServer } from "@/server/transports/remote-verif
 import { HttpRemoteWorkerTransport } from "@/server/transports/remote-worker-http";
 import { RemoteVerificationAttemptService } from "./remote-verification-attempt-service";
 import { RemoteVerificationWorker } from "./remote-worker";
-import { RECOVERY_STATE_MACHINE_ACTOR, recoveryStateMachinePort, retiredRecoveryCallers } from "./fixtures/recovery-authority";
 import { REMOTE_REPORT_MAX_ENVELOPE_BYTES } from "@/shared/contracts/remote-verification";
 import type { RemoteInput, RemoteOperationId } from "@/shared/contracts/remote-operations";
 import type { RemoteResult } from "@/shared/contracts/remote-results";
@@ -280,19 +279,10 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
         const host = new LinuxWorkerRecoveryHost(join(f.root, "worker.sqlite3"));
         const attemptId = inspectionStore.remoteConnection.receipts()[0].assignment.attemptId;
         const before = inspectionStore.remoteConnection.receipt(attemptId);
-        // Owner-only recovery has no current authority until D3-12: the worker
-        // installation's own token-mode actor and every retired or non-owner
-        // shape are refused by the real identity service.
-        const local = tokenModeIdentity(inspectionStore);
-        const real = new WorkerRecoveryService(inspectionStore.remoteConnection, host, local.identity);
-        for (const actor of [local.installation, ...retiredRecoveryCallers(), RECOVERY_STATE_MACHINE_ACTOR]) {
-          expect(() => real.inspect(attemptId, actor)).toThrow();
-          expect(() => real.reconcile(attemptId, "same-boot-refused", actor)).toThrow();
-        }
-        // The recovery state machine, behind the test-only port, still refuses the same boot.
-        const recovery = new WorkerRecoveryService(inspectionStore.remoteConnection, host, recoveryStateMachinePort());
-        expect(recovery.inspect(attemptId, RECOVERY_STATE_MACHINE_ACTOR)).toMatchObject({ blocked: true, recoverable: false, code: "recovery_same_boot_unconfirmed" });
-        expect(() => recovery.reconcile(attemptId, "same-boot-refused", RECOVERY_STATE_MACHINE_ACTOR)).toThrow("recovery_same_boot_unconfirmed");
+        const recovery = new WorkerRecoveryService(inspectionStore.remoteConnection, host), commit = vi.fn();
+        expect(recovery.inspect(attemptId)).toMatchObject({ blocked: true, recoverable: false, code: "recovery_same_boot_unconfirmed" });
+        expect(() => recovery.reconcile(attemptId, "same-boot-refused", commit)).toThrow("recovery_same_boot_unconfirmed");
+        expect(commit).not.toHaveBeenCalled();
         expect(inspectionStore.remoteConnection.receipt(attemptId)).toEqual(before);
       } finally { inspectionStore.close(); }
     } finally { inspectionLock.release(); }

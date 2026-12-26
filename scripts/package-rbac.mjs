@@ -963,6 +963,14 @@ async function operationOffline(mode) {
       assert.deepEqual(await offlineBackup(...args), mutationRefusal("backup_destination_not_configured", "conflict", 409), `cli-offline/${mode}: backup ${args[0]} needs a path`);
     }
     assert.deepEqual(ownerLocks(), [false, false], `cli-offline/${mode}: the refused backup commands left no lock`);
+    // D3-12: the lock of the stopped controller is enough, in every mode and without a credential.
+    assert.deepEqual(await json(currentCli, ["remote-verification", "inspect"]), { attempts: [], truncated: false }, `cli-offline/${mode}: no remote attempt was recorded`);
+    const offlineRecovery = (...args) => refusal(currentCli, ["remote-verification", ...args]);
+    assert.deepEqual(await offlineRecovery("inspect", "--attempt-id", "missing"), operationRefusal("worker_receipt_missing", "not_found", 404, "none"), `cli-offline/${mode}: an unknown attempt`);
+    assert.deepEqual(await offlineRecovery("reconcile", "--attempt-id", "missing", "--operation-id", "installed"), mutationRefusal("worker_receipt_missing", "not_found", 404), `cli-offline/${mode}: an unknown attempt is not reconciled`);
+    assert.deepEqual(await offlineRecovery("reconcile", "--attempt-id", "missing"), mutationRefusal("invalid_worker_recovery_input", "invalid_request", 400), `cli-offline/${mode}: a recovery needs its operation ID`);
+    assert.deepEqual(ownerLocks(), [false, false], `cli-offline/${mode}: the recovery commands left no lock`);
+    workerRecoveryEvidence.offline.push({ mode, credential: "none", attempts: 0, refusal: "worker_receipt_missing", locksLeft: false });
     backupEvidence.offline.push({ mode, invalidInput: "invalid_backup_input", reads: "unavailable", withoutPath: "backup_destination_not_configured", locksLeft: false });
     userBackupEvidence.offline.push({ mode, invalidInput: "invalid_user_backup_input", refusal: "unavailable", locksLeft: false });
     vaultEvidence.offline.push({ mode, invalidInput: "invalid_vault_input", refusal: "unavailable", locksLeft: false });
@@ -1064,6 +1072,10 @@ async function operationWorker(mode, secret) {
       assert.deepEqual(await call(secret, {}, id, {}), { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") }, `worker/${mode} ${id}`);
     }
     backupEvidence.worker.push({ mode, operations: BACKUP_OPERATIONS.length, answer: "operation_not_found" });
+    for (const id of WORKER_RECOVERY_OPERATIONS) {
+      assert.deepEqual(await call(secret, {}, id, {}), { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") }, `worker/${mode} ${id}`);
+    }
+    workerRecoveryEvidence.worker.push({ mode, operations: WORKER_RECOVERY_OPERATIONS.length, answer: "operation_not_found" });
     assert.deepEqual(await call(secret, {}, EVENTS_SUBSCRIBE, {}), { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") }, `worker/${mode} ${EVENTS_SUBSCRIBE}`);
     eventEvidence.notServed.push({ listener: "worker", mode });
     matrixCell("worker-tls", mode, mode === "better-auth" ? "agent" : "installation", "worker", mode === "better-auth" ? "invalid_credential" : mode === "open" ? "credential_in_open_mode" : "credential_not_accepted_here", `operations-worker-${mode}`);
@@ -2064,6 +2076,9 @@ const RELEASED_COPY_KEY = "released-0.1.1-copy";
 const MISSING_COPY = "backup-00000000-0000-4000-8000-000000000000";
 /** D3-11 installed evidence: no ID and no path enters it. */
 const backupEvidence = { worker: [], offline: [], roles: null };
+/** D3-12: the recovery of a stopped worker; the controller lock is its authority, so it has no tool and no listener. */
+const WORKER_RECOVERY_OPERATIONS = ["worker.recovery_inspect", "worker.recovery_reconcile"];
+const workerRecoveryEvidence = { worker: [], offline: [] };
 const LOCAL_OPERATION_TOOLS = [...BACKUP_TOOLS, ...CAPACITY_TOOLS, ...CLAIM_TOOLS, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, "knowledge_create_thread", ...PROFILE_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait",
   "project_worktrees", "registration_attach", "registration_detach", "registration_move", ...RUNTIME_TOOLS, "runtime_logs_read", "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS,
   ...USER_BACKUP_TOOLS, ...VAULT_TOOLS.filter(name => !VAULT_FULL_AUTHORITY_TOOLS.includes(name))];
@@ -2094,9 +2109,9 @@ const FORCE_OPERATIONS = ["claim.force_release", "runtime.force_stop"];
 const EVENTS_SUBSCRIBE = "events.subscribe";
 /** D3-10b: served on the private socket and offline alone, because their input is a path on this host. */
 const TRANSFER_OPERATIONS = ["knowledge.project_export", "knowledge.project_import", "project.create_from_import"];
-const REGISTRY_OPERATIONS = 141, COORDINATION_OPERATIONS = 3;
+const REGISTRY_OPERATIONS = 143, COORDINATION_OPERATIONS = 3;
 // The two single ones are the event stream (API alone) and the rebind of the remote repository (offline alone).
-assert.equal(FULL_TOOLS.length + COORDINATION_OPERATIONS + FORCE_OPERATIONS.length + TRANSFER_OPERATIONS.length + [EVENTS_SUBSCRIBE, BACKUP_OFFLINE_ONLY].length, REGISTRY_OPERATIONS);
+assert.equal(FULL_TOOLS.length + COORDINATION_OPERATIONS + FORCE_OPERATIONS.length + TRANSFER_OPERATIONS.length + [EVENTS_SUBSCRIBE, BACKUP_OFFLINE_ONLY, ...WORKER_RECOVERY_OPERATIONS].length, REGISTRY_OPERATIONS);
 assert.deepEqual(FULL_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS, "Full authority lists all 32 Knowledge tools.");
 assert.deepEqual(OPERATION_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS.filter(name => !KNOWLEDGE_FULL_AUTHORITY_TOOLS.includes(name)),
   "An agent lists the 31 Knowledge tools without the approval.");
@@ -2106,7 +2121,7 @@ assert.deepEqual(FULL_TOOLS.filter(name => !OPERATION_TOOLS.includes(name)), [..
   "Only the account, role, approval and Vault key recovery tools are full authority's alone.");
 knowledgeChecks.evidence.catalogue = { full: FULL_TOOLS.length, agent: OPERATION_TOOLS.length, knowledgeTools: { full: KNOWLEDGE_TOOLS.length, agent: KNOWLEDGE_TOOLS.length - 1 },
   contentTools: KNOWLEDGE_CONTENT_TOOLS.length, attachmentTools: KNOWLEDGE_ATTACHMENT_TOOLS.length, retiredLegacy: RETIRED_LEGACY_KNOWLEDGE.length,
-  projectMutationTools: PROJECT_MUTATION_TOOLS.length, registry: { operations: REGISTRY_OPERATIONS, tools: FULL_TOOLS.length, coordination: COORDINATION_OPERATIONS, excludedForce: FORCE_OPERATIONS, transfers: TRANSFER_OPERATIONS, apiOnly: EVENTS_SUBSCRIBE, offlineOnly: BACKUP_OFFLINE_ONLY },
+  projectMutationTools: PROJECT_MUTATION_TOOLS.length, registry: { operations: REGISTRY_OPERATIONS, tools: FULL_TOOLS.length, coordination: COORDINATION_OPERATIONS, excludedForce: FORCE_OPERATIONS, transfers: TRANSFER_OPERATIONS, apiOnly: EVENTS_SUBSCRIBE, offlineOnly: [BACKUP_OFFLINE_ONLY, ...WORKER_RECOVERY_OPERATIONS] },
   fullAuthorityOnly: KNOWLEDGE_FULL_AUTHORITY_TOOLS, order: "operation ID" };
 /** The operations catalogue of one MCP caller in `mode`: 131 tools for the installation, 116 for a better-auth agent. */
 const mcpToolsFor = mode => mode === "better-auth" ? OPERATION_TOOLS : FULL_TOOLS;
@@ -5994,6 +6009,7 @@ try {
   assert(backupEvidence.roles, "The installation backups ran in better-auth.");
   for (const mode of ["open", "token", "better-auth"]) for (const surface of ["worker", "offline"]) {
     assert(backupEvidence[surface].some(entry => entry.mode === mode), `${surface}/${mode}: the backup operations are refused`);
+    assert(workerRecoveryEvidence[surface].some(entry => entry.mode === mode), `${surface}/${mode}: the worker recovery operations are served offline alone`);
   }
   // D3-8b: the event stream ran for every kind of caller and is offered on the API listener alone.
   assert.deepEqual(eventEvidence.installation.map(entry => entry.mode).sort(), ["open", "token"], "The installation subscribed in open and token mode.");
@@ -6019,6 +6035,7 @@ try {
     vault: { tools: VAULT_TOOLS, cli: "vault OPERATION --input-stdin [--idempotency-key KEY]", ...vaultEvidence },
     userBackups: { tools: USER_BACKUP_TOOLS, cli: "user-backup OPERATION --input-stdin [--idempotency-key KEY]", ...userBackupEvidence },
     backups: { tools: BACKUP_TOOLS, offlineOnly: BACKUP_OFFLINE_ONLY, cli: "backup VERB", ...backupEvidence },
+    workerRecovery: { offlineOnly: WORKER_RECOVERY_OPERATIONS, cli: "remote-verification inspect|reconcile", reconciledAttempt: "not exercised: it needs a reboot", ...workerRecoveryEvidence },
     projectWaits: { operation: "project.wait", tool: PROJECT_WAIT_TOOL, cli: "projects wait PROJECT_ID --cursor CURSOR [--timeout-ms N] (online only)", seed: WAIT_SEED,
       timeoutsMs: { short: WAIT_SHORT_MS, default: WAIT_DEFAULT_MS, max: WAIT_MAX_MS }, cursors: { binding: "issued per caller binding, never reported",
         issued: waitIssued.size, distinct: new Set(waitIssued.values()).size, sharedPrincipalPairs: WAIT_SHARED_PRINCIPAL.map(pair => pair.join(" = ")) },

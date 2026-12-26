@@ -22,9 +22,11 @@ export type CommandEvent = { role: "launcher" | "descendant"; event: "start" | "
 export type RecoveryJournal = { attemptId: string; localRunId: string; workerId: string; lastPhase: string | null; cleanup: string | null;
   reportCount: number; acknowledgedSequence: number; cancellationRequested: boolean; blocked: boolean; code: string;
   recoverable: boolean; reconciled: boolean; provenance: WorkerRecoveryProvenance; audit: WorkerRecoveryAudit | null; journal: unknown; anchorSha256: string };
-/** The exact current refusals of the retired owner-only recovery CLI (D3-1a; replacement authority is D3-12). */
-export const RECOVERY_INSPECT_REFUSAL = "Nieprawidłowe lub nieaktywne poświadczenie.";
-export const RECOVERY_RECONCILE_REFUSAL = "owner_session_required";
+/** The exact refusals of the recovery CLI, as the JSON line it prints: while a controller holds the lock, and in the boot of the crash. */
+const recoveryRefusal = (reason: string, effect: "not_started" | null) => JSON.stringify({ error: { category: "conflict", status: 409, reason, retry: "none", effect } });
+export const RECOVERY_INSPECT_RUNNING = recoveryRefusal("worker_recovery_offline_required", null);
+export const RECOVERY_RECONCILE_RUNNING = recoveryRefusal("worker_recovery_offline_required", "not_started");
+export const RECOVERY_SAME_BOOT = recoveryRefusal("recovery_same_boot_unconfirmed", "not_started");
 
 /**
  * Source modules for the credential-free journal read.

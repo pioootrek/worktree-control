@@ -240,7 +240,7 @@ describe("session describe CLI mount", () => {
     }
     const identity = new IdentityService(store);
     const worker = createRemoteVerificationServer({ allowLoopbackHttpFixture: true, operations: runtime });
-    const mcpOptions = { service: { admission: store.admission, remoteVerificationEnabled: () => false } as unknown as ControlService,
+    const mcpOptions = { service: { admission: store.admission } as unknown as ControlService,
       port: 0, accessToken: "fixture", identity, authentication: { mode: () => mode as "open", authenticateInstallation: vi.fn(), anonymousInstallation: vi.fn() }, operations: runtime };
     const mcp = createMcpControllerServer(mcpOptions);
     cleanup.push(() => worker.close(), () => mcp.close());

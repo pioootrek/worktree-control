@@ -579,7 +579,7 @@ const ACQUIRING_MUTATIONS: ReadonlySet<string> = new Set([
   "project.create", "registration.attach", "registration.move", "registration.detach", "claim.acquire", "claim.renew", ...RECHECKED_ACQUIRING_MUTATIONS,
 ]);
 /** Admitted mutations without a wait that decide once more inside `commit()` as well. */
-const RECHECKED_MUTATIONS: ReadonlySet<string> = new Set(["test_run.cancel", "godot_web.rebuild"]);
+const RECHECKED_MUTATIONS: ReadonlySet<string> = new Set(["test_run.cancel", "godot_web.rebuild", "worker.recovery_reconcile"]);
 /**
  * D3-7, D3-8a: the mutations whose accepted work starts later, in its owner's
  * own admission. Only these receive `AdmittedCommitScope.workDispatch`.

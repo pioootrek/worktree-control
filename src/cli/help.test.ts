@@ -9,7 +9,6 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 
 import packageJson from "../../package.json";
-import type { AppPaths } from "../server/paths";
 import { OperationError, publicError } from "../server/modules/operations";
 import { projectRoles } from "../shared/contracts/operations";
 import { systemOperationIds } from "../shared/contracts/system-operations";
@@ -25,7 +24,6 @@ import { parseAccountCommand, parseRoleCommand } from "./session-describe";
 import { COORDINATION_USAGE, isCoordinationCommand, parseCoordinationCommand } from "./coordination-command";
 import { OPERATOR_SESSION_FILE_NAME, OPERATOR_SESSION_GUARD_NAME } from "./coordination-file";
 import { REMOTE_VERIFICATION_USAGE, WORKER_USAGE } from "./remote-operation-commands";
-import { runRemoteVerificationCommand } from "./remote-verification";
 import { TEST_RUN_WAIT_USAGE } from "./test-run-commands";
 
 const exec = promisify(execFile);
@@ -80,6 +78,7 @@ describe("CLI help and version", () => {
     // The identity command is gone with its last action; help names it only as removed.
     expect(CLI_HELP).not.toMatch(/^ {2}identity /m);
     expect(CLI_HELP).toContain("The identity command is removed with its last action, create-knowledge-project; use projects create.");
+    expect(CLI_HELP).toContain("recovery of a stopped worker as JSON, with the controller lock as authority and no credential");
     expect(CLI_HELP).not.toContain("with the installation token (token or open mode)");
     for (const retired of ["Offline provisioning", "provision --file", "revoke-token --credential-id"]) expect(CLI_HELP).not.toContain(retired);
     expect(CLI_HELP).toContain("Runtime sponsorship is unavailable");
@@ -321,8 +320,6 @@ describe("CLI help and version", () => {
   });
 
   it("names exactly the remote-verification and worker actions the CLI parses, and points the removed ones elsewhere (D3-12)", async () => {
-    const refusal = await runRemoteVerificationCommand(["unknown"], {} as AppPaths, () => undefined).then(() => null, (error: unknown) => error as Error);
-    expect(refusal?.message).toBe(REMOTE_VERIFICATION_USAGE);
     const actions = [...REMOTE_VERIFICATION_USAGE.matchAll(/(?:^Usage: remote-verification |\| )([a-z-]+)/g)].map((match) => match[1]);
     expect(actions).toEqual(["submit", "status", "logs", "cancel", "inspect", "reconcile"]);
     const section = (command: string) => {

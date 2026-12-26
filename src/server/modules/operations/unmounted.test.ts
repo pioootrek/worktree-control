@@ -49,6 +49,7 @@ const USER_BACKUP_PORTS = "src/server/bootstrap/user-backups.ts";
 const BACKUP_PORTS = "src/server/bootstrap/backups.ts";
 /** D3-11 copy, restore and remote rebind of a stopped installation: the one other builder of the backup operations. */
 const OFFLINE_BACKUPS = "src/server/bootstrap/offline-backups.ts";
+const OFFLINE_WORKER_RECOVERY = "src/server/bootstrap/offline-worker-recovery.ts";
 /** D3-10b ports of the three project transfers. The composition alone builds them. */
 const PROJECT_TRANSFER_PORTS = "src/server/bootstrap/project-transfer.ts";
 /** D3-12 ports of the remote verification. The composition alone builds them: they are also its resolver's and `project.status`'s. */
@@ -331,6 +332,7 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   [VAULT_PORTS]: "D3-9 ports of the Vault operations over the encrypted Vault and its key files, passed to the composition by controller start and never constructing the operations: the module's public index only",
   [USER_BACKUP_PORTS]: "D3-10 ports of the export schedule operations over the schedules, their files and the decision about a stored owner, passed to the composition by controller start and never constructing the operations: the module's public index and the shared contract's types only",
   [BACKUP_PORTS]: "D3-11 ports of the installation backups over the copies, the restore requests and the decision about a stored principal, passed to the composition by controller start and never constructing the operations: the module's public index and the shared contract's types",
+  [OFFLINE_WORKER_RECOVERY]: "D3-12 runs the two recovery operations of a stopped worker through the module's own runner and definitions, for the operator that holds the controller lock: the module's public index and the shared contract's PublicOperationError",
   [OFFLINE_BACKUPS]: "D3-11 runs the three backup operations of a stopped installation through the module's own runner and definitions, for the operator that holds the controller lock: the module's public index and the shared contract's PublicOperationError",
   "packages/auth-provider-better-auth-proof/test/http-admission.test.ts": "D3-11 provider proof types the backup port it holds open through the module's public index; not a production importer",
   [REMOTE_VERIFICATION_PORTS]: "D3-12 ports of the remote verification over the broker, the project directory and the account rows, imported by the composition alone and never constructing the operations: the module's public index and the shared contract's types only",
@@ -498,6 +500,7 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   [VAULT_PORTS]: ["src/server/modules/operations/index.ts"],
   [USER_BACKUP_PORTS]: ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   [BACKUP_PORTS]: ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
+  [OFFLINE_WORKER_RECOVERY]: ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   [OFFLINE_BACKUPS]: ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   "packages/auth-provider-better-auth-proof/test/http-admission.test.ts": ["src/server/modules/operations/index.ts"],
   [REMOTE_VERIFICATION_PORTS]: ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
@@ -1389,6 +1392,17 @@ describe("authorization contract stays unmounted", () => {
       for (const line of textScan) expect(readFileSync(join(repository, line.slice(0, line.indexOf(":"))), "utf8").includes(name), line).toBe(false);
       expect(guard.invalidImporters(importers), target).toEqual([]);
     }
+  }, 30_000);
+
+  it("mounts the worker recovery factory once in the composition and once over the offline ports of one command (D3-12)", () => {
+    expect(factoryMentions(repository, {
+      factory: "createWorkerRecoveryOperations", definition: "src/server/modules/operations/worker-recovery.ts", from: "./worker-recovery", composed: true,
+      adapter: { file: OFFLINE_WORKER_RECOVERY, function: "runOfflineWorkerRecovery", step: "operate" },
+    })).toEqual([]);
+    const importers = { "src/cli/worker-recovery-commands.ts": "the CLI command inspects and reconciles a stopped worker under the lock it holds" };
+    const guard = createGuard(repository, false, OFFLINE_WORKER_RECOVERY);
+    expect(guard.violations(ALLOWLIST, importers)).toEqual([]);
+    expect(guard.invalidImporters(importers)).toEqual([]);
   }, 30_000);
 
   it("mounts the project transfer factory and its ports only once in the operations composition", () => {
