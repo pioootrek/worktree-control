@@ -20,6 +20,7 @@ const EXCHANGE_LOG_EVENTS = {
   credential_unusable: "remote_verification.worker_credential_unusable",
   restored: "remote_verification.worker_exchange_restored",
   report_refused: "remote_verification.worker_report_refused",
+  assignment_not_accepted: "remote_verification.worker_assignment_not_accepted",
 } as const satisfies Record<RemoteWorkerExchangeEvent["state"], string>;
 function logExchange(logs: Pick<LogWriter, "controller">, { state, ...details }: RemoteWorkerExchangeEvent): void {
   logs.controller(EXCHANGE_LOG_EVENTS[state], details);

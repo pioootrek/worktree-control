@@ -647,8 +647,8 @@ deletes them, so D3-11 adds no code. The design, for the owner to decide:
 
 | Old path / unfinished obligation | Why it remains | Deleting or resolving step |
 | --- | --- | --- |
-| Legacy `/mcp` in `mcp-runtime.ts` | Principals still use remote verification there. An installation finds no tool or resource | D3-12 replaces the tools. E removes the empty router and F removes legacy mode |
-| Internal `IdentityService.describeIdentity` calls | `remote-verification-controller.ts` rechecks existing actors | D3-12 replaces this reader. D3-10a removed `UserSchedules.authorize`. D3-1a retired owner sessions and preserved historical author IDs |
+| Legacy `/mcp` in `mcp-runtime.ts` | D3-12 removed its last tools, remote verification for principals. No caller finds a tool or resource | E removes the empty router and F removes legacy mode |
+| Internal `IdentityService.describeIdentity` calls | Closed: D3-12 removed `remote-verification-controller.ts`, their last caller | None. D3-10a removed `UserSchedules.authorize`. D3-1a retired owner sessions and preserved historical author IDs |
 | Sensitive output field allowlists (D5) and source-reading residues (D8) | different application resources and awaited effects | each affected family, with exact DTO and await-site assertions |
 
 D3-8b removed the last aggregate readers. Both dashboards compose
@@ -666,14 +666,18 @@ state or worktree status protects the worktree from cleanup, as the snapshot did
 | `POST /api/projects/<id>/metadata/refresh` | `project.worktrees` and `test_preset.list` |
 | `GET /api/events` | `events.subscribe` |
 
+D3-12b takes the registry from 143 to 150, adds schema step 63 and worker
+protocol 2. The [contract](authorization-contract.md#remote-verification-and-the-worker-protocol-d3-12)
+describes them.
+
 | Retired with D3-12 | Replacement |
 | --- | --- |
-| MCP `submit_remote_verification` | `remote_verification.submit` (MCP, HTTP, CLI `remote-verification submit`) |
-| MCP `get_remote_verification` | `remote_verification.get` (CLI `remote-verification status`), without the output |
-| MCP `get_remote_verification_logs` | `remote_verification.get_logs` (CLI `remote-verification logs`) |
-| MCP `cancel_remote_verification` | `remote_verification.cancel` (CLI `remote-verification cancel`) |
+| MCP `submit_remote_verification` on `/mcp` | `remote_verification.submit` (MCP `remote_verification_submit` on `/mcp/operations`, HTTP, CLI `remote-verification submit`) |
+| MCP `get_remote_verification` | `remote_verification.get` (MCP `remote_verification_get`, CLI `remote-verification status`), without the output |
+| MCP `get_remote_verification_logs` | `remote_verification.get_logs` (MCP `remote_verification_get_logs`, CLI `remote-verification logs`) |
+| MCP `cancel_remote_verification` | `remote_verification.cancel` (MCP `remote_verification_cancel`, CLI `remote-verification cancel`) |
 | `POST /remote-verification/v1/poll` and `/report` on the worker listener | `POST /api/operations/worker.poll` and `worker.report` there, protocol version 2. Broker and worker are upgraded together |
-| CLI `remote-verification provision` on the broker | `worker.register` (dashboard, CLI `worker register`). Submitters need `tests:run` instead of a grant |
+| CLI `remote-verification provision` on the broker | `worker.register` (dashboard, MCP `worker_register`, CLI `worker register`). Submitters need `tests:run` instead of a grant |
 | CLI `remote-verification provision` on the worker's machine | None needed: the mappings of the worker's configuration are enough |
 | Worker tokens (`wts_`) and CLI `remote-verification revoke-token` | The token of the worker's agent account, revoked with `account.token_revoke`; in token mode the installation token and its rotation |
 | Owner session of CLI `remote-verification inspect` and `reconcile` | The same commands as `worker.recovery_inspect` and `worker.recovery_reconcile`, for the local operator of a stopped controller |
@@ -700,7 +704,7 @@ All commands use managed presets, one heavy job at a time.
 | D3-9 Vault | crypto/AAD/grants/retention and restore boundary | check/build, installed matrix and Vault data flow; no real secrets |
 | D3-10 schedules/transfer | owner isolation, artifact delivery, imported history and ID grammar | check/build, package transfer fixtures, both relevant dashboards |
 | D3-11 backups | interrupted restore and handoff, old-format baseline fixtures | check/build, package backup/restore acceptance, synthetic recovery only |
-| D3-12 remote | requester/executor/session assignment, rotation and recovery | check/build, installed worker matrix, open non-loopback acknowledgement; distinguish isolated fixtures from later approved real worker trial |
+| D3-12 remote | requester/executor/generation assignment, rotation and recovery | check/build, installed worker matrix, open non-loopback acknowledgement; distinguish isolated fixtures from later approved real worker trial |
 
 For each PR budget **one** targeted run while stabilizing and **one** final
 full gate once the head is stable; failures or changed code justify more, not
@@ -757,7 +761,7 @@ past this checkpoint is implied by approving P.
 | Acquire/idle effect delivery (D2b-1) | D3-3 first needs preparation before admitted project writes and bounded one-event delivery. D3-4a adds claim acquisition to the acquiring allowlist, unmounted; its delivery is verified when it mounts. D3-8 covers general streams. Verify each with its consumers. |
 | Shutdown between content transaction and completion (D2b-2) | D3-1b checks `fenceRecovery.shutdownBeforeCompletion` in [both installed baselines](release-packaging.md). A retry returns the original result or an unknown outcome without duplicating the write. |
 | Imported history treated as decisions | D3-10 and Knowledge import in D3-2; provenance does not authorize |
-| Worker re-registration / generation-bound installation jobs | D3-12 |
+| Worker re-registration / generation-bound installation jobs | Closed in D3-12: an attempt keeps the generation of its worker's registration, and a token rotation or mode change cancels the pending requests of the installation |
 | Resume recovery fails without useful row/category | S1 diagnostics: bounded protected category, no secret rows in public errors |
 | No supported repair of fence-covered data | F operator runbook: explicit restore/quarantine only; a repair tool needs separate design, never ad-hoc SQL |
 | Maintenance-backup deletion missing | D3-11 retention/cleanup command design; operator-controlled, owned bounded files |

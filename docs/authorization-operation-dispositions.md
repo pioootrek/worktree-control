@@ -524,15 +524,19 @@ OPEN-24).
 
 ### 3.12 Remote verification and workers
 
+All nine are built in D3-12 on the integration branch. The
+[contract](authorization-contract.md#remote-verification-and-the-worker-protocol-d3-12)
+states what is implemented.
+
 | Id | Kind | Resources | Requirement | Needs | Flags | Commit | Retain | Surfaces | Projection and notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `remote_verification.submit` | mutation | `project` | `tests:run on project` | - | - | declared: unknown or unavailable worker and preset are refused before the record | yes | H M C | Records the submitter. The commit is immutable once recorded. |
 | `remote_verification.get` | read | `request` (kind `remote_request`) | `tests:run on request` | `remote_request` | - | - | no | H M C | Request, attempt, cancellation flag, uncertainty flag, bounded latest report. Field allowlist ([section 4.9](#49-sensitive-output-allowlists)). |
 | `remote_verification.get_logs` | read | `request` (kind `remote_request`) | `tests:run on request` | `remote_request` | - | - | no | H M C | Last uploaded output only. Field allowlist. |
 | `remote_verification.cancel` | mutation | `request` (kind `remote_request`) | `allOf(tests:run on request, request_submitter on request)` | `remote_request`, `request_submitter` | - | declared: unknown request refused before the intent | yes | H M C | Persists intent even when the worker is offline. |
-| `worker.poll` | mutation | none | per candidate request: `worker:execute` on the request's project for the executor, and `tests:run` on the same project for the stored submitter, evaluated separately | `remote_request`, `request_submitter`, `coordination` | - | declared: the assignment is recorded only after both evaluations succeed | no | H on the worker listener only; M, C and the ordinary API listener excluded | Not `collection(worker:execute)`. In better-auth the executor is an authenticated agent account; in open and token mode it is the installation actor on the worker listener; in every mode it is bound to an active registration; project and preset compatibility are checked; the assignment is recorded; each item is released separately ([section 4.6](#46-remote-verification-and-workers)). Machine-to-machine protocol with its own versioning, framing and sequence numbers. |
-| `worker.report` | mutation | `worker_attempt` | `allOf(worker:execute on worker_attempt, worker_assignment on worker_attempt)` | `coordination` | - | declared: sequence check before the report is accepted | no | H on the worker listener only; M and C excluded | Preserves exact assignment, sequence, immutable commit and cleanup checks. Finalization and cleanup of an assignment already begun complete after a revocation. |
-| `worker.register` | mutation | `project` | `installation workers:manage` | - | `agents: false`, `freshLogin` | declared: project and preset checks before the write | yes | H M† C (owner decision `17802524`) | Registers a worker for a project and presets. No token is issued and no caller grants are written. |
+| `worker.poll` | mutation | none | per candidate request: `worker:execute` on the request's project for the executor, and `tests:run` on the same project for the stored submitter, evaluated separately | `remote_request`, `request_submitter` | - | declared: the assignment is recorded only after both evaluations succeed | no | H on the worker listener only; M, C and the ordinary API listener excluded | Not `collection(worker:execute)`. In better-auth the executor is an authenticated agent account; in open and token mode it is the installation actor on the worker listener; in every mode it is bound to an active registration; project and preset compatibility are checked; the assignment is recorded; each item is released separately ([section 4.6](#46-remote-verification-and-workers)). Machine-to-machine protocol with its own versioning, framing and sequence numbers. |
+| `worker.report` | mutation | `worker_attempt` | `allOf(worker:execute on worker_attempt, worker_assignment on worker_attempt)` | - | - | declared: sequence check before the report is accepted | no | H on the worker listener only; M and C excluded | Preserves exact assignment, sequence, immutable commit and cleanup checks. Work already begun is finished and cleaned up on the worker. Its reports are accepted after the submitter loses its rights or the registration loses the project or preset, and refused after the executor loses `worker:execute`; the worker keeps them. |
+| `worker.register` | mutation | `project` | `installation workers:manage` | - | `agents: false`, `freshLogin` | declared: executor, account, project and limit checks before the write | yes | H M† C (owner decision `17802524`) | Registers a worker for a project and presets. No token is issued and no caller grants are written. |
 | `worker.recovery_inspect` | read | none | `installation workers:manage` | - | - | - | no | C offline only; H and M excluded (OPEN-11) | Stopped-controller process recovery on the host. The authority is the held controller lock. The attempt lives in the worker's own journal, not in the broker's tables, so the input names it and the operation declares no resource. Opens the database read-only. |
 | `worker.recovery_reconcile` | mutation | none | `installation workers:manage` | - | - | declared: recovery assessment before the audit write | yes | C offline only; H and M excluded (OPEN-11) | As `worker.recovery_inspect`, with an ordinary opening. The held lock is checked again at the commit point. The signed audit names the local operator. |
 
@@ -752,9 +756,9 @@ result.
 | --- | --- | --- |
 | Submit | `remote_verification.submit` | `tests:run` on the project; the submitter is stored |
 | Read, cancel | `remote_verification.get`, `get_logs`, `cancel` | `tests:run` on the request (kind `remote_request`, resolves to its project and version); cancel adds `request_submitter` (the caller is the stored submitter) |
-| Assign new work | `worker.poll` | two evaluations: the executor's own context (in better-auth, an authenticated agent account holding `executor`; in open and token mode, the installation actor on the worker listener; in every mode bound to an active registration; `worker:execute` on the request's project; project and preset compatibility) and, separately, the stored submitter's current grants (`tests:run`) through an application authorization interface, without replacing the executor's context; the assignment is recorded; each item is released on its own |
+| Assign new work | `worker.poll` | two evaluations: the executor's own context (in better-auth, an authenticated agent account holding `executor`; in open and token mode, the installation actor on the worker listener; in every mode bound to an active registration and its generation, not to a session; `worker:execute` on the request's project; project and preset compatibility) and, separately, the stored submitter's current grants (`tests:run`) through an application authorization interface, without replacing the executor's context; the assignment is recorded; each item is released on its own |
 | Deliver cancellation | within the worker exchange (`worker.poll`, `worker.report`) | the persisted cancellation intent is delivered to the assignment's worker; it is not authorization to start new work |
-| Report, finalize, clean up | `worker.report` | `worker_assignment` and `worker:execute` on the attempt; exact assignment, sequence, immutable commit and cleanup checks; finalization and cleanup of an assignment already begun complete after a revocation; no new assignment is made |
+| Report, finalize, clean up | `worker.report` | `worker_assignment` and `worker:execute` on the attempt; exact assignment, sequence, immutable commit and cleanup checks; work already begun is finished and cleaned up on the worker, and no new assignment is made. The broker refuses the report of an executor that lost `worker:execute` |
 
 `collection(worker:execute)` is not a permission to assign work or to update an
 arbitrary worker's contact state. Full authority stays subject to the
@@ -1196,14 +1200,14 @@ full authority.
 
 | Row | Current operation | Disposition | Target and behaviour change |
 | --- | --- | --- | --- |
-| 12.1 | remote_verification.submit: MCP only | REPLACED BY `remote_verification.submit` | Needs `tests:run`; the per-principal submit grant written by `provision` disappears. Now on HTTP and CLI. |
-| 12.2 | remote_verification.get: MCP only | REPLACED BY `remote_verification.get` | Request resource of kind `remote_request` (OPEN-6). |
-| 12.3 | remote_verification.get_logs: MCP only | REPLACED BY `remote_verification.get_logs` | As 12.2. |
-| 12.4 | remote_verification.cancel: MCP only | REPLACED BY `remote_verification.cancel` | `request_submitter` (OPEN-5). |
-| 12.5 | remote_worker.poll: worker listener | REPLACED BY `worker.poll` | Worker listener only. Two evaluations at assignment: the executor's and the stored submitter's (OPEN-5); `workerId` selects, never authenticates (`575a4fe8` answer f). |
-| 12.6 | remote_worker.report: worker listener | REPLACED BY `worker.report` | Worker listener only. |
-| 12.7 | remote_verification.provision: CLI offline | REPLACED BY `worker.register` | Worker token file and `callerPrincipalIds` are gone (separate worker tokens removed, accepted target point 2). Becomes an online operation for a human `admin` (owner decision `17802524`). |
-| 12.8 | remote_verification.revoke_token: CLI offline | REMOVED: accepted target point 2 (separate worker tokens) | Better-auth: `account.token_revoke` on the executor agent account. Token mode: the installation token, rotated locally (14.3). Open mode has no token to revoke. |
+| 12.1 | remote_verification.submit: MCP only | REPLACED BY `remote_verification.submit` | Needs `tests:run`; the per-principal submit grant written by `provision` disappears. Now on HTTP and CLI. Built in D3-12; `submit_remote_verification` on `/mcp` is removed and `remote_verification_submit` on `/mcp/operations` replaces it. |
+| 12.2 | remote_verification.get: MCP only | REPLACED BY `remote_verification.get` | Request resource of kind `remote_request` (OPEN-6). Built in D3-12; `get_remote_verification` is removed. |
+| 12.3 | remote_verification.get_logs: MCP only | REPLACED BY `remote_verification.get_logs` | As 12.2. Built in D3-12; `get_remote_verification_logs` is removed. |
+| 12.4 | remote_verification.cancel: MCP only | REPLACED BY `remote_verification.cancel` | `request_submitter` (OPEN-5). Built in D3-12; `cancel_remote_verification` is removed. |
+| 12.5 | remote_worker.poll: worker listener | REPLACED BY `worker.poll` | Worker listener only. Two evaluations at assignment: the executor's and the stored submitter's (OPEN-5); `workerId` selects, never authenticates (`575a4fe8` answer f). Built in D3-12 as protocol 2; `POST /remote-verification/v1/poll` is removed. |
+| 12.6 | remote_worker.report: worker listener | REPLACED BY `worker.report` | Worker listener only. Built in D3-12 as protocol 2; `POST /remote-verification/v1/report` is removed. |
+| 12.7 | remote_verification.provision: CLI offline | REPLACED BY `worker.register` | Worker token file and `callerPrincipalIds` are gone (separate worker tokens removed, accepted target point 2). Becomes an online operation for a human `admin` (owner decision `17802524`). Built in D3-12; `provision` is removed. |
+| 12.8 | remote_verification.revoke_token: CLI offline | REMOVED: accepted target point 2 (separate worker tokens) | Better-auth: `account.token_revoke` on the executor agent account. Token mode: the installation token, rotated locally (14.3). Open mode has no token to revoke. `revoke-token` is removed in D3-12. |
 | 12.9 | remote_verification.inspect: CLI offline | REPLACED BY `worker.recovery_inspect` | Built in D3-12a. Needs `workers:manage`, which the local operator has through the held controller lock; the owner session and the credential of the environment are gone. CLI offline only: stopped-controller recovery (OPEN-11). The answer is an allowlisted list of attempts instead of the raw journal. |
 | 12.10 | remote_verification.reconcile: CLI offline | REPLACED BY `worker.recovery_reconcile` | As 12.9. An audit that an owner session of an earlier release signed stays valid and cannot be repeated or replaced by the operator. |
 
@@ -1276,11 +1280,11 @@ secret-safe: `config.environment_values_set`, `profile.values_set`,
 `runtime.force_stop`, `worker.register` and the 13 account and role
 operations). Operations with `freshLogin`: 13 (`knowledge.approve_memory`,
 `vault.recover_key`, `worker.register` and 10 account and role mutations).
-Rows carrying a marker in the `Needs` column: 52, all of which
-name a planned extension (`query` 5, `bounded_stream` 2, `expected_transition`
-6, `claim_holder_if_claimed` 17, `any_project` 3, `schedule_owner` 4,
+Rows carrying a marker in the `Needs` column: 54, all of which name a planned
+extension (`query` 7, `bounded_stream` 2, `expected_transition` 7,
+`claim_holder_if_claimed` 19, `any_project` 3, `schedule_owner` 4,
 `remote_request` 4, `request_submitter` 2, `secret_safe_retention` 9,
-`token_delivery` 1, `intent_origin` 1, `coordination` 10; a row may carry
+`token_delivery` 1, `intent_origin` 1, `coordination` 8; a row may carry
 several).
 
 The first draft had 139 operations (62 reads, 74 mutations, 2 waits, 1
@@ -1686,7 +1690,7 @@ Requirement forms that need a contract extension of section 1.2:
 | Bounded one-event stream | `project.wait`, `test_run.wait` |
 | Expected transition | `registration.move`, `registration.detach`, `claim.acquire`, `claim.release`, `claim.force_release`, `runtime.switch`, `user_backup.save` |
 | Secret-safe retention | the nine operations of section 4.3; token delivery for `account.token_issue` |
-| Coordination sessions | `coordination.*`, `claim.acquire`, `claim.renew`, `claim.release`, `test_run.enqueue`, `test_run.cancel`, `worker.poll` (assignment creation), `worker.report` |
+| Coordination sessions | `coordination.*`, `claim.acquire`, `claim.renew`, `claim.release`, `test_run.enqueue`, `test_run.cancel` |
 
 No general disjunction (`anyOf`) and no conditional requirement is needed:
 OPEN-4 uses `any_project` and a separate detail operation; OPEN-7 and OPEN-13
@@ -1847,9 +1851,10 @@ legacy routing/authentication; the shared peer and Origin checks precede the
 adapter, including its fixed cookie refusal. Fetch Metadata alone remains
 allowed. The server retains its 32 connections, request/header timeouts and
 shutdown owner; operations retain their 32-request owner through response
-completion and started-work settlement. Poll and report keep their original
-worker-token authentication and protocol behavior. No listener configuration
-means no mount.
+completion and started-work settlement. Poll and report kept their original
+worker-token authentication and protocol behavior until D3-12, which replaced
+them with `worker.poll` and `worker.report` and removed worker tokens. No
+listener configuration means no mount.
 
 On this port open mode now accepts no credential and returns installation
 authority; token mode accepts the installation token with that authority;
@@ -1955,7 +1960,7 @@ not prescribe execution order; the revision-5 table above does that.
 | 12 | Vault read/write/audit/key recovery, encrypted retention and mapping/AAD |
 | 13 | User schedules, artifacts and Knowledge transfer |
 | 14 | Installation backups, restore/rebind and recovery handoff |
-| 15 | Remote submitter operations, worker protocol and recovery |
+| 15 | Remote submitter operations, worker protocol and recovery (built in D3-12) |
 
 A family is done only when its old MCP tools, HTTP routes, CLI paths and
 credentials are removed in the family's own step set. Both dashboards' data

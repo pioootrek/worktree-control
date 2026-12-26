@@ -1,11 +1,12 @@
 # Full CLI crash and reboot acceptance
 
-## Schema 57 integration build
+## Integration build
 
-Only the local Linux crash test was run on this build. Use the managed build and
-`node:test:integration:remote-recovery` presets described below, with fresh
-synthetic broker and worker installations. The installation token provisions
-the worker. A scoped agent submits the request. The test checks broker replay,
+Use the managed build and `node:test:integration:remote-recovery` presets
+described below, with fresh synthetic broker and worker installations. The
+broker is in token mode. `worker register` registers the worker, which presents
+the broker's installation token, and the installation submits through
+`/mcp/operations`. The test checks broker replay,
 worker quarantine and both recovery commands: inspection of the stopped worker,
 the refusal to reconcile in the same boot, and the refusal of both while its
 controller runs. The fixture also reads the journal through the inspection
@@ -13,8 +14,8 @@ connection to verify that the commands leave it unchanged.
 
 The recovery commands need the lock of the stopped controller and no credential.
 [Owner sessions are retired](../docs/authentication.md#retire-owner-sessions-integration-branch).
-The reboot continuation below has not been repeated on this build; its recorded
-evidence is from 2026-10-26.
+The reboot continuation below has not been repeated on the integration build;
+its recorded evidence is from 2026-10-26.
 
 ## Historical baseline and results
 
@@ -66,8 +67,8 @@ The fixture reserves five ephemeral loopback ports during setup, releasing only
 its reservations before CLI bind. A competing binder causes failure, never a
 port takeover. Startup requires a freshly published access record for the live
 child PID and a successful authenticated MCP handshake. Broker and worker have
-separate private data/state roots and installation tokens, CLI-provisioned remote
-grants, and projects with launch preset `none`.
+separate private data/state roots and installation tokens, a worker registered
+through the CLI, and projects with launch preset `none`.
 
 The broker case waits for the command and descendant to start at the requested
 SHA, kills only its live broker ChildProcess with SIGKILL, then restarts the

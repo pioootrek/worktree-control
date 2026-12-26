@@ -211,10 +211,16 @@ curl --fail-with-body --cacert /tmp/wtc-example/worker-ca.pem \
 
 The DTO has `listener: "worker"`, the active mode and installation authority in
 open/token modes, or the agent's authority in better-auth mode. Missing credentials
-refuse `credential_required` outside open mode. A stored worker protocol token
-refuses `credential_not_accepted_here` in token mode and `invalid_credential` in
-better-auth mode; provider cookies refuse `provider_cookie_not_supported`. All
+refuse `credential_required` outside open mode. A worker token of an earlier
+release refuses `credential_not_accepted_here` in token mode and
+`invalid_credential` in better-auth mode; provider cookies refuse `provider_cookie_not_supported`. All
 are verified by installed `operations-worker-${mode}`.
+
+The same listener serves `worker.poll` and `worker.report` to remote
+verification workers, with the credentials above.
+[Connect a worker](remote-verification-plan.md#connect-a-worker-integration-branch)
+describes registration, the worker's configuration and credential file and the
+log codes.
 
 > **Open mode and an exposed worker port.** In `open` mode this request needs no
 > credential, so anyone who can reach the worker port and complete TLS receives
@@ -1526,10 +1532,10 @@ token that was already revoked. It leaves any replacement alone.
 An unknown token or one belonging to another account is refused.
 Use `account disable` to stop all access by the account.
 
-Remote verification workers still use a separate credential for polling
-and reporting. `remote-verification revoke-token` accepts only a worker
-credential. It cannot revoke an agent token. Likewise, `account token-revoke`
-cannot revoke a worker credential.
+A [remote verification worker](remote-verification-plan.md#connect-a-worker-integration-branch)
+has no credential of its own. In `better-auth` it signs in with the token of an
+agent account that holds `executor`. Issuing or revoking that account's token
+changes the worker's access too.
 
 | Refusal | What to check |
 | --- | --- |
@@ -1889,7 +1895,7 @@ prefix. Rotate the token if it may have leaked.
 These notes describe the move from installations created before modes existed
 (schema 25). For `0.1.1` to `0.2.0`, follow
 [Upgrade from 0.1.1 to 0.2.0](package-trial.md#upgrade-from-011-to-020). The
-unreleased integration build's explicit upgrade to schema 62 is described in
+unreleased integration build's explicit upgrade to schema 63 is described in
 [The explicit upgrade (unreleased integration build)](#the-explicit-upgrade-unreleased-integration-build).
 
 Upgrading an existing installation keeps it in `legacy` mode. The pairing link,
@@ -1946,15 +1952,15 @@ Existing routes retain their authentication. Responses describe authority as
 an informational hint; every later operation must authorize again.
 
 
-The unreleased `integration/auth-unification` build runs schema 62. An
+The unreleased `integration/auth-unification` build runs schema 63. An
 ordinary start never migrates an existing database. Check which of these
 four states applies before starting the controller.
 
 | State | Recognised by | Ordinary opening | Operator runs |
 | --- | --- | --- | --- |
-| Current | trusted fence, schema 62, upgrade marker `complete` | admitted | ordinary start |
-| Upgrade needed | trusted fence, and schema below 61 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
-| Pre-fence (the public `0.1.1` package) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish --expect <hash> --backup-dir <dir>` to reach structure 61 with a pending marker. Continue with the upgrade. |
+| Current | trusted fence, schema 63, upgrade marker `complete` | admitted | ordinary start |
+| Upgrade needed | trusted fence, and schema below 63 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
+| Pre-fence (the public `0.1.1` package) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish --expect <hash> --backup-dir <dir>` to reach structure 63 with a pending marker. Continue with the upgrade. |
 | Fenced | an unresolved or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume`; then upgrade needed |
 
 Check the inspection's `nextStep` before using the command in the table.
@@ -1968,10 +1974,10 @@ before admitting a current installation. Until then, `upgrade inspect` reports
 with the same paths. Running `upgrade apply` would fail with
 `upgrade_wrong_state`. Confirmation never changes the schema.
 
-A fresh installation is created at schema 62 with the marker `complete`. A
-schema-62 database without a marker row is corrupt and refused by the database
+A fresh installation is created at schema 63 with the marker `complete`. A
+schema-63 database without a marker row is corrupt and refused by the database
 validation, never treated as needing the upgrade. A database an earlier
-integration build completed at schema 50 through 59 is upgrade needed, but
+integration build completed at schema 50 through 62 is upgrade needed, but
 `upgrade inspect` and `upgrade apply` refuse it as `upgrade_intermediate_schema`
 before any plan or backup: such a database is disposable.
 
@@ -2144,6 +2150,9 @@ The upgrade resets the old authorization model and keeps everything else:
 - **Converted.** Each owner becomes a human account. Check the
   [one-time admin decision](#owner-accounts-at-upgrade) before applying.
 
+Remote verification brokers and workers must be upgraded together, and each
+worker [registered again](remote-verification-plan.md#upgrade-an-existing-worker-integration-branch).
+
 After a restore, run resume, inspect and apply in that order before
 recovering credentials. Recovery can clear authentication material that
 an ordinary upgrade would preserve. A new credential grants no roles.
@@ -2291,7 +2300,7 @@ stored owner sponsor. Both credential and delegation expiry apply. A sponsor
 is derived from the authenticated owner session; callers cannot supply one.
 The owner's session may expire without ending durable sponsorship. Revoking the
 owner principal blocks sponsored authority. Knowledge grants, DEV vault grants
-(release candidate only) and remote-verification grants remain independent.
+and remote-verification grants (both release candidate only) remain independent.
 Adding actions to a delegation never widens an existing credential. Issue a new
 credential with the intended ceiling; rotation can only preserve or narrow it.
 These actions assign no manager role and grant no ENV or secret access.
@@ -2806,7 +2815,7 @@ The table below describes the release candidate unless marked otherwise.
 | Cookie `/api/runtime/configuration` | `HumanConfigurationService` requires explicit profile/timeout permission, original authority and atomic revision checks |
 | Agent HTTP Knowledge and online Knowledge CLI | Individual agent credential, current principal and resource grants in `IdentityService` and `KnowledgeService` |
 | Agent MCP tools/resources | Per-request bearer resolution, session binding and shared Knowledge/runtime/configuration/verification policy; retained results reauthorize |
-| Agent remote verification | Existing submitter/project and worker/project/preset checks remain independent |
+| Agent remote verification (release candidate only) | Existing submitter/project and worker/project/preset checks remain independent. The integration branch uses the [remote verification operations](authorization-contract.md#remote-verification-and-the-worker-protocol-d3-12) with project roles |
 | Agent DEV vault (release candidate only) | Existing explicit vault grants and separate Ed25519 owner proof remain required. The integration branch uses the [Vault operations](dev-environment-vault.md#use-the-vault) with the `secrets` role |
 | Public identity bootstrap/admin, broad dashboard/runtime API, directories, ENV, TLS and storage cleanup | Denied before effects; cookies and machine tokens gain no installation authority |
 | Cookie downloads/attachments/exports, SSE (release candidate only; the integration branch uses `events.subscribe`), Godot preview, and backups/restore and schedules (release candidate only; the integration branch uses the backup and export operations) | Unsupported and denied; use converted operations or protected operator workflows |
@@ -3279,7 +3288,7 @@ backup before this explicit adoption. On the integration branch `--backup-dir`
 is required (one non-blank directory, made absolute; refused for `inspect` and
 `resume`): establishment first writes `pre-establishment-v<source schema>-<UUID>`
 there and accepts it only as this run's copy of this source, then migrates the
-structure to schema 62 with the upgrade marker `pending`. For a trusted fence,
+structure to schema 63 with the upgrade marker `pending`. For a trusted fence,
 the command checks for an [operator ID collision](#operator-id-collisions)
 before returning `changed: false`. It takes no backup and writes nothing to
 the directory. After establishment, resume or a trusted no-op, `nextStep` is
@@ -3307,7 +3316,8 @@ all restored provider passwords/tokens, native sessions, TOTP/passkeys and
 challenge authority; revokes principal credentials and all project/role/runtime
 and worker grants; advances account generations and membership revisions; releases
 leases; interrupts pending finite jobs with the existing truthful writer; and
-cancels pending remote work. Foreign keys are off in that transaction, so it
+cancels pending remote work. On the integration branch it also revokes every
+remote worker. Foreign keys are off in that transaction, so it
 deletes the dependents of what it removes itself: session evidence and issuance
 markers, passkey trust and staged passkeys, and the requester rows of the
 detailed jobs that retention trims. It retains IDs, kinds, roles, membership rows, audit,
@@ -3490,12 +3500,12 @@ Release-candidate evidence, Linux x64 only:
   baseline runs the same account flow on a new installation. Both passed on the
   candidate. See [release packaging](release-packaging.md).
   On the integration branch the `public-0.1.1` fixture needs fence establishment
-  first. At schema 62 with a pending marker, ordinary openings fail with
+  first. At schema 63 with a pending marker, ordinary openings fail with
   `upgrade_required`. The explicit upgrade converts its sole active owner to
   a human admin. The harness checks refusal of the old credentials and uses
   provider enrollment for that human. After quarantine of the converted
   database, the next upgrade must leave the admin grant absent. The `fresh`
-  fixture starts at schema 62 with a complete marker and checks that the
+  fixture starts at schema 63 with a complete marker and checks that the
   first enrolled human has no implicit admin grant.
 - **Production composition and browser.** The production-composition suite
   passed on the candidate. The account browser tests (fixture UI and a real

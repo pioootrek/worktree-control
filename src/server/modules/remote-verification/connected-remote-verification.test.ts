@@ -498,7 +498,7 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
     // The broker allows the preset; this machine's own mapping does not.
     f.mappings[0].presetIds = [];
     const refused = await f.finish((await f.submit(f.failedSha)).id);
-    expect(refused.attempt).toMatchObject({ phase: "failed", failureKind: "setup" });
+    expect(refused.attempt).toMatchObject({ phase: "failed", failureKind: "setup", errorCode: "local_mapping_forbidden" });
     expect(f.workerStore.listTestRuns()).toHaveLength(0);
     f.mappings[0].presetIds = ["node:test"];
     const local = f.workerStore.listProjects()[0];

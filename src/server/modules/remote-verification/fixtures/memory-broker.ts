@@ -26,7 +26,10 @@ export class MemoryRemoteBroker implements RemoteVerificationStore, Pick<RemoteC
     try { return operation(); } catch (error) { this.state = before; this.writes = writes; throw error; }
   }
   getRemoteWorker(id: string) { return structuredClone(this.state.workers[id] ?? null); }
-  countRemoteWorkers() { return Object.keys(this.state.workers).length; }
+  countRemoteWorkers() {
+    return Object.values(this.state.workers).filter(worker => worker.status === "active" && worker.generation > 0
+      && this.state.projects.some(project => project.workerId === worker.id)).length;
+  }
   listRemoteWorkerProjects(by: { workerId: string } | { projectId: string }) {
     return structuredClone(this.state.projects.filter(project => "workerId" in by ? project.workerId === by.workerId : project.projectId === by.projectId)
       .sort((left, right) => left.workerId < right.workerId ? -1 : 1));
@@ -35,7 +38,8 @@ export class MemoryRemoteBroker implements RemoteVerificationStore, Pick<RemoteC
     this.#write("registration");
     const previous = this.state.workers[worker.id];
     this.state.workers[worker.id] = structuredClone(worker);
-    this.state.projects = this.state.projects.filter(each => each.workerId !== project.workerId || each.projectId !== project.projectId);
+    const returning = previous?.status === "revoked";
+    this.state.projects = this.state.projects.filter(each => each.workerId !== project.workerId || (!returning && each.projectId !== project.projectId));
     if (project.presetIds.length > 0) this.state.projects.push(structuredClone(project));
     if (!previous || previous.generation === worker.generation) return;
     for (const attempt of this.state.attempts) {

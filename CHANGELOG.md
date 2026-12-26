@@ -34,6 +34,20 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ### Changed
 
+- **Breaking: remote verification uses the shared operations on the
+  authorization integration branch.** Workers have no token or grants of their
+  own. An administrator registers each one for a project and its presets, with
+  `worktree-control worker register`, the `worker_register` MCP tool or the
+  project's workers view. A worker signs in as an agent account holding
+  `executor` in `better-auth`, and with the installation token in `token` mode.
+  Submitting needs `tests:run`, and only the submitter can cancel. Worker
+  protocol 2 (`worker.poll`, `worker.report`) replaces
+  `/remote-verification/v1/`, so upgrade broker and worker together and register
+  each worker again; the upgrade to schema 63 cancels pending remote work.
+  `remote-verification submit|status|logs|cancel` and the
+  `remote_verification_*` tools on `/mcp/operations` replace the remote tools on
+  `/mcp`. `remote-verification provision` and `revoke-token` are removed. See
+  [connect a worker](docs/remote-verification-plan.md#connect-a-worker-integration-branch).
 - **Breaking: worker recovery needs no owner session on the authorization
   integration branch.** `remote-verification inspect` and `reconcile` work again
   on a stopped controller: whoever holds its lock is the authority, and no
@@ -200,7 +214,7 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   prints a notice. The backup catalogue accepts and protects
   `pre-upgrade-v<n>-<UUID>` and `pre-establishment-v<n>-<UUID>`; operators
   remove them. See
-  [the unreleased upgrade procedure](docs/package-trial.md#unreleased-integration-build-the-explicit-upgrade-to-schema-62).
+  [the unreleased upgrade procedure](docs/package-trial.md#unreleased-integration-build-the-explicit-upgrade-to-schema-63).
 
 - In a Node.js project, an invalid `scripts/worktree-control-presets.json` now
   fails Node.js preset discovery. Before, only Godot projects read the file.

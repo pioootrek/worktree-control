@@ -1022,6 +1022,20 @@ describe("project reads client: every registration through project.status pages"
     expect(sent(fetch, 1).body).toEqual({ projectId: "alpha", compact: true, afterRegistrationId: "a0015" });
   });
 
+  it("keeps the workers of a detailed answer, and takes them in no other form", async () => {
+    const worker = { workerId: "office", name: "Office", presetIds: ["node:test"], lastContactAt: null, connected: false, ready: false, accountId: null };
+    for (const workers of [[], [worker]]) {
+      stub(() => detailPage("a", 1, false, { workers }));
+      expect((await projectStatus(installation, "alpha")).workers).toEqual(workers);
+    }
+    stub(() => detailPage("a", 1, false));
+    expect(await projectStatus(installation, "alpha")).not.toHaveProperty("workers");
+    stub(() => detailPage("a", 1, false, { workers: [{ ...worker, path: "/srv/hidden" }] }));
+    await expect(projectStatus(installation, "alpha")).rejects.toMatchObject({ reason: "malformed_response" });
+    stub(() => pageOf([summary("a")], false, { compact: true, workers: [] }));
+    await expect(projectRegistrations(session, "alpha", { compact: true })).rejects.toMatchObject({ reason: "mismatched_response" });
+  });
+
   it("refuses a page of the other form, about another project or with a detail among summaries", async () => {
     const cases: [boolean, Handler, string][] = [
       [true, () => pageOf([summary("a")], false), "mismatched_response"],

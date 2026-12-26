@@ -35,8 +35,8 @@ Existing areas include projects, reservations, runtime, verification,
 environments, status, dashboard queries, identity, authentication, knowledge
 and the Godot Web preview (`modules/godot-web`, static server under
 `infrastructure/godot-web`).
-Remote verification has request/attempt and workspace foundations, without a
-connected-worker execution flow. Add further worker or coordination modules
+Remote verification is experimental: a broker side behind the operations
+registry and an outbound worker loop. Add further worker or coordination modules
 with their first implemented workflow. Do not create empty modules or generic
 extension frameworks for backlog ideas.
 
