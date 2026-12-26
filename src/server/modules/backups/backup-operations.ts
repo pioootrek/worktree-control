@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { z } from "zod";
 import type { BackupCopyDto, BackupJobDto } from "@/shared/contracts/backup-results";
 import { backupLimitSchema, isMaintenanceBackupId, type BackupLimit } from "@/shared/contracts/backups";
-import { createControllerBackup } from "@/server/controller-backup";
+import { createControllerBackup, type ControllerBackupManifest } from "@/server/controller-backup";
 import { privateDirectory, syncDirectory } from "@/server/private-storage";
 import { BackupCatalog, manifestBytes } from "./catalog";
 import { BackupError, backupPolicySchema, type BackupPolicy } from "./policy";
