@@ -86,7 +86,8 @@ export function BackupsSection({ token }: { token: string }) {
     return { data: { ...data, readAt: Date.now() }, status, input, statusError };
   }, [credential]);
   const apply = useCallback((result: Awaited<ReturnType<typeof load>>) => {
-    setOverview(result.data); setOperation(result.status); setRetry(result.input); setError(null);
+    // A known request answers a repeat with its first answer, so only one without a record is worth repeating.
+    setOverview(result.data); setOperation(result.status); setRetry(result.status ? null : result.input); setError(null);
     if (result.statusError) fail(result.statusError);
   }, [fail]);
   const refresh = useCallback(async () => {
@@ -124,7 +125,7 @@ export function BackupsSection({ token }: { token: string }) {
     const options = { idempotencyKey: input.idempotencyKey };
     const data = input.request === "create" ? await backupOperation(credential, "backup.create", {}, options)
       : await backupOperation(credential, "backup.restore", { backupId: input.backupId, confirmation: RESTORE_CONFIRMATION }, options);
-    if (current()) { setOperation(data); setPreview(null); }
+    if (current()) { setOperation(data); setRetry(null); setPreview(null); }
     if (input.request === "create") await refresh();
   });
 
