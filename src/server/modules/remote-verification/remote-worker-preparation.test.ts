@@ -213,10 +213,6 @@ snapshots:
   const store = new SqliteStateStore(join(root, "worker.sqlite3"));
   cleanup.push(async () => store.close());
   const local = store.addProject({ name: "Fixture", repositoryPath: human, port: 3199, executable: "", args: [], launchPreset: "none" });
-  store.saveRemotePrincipal({ id: "principal", kind: "worker", status: "active" }, "fixture");
-  store.saveRemoteWorker({ id: "worker", name: "Fixture", principalId: "principal", status: "active", lastContactAt: null }, "fixture");
-  store.saveRemoteProjectIdentity({ id: "project", name: "Fixture", sourceRemote: "origin", status: "active" }, "fixture");
-  store.saveRemoteWorkerProjectGrant({ workerId: "worker", projectId: "project", localProjectId: local.id, presetIds: ["node:test"], revokedAt: null }, "fixture");
   const policy: RemoteDependencySetupPolicy = { kind: "pnpm", nodeExecutable: process.execPath, nodeVersion: process.versions.node,
     pnpmEntryPoint: pnpm.path, pnpmVersion: pnpm.version, scripts: "trusted-repository" };
   const mapping = { projectId: "project", localProjectId: local.id, sourceCachePath: cache, sourceRemote: "origin", presetIds: ["node:test"], dependencySetup: policy as RemoteDependencySetupPolicy | undefined, preparationTimeoutMs: 15_000 };
@@ -233,7 +229,7 @@ snapshots:
   let assignment: RemoteAssignment | null = null;
   let cancelAttempt: string | null = null;
   const worker = new RemoteVerificationWorker("worker", store.remoteConnection, jobs, id => store.getTestRun(id), execution, {
-    poll: async () => ({ version: 1, assignments: assignment ? [assignment] : [], cancellations: cancelAttempt ? [cancelAttempt] : [] }),
+    poll: async () => ({ version: 2, assignments: assignment ? [assignment] : [], cancellations: cancelAttempt ? [cancelAttempt] : [] }),
     report: async report => { reports.push(report); },
   });
   cleanup.push(() => worker.close());
