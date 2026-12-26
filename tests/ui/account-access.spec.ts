@@ -134,6 +134,7 @@ const VIEWS: ReadonlyArray<{ id: string; label: TranslationKey; allowed: Allowed
   { id: "knowledge", label: "knowledge.title", allowed: needs("knowledge:read"), denied: "knowledge:read" },
   { id: "vault", label: "dashboard.navVault", allowed: usesVault, denied: "secrets:read" },
   { id: "exports", label: "dashboard.navExports", allowed: usesExports, denied: "knowledge:export" },
+  { id: "backups", label: "backups.title", allowed: needsAll("backups:manage"), denied: "backups:manage" },
   { id: "system", label: "layout.system", allowed: readsAnything, denied: "project:read" },
   { id: "accounts", label: "accountAdmin.title", allowed: needsAll("accounts:manage"), denied: "accounts:manage" },
   { id: "roles", label: "account.tab.roles", allowed: both(forKind("account"), needs("roles:manage")), denied: "roles:manage" },
@@ -155,7 +156,6 @@ const MENUS: ReadonlyArray<{ registration: string; path: string; branch: string;
 ];
 
 const button = (scope: Page | Locator, key: TranslationKey) => scope.getByRole("button", { name: en(key), exact: true });
-const heading = (page: Page, key: TranslationKey) => page.getByRole("heading", { name: en(key), exact: true, level: 2 });
 const tests = (page: Page) => page.locator("[data-tests-dashboard]");
 const run = (page: Page, runId: string) => tests(page).locator(`[data-test-result="${runId}"]`);
 const ofRun = (key: "testView.detailsFor" | "tests.cancelFor") => ({ name: en(key, { name: "test", branch: "main" }), exact: true });
@@ -261,6 +261,13 @@ const CONTROLS: readonly ControlGroup[] = [
     ],
   },
   {
+    view: "backups", anchor: page => page.locator("[data-backups-view]"),
+    rows: [
+      ["make a copy", needsAll("backups:manage"), page => page.locator("[data-backup-create]")],
+      ["restore a copy", needsAll("backups:manage"), page => page.locator("[data-backup-open]")],
+    ],
+  },
+  {
     view: "system", anchor: page => page.locator("[data-system-view]"),
     rows: [
       ["the server count", readsAnything, page => page.locator("[data-system-capacity] [data-capacity-usage]")],
@@ -268,7 +275,6 @@ const CONTROLS: readonly ControlGroup[] = [
       ["the MCP sessions", needsAll("diagnostics:read"), page => page.locator("[data-mcp-sessions]")],
       ["the test queue", not(needsAll("settings:write")), page => page.locator("[data-test-queue-usage]")],
       ["the test queue's limit", needsAll("settings:write"), page => button(page, "tests.openSettings")],
-      ["installation backups", forKind("installation"), page => heading(page, "backups.title")],
     ],
   },
   {

@@ -25,7 +25,9 @@ const FiguresLoading = () => <ViewLoading shape="figures" />;
 export const VaultView = dynamic(() => orUnavailable(import("@/features/dev-vault/vault-view").then(part => part.VaultView)), { ssr: false, loading: TableLoading });
 export const ExportsView = dynamic(() => orUnavailable(import("@/features/exports/exports-view").then(part => part.ExportsView)), { ssr: false, loading: TableLoading });
 export const TelemetryDashboard = dynamic(() => orUnavailable(import("@/features/telemetry/telemetry-dashboard").then(part => part.TelemetryDashboard)), { ssr: false, loading: FiguresLoading });
-export const BackupsSection = dynamic(() => orUnavailable(import("@/features/backups/backups-section").then(part => part.BackupsSection)), { ssr: false, loading: TableLoading });
+export const BackupsView = dynamic(() => orUnavailable(import("@/features/backups/backups-view").then(part => part.BackupsView)), { ssr: false, loading: FiguresLoading });
+/** Only for a session whose backups were open, so its code is there although the controller stops; it shows nothing. */
+export const RestoreWatch = dynamic(() => import("@/features/backups/backups-view").then(part => part.RestoreWatch, () => () => null), { ssr: false });
 export const AccountAdministration = dynamic(() => orUnavailable(import("@/features/account-admin/account-administration").then(part => part.AccountAdministration)), { ssr: false, loading: TableLoading });
 export const ProjectRolesView = dynamic(() => orUnavailable(import("@/features/account-admin/project-roles").then(part => part.ProjectRolesView)), { ssr: false, loading: TableLoading });
 export const AccountSecurity = dynamic(() => orUnavailable(import("@/features/account/account-security").then(part => part.AccountSecurity)), { ssr: false, loading: TextLoading });

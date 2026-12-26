@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, CheckCircle2, Info, X } from "lucide-react";
+import { AlertTriangle, ArrowRight, CheckCircle2, Info, RotateCcw, X } from "lucide-react";
 
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -22,18 +22,29 @@ export function ShellBanners({ open, workspace: { data } }: { open: boolean; wor
 }
 
 /** Why what is on the page is not current or not complete, and what went wrong. */
-export function ShellAlerts({ workspace, ofProjects, removed, notFound }: {
+export function ShellAlerts({ workspace, ofProjects, removed, notFound, restoring, onBackups }: {
   workspace: Workspace;
   ofProjects: boolean;
   /** The name of the registration that was on screen until it was not listed any more. */
   removed: string | null;
   /** The address names a project that is not listed. */
   notFound: boolean;
+  /** An accepted restore stops the controller: what cannot be read meanwhile is no failure. */
+  restoring: boolean;
+  /** Opens the backups with the way back; null while they are open. */
+  onBackups: (() => void) | null;
 }) {
   const { t } = useI18n();
   const { refreshFailure, error, loading, incompleteProjects } = workspace;
   return <>
-    {refreshFailure && (
+    {restoring && onBackups && (
+      <Alert role="status" data-restoring>
+        <RotateCcw aria-hidden />
+        <AlertTitle>{t("backups.restoring.title")}</AlertTitle>
+        <AlertDescription className="grid justify-items-start gap-2"><span>{t("backups.restoring.what")}</span><Button type="button" variant="outline" size="sm" onClick={onBackups}>{t("backups.restoring.open")}<ArrowRight aria-hidden /></Button></AlertDescription>
+      </Alert>
+    )}
+    {refreshFailure && !restoring && (
       // Fixed text per failure kind: whether projects are hidden or the last successful read stays, and how to retry.
       <Alert variant={refreshFailureHidesProjects(refreshFailure) ? "destructive" : "warning"} data-refresh-failure={refreshFailure}>
         <AlertTriangle aria-hidden />

@@ -796,8 +796,8 @@ Every backup operation needs `backups:manage` on the installation:
 | --- | --- |
 | The local operator | The CLI, with a running or a stopped controller |
 | The installation token, in `token` mode | Dashboard, API and MCP |
-| Anyone who reaches the listeners, in `open` mode | API and MCP, without a credential |
-| A person's account with the `admin` role, in `better-auth` mode | API, with the browser sign-in |
+| Anyone who reaches the listeners, in `open` mode | Dashboard, API and MCP, without a credential |
+| A person's account with the `admin` role, in `better-auth` mode | Dashboard and API, with the browser sign-in |
 
 No project role grants it. Agent accounts cannot hold `admin`, so no agent
 reaches backups in `better-auth` mode. In `open` mode everything that can reach
@@ -808,8 +808,9 @@ A controller in `legacy` mode serves no backup operation to anyone, the CLI
 included. The schedule still runs, and the commands for a stopped controller
 still work.
 
-The dashboard shows **System → Installation backups** only when you signed in
-with the installation token. It does not offer backups to accounts.
+The dashboard shows **Installation backups** (`g` `b`) to the installation token,
+in `open` mode and to an account with `backups:manage`. See
+[Installation backups](https://github.com/pioootrek/worktree-control/blob/main/docs/dashboard.md#installation-backups).
 
 ### Commands and routes
 
@@ -896,6 +897,11 @@ Claims are released and running tests are interrupted. The controller stops its
 managed servers, replaces the data and **exits. It stays stopped until someone
 with a shell on the host resumes it.** Do not start without that shell.
 
+The dashboard can restore a catalogued copy when `--backup-ui-actions` includes
+`restore`. It lists the host commands before you confirm; copy them. The open tab
+keeps them, but while the controller is stopped the page cannot be opened or
+reloaded.
+
 **Before you start.** If the installation still works, make a copy of it and
 wait for `succeeded`. That copy is your way back.
 
@@ -949,7 +955,7 @@ wait for `succeeded`. That copy is your way back.
    or `better-auth`, and you choose it now; the restore does not. A resume
    leaves the [explicit upgrade](docs/authentication.md#the-explicit-upgrade-unreleased-integration-build)
    pending, also for a copy that was up to date, so run it before you create any
-   credential. `auth token generate` is for `token` mode. In `better-auth`, mode
+   credential. `auth token generate` is for `token` mode. In `better-auth` mode,
    [appoint an administrator](docs/authentication.md#appoint-an-installation-administrator)
    and [restore sign-in](docs/authentication.md#enroll-or-recover-a-human-account-integration-branch)
    instead. If systemd refuses to start the service because it was started too
@@ -1126,19 +1132,19 @@ worktree-control backup remote retry BACKUP_ID --generation <next-generation>
 ```
 
 Both need the running controller. The API and MCP offer the same as
-`backup.remote_status` and `backup.remote_retry`; the dashboard does not show
-remote transfer. Status separates local success from remote confirmation and
-always says recovery `not-measured`. Data age uses the local admission time, not
-the end of the upload. Automatic attempts are bounded per round. An explicit
-retry raises the reported `retryGeneration` by one and starts a new bounded
-round; repeating an accepted generation returns its state. After a crash, an
-unknown last attempt is reconciled first, without a new upload. Sources that are
-pending or failed stay protected from local retention, also while transfer is
-off. Their limit refuses new catalogue copies before copying and never deletes
-pending data to make room. Copies in a directory you name stay available for
-rescue. The history of confirmed receipts is compacted only after the source and
-its durable service operation are retired, and the latest confirmation stays
-visible.
+`backup.remote_status` and `backup.remote_retry`; the dashboard shows the
+transfers under **Off this host**, where a failed one can be tried again. Status
+separates local success from remote confirmation and always says recovery
+`not-measured`. Data age uses the local admission time, not the end of the
+upload. Automatic attempts are bounded per round. An explicit retry raises the
+reported `retryGeneration` by one and starts a new bounded round; repeating an
+accepted generation returns its state. After a crash, an unknown last attempt is
+reconciled first, without a new upload. Sources that are pending or failed stay
+protected from local retention, also while transfer is off. Their limit refuses
+new catalogue copies before copying and never deletes pending data to make room.
+Copies in a directory you name stay available for rescue. The history of
+confirmed receipts is compacted only after the source and its durable service
+operation are retired, and the latest confirmation stays visible.
 
 `service install --refresh` keeps and checks the installed local and remote
 settings you leave out; an explicit option replaces only that setting. Use

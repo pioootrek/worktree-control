@@ -1,5 +1,5 @@
 import {
-  BookOpen, CalendarClock, ChartNoAxesGantt, FlaskConical, Gauge, GitBranch, HardDrive, KeyRound, ScrollText, ShieldCheck, SlidersHorizontal, UserCog, Users, type LucideIcon,
+  Archive, BookOpen, CalendarClock, ChartNoAxesGantt, FlaskConical, Gauge, GitBranch, HardDrive, KeyRound, ScrollText, ShieldCheck, SlidersHorizontal, UserCog, Users, type LucideIcon,
 } from "lucide-react";
 import type { ComponentType } from "react";
 
@@ -8,6 +8,7 @@ import type { WorkspaceSession } from "@/features/dashboard/workspace-session";
 import type { TranslationKey } from "@/i18n/messages";
 import type { Permission } from "@/shared/contracts/operations";
 import { AccountsPage, RolesPage, SecurityPage } from "./accounts-page";
+import { BackupsPage } from "./backups-page";
 import { ConfigurationPage } from "./configuration-page";
 import { ExportsPage } from "./exports-page";
 import { SystemPage } from "./system-page";
@@ -63,6 +64,7 @@ export const VIEWS: readonly ViewDef[] = [
     offered: either(inAnyProject("knowledge:export", "attachments:read"), inInstallation("backups:manage")),
     Page: ExportsPage,
   },
+  { id: "backups", icon: Archive, label: "backups.title", key: "b", ofProjects: false, offered: inInstallation("backups:manage"), permission: "backups:manage", Page: BackupsPage },
   {
     id: "system", icon: Gauge, label: "layout.system", key: "s", ofProjects: false, permission: "project:read",
     // Whoever reads a project sees how many servers and tests may run.

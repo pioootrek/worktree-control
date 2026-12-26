@@ -1,6 +1,6 @@
 ---
 audience: "people using the Worktree Control dashboard"
-last_reviewed: "2026-12-24"
+last_reviewed: "2026-12-26"
 source_of_truth: "views, project choice, command palette, keyboard shortcuts, copying and comparisons in the dashboard"
 status: "active"
 ---
@@ -26,7 +26,8 @@ The sidebar lists the views your session may use.
 | **Knowledge** | Read and write tasks, discussions and memory | `g` `k` |
 | **DEV vault** | Keep development credentials of one registration: read, copy, change and compare its entries. See the [Vault guide](dev-environment-vault.md#use-the-dashboard) | `g` `v` |
 | **Exports** | Set up regular exports of project discussions, read and download their files. See [Exports](#exports) | `g` `e` |
-| **System** | Check the server limit, MCP sessions, the test queue and backups | `g` `s` |
+| **Installation backups** | See whether the installation is backed up, make a backup and restore one. See [Installation backups](#installation-backups) | `g` `b` |
+| **System** | Check the server limit, MCP sessions and the test queue | `g` `s` |
 | **Accounts** | See accounts. A signed-in administrator can also change them | `g` `u` |
 | **Roles** | Grant and revoke project roles. Accounts only | `g` `o` |
 
@@ -45,8 +46,8 @@ where a permission would help, names it.
 
 The list at the top selects one registration or **All projects**. Type to
 search by name or path. **Refresh list** and **Manage projects** are at the
-end of the list. Knowledge, Exports, System, Accounts, Roles and Security do not use
-this choice.
+end of the list. Knowledge, Exports, Installation backups, System, Accounts, Roles
+and Security do not use this choice.
 
 An address that names a registration opens it. If your session cannot see that
 registration, the page says **The project in this address was not found** and
@@ -149,6 +150,44 @@ view shows those options.
 - **Clean up export files** needs `backups:manage`. It lists files without
   their owner, project or path, and deletes one after a confirmation. This
   cannot be undone.
+
+## Installation backups
+
+**Installation backups** holds copies of the whole installation, not of one
+project. It appears with the installation token, in `open` mode and for an
+account with `backups:manage`. The host's operator decides where backups go, how
+often they are made and what may be done from the browser, with the
+[start options](../README.md#optional-installation-backups). **Rules** shows
+these settings and the command that changes them.
+
+The first sentence says how old the last good backup is and whether something
+needs attention. What someone has to act on is listed below it, with what to do.
+Then come the schedule, the last good backup and the copy off this host, and for
+each of the last 14 days whether there is a good backup to return to. Select a
+day to see its backups alone in the list.
+
+- **Back up now** makes a copy. You can leave the view meanwhile; the tab
+  remembers the request until its outcome is known, also after a reload. If the
+  answer was lost, the page keeps asking for the request and lets you send the
+  same one again. If the controller has no record of it once the time for making
+  one is over, the page says that the request was not accepted.
+- **Off this host** shows the encrypted transfers. A failed one can be tried
+  again. A confirmed transfer is not proof that a restore works.
+- **Restore…** opens a page for one backup. The controller reads the whole copy
+  first, which may take minutes; you can go back to the list meanwhile.
+
+A restore replaces every project, account and record, stops all servers and
+tests, and ends every session, token and password. The controller then stays
+stopped until someone runs a few commands on the host. The page lists them
+before you confirm: copy them first, because the page cannot be opened again
+until the controller runs. After the restore is accepted, a controller that does
+not answer is expected, also when an HTTPS proxy in front of it reports that. If
+something answers but does not say what became of the restore, the page says so
+and names the commands to check it on the host. If the controller refuses the
+backup itself, because it is damaged, changed or gone, check it again or choose
+another. If the restore could not start, the page says that it failed or was
+interrupted; the data are then unchanged, but check on the host whether the
+controller still runs.
 
 ## Copy and compare
 

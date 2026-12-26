@@ -704,8 +704,8 @@ The `backup.*` operations need installation `backups:manage`:
 Released versions accepted only the installation token over the network, so
 `open` mode could not reach installation backups. It can now read and preview
 them, and create or restore where the operator of the host allows it with
-`--backup-ui-actions`. The dashboard shows them only to a sign-in with the
-installation token.
+`--backup-ui-actions`. The dashboard shows them to every session that has
+`backups:manage`: the installation token, `open` mode and an `admin` account.
 
 A copy and a restore run after their answer. The controller records who asked,
 never the credential or the session, and checks that principal's permission
@@ -1091,10 +1091,10 @@ controller requires sign-in when you reload an open dashboard, the 401
 ends that draft session. A temporary connection failure preserves it.
 
 When the installation session ends, the dashboard closes its dialogs and
-discards unsent form edits. A submitted backup request can outlive the
-session. The tab keeps its retry information so you can check the outcome
-and retry with the same request key after reconnecting with the same
-credential. Close the tab to discard its session storage. The
+discards unsent form edits. A create or restore request can outlive the
+session. The tab keeps its key, never a credential, so that after you sign in
+again as the same account, or again with installation access, you can ask what
+became of it. Close the tab to discard its session storage. The
 [Exports view](dashboard.md#exports) uses the same session and no credential of
 its own. The dashboard removes the one an earlier version stored.
 
@@ -2806,7 +2806,7 @@ The table below describes the release candidate unless marked otherwise.
 | Agent remote verification | Existing submitter/project and worker/project/preset checks remain independent |
 | Agent DEV vault (release candidate only) | Existing explicit vault grants and separate Ed25519 owner proof remain required. The integration branch uses the [Vault operations](dev-environment-vault.md#use-the-vault) with the `secrets` role |
 | Public identity bootstrap/admin, broad dashboard/runtime API, directories, ENV, TLS and storage cleanup | Denied before effects; cookies and machine tokens gain no installation authority |
-| Cookie downloads/attachments/exports, SSE (release candidate only; the integration branch uses `events.subscribe`), Godot preview, backups/restore and schedules | Unsupported and denied; use converted operations or protected operator workflows |
+| Cookie downloads/attachments/exports, SSE (release candidate only; the integration branch uses `events.subscribe`), Godot preview, and backups/restore and schedules (release candidate only; the integration branch uses the backup and export operations) | Unsupported and denied; use converted operations or protected operator workflows |
 | Agent attachments/exports/schedules | Only existing explicit Knowledge permissions and resource checks; no runtime right implies them |
 | Protected Unix admin socket | OS owner channel; provider/mode maintenance, project registration and current-owner identity administration on the same store |
 | Protected stopped CLI and recovery | Both singleton locks, current owner credential where required, protected fence preflight and existing recovery operations |
@@ -3102,8 +3102,8 @@ session cookie. Accounts can also use storage, logs, configuration, project
 management, the Godot Web preview and the
 [DEV vault](dev-environment-vault.md#use-the-dashboard) and the
 [Exports view](dashboard.md#exports), as far as their permissions allow.
-The dashboard does not offer installation backups to accounts. An `admin`
-account reaches them through the
+An account with `backups:manage` (the `admin` role) also has the
+[Installation backups](dashboard.md#installation-backups) view, on the same
 [backup operations](#copy-and-restore-the-installation-integration-branch).
 Account mode of the release candidate excludes runtime downloads, ENV and DEV vault administration, backups,
 schedules, project registration and settings, Godot Web preview, and the broad

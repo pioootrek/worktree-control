@@ -932,7 +932,11 @@ test("the details hold every fact with its copy, and a click on the row opens th
   await dialog.getByRole("button", { name: "Copy port", exact: true }).click();
   await expect.poll(async () => (await copied()).at(-1)).toBe("3000");
   await expect(dialog.getByText("Claim ID", { exact: true })).toHaveCount(0);
+  // The tooltip of the button under the pointer would take the Escape that is meant for the dialog.
+  await page.mouse.move(0, 0);
+  await expect(page.locator('[data-slot="tooltip-content"]')).toHaveCount(0);
   await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
   await expect(rowOf(page, "main")).toBeFocused();
   expect(errors).toEqual([]);
 });

@@ -23,6 +23,7 @@ import { useI18n } from "@/i18n/provider";
 import { readStoredValue, writeStoredValue } from "@/lib/browser-storage";
 import { AppHeader } from "./app-header";
 import { AppSidebar } from "./app-sidebar";
+import { RestoreElsewhere } from "./backups-page";
 import { currentWorktree } from "./current-worktree";
 import { ProjectCombobox } from "./project-combobox";
 import { ShellCommands } from "./shell-commands";
@@ -64,6 +65,14 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
   const linked = current.ofProjects ? address.project : null;
   const wanted = useMemo(() => [linked, choice].filter(id => id !== null), [choice, linked]);
   const [testForm, setTestForm] = useState<string | null>(null);
+  /** An accepted restore stops the controller on purpose, so its silence is no failure. */
+  const [restoring, setRestoring] = useState(false);
+  /** This tab asked for a restore whose end is not known. */
+  const [restoreFollowed, setRestoreFollowed] = useState(false);
+  const onRestoring = useCallback((stopping: boolean | null, followed: boolean) => {
+    if (stopping !== null) setRestoring(stopping);
+    setRestoreFollowed(followed);
+  }, []);
   const [resourceView, setResourceView] = useState("storage");
   const [sidebarOpen, setSidebarOpen] = useState(() => readStoredValue(window.localStorage, SIDEBAR_STORAGE) !== "collapsed");
   const changeSidebar = useCallback((open: boolean) => {
@@ -168,6 +177,8 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
   /** What an account that lists no registration still has here: values by the registration's ID, and the Vault's key. */
   const useful = account !== null && ((view === "configuration" || view === "vault") && (offered(access.any("secrets:read")) || offered(access.any("secrets:write")))
     || view === "vault" && offered(access.installation("vault:recover")));
+  /** Not while they are loading or no longer offered, as after the account lost its permission. */
+  const backupsShown = view === "backups" && !loading && views.includes(current);
   let content: ReactNode;
   if (loading) {
     content = <ViewLoading shape="table" label={t("dashboard.connecting")} />;
@@ -187,7 +198,7 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
     content = (
       <current.Page session={session} installation={installation} account={account} workspace={workspace} actions={actions} all={all} selected={selected} shown={shown}
         selectionKey={all ? ALL_PROJECTS : selected?.project.id} testForm={testForm} setTestForm={setTestForm} resources={{ view: resourceView, setView: setResourceView }}
-        openLogs={openLogs} openView={openView} takeSearchFocus={takeSearchFocus} rolesProject={address.rolesProject} openProjectDialog={manageable ? openProjectDialog : null} />
+        openLogs={openLogs} openView={openView} takeSearchFocus={takeSearchFocus} rolesProject={address.rolesProject} onRestoring={onRestoring} openProjectDialog={manageable ? openProjectDialog : null} />
     );
   }
 
@@ -200,7 +211,7 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
           <AppSidebar views={sidebarViews} view={view} onOpen={openView}
             scope={!current.ofProjects ? t(current.label) : all ? t("projectSwitcher.all") : selected?.project.name ?? t("projectSwitcher.none")} />
           <main className="min-w-0 flex-1">
-            <AppHeader title={t(current.label)} titleRef={heading} open={session.kind === "open"} failure={refreshFailure}
+            <AppHeader title={t(current.label)} titleRef={heading} open={session.kind === "open"} failure={restoring ? null : refreshFailure} restoring={restoring}
               project={current.ofProjects && projects.length > 0 && (
                 <ProjectCombobox projects={projects} groups={registryProjects} views={registryViews} value={all ? ALL_PROJECTS : selected?.project.id ?? null} triggerRef={projectTrigger}
                   onChoose={chooseProject} onRefresh={workspace.refreshList} onManage={manageable ? () => openProjectDialog("manage", { trigger: projectTrigger.current }) : undefined} />
@@ -208,12 +219,13 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
               menu={<UserMenu who={who} summary={loading ? undefined : dashboardSummary(locale, workspace.runningCount, projects.length)} theme={theme} onSecurity={views.some(({ id }) => id === "security") ? () => openView("security") : undefined} onSignOut={signOut} />} />
             <ShellBanners open={session.kind === "open"} workspace={workspace} />
             <div className="mx-auto grid max-w-[1460px] min-w-0 grid-cols-1 gap-4 px-3 py-4 sm:px-4 lg:px-6">
-              <ShellAlerts workspace={workspace} ofProjects={current.ofProjects} removed={removed}
+              <ShellAlerts workspace={workspace} ofProjects={current.ofProjects} removed={removed} restoring={restoring} onBackups={view === "backups" ? null : () => openView("backups")}
                 notFound={!loading && !projectsUnavailable && incompleteProjects.length === 0 && removed === null && linked !== null && linked !== onScreen} />
               <UnsavedChangesProvider value={guard}>{content}</UnsavedChangesProvider>
             </div>
           </main>
           <ShellNotice workspace={workspace} />
+          {restoreFollowed && !backupsShown && <RestoreElsewhere session={session} account={account} workspace={workspace} onRestoring={onRestoring} />}
           {dialog}
           {unsavedDialog}
         </SidebarProvider>

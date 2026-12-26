@@ -95,6 +95,7 @@ const OTHER_STARTS: Array<[view: string, own: string[], scan: string[], left: st
   ["logs", ["config.read api"], [], scanOf("api")],
   ["vault", [], [], ["config.read api", ...scanOf("api")], ["vault.list api"]],
   ["exports", [], [], ["config.read api", ...scanOf("api")], ["user_backup.overview"]],
+  ["backups", [], [], ["config.read api", ...scanOf("api")], ["backup.overview", "backup.remote_status"]],
 ];
 for (const [view, own, scan, left, mounted = []] of OTHER_STARTS) {
   test(`a session that starts in ${view} reads only what this view shows`, async ({ page }) => {
