@@ -279,7 +279,8 @@ describe("one request per key", () => {
     expect(await f.call(id, f.world.operator(), inputs[id], "key-1")).toMatchObject({ ok: true, replayed: false });
     const [record] = [...f.idempotency.entries.values()];
     expect(record!.fingerprint).toMatch(/^hmac-sha256:v1:[0-9a-f]{64}$/);
-    expect(JSON.stringify([...f.idempotency.entries.values()])).not.toMatch(/secret|ada|key-1/);
+    // A whole word: a random ID can hold the three letters.
+    expect(JSON.stringify([...f.idempotency.entries.values()])).not.toMatch(/secret|\bada\b|key-1/);
   });
 
   it.each(repeated)("%s reports a refusal before the commit as not started and a failure after it as unknown", async id => {
