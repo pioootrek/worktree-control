@@ -810,7 +810,7 @@ still work.
 
 The dashboard shows **Installation backups** (`g` `b`) to the installation token,
 in `open` mode and to an account with `backups:manage`. See
-[Installation backups](docs/dashboard.md#installation-backups).
+[Installation backups](https://github.com/pioootrek/worktree-control/blob/main/docs/dashboard.md#installation-backups).
 
 ### Commands and routes
 
