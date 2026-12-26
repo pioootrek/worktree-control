@@ -16,6 +16,7 @@ import { cn } from "@/lib/utils";
 import type { RestoreJobDto } from "@/shared/contracts/backup-results";
 import { countForm, restoreEnded, type BackupEntry, type SessionMode } from "./backup-model";
 import { openText } from "./backup-texts";
+import type { Contact } from "./contact";
 import { Command, CopyDate, Elapsed, useMoment } from "./parts";
 import type { CopyCheck } from "./use-check";
 import type { Tracked } from "./use-tracked";
@@ -150,10 +151,10 @@ function CheckState({ check, onCheck }: { check: CopyCheck | null; onCheck: () =
 const STAGES = ["accepted", "stopping", "replacing", "host"] as const;
 type Stage = (typeof STAGES)[number];
 
-/** How far the restore is. Once the controller has stopped nobody can tell, so what follows is said as expected and not as seen. */
-function stageOf(job: RestoreJobDto, silent: boolean): { at: number; seen: boolean } {
-  if (silent) return { at: 2, seen: false };
-  return { at: job.state === "requested" || job.state === "maintenance" ? 1 : 2, seen: true };
+/** How far the restore is. Once the controller has stopped nobody can tell, so what follows is said as expected and not as seen; behind a proxy that holds for the stop too. */
+function stageOf(job: RestoreJobDto, contact: Contact): { at: number; seen: boolean } {
+  if (contact === "lost") return { at: 2, seen: false };
+  return { at: job.state === "requested" || job.state === "maintenance" ? 1 : 2, seen: contact !== "gateway" };
 }
 
 /** A restore that has been confirmed: on its way, unanswered or accepted. It needs nothing from the controller, which stops meanwhile. */
@@ -172,6 +173,8 @@ export function RestoreProgress({ tracked, mode, onSendAgain, onDismiss, onBack 
   const ended = tracked.phase === "accepted" && restoreEnded(tracked.job) ? tracked.job.state : null;
   const absent = tracked.phase === "open" && tracked.answer === "absent";
   const lost = tracked.phase === "accepted" && tracked.contact === "lost";
+  /** A proxy answers in its place. That is how the stop looks behind one, but nobody saw the controller stop. */
+  const gateway = tracked.phase === "accepted" && tracked.contact === "gateway";
   const unclear = tracked.phase === "accepted" && ended === null && tracked.contact === "unclear" ? tracked : null;
   const again = (variant: "destructive" | "outline") => <Button type="button" variant={variant} size="sm" className="h-auto min-h-7 max-w-full shrink whitespace-normal" onClick={onSendAgain}><RotateCcw aria-hidden />{t("backups.sendAgain")}</Button>;
   return (
@@ -186,8 +189,9 @@ export function RestoreProgress({ tracked, mode, onSendAgain, onDismiss, onBack 
               aside={absent ? <>{again("destructive")}<Button type="button" variant="outline" size="sm" onClick={onDismiss}>{t("backups.restore.leaveIt")}</Button></> : !tracked.spent && again("outline")}>{openText("restore", tracked, t)}</Notice>
           : <Notice icon={tracked.answer === "silent" ? Unplug : CircleHelp} tone="attention" title={t("backups.restore.open")}>{openText("restore", tracked, t)}</Notice>)}
         {tracked.phase === "accepted" && ended === null && !unclear && <>
-          <Notice icon={lost ? Unplug : LoaderCircle} spin={!lost} tone={lost ? "good" : "idle"} title={t(lost ? "backups.going.silent" : "backups.going.title")}>{t(lost ? "backups.going.silentWhat" : "backups.going.what")}</Notice>
-          <Stages {...stageOf(tracked.job, lost)} />
+          {gateway ? <Notice icon={Unplug} title={t("backups.going.gateway")}>{t("backups.going.gatewayWhat")}</Notice>
+            : <Notice icon={lost ? Unplug : LoaderCircle} spin={!lost} tone={lost ? "good" : "idle"} title={t(lost ? "backups.going.silent" : "backups.going.title")}>{t(lost ? "backups.going.silentWhat" : "backups.going.what")}</Notice>}
+          <Stages {...stageOf(tracked.job, tracked.contact)} />
         </>}
         {unclear && <>
           <Notice icon={CircleHelp} tone="attention" title={t("backups.going.unclear")}>{t("backups.going.unclearWhat")}{unclear.trouble !== null && ` ${unclear.trouble}`}</Notice>

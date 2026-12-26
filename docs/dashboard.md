@@ -180,12 +180,13 @@ tests, and ends every session, token and password. The controller then stays
 stopped until someone runs a few commands on the host. The page lists them
 before you confirm: copy them first, because the page cannot be opened again
 until the controller runs. After the restore is accepted, a controller that does
-not answer is expected. If something answers but does not say what became of the
-restore, the page says so and names the commands to check it on the host. If the
-controller refuses the backup itself, because it is damaged, changed or gone,
-check it again or choose another. If the restore could not start, the page says
-that it failed or was interrupted; the data are then unchanged, but check on the
-host whether the controller still runs.
+not answer is expected, also when an HTTPS proxy in front of it reports that. If
+something answers but does not say what became of the restore, the page says so
+and names the commands to check it on the host. If the controller refuses the
+backup itself, because it is damaged, changed or gone, check it again or choose
+another. If the restore could not start, the page says that it failed or was
+interrupted; the data are then unchanged, but check on the host whether the
+controller still runs.
 
 ## Copy and compare
 

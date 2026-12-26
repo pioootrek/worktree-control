@@ -141,7 +141,7 @@ export function useTracked<K extends RequestKind>(session: BackupsSession, kind:
           setState(current => {
             if (current?.phase === "accepted") return { ...current, contact, trouble };
             if (current?.phase !== "open") return current;
-            return { ...current, answer: contact === "lost" ? "silent" : contact === "unclear" ? "unclear" : current.answer === "missing" ? "missing" : "asking", trouble };
+            return { ...current, answer: contact === "lost" || contact === "gateway" ? "silent" : contact === "unclear" ? "unclear" : current.answer === "missing" ? "missing" : "asking", trouble };
           });
         }
       }

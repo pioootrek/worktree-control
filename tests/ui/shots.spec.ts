@@ -369,6 +369,9 @@ for (const session of ["installation", "manager"] as const) for (const width of 
     await progress.getByRole("button", { name: t("backups.sendAgain") }).click();
     await expect(progress).toContainText(t("backups.going.unclear"), later);
     await shoot("restore-unclear");
+    backups.override = ({ operation }) => (operation === "backup.status" ? { status: 502, json: {} } : null);
+    await expect(progress).toContainText(t("backups.going.gateway"), later);
+    await shoot("restore-behind-proxy");
     backups.override = null;
     backups.restores[0]!.state = "verified";
     await expect(progress).toContainText(t("backups.restore.verifiedHint"), later);

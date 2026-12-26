@@ -611,7 +611,28 @@ test.describe("a restore", () => {
     expect(sent(backups, "backup.restore").map(({ idempotencyKey }) => idempotencyKey)).toEqual(["b".repeat(48)]);
   });
 
-  test("after acceptance only a lost connection passes for the stop: a denied question leaves the outcome unknown", async ({ page }) => {
+  test("behind a proxy the stop shows as a gateway error: said as expected, without an alarm and without a claim", async ({ page }) => {
+    const { backups, errors } = await mount(page);
+    await openBackups(page);
+    await restore(page);
+    await expect(progress(page)).toContainText(en("backups.going.title"));
+    // Caddy answers for a controller that has stopped, without the controller's own error.
+    backups.override = () => ({ status: 502, json: {} });
+    await expect(progress(page)).toContainText(en("backups.going.gateway"), { timeout: 10_000 });
+    await expect(progress(page)).toContainText(en("backups.going.gatewayWhat"));
+    await expect(page.locator("[data-restore-notice]")).toHaveAttribute("data-restore-notice", "idle");
+    await expect(progress(page)).not.toContainText(en("backups.going.silent"));
+    await expect(page.locator("[data-restore-inspect]")).toHaveCount(0);
+    await expect(page.locator('[data-restore-stage="stopping"]')).toBeVisible();
+    await expect(page.locator('[data-way-step="inspect"]')).toBeVisible();
+    // Another view says that a restore is under way, and leaving asks nothing.
+    await openView(page, "dashboard.navTests");
+    await expect(page.locator("[data-restoring]")).toContainText(en("backups.restoring.title"));
+    await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
+
+  test("after acceptance only a missing answer passes for the stop: a denied question leaves the outcome unknown", async ({ page }) => {
     // The questions come ever slower.
     test.setTimeout(75_000);
     const { backups, errors } = await mount(page);
