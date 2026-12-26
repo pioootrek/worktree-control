@@ -321,7 +321,7 @@ describe("authority at the commit point and at the answer", () => {
       const f = fixture(), ada = f.admin();
       if (id === "backup.restore") f.hooks.verifying = async () => { lose[change](f, ada); };
       else f.world.admission.onAdmit = event => { if (event.n === 2) lose[change](f, ada); };
-      expect(await f.call(id, ada.context, inputs[id], "key-1"), id).toMatchObject(refusal(...lost[change]));
+      expect(await f.call(id, ada.context, inputs[id], "key-1"), id).toMatchObject(refusal(lost[change][0], lost[change][1]));
       expect(f.effects(), id).toBe(0); expect(f.requests, id).toEqual([]); expect(f.idempotency.entries.size, id).toBe(0);
     }
   });
