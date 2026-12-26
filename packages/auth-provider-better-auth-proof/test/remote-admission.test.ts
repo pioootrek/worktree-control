@@ -300,7 +300,8 @@ describe("strict remote protocol and worker persistence", () => {
     };
     const reports: RemoteWorkerReport[] = [];
     const worker = await reopened.run(() => {
-      expect(new RemoteVerificationAttemptService(store, store.remoteConnection).recoverInterruptedAttempts()).toBe(1);
+      // Assigned and never reported: it stays assigned, and the worker answers the second delivery from its receipt.
+      expect(new RemoteVerificationAttemptService(store, store.remoteConnection).recoverInterruptedAttempts()).toBe(0);
       return new RemoteVerificationWorker("worker", store.remoteConnection, jobs, () => null, { resolve }, {
         poll: async () => await answered("worker.poll", {}) as unknown as RemotePollResult,
         report: async report => { reports.push(report); await answered("worker.report", { report }); },

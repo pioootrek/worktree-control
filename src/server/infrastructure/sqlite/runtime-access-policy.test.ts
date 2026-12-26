@@ -158,10 +158,7 @@ describe("scoped runtime authorization", () => {
     f.store.saveRuntimeDelegation({ principalId: worker.id, projectId: f.b.id, sponsorId: f.authority.sponsor.id, actions: all, revision: 1,
       expiresAt: null, updatedAt: f.clock(), revokedAt: null }, 0, "test");
     f.store.issueScopedCredential({ ...workerToken.record, kind: "worker_token" }, [{ credentialId: workerToken.record.id, projectId: f.b.id, actions: all, createdAt: f.clock() }], "test");
-    const workerActor = f.identity.authenticateBearer(workerToken.token);
-    expect(workerActor.principalKind).toBe("worker");
-    expect(f.allowed(workerActor, f.b.id, "projects:read")).toBe(false);
-    expect(f.identity.runtimeAccessFor(workerActor)).toEqual([]);
+    expect(() => f.identity.authenticateBearer(workerToken.token)).toThrowError(expect.objectContaining({ code: "invalid_credential" }));
 
     // Unknown stored actions are dropped on read, never widened into another permission.
     const unknown = ["projects:read", "env:read", "tests:launch", "logs:write"] as unknown as RuntimeAction[];

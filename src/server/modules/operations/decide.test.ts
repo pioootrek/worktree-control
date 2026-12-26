@@ -188,7 +188,8 @@ describe("decision", () => {
     const readerOnly = grants().grant({ accountId: bot, role: "reader", scope: { kind: "project", projectId: projectA } });
     expect(verdict(check(agent(), requirement, attempt({ accountId: bot }), readerOnly))).toBe("forbidden:permission_denied");
     // A person never executes, not even as the account an assignment names.
-    expect(verdict(check(human(), { require: allOf(authenticated(), workerAssignment("a")) }, attempt({ accountId: alice })))).toBe("forbidden:not_assigned");
+    const person = grants().grant({ accountId: alice, role: "operator", scope: { kind: "project", projectId: projectA } });
+    expect(verdict(check(human(), { require: allOf(authenticated(), workerAssignment("a")) }, attempt({ accountId: alice }), person))).toBe("forbidden:not_assigned");
   });
 
   it("gives the online unix operator ownership of its own local-operator session only", () => {

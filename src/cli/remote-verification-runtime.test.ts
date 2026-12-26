@@ -51,7 +51,7 @@ it("decides on the exposure by the active mode before it reads a key, and record
   }
 });
 
-it("marks attempts a stopped controller left open as uncertain at every start, with or without a configuration", () => {
+it("settles the attempts a stopped controller left open at every start, with or without a configuration", () => {
   const recover = vi.fn();
   expect(createRemoteVerificationRuntime(null, { mode: "token", store: { markRemoteVerificationAttemptsUncertain: recover } } as unknown as Parameters<typeof createRemoteVerificationRuntime>[1])).toBeNull();
   expect(recover).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/));

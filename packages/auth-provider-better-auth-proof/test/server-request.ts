@@ -2,7 +2,6 @@ import { EventEmitter } from "node:events";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { PassThrough, Readable, Writable } from "node:stream";
 import { expect } from "vitest";
-import type { createOperationsMcp } from "@/server/transports/operations-mcp";
 
 /** Exercise Node's installed request handler without listening or reserving a port. */
 export function request(server: Server, path: string, token: string, body?: string, options: { autoFinish?: boolean; destroyed?: boolean } = {}) {
@@ -32,7 +31,7 @@ export function request(server: Server, path: string, token: string, body?: stri
 }
 
 /** The actual operations MCP adapter and SDK, fed in memory. Resolves once the adapter has given back its request lease. */
-export async function exchange(adapter: ReturnType<typeof createOperationsMcp>, token: string, handle?: string, message?: object) {
+export async function exchange(adapter: { handle(request: IncomingMessage, response: ServerResponse): unknown }, token: string, handle?: string, message?: object) {
   const headers: Record<string, string> = { authorization: `Bearer ${token}`, accept: "application/json, text/event-stream", "content-type": "application/json" };
   if (handle) headers["mcp-session-id"] = handle;
   const request = Object.assign(Readable.from(message ? [Buffer.from(JSON.stringify(message))] : []), {

@@ -239,7 +239,9 @@ describe.each(modes)("a verification from its request to its result in %s mode",
     await refused({ ...steps.preparing, localRunId: "run-2" }, "report_conflict");
     await refused({ ...steps.running, localRunId: "run-2" }, "invalid_evidence");
     await refused({ ...steps.running, executedCommitSha: OTHER_SHA }, "invalid_evidence");
-    await refused({ ...steps.running, presetFingerprint: undefined }, "invalid_evidence");
+    const { presetFingerprint: _fingerprint, ...withoutFingerprint } = steps.running;
+    void _fingerprint;
+    await refused(withoutFingerprint, "invalid_evidence");
     expect(await f.report(steps.running)).toMatchObject({ ok: true });
     await refused({ ...steps.succeeded, presetFingerprint: "d".repeat(64) }, "invalid_evidence");
     await refused({ ...steps.succeeded, exitCode: 1 }, "invalid_evidence");
@@ -434,7 +436,7 @@ describe("the two principals in account mode", () => {
     await refused(f.agent("bot", "api", "operator"), { ok: false, error: { category: "forbidden" } }, "agent");
     const stale = f.world.human("old", { authenticatedAt: f.world.clock.now - 24 * 3_600_000 });
     f.grant(stale.id, "admin");
-    await refused(stale, { ok: false, error: { category: "reauthentication_required" } }, "stale login");
+    await refused(stale, { ok: false, error: { category: "login_stale" } }, "stale login");
     expect(f.definitions["worker.register"].requirement).toEqual({ require: { kind: "installation", permission: "workers:manage" }, agents: false, freshLogin: true });
     expect(await f.register()).toMatchObject({ generation: 1 });
     expect(f.broker.state.workers.worker).toMatchObject({ registeredBy: "ada", accountId: "exe" });
@@ -444,7 +446,9 @@ describe("the two principals in account mode", () => {
     const f = fixture("better-auth"), refused = (change: object, category: string, reason: string) =>
       unchanged(f, () => f.call("worker.register", f.admin, f.registration(change)), refusal(category, reason), reason);
     f.human("hugo"); f.agent("other", "worker", "executor");
-    await refused({ accountId: undefined }, "invalid_request", "worker_account_required");
+    const { accountId: _account, ...withoutAccount }: Record<string, unknown> = f.registration();
+    void _account;
+    await unchanged(f, () => f.call("worker.register", f.admin, withoutAccount), refusal("invalid_request", "worker_account_required"), "worker_account_required");
     for (const accountId of ["missing", "hugo"]) await refused({ accountId }, "conflict", "worker_account_unavailable");
     await f.register();
     const { attemptId } = await f.assigned();
