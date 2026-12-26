@@ -3,6 +3,7 @@ import type { SystemMutationId } from "../shared/contracts/system-operations";
 import type { BackupMutationId } from "../shared/contracts/backup-operations";
 import type { UserBackupMutationId } from "../shared/contracts/user-backup-operations";
 import type { remoteMutationIds } from "../shared/contracts/remote-operations";
+import { projectWorkerSchema } from "../shared/contracts/remote-results";
 import type { VaultMutationId } from "../shared/contracts/vault-operations";
 import type { ProjectTransferId } from "../shared/contracts/project-transfer";
 import type { ConfigurationMutationId } from "../shared/contracts/configuration-operations";
@@ -217,7 +218,8 @@ const projectList = z.object({ items: z.array(z.union([
   z.object({ projectId: z.null(), name: z.string(), status: z.null(), registrations: z.array(parentlessRegistration).length(1), registrationsTruncated: z.literal(false) }).strict(),
 ])).max(100), nextCursor: z.string().nullable() }).strict();
 const projectStatus = z.object({ projectId: projectIdText, name: z.string(), status: z.enum(["active", "archived"]), revision: z.number().int().positive(),
-  writable: z.boolean(), compact: z.boolean(), registrations: z.array(z.union([registrationStatus, registrationSummary])).max(16), registrationsTruncated: z.boolean() }).strict();
+  writable: z.boolean(), compact: z.boolean(), registrations: z.array(z.union([registrationStatus, registrationSummary])).max(16), registrationsTruncated: z.boolean(),
+  workers: z.array(projectWorkerSchema).optional() }).strict();
 const worktreeInsights = z.object({ lastCommitAt: z.string().nullable(), merged: z.boolean().nullable(), mergedInto: z.string().nullable(),
   isDefaultBranch: z.boolean().nullable(), lastLaunchedAt: z.string().nullable() }).strict();
 const projectWorktrees = z.object({ projectId: projectIdText.nullable(), registrations: z.array(z.object({ registrationId, discovery: z.enum(["complete", "partial", "unavailable"]),
@@ -435,7 +437,8 @@ export function parseProjectsCommand(args: string[]): { operation: "project.list
  */
 function answersStatusRequest(input: Record<string, unknown>, value: unknown): boolean {
   if (!projectStatus.safeParse(value).success) return false;
-  const answer = value as { projectId: string; compact: boolean; registrations: Array<{ registrationId: string }>; registrationsTruncated: boolean };
+  const answer = value as { projectId: string; compact: boolean; registrations: Array<{ registrationId: string }>; registrationsTruncated: boolean; workers?: unknown };
+  if (answer.compact && answer.workers !== undefined) return false;
   const compact = input.compact === true;
   if (answer.projectId !== input.projectId || answer.compact !== compact) return false;
   const entry = compact ? registrationSummary : registrationStatus;
