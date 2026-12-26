@@ -1,5 +1,5 @@
 // test-tier: heavy (durable SQLite stores)
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -54,9 +54,20 @@ function fixture(attempts: readonly string[] = ["attempt"]) {
   return { root, paths, workspaces, cache, host, stored, receipt, run, seen, rewrite, reboot() { identity.boot = after; }, move() { identity.host = "b".repeat(64); } };
 }
 const refused = (category: string, reason: string, effect: string | null) => ({ ok: false, error: { category, reason, effect } });
-/** Every file of the installation, so a write anywhere beside the database shows too. */
-const files = (directory: string): Record<string, string> => Object.fromEntries(readdirSync(directory, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile())
+/**
+ * Every file of the installation, so a write anywhere beside the database shows
+ * too. The two sidecars are left out: a read-only connection to a WAL database
+ * creates them and cannot remove them.
+ */
+const files = (directory: string): Record<string, string> => Object.fromEntries(readdirSync(directory, { recursive: true, withFileTypes: true })
+  .filter(entry => entry.isFile() && !/\.sqlite3-(?:wal|shm)$/.test(entry.name))
   .map(entry => { const path = join(entry.parentPath, entry.name); return [path, readFileSync(path).toString("base64")]; }));
+/** The files are as they were, and no page of the database waits in its WAL. */
+function expectUnwritten(f: ReturnType<typeof fixture>, state: Record<string, string>): void {
+  expect(files(f.root)).toEqual(state);
+  const wal = `${f.paths.databasePath}-wal`;
+  if (existsSync(wal)) expect(statSync(wal).size).toBe(0);
+}
 
 describe("the recovery of a stopped worker", () => {
   it("refuses in the same boot, and after a reboot releases the attempt once in the operator's name", async () => {
@@ -144,7 +155,7 @@ describe("the authority of the held lock", () => {
       expect(outcome).toMatchObject({ ok: false, error: { effect: request.operation === "worker.recovery_reconcile" ? "not_started" : null } });
       expect(JSON.stringify(outcome)).not.toContain(f.root);
     }
-    expect(files(f.root)).toEqual(state); expect(f.receipt()).toEqual(saved);
+    expectUnwritten(f, state); expect(f.receipt()).toEqual(saved);
   });
 
   it("writes no audit when the lock is lost after the assessment", async () => {
@@ -166,10 +177,10 @@ describe("the authority of the held lock", () => {
 });
 
 describe("the opening of the database", () => {
-  it("inspects without changing any file of the installation, the anchor included", async () => {
+  it("inspects without writing to the database or to any other file of the installation, the anchor included", async () => {
     const f = fixture(), state = files(f.root);
     await f.seen(); await f.seen("attempt"); await f.run(inspect("missing"));
-    expect(files(f.root)).toEqual(state);
+    expectUnwritten(f, state);
     const anchor = `${f.paths.databasePath}.worker-recovery-key`; unlinkSync(anchor);
     expect(await f.seen("attempt")).toMatchObject({ attempts: [{ blocked: true, code: "recovery_evidence_unavailable_or_invalid" }] });
     expect(existsSync(anchor)).toBe(false);

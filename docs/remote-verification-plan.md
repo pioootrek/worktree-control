@@ -749,7 +749,9 @@ attempt/run identity, the original cleanup/outcome, a `code`, the boot and
 retained paths of validated provenance, and any saved audit. Its `blocked` field
 conservatively describes receipt evidence without using retained local run
 details to infer cleanup. It opens SQLite read-only, performs no migrations and
-creates no recovery key or journal.
+creates no recovery key or journal. SQLite may leave an empty `-wal` and a
+`-shm` file beside the database; the next ordinary opening removes them when it
+closes.
 
 `reconcile` answers the audit. Both commands acquire the existing controller
 and database singleton locks. A live controller refuses them with
