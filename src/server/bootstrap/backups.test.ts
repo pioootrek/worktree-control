@@ -9,13 +9,14 @@ import { decodeBackupResult } from "@/shared/contracts/backup-results";
 import { SqliteStateStore } from "../sqlite-store";
 import { BackupError, BackupOperations, backupPolicySchema, RestoreOperations, type BackupOwner } from "../modules/backups";
 import { changeAdmin, createAdminAccount, createAgentAccount, createHumanAccount, disableAccount } from "../modules/backups/fixtures/backup-accounts";
-import { OperationError, publicError, type BackupOperationPorts } from "../modules/operations";
+import { OperationError, publicError, type BackupOperationPorts, type StoredPrincipal } from "../modules/operations";
 import { RestoreRequestError } from "../restore-requests";
+import type { AccountId } from "@/shared/contracts/operations";
 import { backupFailure, backupOwnerPermitted, backupPorts } from "./backups";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-const INSTALLATION = { kind: "installation" } as const, OPERATOR = { kind: "operator" } as const, ALICE: BackupOwner = { kind: "account", accountId: "alice" };
+const INSTALLATION = { kind: "installation" } as const, OPERATOR = { kind: "operator" } as const, account = (accountId: string) => ({ kind: "account", accountId: accountId as AccountId }) as const, ALICE = account("alice");
 const SECRET = "/srv/secret-host/state.sqlite3 rest:https://user:pass@repo SQLITE_CORRUPT";
 const reason = (error: unknown) => { const { category, reason: code } = publicError(backupFailure(error)); return `${category}/${code}`; };
 const thrown = async (action: () => unknown) => { try { await action(); } catch (error) { return error; } throw new Error("expected a refusal"); };
@@ -29,14 +30,14 @@ function fixture(options: { uiActions?: Array<"create" | "restore">; directory?:
   cleanups.push(() => rmSync(root, { recursive: true, force: true }), () => store.close(), () => backups.close());
   return { root, store, backups, restores, ports: backupPorts(backups, restores) };
 }
-const identity = (key: string, local = false, owner: BackupOwner = ALICE) => ({ owner, key, local });
+const identity = (key: string, local = false, owner: StoredPrincipal = ALICE) => ({ owner, key, local });
 const confirmation = "replace-entire-installation" as const;
 
 describe("who may still have an accepted copy or restore carried out", () => {
   it("decides on the current mode, account and right, and never on installation authority instead", () => {
     const { store } = fixture(); let mode = "better-auth"; const permitted = backupOwnerPermitted(store, () => mode);
     createAdminAccount(store, "alice"); createAdminAccount(store, "bob"); createHumanAccount(store, "carol"); createAgentAccount(store, "robot");
-    const who: Record<string, BackupOwner> = { installation: INSTALLATION, operator: OPERATOR, admin: ALICE, human: { kind: "account", accountId: "carol" }, agent: { kind: "account", accountId: "robot" }, unknown: { kind: "account", accountId: "nobody" }, named: { kind: "account", accountId: "installation" } };
+    const who: Record<string, BackupOwner> = { installation: INSTALLATION, operator: OPERATOR, admin: ALICE, human: account("carol"), agent: account("robot"), unknown: account("nobody"), named: account("installation") };
     const allowed = () => Object.keys(who).filter(name => permitted(who[name]!));
     expect(allowed()).toEqual(["operator", "admin"]);
     // The mode decides who holds full authority. An account is decided on its grants alone (`decideForPrincipal`).
@@ -67,7 +68,7 @@ describe("the failures of the backups", () => {
     const ports = backupPorts({ policy: { uiActions: ["create", "restore"] }, overview: fail, create: fail, status: fail, monitorMetadata: fail, remote: { enabled: true, status: fail, reupload: fail, retry: fail } } as unknown as BackupOperations,
       { preview: later, accept: later, status: fail } as unknown as RestoreOperations);
     const calls: Record<keyof BackupOperationPorts, () => unknown> = {
-      overview: () => ports.overview(), create: () => ports.create({}, identity("secret-key"), () => {}), preview: () => ports.preview(`backup-${randomUUID()}`),
+      overview: () => ports.overview(), create: () => ports.create({}, identity("secret-key"), () => {}), preview: () => ports.preview(`backup-${randomUUID()}`, new AbortController().signal),
       restore: () => ports.restore({ backupId: `backup-${randomUUID()}`, confirmation }, identity("secret-key"), async () => {}), status: () => ports.status({ operationId: randomUUID() }), monitor: () => ports.monitor(),
       remoteStatus: () => ports.remoteStatus(), remoteReupload: () => ports.remoteReupload({ backupId: `backup-${randomUUID()}` }, false, () => {}), remoteRetry: () => ports.remoteRetry({ backupId: `backup-${randomUUID()}`, generation: 1 }, false, () => {}),
       remoteRebind: () => ports.remoteRebind({ from: "a".repeat(64), targetConfigPath: "/srv/secret-host/restic.json", generation: 1 }, async () => {}),
@@ -91,7 +92,7 @@ describe("the ports on a running controller", () => {
     expect(ports.status({ owner: ALICE, key: "ports-key", request: "create" })).toMatchObject({ kind: "create", operationId: created.operationId });
     expect(decoded("backup.overview", ports.overview())).toMatchObject({ policy: { destinations: [{ id: "default" }], networkActions: ["create", "restore"] }, copies: [{ id: created.backupId, verification: "verified" }], operations: [{ operationId: created.operationId }] });
     decoded("backup.monitor", ports.monitor()); decoded("backup.remote_status", ports.remoteStatus());
-    expect(decoded("backup.preview", await ports.preview(created.backupId))).toMatchObject({ backup: { id: created.backupId }, attachments: 0, applicationVersion: "fixture", needsOperatorOnHost: true });
+    expect(decoded("backup.preview", await ports.preview(created.backupId, new AbortController().signal))).toMatchObject({ backup: { id: created.backupId }, attachments: 0, applicationVersion: "fixture", needsOperatorOnHost: true });
     const accepted = vi.fn(async () => {}), restore = decoded("backup.restore", await ports.restore({ backupId: created.backupId, confirmation }, identity("ports-key"), accepted)); expect(accepted).toHaveBeenCalledOnce();
     expect(restore).toMatchObject({ backupId: created.backupId, state: "requested" });
     expect(decoded("backup.status", ports.status({ operationId: restore.operationId }))).toEqual({ kind: "restore", ...restore });
@@ -100,9 +101,9 @@ describe("the ports on a running controller", () => {
   });
   it("find nothing for an unknown request or another principal", async () => {
     const { backups, ports } = fixture(); ports.create({}, identity("mine"), () => {}); await backups.drain();
-    for (const request of [{ operationId: randomUUID() }, { owner: { kind: "account", accountId: "bob" } as const, key: "mine", request: "create" as const }, { owner: ALICE, key: "mine", request: "restore" as const }, { owner: ALICE, key: "min", request: "create" as const }])
+    for (const request of [{ operationId: randomUUID() }, { owner: account("bob"), key: "mine", request: "create" as const }, { owner: ALICE, key: "mine", request: "restore" as const }, { owner: ALICE, key: "min", request: "create" as const }])
       expect(reason(await thrown(() => ports.status(request)))).toBe("not_found/backup_not_found");
-    expect(reason(await thrown(() => ports.preview(`backup-${randomUUID()}`)))).toBe("not_found/backup_not_found");
+    expect(reason(await thrown(() => ports.preview(`backup-${randomUUID()}`, new AbortController().signal)))).toBe("not_found/backup_not_found");
   });
   it("apply the allowed network actions to the network alone, before any commit", async () => {
     const { root, backups, ports } = fixture({ uiActions: [] }), commit = vi.fn(), backupId = `backup-${randomUUID()}`, target = join(root, "operator-copy");
