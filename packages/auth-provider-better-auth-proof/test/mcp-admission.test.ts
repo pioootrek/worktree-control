@@ -1,9 +1,6 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import type { IncomingMessage, ServerResponse } from "node:http";
-import { join } from "node:path";
-import { Readable, Writable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AuthenticationRequestBudget } from "@/server/bootstrap/authentication-request-budget";
 import { activateCoordinationSessions } from "@/server/bootstrap/coordination-activation";
@@ -13,13 +10,14 @@ import { ControlService } from "@/server/control-service";
 import { SystemGitWorktreeReader } from "@/server/git-worktrees";
 import { ProcessManager } from "@/server/process-manager";
 import { createOperationsMcp } from "@/server/transports/operations-mcp";
+import { answerHeldCalls, heldCall } from "@/server/transports/mcp/held-call-fixture";
 import { McpRuntime } from "@/server/transports/mcp/mcp-runtime";
 import { McpSessionGovernor, type GovernedMcpSession, type McpSessionClock } from "@/server/modules/mcp-sessions";
 import { AuthenticationService } from "@/server/modules/authentication";
 import type { ControllerAuthentication } from "@/server/modules/identity";
 import type { ProofFaultInjection } from "../src/index";
 import { cleanupStrictRoots, closeStrictProof, gate, pauseProvisioning, sleep, strictProof, type StrictProof } from "./strict-fixture";
-import { revokeSeededToken, seedAgentWithToken, seedScopedRuntimeAgent } from "./account-seeds";
+import { exchange } from "./server-request";
 
 afterEach(cleanupStrictRoots);
 /** Manual session timers only: real gate deadlines and real SQLite remain untouched. */
@@ -31,36 +29,18 @@ class SessionClock implements McpSessionClock {
   clearTimeout = (id: unknown) => { this.timers.delete(id as number); };
   advance(ms: number) { this.time += ms; for (const [id, timer] of [...this.timers]) if (timer.at <= this.time) { this.timers.delete(id); timer.callback(); } }
 }
-async function protocol(f: StrictProof, scoped = false, expiresAt?: string, installation = false) {
+async function protocol(f: StrictProof) {
   const clock = new SessionClock(), governor = new McpSessionGovernor({}, clock), diagnostic = vi.fn();
-  const project = await f.run(() => f.store.addProject({ name: "MCP fixture", repositoryPath: f.root, port: 3894, executable: "", args: [], launchPreset: "node" }));
-  const authentication = await f.run(() => new AuthenticationService(f.store));
   const actor = await f.run(() => {
-    if (installation) {
-      const issued = authentication.generateToken("fixture");
-      authentication.setMode("token", "fixture");
-      return authentication.authenticateInstallation(issued.token)!;
-    }
-    if (scoped) {
-      // No caller can issue a scoped runtime credential since D3-1a: the delegation and credential are synthetic
-      // rows under an active human sponsor, which the runtime policy accepts, so these cases keep the stored grant.
-      const issued = seedScopedRuntimeAgent(f.store, project.id, ["projects:read"], f.human.principalId, "MCP fixture", expiresAt ?? null);
-      return f.identity.authenticateBearer(issued.token);
-    }
-    return f.identity.authenticateBearer(seedAgentWithToken(f.store, "MCP fixture").token);
+    const authentication = new AuthenticationService(f.store), issued = authentication.generateToken("fixture");
+    authentication.setMode("token", "fixture");
+    return authentication.authenticateInstallation(issued.token)!;
   });
-  const worktree = { path: f.root, head: "a".repeat(40), shortHead: "aaaaaaa", branch: "main", detached: false, locked: false, prunable: false, dirty: false };
   const processes = new ProcessManager();
-  const service = new ControlService(f.store, { list: async () => [worktree] } as never, processes, undefined, { resolve: () => ({ preset: "node", executable: "node", args: [], portMethod: "environment", tls: { mode: "off", keyPath: null, certPath: null, caPath: null } }) }, undefined, undefined, undefined, undefined, undefined,
-    // The retired Knowledge application slot (D3-3b): the legacy /mcp Knowledge tools are gone.
-    undefined, undefined, f.identity);
-  // The one tool family left on this listener (D3-9). The double behind its status read takes a registration as the
-  // request ID and decides on the stored credential and project grant when it runs.
-  vi.spyOn(service, "remoteVerificationEnabled").mockReturnValue(true);
-  const probe = vi.spyOn(service, "getRemoteVerification").mockImplementation((projectId, principal) => {
-    f.identity.authorizeRuntime(principal, projectId, "projects:read");
-    return { projectId } as never;
-  });
+  const service = new ControlService(f.store, { list: async () => [] } as never, processes, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined);
+  // No tool is left on this listener since D3-12: the effect a waiting call would have is the fixture's own.
+  const effect = vi.fn(() => { expect(f.store.admissionSnapshot().coreActive).toBe(1); return { answered: true }; });
+  answerHeldCalls({ execute: async () => effect() });
   const runtime = new McpRuntime(service, diagnostic, undefined, governor);
   const admitted = governor.admit(`principal:${actor.credentialId}`);
   if (!admitted.admitted) throw new Error("fixture session refused");
@@ -69,41 +49,41 @@ async function protocol(f: StrictProof, scoped = false, expiresAt?: string, inst
   // No admission is added around calls: the production SDK handler wrapper must supply it.
   const session = await f.run(() => (runtime as unknown as { createSession(auth: ControllerAuthentication, governed: GovernedMcpSession): {
     server: McpServer; owner: string; closing: boolean; transport: { close(): Promise<void> };
-  } }).createSession({ kind: installation ? "installation" : "principal", actor }, admitted.session));
+  } }).createSession({ kind: "installation", actor }, admitted.session));
   session.owner = "agent:mcp:strict-in-memory-fixture";
   (runtime as unknown as { sessions: Map<string, unknown> }).sessions.set("strict-in-memory-fixture", session);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "strict-proof", version: "1" });
   await session.server.connect(serverTransport); await client.connect(clientTransport);
   const close = async () => { await session.transport.close(); await client.close(); await session.server.close(); admitted.session.markClosed(); };
-  return { client, clock, diagnostic, actor, project, session, processes, close, runtime, probe, authentication };
+  return { client, session, close, runtime, effect };
 }
-/**
- * The retired legacy claim and runtime tools (D3-4/D3-5). Claims and the
- * managed server moved to `/mcp/operations`; this listener lists none of them.
- */
-const RETIRED_CLAIM_RUNTIME_TOOLS = ["claim_project", "start_project", "restart_project", "stop_project", "renew_project_claim", "release_project_claim"];
-/** The retired legacy test tools (D3-7), in the released catalogue's names. */
-const RETIRED_TEST_TOOLS = ["run_test", "get_test_run", "get_test_run_status", "get_test_run_summary", "get_test_run_logs", "cancel_test_run",
-  "list_test_runs", "get_test_metrics", "compare_test_runs", "get_test_queue", "wait_for_status_change"];
-/** The retired legacy storage, capacity, log and Godot Web tools (D3-8a) and the DEV Vault tool (D3-9), in the released catalogue's names. */
-const RETIRED_SYSTEM_TOOLS = ["get_project_storage", "get_server_capacity", "get_runtime_logs", "configure_godot_web", "get_web_export_status", "rebuild_web_export", "dev_vault"];
-const REMAINING_TOOLS = ["submit_remote_verification", "get_remote_verification", "get_remote_verification_logs", "cancel_remote_verification"];
-const probeCall = (projectId: string) => ({ name: "get_remote_verification", arguments: { requestId: projectId } });
+/** Every tool the released catalogue of this listener had, by the stage that retired it. `/mcp/operations` serves their replacements. */
+const RETIRED_TOOLS = [
+  // D3-4 and D3-5: claims and the managed server.
+  "claim_project", "start_project", "restart_project", "stop_project", "renew_project_claim", "release_project_claim",
+  // D3-7: test runs.
+  "run_test", "get_test_run", "get_test_run_status", "get_test_run_summary", "get_test_run_logs", "cancel_test_run",
+  "list_test_runs", "get_test_metrics", "compare_test_runs", "get_test_queue", "wait_for_status_change",
+  // D3-8a and D3-9: storage, capacity, logs, Godot Web and the DEV Vault.
+  "get_project_storage", "get_server_capacity", "get_runtime_logs", "configure_godot_web", "get_web_export_status", "rebuild_web_export", "dev_vault",
+  // D3-12: remote verification.
+  "submit_remote_verification", "get_remote_verification", "get_remote_verification_logs", "cancel_remote_verification",
+];
+/** What a queued call finds when its account lost its authority is proved on `/mcp/operations`, in `remote-admission.test.ts`. */
 describe("strict in-memory MCP protocol admission", () => {
-  it("does not invoke a queued installation mutation after authentication-policy closure", async () => {
-    const faults: ProofFaultInjection = {}, f = await strictProof(faults), mcp = await protocol(f, false, undefined, true);
-    // An installation token finds no claim, runtime, test or system tool on this listener; /mcp/operations serves them.
-    expect((await mcp.client.listTools()).tools.map(tool => tool.name)).toEqual(REMAINING_TOOLS);
-    for (const name of [...RETIRED_CLAIM_RUNTIME_TOOLS, ...RETIRED_TEST_TOOLS, ...RETIRED_SYSTEM_TOOLS]) {
-      const refused = await mcp.client.callTool({ name, arguments: { projectId: mcp.project.id } });
+  it("does not invoke a queued installation call after authentication-policy closure", async () => {
+    const faults: ProofFaultInjection = {}, f = await strictProof(faults), mcp = await protocol(f);
+    expect((await mcp.client.listTools()).tools).toEqual([]);
+    for (const name of RETIRED_TOOLS) {
+      const refused = await mcp.client.callTool({ name, arguments: { projectId: "project" } });
       expect(refused.isError, name).toBe(true);
       expect(JSON.stringify(refused.content), name).toContain(`Tool ${name} not found`);
     }
     const hold = pauseProvisioning(f, faults, "rollback");
     try {
       await hold.paused;
-      const pending = mcp.client.callTool(probeCall(mcp.project.id)).catch((error: unknown) => error);
+      const pending = mcp.client.callTool(heldCall).catch((error: unknown) => error);
       await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(1));
       // This is the same immediate closure used when installation authentication changes.
       await mcp.runtime.close("authentication-policy");
@@ -112,52 +92,22 @@ describe("strict in-memory MCP protocol admission", () => {
       expect(mcp.session.closing).toBe(true);
       hold.resume(); await hold.pending;
       await vi.waitFor(() => expect(f.store.admissionSnapshot()).toMatchObject({ queuedCore: 0, coreActive: 0 }));
-      expect(mcp.probe).not.toHaveBeenCalled();
+      expect(mcp.effect).not.toHaveBeenCalled();
     } finally { hold.resume(); await hold.pending; await mcp.close(); await closeStrictProof(f); }
   });
 
-  it.each(["commit", "rollback"] as const)("waits for provider %s and reads current authority after release", async outcome => {
-    const faults: ProofFaultInjection = {}, f = await strictProof(faults), mcp = await protocol(f, true);
-    const hidden = await f.run(() => f.store.addProject({ name: "Hidden strict project", repositoryPath: join(f.root, "hidden"), port: 3895, executable: "", args: [], launchPreset: "node" }));
-    let hold: ReturnType<typeof pauseProvisioning> | undefined;
+  it.each(["commit", "rollback"] as const)("runs a call once, admitted, after provider %s", async outcome => {
+    const faults: ProofFaultInjection = {}, f = await strictProof(faults), mcp = await protocol(f);
+    const hold = pauseProvisioning(f, faults, outcome);
     try {
-      // tools/list is itself an admitted protocol request (the SDK handler wrapper admits every request), so the
-      // catalogue is read before the provider holds admission; only the two probes below queue behind it.
-      const tools = (await mcp.client.listTools()).tools.map(tool => tool.name);
-      expect(tools).toEqual(REMAINING_TOOLS);
-      const granted = probeCall(mcp.project.id), concealed = probeCall(hidden.id);
-      hold = pauseProvisioning(f, faults, outcome);
       await hold.paused; let settled = false;
-      const pending = mcp.client.callTool(granted).finally(() => { settled = true; });
-      const hiddenPending = mcp.client.callTool(concealed);
-      await sleep(20); expect(settled).toBe(false);
+      const pending = mcp.client.callTool(heldCall).finally(() => { settled = true; });
+      await sleep(20); expect(settled).toBe(false); expect(mcp.effect).not.toHaveBeenCalled();
       hold.resume(); expect(await hold.pending).toBe(outcome === "commit" ? "committed" : "provider_failed");
-      const result = await pending;
-      expect(result.isError, JSON.stringify(result)).not.toBe(true);
-      expect(JSON.stringify(result.content)).toContain(mcp.project.id);
-      const refused = await hiddenPending;
-      expect(refused.isError).toBe(true);
-      expect(JSON.stringify(refused)).not.toContain(hidden.name);
-      expect(JSON.stringify(refused)).not.toContain(hidden.id);
-    } finally { hold?.resume(); await hold?.pending; await mcp.close(); await closeStrictProof(f); }
-  });
-
-  it("rejects a queued call after credential revocation, without exposing cached authority", async () => {
-    const faults: ProofFaultInjection = {}, f = await strictProof(faults), mcp = await protocol(f, true);
-    const probe = probeCall(mcp.project.id);
-    const hold = pauseProvisioning(f, faults, "rollback");
-    try {
-      await hold.paused;
-      const revoke = f.run(() => revokeSeededToken(f.store, mcp.actor.credentialId));
-      const pending = mcp.client.callTool(probe);
-      hold.resume(); await hold.pending; await revoke;
-      const result = await pending;
-      expect(result.isError).toBe(true);
-      for (const value of [mcp.actor.principalId, mcp.actor.credentialId, mcp.project.name]) expect(JSON.stringify(result)).not.toContain(value);
-      expect(JSON.stringify(result)).not.toContain(mcp.project.id);
+      expect(await pending).toEqual({ content: [{ type: "text", text: JSON.stringify({ answered: true }) }] });
+      expect(mcp.effect).toHaveBeenCalledOnce();
     } finally { hold.resume(); await hold.pending; await mcp.close(); await closeStrictProof(f); }
   });
-
 });
 
 const MINUTE = 60_000;
@@ -171,26 +121,6 @@ async function until(condition: () => boolean, what: string) {
     await new Promise(resolve => setImmediate(resolve));
   }
   throw new Error(`Timed out waiting for ${what}.`);
-}
-
-/** The actual operations MCP adapter and SDK, fed in memory. Resolves once the adapter has given back its request lease. */
-async function exchange(adapter: ReturnType<typeof createOperationsMcp>, token: string, handle?: string, message?: object) {
-  const headers: Record<string, string> = { authorization: `Bearer ${token}`, accept: "application/json, text/event-stream", "content-type": "application/json" };
-  if (handle) headers["mcp-session-id"] = handle;
-  const request = Object.assign(Readable.from(message ? [Buffer.from(JSON.stringify(message))] : []), {
-    method: message ? "POST" : "DELETE", url: "/mcp/operations", headers, rawHeaders: Object.entries(headers).flat(),
-  });
-  const reply = new Headers();
-  let status = 0, text = "";
-  const response = Object.assign(new Writable({ write(chunk, _encoding, done) { text += chunk.toString(); done(); } }), {
-    setHeader(name: string, value: string) { reply.set(name, value); },
-    writeHead(code: number) { status = code; },
-  });
-  await adapter.handle(request as unknown as IncomingMessage, response as unknown as ServerResponse);
-  expect(text.includes(token)).toBe(false);
-  let body: unknown = null;
-  try { body = text ? JSON.parse(text) : null; } catch { body = text; }
-  return { status, body: body as { result?: { isError?: boolean; structuredContent?: Record<string, unknown> }; error?: unknown } | null, handle: reply.get("Mcp-Session-Id") };
 }
 
 /**
