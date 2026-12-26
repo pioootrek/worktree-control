@@ -133,7 +133,7 @@ async function world(mode: Mode, { uiActions = ["create", "restore"], remote = f
   const answered: string[] = [];
   /** The path, body and headers of one operation on a listener. */
   const message = (listener: Listener, operation: BackupOperationId, input: object, { secret, cookie, key }: Credentials) => {
-    const restore = operation === "backup.restore" ? { "X-Fixture-Restore": "1" } : {};
+    const restore: Record<string, string> = operation === "backup.restore" ? { "X-Fixture-Restore": "1" } : {};
     const headers: Record<string, string> = { "Content-Type": "application/json", ...restore, ...(secret ? { Authorization: `Bearer ${secret}` } : {}),
       ...(cookie ? { Host: "controller.test", Cookie: `${SESSION_COOKIE}=${cookie}`, Origin: ORIGIN } : {}) };
     if (listener === "mcp") {
@@ -470,7 +470,7 @@ describe("the answer to a restore and its launch", () => {
     await w.restarted();
     expect(w.events).toEqual(["answered", "maintenance", "restart"]);
     const chunks: Buffer[] = [];
-    await new Promise<void>((resolve, reject) => { socket.on("data", chunk => { chunks.push(chunk); }); socket.once("end", resolve); socket.once("error", reject); socket.resume(); });
+    await new Promise<void>((resolve, reject) => { socket.on("data", (chunk: Buffer) => { chunks.push(chunk); }); socket.once("end", resolve); socket.once("error", reject); socket.resume(); });
     const text = Buffer.concat(chunks).toString("utf8");
     expect(text).toMatch(/^HTTP\/1\.1 200 /); expect(text).toContain(backupId); expect(text).toMatch(/requested/);
   }, 30_000);
