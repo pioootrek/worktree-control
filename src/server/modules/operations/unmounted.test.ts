@@ -333,6 +333,8 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/http-admission.test.ts": "D3-11 provider proof types the backup port it holds open through the module's public index; not a production importer",
   [PROJECT_TRANSFER_PORTS]: "D3-10b ports of the project transfers over the store, the attachment storage and the host's files, imported by the composition alone and never constructing the operations: the module's public index only",
   "src/server/directory-browser.ts": "D3-8a directory browser raises its refusals through the module's public OperationError only",
+  "src/server/bootstrap/backups.test.ts": "D3-11 installation backup ports test checks refusals with the module's public OperationError and names stored principals; not a production importer",
+  "tests/ui/backup-fixture.ts": "D3-11 UI fixture of the installation backups types its permission list by the shared contract only; test support, not a production importer",
   "src/server/bootstrap/user-backups.test.ts": "D3-10 export schedule ports test checks refusals with the module's public OperationError and names stored owners; not a production importer",
   "src/server/bootstrap/system.test.ts": "D3-8a system ports test checks refusals with the module's public OperationError and builds release contexts with the shared contract's ID brands; not a production importer",
   "tests/ui/system-fixture.ts": "D3-8a UI fixture of the system operations types its session description by the shared contract only; test support, not a production importer",
@@ -497,6 +499,8 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "packages/auth-provider-better-auth-proof/test/http-admission.test.ts": ["src/server/modules/operations/index.ts"],
   [PROJECT_TRANSFER_PORTS]: ["src/server/modules/operations/index.ts"],
   "src/server/directory-browser.ts": ["src/server/modules/operations/index.ts"],
+  "src/server/bootstrap/backups.test.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
+  "tests/ui/backup-fixture.ts": ["src/shared/contracts/operations.ts"],
   "src/server/bootstrap/user-backups.test.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   "src/server/bootstrap/system.test.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   "tests/ui/system-fixture.ts": ["src/shared/contracts/operations.ts"],
@@ -1365,6 +1369,7 @@ describe("authorization contract stays unmounted", () => {
     for (const [target, importers] of [
       [BACKUP_PORTS, {
         "src/cli/index.ts": "controller start builds the ports over the one store, its copies and its restore requests and passes them to the composition",
+        "src/server/modules/backups/fixtures/handoff-crash-worker.ts": "D3-11 crash fixture decides about a stored principal as the controller does; test support, not a production importer",
         [OFFLINE_BACKUPS]: "the offline operations translate a failure to the same fixed codes",
       }],
       [OFFLINE_BACKUPS, { "src/cli/backup-commands.ts": "the CLI command runs a stopped installation's copy, restore and rebind under the lock it holds" }],
