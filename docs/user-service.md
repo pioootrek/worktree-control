@@ -110,6 +110,11 @@ described in [session liveness, cleanup and admission](reservations-and-mcp.md#s
 Explicit MCP session values are written into the definition and retained on
 subsequent installs or refreshes.
 
+The [installation backup options](../README.md#optional-installation-backups)
+are accepted here too. On the authorization integration branch,
+`--backup-ui-actions` limits create and restore over the API and MCP as well as
+in the dashboard.
+
 The values become part of the service definition. Later installs, legacy
 migrations and `service install --refresh` inherit every omitted startup
 setting from that definition, including data/state directories, network,
@@ -502,6 +507,12 @@ launchctl print gui/$(id -u)/dev.worktree-control.controller
 
 Check whether Node.js and the built CLI still exist at the paths stored in the
 definition. If they moved, run `service install --refresh` from the new build.
+
+After a restore the controller exits and each restart is refused with
+`security_fence_recovery_required`. Stop the service and follow the
+[restore procedure](../README.md#restore-an-installation). If systemd then says
+that the unit was started too often, run
+`systemctl --user reset-failed worktree-control.service`.
 
 ### The dashboard URL is unavailable
 

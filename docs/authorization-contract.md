@@ -3641,7 +3641,7 @@ is no longer eligible to answer:
 | Controller killed | Live data | The next start |
 | --- | --- | --- |
 | Before the request is written | unchanged | Nothing to do |
-| After it, up to the end of the drain | unchanged | The request is `interrupted`; the same key asks again |
+| After it, up to the end of the drain | unchanged | The request is `interrupted`; a new key asks again (offline the same one) |
 | In `executing`, nothing replaced yet and the copy no longer usable | unchanged | The request is `failed` and the controller starts |
 | In `executing` otherwise | the old or the new installation, never a mix | Finishes the restore, then stops at the security fence |
 

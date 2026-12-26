@@ -1430,8 +1430,11 @@ export function createOperationsMcp(options: {
         // phase. Every refusal is a JSON-RPC error written synchronously inside the phase that established it. Called
         // outside admission with this request's signal, which the deadline timer and the caller's departure abort.
         const { input, key } = withoutIdempotencyArgument(first.arguments);
+        // A refusal counts by its effect, whoever writes it: the phase that established it, or the lines below.
+        const refused = (error: PublicOperationError) => { settling ??= { id: target.id, answer: { effect: error.effect ?? "unknown" } }; };
         const released = await runtime.runner.mutationRelease(target, minted.context, input, {
           ...releaseOptions, idempotencyKey: key as string | undefined,
+          refuse(error: PublicOperationError) { refused(error); releaseOptions.refuse(error); },
           deadline: deadline + (options.limits?.deadlineMs === undefined ? extendDeadline(runtimeExtensionMs(target.id, input)) : 0),
           async stage(value) { settling = { id: target.id, answer: { value } }; await stageWithinCeiling(value); },
           commit(value) {
@@ -1441,7 +1444,7 @@ export function createOperationsMcp(options: {
             }
           },
         });
-        if (released.status !== "committed") settling ??= { id: target.id, answer: { effect: released.error.effect ?? "unknown" } };
+        if (released.status !== "committed") refused(released.error);
         // The one delivery attempt failed: its outcome is unknown to the caller, and nothing more is written.
         if (released.status === "commit_failed") abandonDelivery();
         else if (released.status === "refused") refuse(released.error);

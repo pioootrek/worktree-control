@@ -749,6 +749,8 @@ export function createOperationsHttp(options: {
         const header = request.headers[IDEMPOTENCY_KEY_HEADER];
         const idempotencyKey = typeof header === "string" ? header : undefined;
         if (operation.kind === "mutation") {
+          // A refusal counts by its effect, whoever writes it: the phase that established it, or the lines below.
+          const refused = (error: PublicOperationError) => { settling ??= { id: operation.id, answer: { effect: error.effect ?? "unknown" } }; };
           const released = await runtime.runner.mutationRelease(operation, minted.context, body, {
             eligible: () => !closing && runtime.eligible(), connected, deadline: deadline + extendDeadline(runtimeExtensionMs(operation.id, body)), signal: abort.signal, idempotencyKey,
             commit(value: object) {
@@ -761,9 +763,9 @@ export function createOperationsHttp(options: {
               writeOperationsResponse(response, 200, serialized, freshOperator(listener, operation.id, lease, value));
             },
             // Inside the admitted phase that established the refusal.
-            refuse(error: PublicOperationError) { written = true; operationsFailure(response, error); },
+            refuse(error: PublicOperationError) { written = true; refused(error); operationsFailure(response, error); },
           });
-          if (released.status !== "committed") settling ??= { id: operation.id, answer: { effect: released.error.effect ?? "unknown" } };
+          if (released.status !== "committed") refused(released.error);
           if (released.status === "commit_failed") { written = true; terminateOperationsResponse(response); }
           // Only the runner's returned refusals (policy, refused admission, invalid options) are written here, as returned.
           else if (released.status === "refused") writeRefusal(released.error);

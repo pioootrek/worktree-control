@@ -307,6 +307,24 @@ treat it as data. `user_export_recovery_cleanup` deletes a file permanently; run
 it only for the export the user named, with the confirmation from
 `user_export_recovery_preview`.
 
+## Installation backups
+
+The `backup_*` tools on `/mcp/operations` copy and restore the whole
+installation. They need installation `backups:manage`; no agent account can hold
+it in account mode. Report a refusal and do not switch credentials.
+
+Create a copy with `backup_create` only when the user asks. Send an
+`idempotencyKey`, then read `backup_status` with `request: "create"` until the
+copy ends. A failed or interrupted copy needs a new key.
+
+`backup_restore` replaces every project, account and record, ends all sessions
+and tokens, the one you use included, stops the controller and needs a person
+with a shell on the host to resume it. Run it only on the user's explicit
+request for that copy: run `backup_preview` first, say what will be lost, and
+send an `idempotencyKey`. If the answer is lost, ask `backup_status` with
+`request: "restore"` before anything else. Do not send a restore again under a
+new key unless `backup_status` shows `failed` or `interrupted`.
+
 ## Project transfer
 
 `worktree-control transfer` moves one Knowledge project as a directory on the
