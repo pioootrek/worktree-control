@@ -2,10 +2,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { readFile, stat, unlink, writeFile } from "node:fs/promises";
-import type { BackupOperation, RestoreOperation } from "../../src/shared/contracts/backups";
 import type { UserBackupOperationId } from "../../src/shared/contracts/user-backup-operations";
 import type { UserBackupResult, UserExportResultDto } from "../../src/shared/contracts/user-backup-results";
-import { startControllerFixture, waitFor, type ControllerFixture } from "../support/controller-fixture";
+import { completedCopy, requestRestore, restoreHandoff, startControllerFixture, waitFor, type ControllerFixture } from "../support/controller-fixture";
 
 const EXPORT_BUDGET_MS = 10_000;
 interface LedgerPayload { format: number; schedules: Array<Record<string, unknown> & { id: string; nextAt: number | null }>; executions: Array<Record<string, unknown> & { executionId: string; destination: string; configuration: Record<string, unknown> }> }
@@ -65,8 +64,7 @@ describe("export schedules in the built controller", () => {
     await f.stop(); await f.writeLegacyKnowledgeGrants([{ principalId: agent.principalId, projectId, permissions: ["knowledge:read"] }]); await f.restart();
     expect(await f.legacyMcpSession(agent.token)).toEqual({ status: 200, message: null });
     expect(await f.operation("knowledge.create_thread", { projectId, title: "Exported discussion", body: "Scheduled content" }, { key: "content" })).toMatchObject({ status: 200 });
-    const copy = await f.request<BackupOperation>("/api/backups", { method: "POST", body: JSON.stringify({ action: "create", idempotencyKey: "before-schedule" }) });
-    await waitFor(async () => (await f.request<BackupOperation>("/api/backups", { method: "POST", body: JSON.stringify({ action: "status", idempotencyKey: "before-schedule" }) })).state === "succeeded" ? true : null, 10_000, () => "Service backup did not finish.");
+    const copy = await completedCopy(f, "before-schedule");
 
     const saved = await call(f, "user_backup.save", settings(projectId), "create");
     expect(await call(f, "user_backup.save", settings(projectId), "create")).toEqual(saved);
@@ -93,13 +91,14 @@ describe("export schedules in the built controller", () => {
       await f.restart();
     };
 
-    const accepted = await f.request<RestoreOperation>("/api/backups", { method: "POST", body: JSON.stringify({ action: "restore", backupId: copy.backupId, idempotencyKey: "rollback-before-schedule", confirmation: "replace-entire-installation" }) });
+    const accepted = await requestRestore(f, copy.backupId, "rollback-before-schedule");
+    expect(accepted).toMatchObject({ status: 200, body: { backupId: copy.backupId, state: "requested" } });
     await f.recoverRestore();
-    expect((JSON.parse(await readFile(join(dirname(ledgerPath(f)), "handoff.json"), "utf8")) as { payload: RestoreOperation }).payload).toMatchObject({ operationId: accepted.operationId, state: "verified" });
+    expect(await restoreHandoff(f)).toMatchObject({ operationId: accepted.body.operationId, state: "verified" });
     await revive(5); await quarantined();
 
     await f.stop();
-    await f.cli(["backup", "restore", join(f.paths.base, "backups", copy.backupId), "--idempotency-key", "offline-rollback"]);
+    await f.cli(["backup", "restore", join(f.paths.base, "backups", copy.backupId), "--confirm", "replace-entire-installation", "--idempotency-key", "offline-rollback"]);
     await expect(f.restart()).rejects.toThrow(/security_fence_recovery_required/);
     expect(f.processState()).toMatchObject({ code: 1, signal: null });
     await f.recoverRestore();

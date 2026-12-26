@@ -122,7 +122,7 @@
     "test:security-fence-cost": "tsx scripts/security-fence-cost.ts",
     "test:backups": "vitest run src/server/modules/backups src/cli/backup-policy-options.test.ts src/server/backup-admin.test.ts src/server/transports/backup-http.test.ts src/server/control-service-storage.test.ts",
     "test:ui:backups": "playwright test tests/ui/backups.spec.ts",
-    "test:integration:backups": "node scripts/build-fingerprint.mjs --check && vitest run --config vitest.integration.config.ts tests/integration/backup-operations.test.ts",
+    "test:integration:backups": "node scripts/build-fingerprint.mjs --check && vitest run --config vitest.integration.config.ts tests/integration/backup-operations.test.ts tests/integration/storage-safety.test.ts tests/integration/user-backups.test.ts tests/integration/user-export-recovery.test.ts",
     "test:user-backups": "vitest run src/server/modules/backups/user-schedules.test.ts src/server/modules/backups/user-export-crash.test.ts src/server/modules/backups/user-export-recovery.test.ts src/server/modules/backups/user-schedule-migration.test.ts src/server/bootstrap/user-backups.test.ts src/shared/contracts/user-backup-operations.test.ts src/shared/contracts/user-backup-results.test.ts src/cli/user-backup-options.test.ts",
     "test:ui:user-backups": "playwright test tests/ui/user-backups.spec.ts",
     "test:remote-backups": "vitest run src/server/modules/backups/remote-backups.test.ts src/server/infrastructure/backups/restic-transport.test.ts src/cli/remote-backup-options.test.ts src/server/backup-admin.test.ts",

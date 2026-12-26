@@ -1,12 +1,15 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, mkdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { RESTORE_CONFIRMATION } from "../../src/shared/contracts/backup-operations";
+import type { BackupJobDto, RestoreJobDto } from "../../src/shared/contracts/backup-results";
 import type { ProjectMutationResults, ProjectMutationSummary } from "../../src/shared/contracts/project-mutations";
 import type { RuntimeReceipt } from "../../src/shared/contracts/runtime-results";
 import type { LegacyAgentCredential, LegacyAgentToken, LegacyAgentTokenInput } from "./legacy-agent-tokens";
@@ -503,3 +506,63 @@ export async function closeFixtureChild(child: ChildProcess): Promise<void> {
   if (child.exitCode !== 0) throw new Error(`Fixture controller exited uncleanly (${child.exitCode ?? child.signalCode}).`);
 }
 export async function waitFor<T>(read: () => T | null | Promise<T | null>, timeoutMs: number, error: () => string): Promise<T> { const deadline = Date.now() + timeoutMs; while (Date.now() < deadline) { const value = await read(); if (value !== null) return value; await new Promise((resolveWait) => setTimeout(resolveWait, 50)); } throw new Error(error()); }
+
+/** One copy of the whole installation through `backup.create`, as `token` (by default the installation), once it is complete. */
+export async function completedCopy(f: ControllerFixture, key: string, token?: string): Promise<BackupJobDto> {
+  const created = await f.operation<BackupJobDto>("backup.create", {}, { key, token });
+  if (created.status !== 200) throw new Error(`Fixture copy was not accepted: ${JSON.stringify(created.body)}`);
+  return waitFor(async () => {
+    const { status, body } = await f.operation<BackupJobDto>("backup.status", { operationId: created.body.operationId }, { token });
+    if (status !== 200 || ["failed", "interrupted"].includes(body.state)) throw new Error(`Fixture copy ended as ${status} ${body.state}.`);
+    if (body.state !== "succeeded") return null;
+    const { operationId, backupId, state, createdAt, finishedAt, error } = body;
+    return { operationId, backupId, state, createdAt, finishedAt, error };
+  }, 10_000, () => "Fixture copy did not finish.");
+}
+/** `backup.restore` of one catalogue copy, with the exact confirmation. */
+export const requestRestore = (f: ControllerFixture, backupId: string, key: string, token?: string) =>
+  f.operation<RestoreJobDto>("backup.restore", { backupId, confirmation: RESTORE_CONFIRMATION }, { key, token });
+/** The durable handoff of the last restore requested online. Read-only observation of the fixture's own directory. */
+export async function restoreHandoff(f: ControllerFixture): Promise<RestoreJobDto & { format: number; principal?: unknown }> {
+  return (JSON.parse(await readFile(join(f.paths.data, "state.sqlite3.backup-operations", "handoff.json"), "utf8")) as { payload: RestoreJobDto & { format: number; principal?: unknown } }).payload;
+}
+
+/** The provider module of this tree, bundled into a directory of its own. The caller removes the directory. */
+export async function emitAuthenticationProvider(prefix: string): Promise<{ directory: string; entry: string }> {
+  const directory = await mkdtemp(join(tmpdir(), prefix));
+  try {
+    await symlink(join(repositoryRoot, "packages/auth-provider-better-auth-proof/node_modules"), join(directory, "node_modules"), "dir");
+    await exec(process.execPath, ["node_modules/tsup/dist/cli-default.js", "packages/auth-provider-better-auth-proof/src/index.ts",
+      "--format", "esm", "--platform", "node", "--target", "node22", "--out-dir", directory,
+      "--external", "better-auth", "--external", "@better-auth/core", "--external", "kysely",
+      "--external", "@better-auth/passkey", "--external", "@better-auth/utils"], { cwd: repositoryRoot, timeout: 20_000 });
+  } catch (error) { await rm(directory, { recursive: true, force: true }); throw error; }
+  return { directory, entry: join(directory, "index.js") };
+}
+/** The canonical HTTPS origin of every better-auth fixture. */
+export const ACCOUNT_ORIGIN = "https://controller.test";
+export interface AccountBrowser {
+  /** One request as the reverse proxy forwards it, with this browser's cookies. fetch cannot set the canonical Host. */
+  call<T>(path: string, body: unknown, headers?: Record<string, string>): Promise<{ status: number; body: T }>;
+  operation<T>(operationId: string, input: unknown, key?: string): Promise<{ status: number; body: T }>;
+}
+export function accountBrowser(f: ControllerFixture): AccountBrowser {
+  const cookies = new Map<string, string>();
+  const call = async <T>(path: string, body: unknown, headers: Record<string, string> = {}) => new Promise<{ status: number; body: T }>((accept, reject) => {
+    const request = httpRequest(f.endpoint + path, { method: "POST", headers: { Host: new URL(ACCOUNT_ORIGIN).host, Origin: ACCOUNT_ORIGIN, "Content-Type": "application/json",
+      ...(cookies.size ? { Cookie: [...cookies].map(([name, value]) => `${name}=${value}`).join("; ") } : {}), ...headers } }, response => {
+      const chunks: Buffer[] = [];
+      response.on("data", (chunk: Buffer) => chunks.push(chunk)); response.once("error", reject);
+      response.once("end", () => {
+        for (const line of response.headers["set-cookie"] ?? []) {
+          const pair = line.split(";")[0]!, index = pair.indexOf("=");
+          if (/Max-Age=0/i.test(line)) cookies.delete(pair.slice(0, index)); else cookies.set(pair.slice(0, index), pair.slice(index + 1));
+        }
+        try { accept({ status: response.statusCode!, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as T }); } catch { reject(new Error("Fixture answer is no JSON.")); }
+      });
+    });
+    request.setTimeout(15_000, () => request.destroy(new Error("Fixture request deadline.")));
+    request.once("error", reject); request.end(JSON.stringify(body));
+  });
+  return { call, operation: (operationId, input, key) => call(`/api/operations/${operationId}`, input, key === undefined ? {} : { "Idempotency-Key": key }) };
+}
