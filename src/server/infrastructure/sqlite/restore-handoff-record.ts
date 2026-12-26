@@ -26,22 +26,51 @@ export function parseBackupRecord<T>(value: unknown, schema: z.ZodType<T>): T {
 }
 
 const authenticationSchema = z.object({ mode: z.enum(["legacy", "open", "token", "better-auth"]), generation: z.number().int().nonnegative(), token: z.object({ id: z.uuid(), prefix: z.string(), verifierHash: z.string().regex(/^[0-9a-f]{64}$/), createdAt: z.iso.datetime() }).strict().nullable() }).strict();
+/** The durable principal of an accepted backup or restore: never a credential or a session. */
+export const storedPrincipalSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("installation") }).strict(),
+  z.object({ kind: z.literal("operator") }).strict(),
+  z.object({ kind: z.literal("account"), accountId: z.string().min(1).max(160) }).strict(),
+]);
+/** The name a record keeps for its principal. */
+export const storedPrincipalKey = (principal: z.infer<typeof storedPrincipalSchema>): string => principal.kind === "account" ? `account:${principal.accountId}` : principal.kind;
+const handoffStates = z.enum(["requested", "maintenance", "executing", "verified", "interrupted", "failed"]);
+const authorizedStates: ReadonlySet<z.infer<typeof handoffStates>> = new Set(["maintenance", "executing", "verified"]);
+const mismatchedToken = (authentication: z.infer<typeof authenticationSchema> | null) => Boolean(authentication?.token && authentication.token.prefix !== `wsi_${authentication.token.id}`);
 const handoffFields = {
   actor: restoreActorSchema, operationId: z.uuid(), createdAt: z.iso.datetime(),
-  state: z.enum(["requested", "maintenance", "executing", "verified", "interrupted", "failed"]),
+  state: handoffStates,
   authentication: authenticationSchema.nullable(), local: z.boolean(),
 };
-/** The restore handoff (`<database>.backup-operations/handoff.json`) payload. Format 1 predates pending selections: its policy mode was also execution authority. */
+/**
+ * The restore handoff (`<database>.backup-operations/handoff.json`) payload.
+ * Format 3 (D3-11) records the durable principal that was decided on again
+ * before the drain; after the shutdown the record alone is the specification.
+ * Formats 1 and 2 are read and completed, never written: they named an
+ * installation token or the local socket. Format 1 predates pending
+ * selections: its policy mode was also execution authority.
+ */
 export const restoreHandoffSchema = z.union([
   z.object({ format: z.literal(1), ...handoffFields }).strict(),
   z.object({ format: z.literal(2), ...handoffFields,
     executionMode: z.enum(["legacy", "open", "token", "better-auth"]),
   }).strict().superRefine((record, context) => {
     if (record.local !== (record.actor.actorId === "local-admin")
-      || (record.authentication?.token && record.authentication.token.prefix !== `wsi_${record.authentication.token.id}`)
-      || (["maintenance", "executing", "verified"].includes(record.state) && !record.authentication)
+      || mismatchedToken(record.authentication)
+      || (authorizedStates.has(record.state) && !record.authentication)
       || (!record.local && (record.executionMode !== "token"
         || (record.authentication !== null && record.actor.actorId !== `installation:${record.authentication?.token?.id}`)))) {
+      context.addIssue({ code: "custom", message: "Invalid restore execution authority." });
+    }
+  }),
+  z.object({
+    format: z.literal(3), principal: storedPrincipalSchema, actor: restoreActorSchema, operationId: z.uuid(), createdAt: z.iso.datetime(),
+    state: handoffStates, executionMode: z.enum(["open", "token", "better-auth"]), authentication: authenticationSchema.nullable(),
+  }).strict().superRefine((record, context) => {
+    if (record.actor.actorId !== storedPrincipalKey(record.principal) || mismatchedToken(record.authentication)
+      || (authorizedStates.has(record.state) && !record.authentication)
+      // Accounts and the operator are principals of the account mode, the installation of the other two.
+      || (record.principal.kind === "installation") !== (record.executionMode !== "better-auth")) {
       context.addIssue({ code: "custom", message: "Invalid restore execution authority." });
     }
   }),
