@@ -89,7 +89,7 @@ describe("schema step 59: coordination sessions", () => {
     expect(SUPPORTED_SCHEMA_VERSION).toBe(63);
     expect(schemaTarget(59)).toBe(59);
     expect(upgradeTarget(59)).toBe(59);
-    expect(() => schemaTarget(63)).toThrow("Unsupported schema target.");
+    expect(() => schemaTarget(64)).toThrow("Unsupported schema target.");
     expect(coordinationSessionMigration.name).toBe("coordination-sessions");
     expect(coordinationSessionChecksum).toBe(createHash("sha256").update(`59\0coordination-sessions\0${coordinationSessionMigration.sql}`).digest("hex"));
     expect(structuralSteps(58, 59)).toEqual([{ version: 59, name: coordinationSessionMigration.name, checksum: coordinationSessionChecksum }]);

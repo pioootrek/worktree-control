@@ -48,7 +48,7 @@ describe("schema step 53: operation idempotency records", () => {
     // The step adds no trigger: the table is fenced only from step 55 (idempotency-fence-migration.test.ts).
     expect(schemaTriggersAt(53)).toEqual(schemaTriggersAt(52));
     expect(schemaTriggersAt(54).map(trigger => trigger.name)).not.toContain("security_operation_idempotency_insert");
-    expect(() => schemaTarget(63)).toThrow("Unsupported schema target.");
+    expect(() => schemaTarget(64)).toThrow("Unsupported schema target.");
   });
 
   it("is created fresh at 53 and at the default with its exact text and indexes, and recorded with its checksum", () => {

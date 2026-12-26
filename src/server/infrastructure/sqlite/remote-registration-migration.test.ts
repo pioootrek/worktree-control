@@ -240,8 +240,11 @@ describe("schema step 63: worker registrations and requests for projects", () =>
         VALUES('by-operator','project-a','w','operator','${"a".repeat(40)}','node:test','pending','${AT}','${AT}');`);
     expect(() => validateDatabase(database, 63)).not.toThrow();
     database.pragma("foreign_keys=OFF");
+    // The retired claim tables refuse every insert, before the guard gets a say.
+    const retired = ["reservations", "human_runtime_leases"];
     for (const [table, columns] of OPERATOR_AUTHORITY_COLUMNS) {
       if (table === "remote_verification_requests") continue;
+      if (retired.includes(table)) { expect(triggers(database).has(`reserved_operator_${table}_insert`), table).toBe(true); continue; }
       for (const column of columns) expect(run(database, `INSERT INTO ${table}(${column}) VALUES('operator')`), `${table}.${column}`).toBe(OPERATOR_GUARD_MESSAGES.authority);
     }
   });

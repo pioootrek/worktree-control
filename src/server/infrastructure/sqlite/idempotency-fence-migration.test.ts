@@ -56,7 +56,7 @@ describe("schema step 55: fence coverage of the idempotency records", () => {
     expect(idempotencyFenceChecksum).toBe(createHash("sha256").update(`55\0security-fence-operation-idempotency\0${idempotencyFenceMigration.sql}`).digest("hex"));
     expect(structuralSteps(54, 55)).toEqual([{ version: 55, name: idempotencyFenceMigration.name, checksum: idempotencyFenceChecksum }]);
     expect(structuralSteps(49, 55).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55]);
-    expect(() => schemaTarget(63)).toThrow("Unsupported schema target.");
+    expect(() => schemaTarget(64)).toThrow("Unsupported schema target.");
   });
 
   it("adds exactly the three epoch triggers of the table, and changes no trigger of 54", () => {

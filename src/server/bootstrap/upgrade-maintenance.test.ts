@@ -103,7 +103,7 @@ describe("upgrade bootstrap composition", () => {
     expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 63, marker: "pending", planHash: expect.stringMatching(/^[0-9a-f]{64}$/) });
     const result = await applyUpgrade(paths, { expect: inspection.planHash! }, OPTIONS(directory), TARGET);
     expect(result).toMatchObject({ state: "current", alreadyApplied: false, schemaVersion: 63 });
-    expect(readdirSync(directory)).toEqual([expect.stringMatching(/^pre-upgrade-v62-[0-9a-f-]{36}$/)]);
+    expect(readdirSync(directory)).toEqual([expect.stringMatching(/^pre-upgrade-v63-[0-9a-f-]{36}$/)]);
     validTree(result.backup!, 63);
   }, CYCLE);
 

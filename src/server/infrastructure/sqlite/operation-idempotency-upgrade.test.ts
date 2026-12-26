@@ -91,7 +91,7 @@ describe("the upgrade to 63", () => {
     expect(inspectSqliteUpgrade(paths, source)).toMatchObject({ state: "current" });
   }, CYCLE);
 
-  it.each([[52, [53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63]], [53, [54, 55, 56, 57, 58, 59, 60, 61, 62, 63]], [54, [55, 56, 57, 58, 59, 60, 61, 62, 63]], [55, [56, 57, 58, 59, 60, 61, 62, 63]], [56, [57, 58, 59, 60, 61, 62, 63]], [57, [58, 59, 60, 61, 62, 63]], [58, [59, 60, 61, 62, 63]], [59, [60, 61, 62, 63]], [60, [61, 62, 63]], [61, [62]]] as const)("keeps the proposal of a pending %i (no unexpected grants) and applies it to 63", async (source, steps) => {
+  it.each([[52, [53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63]], [53, [54, 55, 56, 57, 58, 59, 60, 61, 62, 63]], [54, [55, 56, 57, 58, 59, 60, 61, 62, 63]], [55, [56, 57, 58, 59, 60, 61, 62, 63]], [56, [57, 58, 59, 60, 61, 62, 63]], [57, [58, 59, 60, 61, 62, 63]], [58, [59, 60, 61, 62, 63]], [59, [60, 61, 62, 63]], [60, [61, 62, 63]], [61, [62, 63]], [62, [63]]] as const)("keeps the proposal of a pending %i (no unexpected grants) and applies it to 63", async (source, steps) => {
     const paths = installation(), calls = { count: 0 };
     createFencedDatabase(paths.databasePath, source);
     expect(resumeAt(paths, source)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: source });
