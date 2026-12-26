@@ -129,7 +129,7 @@ export class RemoteVerificationService {
     }
     if (!withdrawal) {
       if (!this.context.projectActive(projectId)) throw refuse("project_archived");
-      this.limits(workerId, projectId, current === null);
+      this.limits(workerId, projectId, registered !== null);
     }
     const at = this.now(), renewed = registered === null || differs;
     const worker: RemoteWorkerRegistration = {
@@ -186,9 +186,10 @@ export class RemoteVerificationService {
     return { requestId, attemptId: attempt.id, workerId: worker.id, projectId: request.projectId, presetId: request.presetId, commitSha: request.commitSha };
   }
 
-  private limits(workerId: string, projectId: string, isNew: boolean): void {
-    if (isNew && this.records.countRemoteWorkers() >= INSTALLATION_MAX_WORKERS) throw refuse("installation_worker_limit");
-    const own = this.records.listRemoteWorkerProjects({ workerId });
+  private limits(workerId: string, projectId: string, registered: boolean): void {
+    if (!registered && this.records.getRemoteWorker(workerId) === null && this.records.countRemoteWorkers() >= INSTALLATION_MAX_WORKERS) throw refuse("installation_worker_limit");
+    // A revoked worker starts again without the projects it had.
+    const own = registered ? this.records.listRemoteWorkerProjects({ workerId }) : [];
     if (own.some(project => project.projectId === projectId)) return;
     if (own.length >= WORKER_MAX_PROJECTS) throw refuse("worker_project_limit");
     if (this.workers(projectId).length >= PROJECT_MAX_WORKERS) throw refuse("project_worker_limit");

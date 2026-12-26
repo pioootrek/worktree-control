@@ -112,6 +112,8 @@ export class RemoteVerificationQueries implements RemoteVerificationStore {
           principal_id = NULL, name = excluded.name, status = excluded.status, last_contact_at = excluded.last_contact_at,
           account_id = excluded.account_id, generation = excluded.generation, registered_at = excluded.registered_at, registered_by = excluded.registered_by
       `).run(worker);
+      // A returning worker serves the project named now, never one it served before it was revoked.
+      if (existing?.status === "revoked") this.database.prepare("DELETE FROM remote_worker_projects WHERE worker_id = ? AND project_id <> ?").run(worker.id, project.projectId);
       if (project.presetIds.length === 0) {
         this.database.prepare("DELETE FROM remote_worker_projects WHERE worker_id = ? AND project_id = ?").run(worker.id, project.projectId);
       } else {

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AuthenticationPolicy } from "@/server/modules/authentication";
-import type { RemoteVerificationAttempt, RemoteVerificationRequest, RemoteWorkerRegistration } from "@/server/modules/remote-verification";
+import { RemoteVerificationService, type RemoteVerificationAttempt, type RemoteVerificationRequest, type RemoteWorkerRegistration } from "@/server/modules/remote-verification";
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { AuthenticationQueries } from "./authentication-queries";
 import { establishFixtureSecurity } from "./fixtures/protected-security";
@@ -16,6 +16,8 @@ import { SqliteStateStore } from "./index";
 import { initializeSchema } from "./migrations";
 import { RemoteConnectionQueries } from "./remote-connection-queries";
 import { RemoteVerificationQueries } from "./remote-verification-queries";
+import { inspectSchema } from "./schema-inspection";
+import { quarantineAuthority } from "./security-maintenance";
 
 /**
  * The broker's records: registrations with their projects and generations,
@@ -59,6 +61,9 @@ const attempt = (requestId: string, overrides: Partial<RemoteVerificationAttempt
   id: `attempt-${requestId}`, requestId, workerId: "worker-1", workerGeneration: 1, sequence: 1, phase: "assigned", version: 1, localRunId: null, executedCommitSha: null,
   failureKind: null, errorCode: null, acceptedAt: T1, lastReportedAt: T1, finishedAt: null, ...overrides,
 });
+/** The broker over these records, for a controller whose workers have accounts. */
+const broker = ({ store, connection }: Pick<ReturnType<typeof world>, "store" | "connection">) =>
+  new RemoteVerificationService(store, connection, { projectActive: () => true, workersHaveAccounts: true, agentAccount: () => true }, () => T2);
 const phases = (database: Database.Database) => Object.fromEntries((database.prepare("SELECT id,phase FROM remote_verification_requests ORDER BY id").all() as Array<{ id: string; phase: string }>).map(row => [row.id, row.phase]));
 const audits = (database: Database.Database, type: string) => (database.prepare("SELECT actor,details_json FROM controller_audit_events WHERE event_type=? ORDER BY id").all(type) as Array<{ actor: string; details_json: string }>)
   .map(row => ({ actor: row.actor, details: JSON.parse(row.details_json) as unknown }));
@@ -144,6 +149,34 @@ describe("remote worker registrations", () => {
     store.createRemoteVerificationAttempt(attempt("waiting", { workerGeneration: 2 }));
     store.saveRemoteWorkerRegistration(worker({ accountId: "agent-2", generation: 2, name: "Renamed" }), project(), "installation");
     expect(store.getRemoteVerificationAttempt("attempt-waiting")).toMatchObject({ phase: "assigned", version: 1 });
+  });
+
+  it("gives a worker a quarantine revoked only the project it is registered for again, and keeps the projects of a replaced executor", () => {
+    const w = world(), { database, store } = w, service = broker(w), commit = () => {};
+    database.exec(`INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES('project-c','C','active',1,'${T0}','${T0}')`);
+    const register = (projectId: string, accountId = "agent-1") => service.register({ projectId, workerId: "worker-1", name: "Worker", presetIds: ["node:test"], accountId, replaceExecutor: true }, "installation", commit);
+    const live = () => store.listRemoteWorkerProjects({ workerId: "worker-1" }).map(entry => entry.projectId);
+    const submit = (projectId: string) => service.submit({ projectId, workerId: "worker-1", commitSha: SHA, presetId: "node:test" }, "agent-1", commit);
+    for (const id of ["project-a", "project-b", "project-c"]) register(id);
+    register("project-a", "agent-2");
+    expect(live()).toEqual(["project-a", "project-b", "project-c"]);
+    store.createRemoteVerificationRequest(request("before", { projectId: "project-b" }));
+    expect(service.candidates("worker-1")).toEqual([{ requestId: "before", projectId: "project-b" }]);
+
+    initializeSchema(database, false, current => { inspectSchema(current); }, { acts: current => { quarantineAuthority(current, "00000000-0000-4000-8000-000000000000", "better-auth"); } });
+    expect(store.getRemoteWorker("worker-1")).toMatchObject({ status: "revoked", generation: 3 });
+    // The quarantine cancels what waited; another kind of revocation may leave a request behind.
+    expect(phases(database)).toEqual({ before: "cancelled" });
+    store.createRemoteVerificationRequest(request("left", { projectId: "project-b" }));
+
+    expect(register("project-a")).toMatchObject({ generation: 4 });
+    expect(live()).toEqual(["project-a"]);
+    expect(() => submit("project-b")).toThrowError(expect.objectContaining({ code: "worker_unavailable" }));
+    for (let poll = 0; poll < 2; poll++) expect(service.candidates("worker-1")).toEqual([]);
+    const { id } = submit("project-a");
+    expect([service.candidates("worker-1"), service.candidates("worker-1")].flat()).toContainEqual({ requestId: id, projectId: "project-a" });
+    register("project-b");
+    expect(live()).toEqual(["project-a", "project-b"]);
   });
 
   it("rolls the whole registration back when a part of it cannot be written", () => {

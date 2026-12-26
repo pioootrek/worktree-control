@@ -291,6 +291,22 @@ describe.each(modes)("a verification from its request to its result in %s mode",
     await unchanged(f, () => f.call("worker.register", f.admin, f.registration()), refusal("conflict", "installation_worker_limit"));
   });
 
+  it("registers a revoked worker for the project named now alone, whatever it served before", async () => {
+    const f = fixture(mode);
+    await f.register();
+    await f.register({ projectId: "project-b" });
+    f.broker.state.projects.push(...Array.from({ length: WORKER_MAX_PROJECTS - 2 }, (_, index) => ({ workerId: "worker", projectId: `other-${index}`, presetIds: [PRESET] })));
+    f.broker.state.workers.worker!.status = "revoked";
+    // Projects it is about to lose do not count against it, and give it no place among a project's workers.
+    f.projects.set("project-c", "active"); f.world.resolver.addProject(P("project-c"));
+    for (let index = 0; index < PROJECT_MAX_WORKERS; index++) await f.register({ workerId: `worker-${index}` });
+    await unchanged(f, () => f.call("worker.register", f.admin, f.registration()), refusal("conflict", "project_worker_limit"));
+    expect(await f.register({ projectId: "project-c" })).toMatchObject({ generation: 2 });
+    expect(f.broker.listRemoteWorkerProjects({ workerId: "worker" })).toEqual([{ workerId: "worker", projectId: "project-c", presetIds: [PRESET] }]);
+    if (f.accounts) f.grant(A("sam"), "operator", "project-b");
+    await unchanged(f, () => f.call("remote_verification.submit", f.submitter, f.submission({ projectId: "project-b" })), refusal("conflict", "worker_unavailable"));
+  });
+
   it("says when the end of an execution is not known", async () => {
     const f = fixture(mode);
     await f.register();

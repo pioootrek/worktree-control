@@ -76,7 +76,8 @@ export interface RemoteVerificationStore {
   listRemoteWorkerProjects(by: { workerId: string } | { projectId: string }): RemoteWorkerProject[];
   /**
    * Writes the registration and the project (removed when `presetIds` is
-   * empty) with one audit event. A new generation also closes the worker's
+   * empty) with one audit event. A worker stored as revoked loses its other
+   * projects with it; an active one keeps them. A new generation also closes the worker's
    * unfinished attempts of earlier generations as `uncertain` and their
    * requests as `completed`: no executor can report them any more.
    */

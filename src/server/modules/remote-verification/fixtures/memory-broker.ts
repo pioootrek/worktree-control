@@ -35,7 +35,8 @@ export class MemoryRemoteBroker implements RemoteVerificationStore, Pick<RemoteC
     this.#write("registration");
     const previous = this.state.workers[worker.id];
     this.state.workers[worker.id] = structuredClone(worker);
-    this.state.projects = this.state.projects.filter(each => each.workerId !== project.workerId || each.projectId !== project.projectId);
+    const returning = previous?.status === "revoked";
+    this.state.projects = this.state.projects.filter(each => each.workerId !== project.workerId || (!returning && each.projectId !== project.projectId));
     if (project.presetIds.length > 0) this.state.projects.push(structuredClone(project));
     if (!previous || previous.generation === worker.generation) return;
     for (const attempt of this.state.attempts) {
