@@ -14,6 +14,7 @@ import {
   type BackupOperationPorts, type ProviderDecisionPhase, type RegistrationPlacementReader, type SystemOperationPorts, type TestRunOperationPorts, type UserBackupOperationPorts, type VaultOperationPorts, type WorktreeGit,
 } from "../modules/operations";
 import { StatusWaitPool } from "../modules/status";
+import type { SettledAnswer } from "../transports/operations-http";
 import { authenticationModes, type AuthenticationMode, type ListenerKind, type PublicOperationError } from "../../shared/contracts/operations";
 import type { McpCoordinationDiagnostics } from "../../shared/contracts/mcp-diagnostics";
 import { projectCoordinationDiagnostics } from "../coordination-diagnostics";
