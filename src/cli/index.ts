@@ -17,7 +17,7 @@ import { runVaultCommand, vaultWrite } from "./vault-commands";
 import { scheduleOwnerRefusal, userBackupPorts } from "../server/bootstrap/user-backups";
 import { runUserBackupCommand, userBackupWrite } from "./user-backup-commands";
 import { runTransferCommand } from "./transfer-commands";
-import { isRemoteOperationCommand, REMOTE_VERIFICATION_USAGE, remoteOperationWrite, runRemoteOperationCommand } from "./remote-operation-commands";
+import { isRemoteOperationCommand, remoteOperationWrite, runRemoteOperationCommand } from "./remote-operation-commands";
 import { loadRemoteVerificationConfig } from "./remote-verification";
 import { isWorkerRecoveryCommand, runWorkerRecoveryCommand, workerRecoveryWrite } from "./worker-recovery-commands";
 import { LinuxWorkerRecoveryHost } from "../server/infrastructure/git";
@@ -321,9 +321,6 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   if (command === "auth") {
     await runAuthCommand(withoutPathOptions(process.argv.slice(3)), paths, { write: writeCliLine });
     return;
-  }
-  if (command === "remote-verification") {
-    throw new Error(REMOTE_VERIFICATION_USAGE);
   }
   if (command === "doctor") {
     if (!await runDoctorCommand(paths, locale, writeCliLine)) process.exitCode = 1;
