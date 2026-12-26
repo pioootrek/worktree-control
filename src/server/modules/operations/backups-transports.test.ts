@@ -235,7 +235,8 @@ async function world(mode: Mode, { uiActions = ["create", "restore"], remote = f
   const quiet = async () => { for (let turn = 0; turn < 5; turn++) { await new Promise(resolve => setTimeout(resolve, 10)); await f.admitted(() => undefined); } };
   /** The durable record of the last accepted restore. */
   const handoff = () => (JSON.parse(readFileSync(join(backups.recordDirectory, "handoff.json"), "utf8")) as { payload: { operationId: string; state: string } }).payload;
-  const restarted = async () => { await vi.waitFor(() => { expect(restart).toHaveBeenCalled(); }); await quiet(); };
+  /** The wait may include the check of the copy, a process of its own that takes most of a second. */
+  const restarted = async () => { await vi.waitFor(() => { expect(restart).toHaveBeenCalled(); }, { timeout: 10_000 }); await quiet(); };
   /** No answer, log line or receipt, beside its own key and principal columns, may hold a host path, a credential, the repository or a request's key. */
   const nothingLeaked = async (...keys: string[]) => {
     const kept = (await receipts()).map(({ idempotency_key: key, principal, ...rest }) => { void key; void principal; return rest; });
@@ -278,7 +279,7 @@ describe("installation backups on the mounted transports (D3-11)", () => {
     const w = await world("open"), listed = (await w.tools({})).filter(tool => tool.name.startsWith("backup_"));
     expect(listed.map(tool => tool.name)).toEqual(BACKUP_TOOLS);
     for (const tool of listed) expect(JSON.stringify(tool.inputSchema), tool.name).not.toMatch(/path/i);
-    expect(listed.filter(tool => "idempotencyKey" in tool.inputSchema.properties).map(tool => tool.name)).toEqual(["backup_create", "backup_remote_reupload", "backup_remote_retry", "backup_restore", "backup_status"]);
+    expect(listed.filter(tool => "idempotencyKey" in tool.inputSchema.properties).map(tool => tool.name)).toEqual(["backup_create", "backup_remote_retry", "backup_remote_reupload", "backup_restore", "backup_status"]);
     expect(listed.filter(tool => tool.annotations).map(tool => [tool.name, tool.annotations])).toEqual([["backup_restore", { destructiveHint: true }]]);
     const rebind = { from: DESTINATION, targetConfigPath: "/FAKE/restic.json", generation: 1 };
     for (const listener of ["api", "unix", "worker"] as const) expect(await w.call(listener, "backup.remote_rebind", rebind), listener).toEqual(refusal("not_found", 404, "operation_not_found", null));

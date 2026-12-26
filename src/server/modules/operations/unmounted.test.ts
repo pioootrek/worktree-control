@@ -802,8 +802,8 @@ interface FactorySpec {
   readonly from: string;
   /** Whether the composition imports and calls the factory (mounted). */
   readonly composed: boolean;
-  /** A bootstrap file that may import the factory once and call it once inside its exported function: an unmounted adapter, or beside the composition the offline one (D3-11). */
-  readonly adapter?: { readonly file: string; readonly function: string };
+  /** A bootstrap file that may import the factory once and call it once inside its exported function: an unmounted adapter, or beside the composition the offline one (D3-11). `step` names the function's own `const` arrow that holds the call. */
+  readonly adapter?: { readonly file: string; readonly function: string; readonly step?: string };
 }
 const PROJECT_MUTATIONS_FACTORY_SPEC: FactorySpec = Object.freeze({
   factory: PROJECT_MUTATIONS_FACTORY, definition: PROJECT_MUTATIONS_DEFINITION, from: "./project-mutations", composed: true,
@@ -823,7 +823,7 @@ function factoryMentions(root: string, spec: FactorySpec = PROJECT_MUTATIONS_FAC
   const composition = COMPOSITION;
   const { factory, definition, adapter } = spec;
   /** The files that may import and call the factory, and the exported function each call must sit in. */
-  const builders = [...(spec.composed ? [{ file: composition, function: COMPOSITION_FUNCTION }] : []), ...(adapter ? [adapter] : [])];
+  const builders: { file: string; function: string; step?: string }[] = [...(spec.composed ? [{ file: composition, function: COMPOSITION_FUNCTION }] : []), ...(adapter ? [adapter] : [])];
   const slots: ReadonlyArray<readonly [string, string]> = [[definition, "declaration"], [OPERATIONS_INDEX, "re-export"],
     ...builders.flatMap(({ file }): [string, string][] => [[file, "import"], [file, "call"]])];
   const allowed = new Map<string, number>(slots.map(([name, kind]): [string, number] => [`${name} ${kind}`, 0]));
@@ -852,7 +852,11 @@ function factoryMentions(root: string, spec: FactorySpec = PROJECT_MUTATIONS_FAC
     };
     const called = (node: ts.Identifier) => {
       if (!builder || !ts.isCallExpression(node.parent) || node.parent.expression !== node) return false;
-      const around = enclosingFunction(node);
+      let around = enclosingFunction(node);
+      if (builder.step !== undefined) {
+        if (!around || !ts.isArrowFunction(around) || !ts.isVariableDeclaration(around.parent) || !ts.isIdentifier(around.parent.name) || around.parent.name.text !== builder.step) return false;
+        around = enclosingFunction(around);
+      }
       return !!around && ts.isFunctionDeclaration(around) && around.name?.text === builder.function && ts.isSourceFile(around.parent)
         && (around.modifiers ?? []).some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword);
     };
@@ -1364,7 +1368,7 @@ describe("authorization contract stays unmounted", () => {
   it("mounts the installation backup factory once in the composition and once over the offline ports, and its ports only from controller start (D3-11)", () => {
     expect(factoryMentions(repository, {
       factory: "createBackupOperations", definition: "src/server/modules/operations/backups.ts", from: "./backups", composed: true,
-      adapter: { file: OFFLINE_BACKUPS, function: "runOfflineBackup" },
+      adapter: { file: OFFLINE_BACKUPS, function: "runOfflineBackup", step: "work" },
     })).toEqual([]);
     for (const [target, importers] of [
       [BACKUP_PORTS, {
