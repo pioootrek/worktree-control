@@ -85,7 +85,8 @@ describe("a worker process that dies before or at the start of an attempt", () =
     if (edge.endsWith("-marker")) mkdirSync(join(cache, ".git"), { recursive: true, mode: 0o700 });
     const { remote, launch } = await launched(f, cache);
     expect(await (await launch(edge)).exited).toEqual([null, "SIGKILL"]);
-    expect(remote.reports).toEqual([]);
+    // The preparation runs beside the loop, which may have sent the first report before a marker edge, and no other.
+    expect(remote.reports.map(report => report.phase)).toEqual(edge.endsWith("-marker") && remote.reports.length ? ["preparing"] : []);
     const [receipt, queued] = f.stored(store => [store.remoteConnection.receipt("attempt"), ownedFixtureDatabase(store).prepare("SELECT count(*) n FROM test_runs").pluck().get()]);
     if (stored) expect(receipt).toMatchObject(stored); else expect(receipt).toBeNull();
     expect(queued).toBe(enqueued ? 1 : 0);

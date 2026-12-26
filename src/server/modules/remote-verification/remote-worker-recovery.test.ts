@@ -530,7 +530,7 @@ describe("at the limit of 1000 receipts", () => {
 
 it("names an assignment it could not store by a fixed code, once and never by the text of the error, and takes it when it can", async () => {
   const f = fixture(), store = new SqliteStateStore(f.workerPath), observe = vi.fn();
-  const worker = new RemoteVerificationWorker("worker", store.remoteConnection, { enqueue: vi.fn(), cancel: vi.fn(), blockAdmission: vi.fn() }, () => null,
+  const worker = new RemoteVerificationWorker("worker", store.remoteConnection, { enqueue: vi.fn(), cancel: vi.fn(), blockAdmission: vi.fn() }, waitingRun,
     { resolve: async () => ({} as EnqueueTestInput) }, f.transport, undefined, undefined, undefined, observe);
   const accept = vi.spyOn(store.remoteConnection, "accept").mockImplementation(() => { throw new Error(`disk full at ${f.workerPath}`); });
   try {
