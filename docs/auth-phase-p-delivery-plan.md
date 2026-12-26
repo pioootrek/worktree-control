@@ -647,6 +647,18 @@ state or worktree status protects the worktree from cleanup, as the snapshot did
 | `POST /api/projects/<id>/metadata/refresh` | `project.worktrees` and `test_preset.list` |
 | `GET /api/events` | `events.subscribe` |
 
+| Retired with D3-12 | Replacement |
+| --- | --- |
+| MCP `submit_remote_verification` | `remote_verification.submit` (MCP, HTTP, CLI `remote-verification submit`) |
+| MCP `get_remote_verification` | `remote_verification.get` (CLI `remote-verification status`), without the output |
+| MCP `get_remote_verification_logs` | `remote_verification.get_logs` (CLI `remote-verification logs`) |
+| MCP `cancel_remote_verification` | `remote_verification.cancel` (CLI `remote-verification cancel`) |
+| `POST /remote-verification/v1/poll` and `/report` on the worker listener | `POST /api/operations/worker.poll` and `worker.report` there, protocol version 2. Broker and worker are upgraded together |
+| CLI `remote-verification provision` on the broker | `worker.register` (dashboard, CLI `worker register`). Submitters need `tests:run` instead of a grant |
+| CLI `remote-verification provision` on the worker's machine | None needed: the mappings of the worker's configuration are enough |
+| Worker tokens (`wts_`) and CLI `remote-verification revoke-token` | The token of the worker's agent account, revoked with `account.token_revoke`; in token mode the installation token and its rotation |
+| Owner session of CLI `remote-verification inspect` and `reconcile` | The same commands as `worker.recovery_inspect` and `worker.recovery_reconcile`, for the local operator of a stopped controller |
+
 The deferral inventory is bounded by these deletion steps. Add each newly
 found caller to its family before accepting the change.
 
@@ -733,6 +745,21 @@ past this checkpoint is implied by approving P.
 | upgrade_backup_failed hides its cause / 0700 requirement | S1 diagnostics and F installed upgrade negative case |
 | Ordinary startup cost unmeasured | S1 measurement and F final released-baseline timing |
 | Provisional schema consolidation, legacy conversion, startup upgrade policy | F; released migration checksums frozen and rehearsed |
+
+The owner approved four release conditions on 2026-12-26 (Knowledge reply
+`711749d9`). F implements them:
+
+1. An "Upgrade notes" section of the release, as 0.2.0 has: the change is
+   one-way, how long the installation is down, what expires, and a link to
+   the guide.
+2. One upgrade guide: preparation, `upgrade inspect`, a decisions file with an
+   example, `upgrade apply`, the first start, and granting the roles again.
+3. A table from every retired MCP tool, HTTP route and CLI command to its
+   replacement, with the change of the shared `worktree-control` skill. The
+   "retired" tables of this plan are its source.
+4. The way back: the previous build with the copy taken before the upgrade,
+   and what is lost. The dress rehearsal follows the guide literally and
+   includes this path.
 
 The original MCP task's production evidence gaps remain separate acceptance
 work, mapped in [P(a)](auth-phase-p-sessions-plan.md). Completing a design or
