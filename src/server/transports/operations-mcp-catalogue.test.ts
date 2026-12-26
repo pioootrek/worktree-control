@@ -191,6 +191,7 @@ const ALL_FULL_AUTHORITY_ONLY: readonly string[] = [
   "role.list",
   "role.revoke",
   "vault.recover_key",
+  "worker.register",
 ];
 /** The contract's project and registration ID grammar, written out. */
 const ID_PATTERN = "^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$";
@@ -269,12 +270,12 @@ describe("operations MCP catalogue with the Knowledge content and attachment too
     expect(unfrozen).toEqual([]);
   });
 
-  it("lists 131 tools for full authority and 116 otherwise", () => {
-    expect(OPERATIONS_MCP_TOOLS).toHaveLength(131);
-    expect(operationsMcpCatalogue(true)).toHaveLength(131);
-    expect(operationsMcpCatalogue(false)).toHaveLength(116);
-    // Every other caller sees exactly the catalogue without the 15 handwritten M† operations, in the same order.
-    expect(ALL_FULL_AUTHORITY_ONLY).toHaveLength(15);
+  it("lists 136 tools for full authority and 120 otherwise", () => {
+    expect(OPERATIONS_MCP_TOOLS).toHaveLength(136);
+    expect(operationsMcpCatalogue(true)).toHaveLength(136);
+    expect(operationsMcpCatalogue(false)).toHaveLength(120);
+    // Every other caller sees exactly the catalogue without the 16 handwritten M† operations, in the same order.
+    expect(ALL_FULL_AUTHORITY_ONLY).toHaveLength(16);
     expect(OPERATIONS_MCP_TOOLS.filter(isFullAuthorityTool).map(tool => tool.operation)).toEqual([...ALL_FULL_AUTHORITY_ONLY]);
     expect(operationsMcpCatalogue(false).map(tool => tool.operation))
       .toEqual(OPERATIONS_MCP_TOOLS.map(tool => tool.operation).filter(id => !ALL_FULL_AUTHORITY_ONLY.includes(id)));

@@ -2,6 +2,7 @@ import type { TestRunMutationId } from "../shared/contracts/test-run-operations"
 import type { SystemMutationId } from "../shared/contracts/system-operations";
 import type { BackupMutationId } from "../shared/contracts/backup-operations";
 import type { UserBackupMutationId } from "../shared/contracts/user-backup-operations";
+import type { remoteMutationIds } from "../shared/contracts/remote-operations";
 import type { VaultMutationId } from "../shared/contracts/vault-operations";
 import type { ProjectTransferId } from "../shared/contracts/project-transfer";
 import type { ConfigurationMutationId } from "../shared/contracts/configuration-operations";
@@ -913,13 +914,15 @@ export async function runKnowledgeOperation(request: KnowledgeOperationRequest, 
   } }, paths, output.write);
 }
 
+export type RemoteMutationId = (typeof remoteMutationIds)[number];
+
 /** Trusted composition seams of the offline provider administration, as `auth provider` has them; never parsed from user input. */
 export type AccountProviderSeams = Pick<AuthenticationAdministrationOptions, "loadProvider" | "onInvalidation" | "drainTimeoutMs">;
 
 /** One retained mutation of the lock-first CLI. */
 interface LockFirstMutation {
   operation: `knowledge.${KnowledgeOperationCommandName}` | "account.create" | "account.disable" | TokenMutationId | RoleMutationId | AccountProviderOperationId
-    | ProjectMutationId | ClaimOperationId | RuntimeMutationId | ConfigurationMutationId | TestRunMutationId | SystemMutationId | UserBackupMutationId | BackupMutationId | VaultMutationId | ProjectTransferId;
+    | ProjectMutationId | ClaimOperationId | RuntimeMutationId | ConfigurationMutationId | TestRunMutationId | SystemMutationId | UserBackupMutationId | BackupMutationId | VaultMutationId | RemoteMutationId | ProjectTransferId;
   input: Record<string, unknown>;
   /** Sent as the `Idempotency-Key` header, or to the offline runner, which refuses it without retention. */
   key?: string;
@@ -962,7 +965,7 @@ export function runBackupMutation(mutation: Pick<LockFirstMutation, "input" | "k
 }
 
 export function runLifecycleMutation(mutation: Pick<LockFirstMutation, "input" | "key" | "success"> & {
-  operation: ClaimOperationId | RuntimeMutationId | ConfigurationMutationId | TestRunMutationId | SystemMutationId | UserBackupMutationId | VaultMutationId;
+  operation: ClaimOperationId | RuntimeMutationId | ConfigurationMutationId | TestRunMutationId | SystemMutationId | UserBackupMutationId | VaultMutationId | RemoteMutationId;
 }, paths: AppPaths, output: ThreadsCreateOutput): Promise<void> {
   const { operation } = mutation;
   const online = operation === "runtime.force_stop" || operation === "claim.force_release" || operation === "test_run.admin_stop" ? "unbound"
@@ -1089,6 +1092,18 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
       throw new ProviderAdminError("disposal_unconfirmed", undefined, false);
     }
   }
+}
+
+/** An operation whose whole authority is the controller lock (`worker.recovery_*`): a running controller refuses it, and no socket is tried. */
+export async function runLockOnlyOperation(operation: { write: boolean; offlineRequired: string; run: NonNullable<LockFirstMutation["offline"]> },
+  paths: AppPaths, output: ThreadsCreateOutput): Promise<void> {
+  let lock: ControllerLock;
+  try { lock = acquireControllerLock(paths.controllerLockPath); }
+  catch (error) {
+    const [category, reason] = error instanceof ControllerAlreadyRunningError ? ["conflict", operation.offlineRequired] as const : ["unavailable", "offline_lock_unavailable"] as const;
+    throw new SessionDescribeError(publicError(new OperationError(category, reason, { effect: operation.write ? "not_started" : null })));
+  }
+  return runStorelessMutation(operation.run, paths, lock, output);
 }
 
 /** The offline path of a backup operation (D3-11): the answer is written once the lock is released. */

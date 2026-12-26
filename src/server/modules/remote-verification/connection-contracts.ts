@@ -1,6 +1,5 @@
 import type { WorkerRecoveryJournal } from "./recovery-contracts";
 import type { RemoteAssignment, RemoteWorkerReport } from "@/shared/contracts/remote-verification";
-import type { RemoteVerificationAttemptStore, RemoteVerificationStore } from "./contracts";
 
 export interface WorkerReceipt {
   recovery?: WorkerRecoveryJournal;
@@ -54,4 +53,3 @@ export interface RemoteConnectionStore {
   /** Monotonic local recovery journal; never alters report or acknowledgement bytes. */
   saveRecovery(attemptId: string, journal: WorkerRecoveryJournal): void;
 }
-export type RemoteControllerStore = RemoteVerificationStore & RemoteVerificationAttemptStore;

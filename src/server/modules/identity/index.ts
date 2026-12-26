@@ -3,8 +3,6 @@ export {
   IdentityService,
   type CreateKnowledgeProjectInput,
   type IdentityErrorCode,
-  type IssueWorkerTokenInput,
-  type IssuedWorkerToken,
   RUNTIME_ACCESS_DENIED,
 } from "./identity-service";
 export type {

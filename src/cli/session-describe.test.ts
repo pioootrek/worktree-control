@@ -8,7 +8,6 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync
 import { createServer } from "node:http";
 import { createBoundaryDriver } from "../server/modules/operations/http-boundary-driver";
 import { createRemoteVerificationServer } from "../server/transports/remote-verification-http";
-import type { RemoteVerificationController } from "../server/modules/remote-verification";
 import { createMcpControllerServer } from "../server/mcp-http-server";
 import { IdentityService } from "../server/modules/identity";
 import type { ControlService } from "../server/control-service";
@@ -240,9 +239,8 @@ describe("session describe CLI mount", () => {
         freshLogin: { state: mode === "better-auth" ? "unavailable" : "exempt", validUntil: null } });
     }
     const identity = new IdentityService(store);
-    const worker = createRemoteVerificationServer({ identity, controller: {} as RemoteVerificationController,
-      admission: store.admission, allowLoopbackHttpFixture: true, operations: runtime });
-    const mcpOptions = { service: { admission: store.admission, remoteVerificationEnabled: () => false } as unknown as ControlService,
+    const worker = createRemoteVerificationServer({ allowLoopbackHttpFixture: true, operations: runtime });
+    const mcpOptions = { service: { admission: store.admission } as unknown as ControlService,
       port: 0, accessToken: "fixture", identity, authentication: { mode: () => mode as "open", authenticateInstallation: vi.fn(), anonymousInstallation: vi.fn() }, operations: runtime };
     const mcp = createMcpControllerServer(mcpOptions);
     cleanup.push(() => worker.close(), () => mcp.close());

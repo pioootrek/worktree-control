@@ -12,6 +12,7 @@ import { absorb, isThenable } from "../synchronous";
 import type { TestRunResolutionPorts } from "../test-run-ports";
 import { parseScheduleAddress } from "../schedule-address";
 import type { UserBackupResolutionPorts } from "../user-backup-ports";
+import type { RemoteResolutionPorts } from "../remote-ports";
 
 /**
  * The project directory of step 51, read synchronously on the controller's
@@ -114,6 +115,8 @@ export const PROJECT_VERSION = 1;
 export const KNOWLEDGE_RECORD_VERSION = 1;
 /** An execution of a schedule never changes its project or owner, so neither does its version. */
 export const SCHEDULE_EXECUTION_VERSION = 1;
+/** A remote request never changes its project or its submitter, so neither does its version. */
+export const REMOTE_REQUEST_VERSION = 1;
 /**
  * The most projects `listProjects` returns; a reader answering more is
  * refused (`internal`), never truncated. Equal to the SQLite reader's own
@@ -160,8 +163,11 @@ function storedProjectId(value: unknown, reason: string): ProjectId {
  * mapping, while an intent requires its original mapping version. With the
  * user backup ports (D3-10), a `schedule` resolves to a schedule at its
  * version, to one of its executions, or to the vacant place of a new schedule
- * in an existing project. Every other kind, and both claim kinds without a
- * claim reader, throws
+ * in an existing project. With the remote ports (D3-12), a `remote_request`
+ * resolves with its submitter, and a `worker_attempt` with its executor at the
+ * generation of its worker, which advances whenever the executor changes;
+ * both are parentless when an old release never mapped their project. Every
+ * other kind, and both claim kinds without a claim reader, throws
  * `internal`/`resource_kind_unsupported`: it fails closed and never answers
  * `not_found`, so an operation that names such a kind cannot be mistaken for
  * one on a missing resource (the other kinds arrive with slice 4).
@@ -241,8 +247,10 @@ export class SqliteResourceResolver implements ResourceResolver {
   readonly #claims: ClaimSlotResolution | undefined;
   readonly #tests: TestRunResolutionPorts | null | undefined;
   readonly #schedules: UserBackupResolutionPorts | null | undefined;
+  readonly #remote: RemoteResolutionPorts | undefined;
 
-  constructor(reader: ProjectDirectoryReader, claims?: ClaimSlotResolution, tests?: TestRunResolutionPorts | null, schedules?: UserBackupResolutionPorts | null) {
+  constructor(reader: ProjectDirectoryReader, claims?: ClaimSlotResolution, tests?: TestRunResolutionPorts | null, schedules?: UserBackupResolutionPorts | null,
+    remote?: RemoteResolutionPorts) {
     if (typeof reader?.registration !== "function" || typeof reader.project !== "function" || typeof reader.projects !== "function") {
       throw new TypeError("Invalid project directory reader.");
     }
@@ -253,6 +261,7 @@ export class SqliteResourceResolver implements ResourceResolver {
     this.#claims = claims;
     this.#tests = tests;
     this.#schedules = schedules;
+    this.#remote = remote;
   }
 
   resolve(ref: ResourceRef, at?: ResolutionTime): ResolvedResource | null {
@@ -268,6 +277,8 @@ export class SqliteResourceResolver implements ResourceResolver {
       case "test_run": return this.#run(this.#testReader(), id);
       case "test_intent": return this.#intent(this.#testReader(), id, at);
       case "schedule": return this.#schedule(id);
+      case "remote_request": return this.#remoteRequest(id);
+      case "worker_attempt": return this.#workerAttempt(id);
       default: throw new OperationError("internal", "resource_kind_unsupported");
     }
   }
@@ -299,6 +310,35 @@ export class SqliteResourceResolver implements ResourceResolver {
     const version = address.kind === "schedule" ? own(row, "version") : SCHEDULE_EXECUTION_VERSION;
     if (relation?.kind !== "schedule" || !relation.owner || !isText(project) || !isStamp(version) || version === 0) throw invalid();
     return Object.freeze({ ref: Object.freeze({ kind: "schedule" as const, id }), projectId: project as ProjectId, version, relation });
+  }
+
+  #remotePorts(): RemoteResolutionPorts {
+    if (this.#remote === undefined) throw new OperationError("internal", "resource_kind_unsupported");
+    return this.#remote;
+  }
+
+  #remoteRequest(id: string): ResolvedResource | null {
+    const remote = this.#remotePorts();
+    const row: unknown = read(() => remote.resolveRequest(id), "remote_request_read_failed");
+    if (row === null) return null;
+    const invalid = () => new OperationError("internal", "invalid_stored_remote_request");
+    if (typeof row !== "object") throw invalid();
+    const relation = copyRelation({ kind: "remote_request", submitter: own(row, "submitter") }), project = own(row, "projectId");
+    if (relation?.kind !== "remote_request" || !(project === null || isText(project))) throw invalid();
+    return Object.freeze({ ref: Object.freeze({ kind: "remote_request" as const, id }),
+      projectId: project === null ? null : storedProjectId(project, "invalid_stored_remote_request"), version: REMOTE_REQUEST_VERSION, relation });
+  }
+
+  #workerAttempt(id: string): ResolvedResource | null {
+    const remote = this.#remotePorts();
+    const row: unknown = read(() => remote.resolveAttempt(id), "worker_attempt_read_failed");
+    if (row === null) return null;
+    const invalid = () => new OperationError("internal", "invalid_stored_worker_attempt");
+    if (typeof row !== "object") throw invalid();
+    const relation = copyRelation({ kind: "worker_attempt", assignee: own(row, "assignee") }), project = own(row, "projectId"), version = own(row, "version");
+    if (relation?.kind !== "worker_attempt" || !(project === null || isText(project)) || !isStamp(version)) throw invalid();
+    return Object.freeze({ ref: Object.freeze({ kind: "worker_attempt" as const, id }),
+      projectId: project === null ? null : storedProjectId(project, "invalid_stored_worker_attempt"), version, relation });
   }
 
   #run(tests: TestRunResolutionPorts, id: string): ResolvedResource | null {

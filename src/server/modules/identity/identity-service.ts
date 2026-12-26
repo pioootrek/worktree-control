@@ -3,7 +3,7 @@ import { isKnowledgeProjectId } from "./project-id";
 import { effectiveKnowledgePermissions, effectiveRuntimeActions, effectiveHumanRuntimeActions, isAuthorized, type AuthorizationSubject, type RuntimeAuthority } from "@/server/modules/authorization";
 import type { AuthorizationAction, AuthorizationResource, SubjectKind } from "@/shared/contracts/authorization";
 import type { RuntimeAccessEntry, RuntimeAction } from "@/shared/contracts/runtime-access";
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 
 import type {
   AuthenticatedIdentity,
@@ -16,7 +16,6 @@ import type {
   InstallationAuthority,
   KnowledgePermission,
   KnowledgeProject,
-  Principal,
   PrincipalCredential,
   PrincipalKind,
   RuntimeAccessStore,
@@ -37,23 +36,6 @@ export class IdentityError extends Error {
   }
 }
 
-/**
- * A worker token request. Agent tokens are issued and revoked only by
- * `account.token_issue` and `account.token_revoke` (D3-1c, rows 11.8 and
- * 11.10); this service issues and revokes worker tokens alone, for the
- * remote-verification provisioning that stays until D3-12.
- */
-export interface IssueWorkerTokenInput {
-  principalId: string;
-  label: string;
-  expiresAt?: string;
-}
-
-export interface IssuedWorkerToken {
-  credential: PrincipalCredential;
-  token: string;
-}
-
 /** Identical for missing and unauthorized projects so denials do not reveal registration. */
 export const RUNTIME_ACCESS_DENIED = "The project does not exist or this credential is not authorized for the requested action.";
 
@@ -61,7 +43,6 @@ export interface CreateKnowledgeProjectInput {
   name: string;
 }
 
-const TOKEN_PREFIX = "wts";
 const DUMMY_HASH = Buffer.alloc(32);
 
 function hashToken(token: string): Buffer {
@@ -106,16 +87,16 @@ function publicCredential(record: CredentialAuthenticationRecord): PrincipalCred
 }
 
 /**
- * The only credential pairs that authenticate. A historical owner session
- * never matches, whatever its stored status, expiry or principal: owner
- * sessions were retired with the owner principal (D3-1a).
+ * The only credential pair that authenticates. A historical owner session and
+ * a worker token never match, whatever their stored status, expiry or
+ * principal: owner sessions were retired with the owner principal (D3-1a),
+ * and a worker signs in as its executor (D3-12).
  */
 function credentialMatchesPrincipal(
   credential: CredentialAuthenticationRecord,
   principalKind: AuthenticatedPrincipal["principalKind"],
 ): boolean {
-  return (credential.kind === "agent_token" && principalKind === "agent")
-    || (credential.kind === "worker_token" && principalKind === "worker");
+  return credential.kind === "agent_token" && principalKind === "agent";
 }
 
 export class IdentityService {
@@ -123,7 +104,8 @@ export class IdentityService {
     private readonly store: IdentityStore,
     private readonly clock: () => string = () => new Date().toISOString(),
     private readonly id: () => string = randomUUID,
-    private readonly secret: () => string = () => randomBytes(32).toString("hex"),
+    /** The retired token secret slot (D3-12), kept for positional callers: no token is issued here. */
+    _retiredSecret?: unknown,
     private readonly installationAuthority?: InstallationAuthority,
     private readonly runtimeAccess?: RuntimeAccessStore,
     private readonly providerSessions?: ProviderSessionAuthority,
@@ -161,11 +143,10 @@ export class IdentityService {
   }
 
   /**
-   * Authenticates an agent or worker token. A worker token, and an agent token
-   * outside token mode, matches the SHA-256 of the whole token. In token mode
-   * an agent token matches only the synthetic verifier, with no second try
-   * against the plain one: an account token is refused there before any usage
-   * is recorded (OPEN-19).
+   * Authenticates an agent token. Outside token mode it matches the SHA-256 of
+   * the whole token. In token mode it matches only the synthetic verifier, with
+   * no second try against the plain one: an account token is refused there
+   * before any usage is recorded (OPEN-19).
    */
   authenticateBearer(token: string): CredentialAuthenticatedPrincipal {
     const separated = this.separatesAgentTokens();
@@ -188,7 +169,7 @@ export class IdentityService {
       || (record.expiresAt !== null && record.expiresAt <= now)
       || !principal
       || principal.status !== "active"
-      || (principal.kind !== "agent" && principal.kind !== "worker")
+      || principal.kind !== "agent"
       || !credentialMatchesPrincipal(record, principal.kind)
     ) {
       throw new IdentityError("invalid_credential", "Nieprawidłowe lub nieaktywne poświadczenie.");
@@ -225,26 +206,6 @@ export class IdentityService {
     };
   }
 
-  createWorker(actor: AuthenticatedPrincipal): Principal {
-    this.requireOwnerSession(actor);
-    const principal: Principal = { id: this.id(), kind: "worker", status: "active" };
-    this.store.savePrincipal(principal, actor.principalId);
-    return principal;
-  }
-
-  issueWorkerToken(input: IssueWorkerTokenInput, actor: AuthenticatedPrincipal): IssuedWorkerToken {
-    this.requireOwnerSession(actor);
-    const principal = this.store.getPrincipal(input.principalId);
-    if (principal?.kind !== "worker" || principal.status !== "active") throw new IdentityError("principal_forbidden", "Active worker required.");
-    if (!input.label.trim() || input.label.length > 120) throw new IdentityError("invalid_request", "Invalid token label.");
-    const now = this.clock();
-    const expiresAt = input.expiresAt === undefined ? null : new Date(input.expiresAt).toISOString();
-    if (expiresAt && expiresAt <= now) throw new IdentityError("invalid_request", "Token expiry must be in the future.");
-    const issued = this.createTokenRecord(principal.id, "worker_token", input.label.trim(), now, expiresAt);
-    this.store.saveCredential(issued.record, actor.principalId);
-    return { credential: publicCredential(issued.record), token: issued.token };
-  }
-
   createKnowledgeProject(input: CreateKnowledgeProjectInput, actor: AuthenticatedPrincipal): KnowledgeProject {
     this.requireOwnerSession(actor);
     const name = input.name.trim();
@@ -260,27 +221,6 @@ export class IdentityService {
     };
     this.store.saveKnowledgeProject(project, actor.principalId);
     return project;
-  }
-
-  /**
-   * Revokes one active worker token and nothing else. The credential must be
-   * a stored `worker_token` whose principal is a worker, and, when the caller
-   * names the worker principal it provisioned, that same principal. Every
-   * other credential, an agent token or a historical owner session among
-   * them, is refused with the answer an unknown credential gets, before the
-   * store's revocation runs: it stays exactly as it was. Agent tokens are
-   * revoked by `account.token_revoke` only.
-   */
-  revokeWorkerToken(credentialId: string, actor: AuthenticatedPrincipal, workerPrincipalId?: string): void {
-    this.requireOwnerSession(actor);
-    const credential = this.store.getCredentialForAuthentication(credentialId);
-    const principal = credential ? this.store.getPrincipal(credential.principalId) : null;
-    if (!credential || credential.kind !== "worker_token"
-      || !principal || principal.kind !== "worker" || principal.id !== credential.principalId
-      || (workerPrincipalId !== undefined && credential.principalId !== workerPrincipalId)
-      || !this.store.revokeCredential(credential.id, this.clock(), actor.principalId)) {
-      throw new IdentityError("invalid_request", "Nie znaleziono tokenu workera.");
-    }
   }
 
   authorizeKnowledge(
@@ -456,35 +396,6 @@ export class IdentityService {
     if (this.syntheticAgents.size > SYNTHETIC_AGENT_RECORD_LIMIT) {
       this.syntheticAgents.delete(this.syntheticAgents.keys().next().value!);
     }
-  }
-
-  private createTokenRecord(
-    principalId: string,
-    kind: CredentialAuthenticationRecord["kind"],
-    label: string,
-    createdAt: string,
-    expiresAt: string | null,
-  ): { record: CredentialAuthenticationRecord; token: string } {
-    const credentialId = this.id();
-    const secret = this.secret();
-    if (!/^[0-9a-f]{64}$/.test(secret)) throw new Error("Generator tokenu nie zwrócił 256-bitowego sekretu.");
-    const token = `${TOKEN_PREFIX}_${credentialId}_${secret}`;
-    return {
-      token,
-      record: {
-        id: credentialId,
-        principalId,
-        kind,
-        label,
-        tokenPrefix: `${TOKEN_PREFIX}_${credentialId}`,
-        verifierHash: hashToken(token).toString("hex"),
-        status: "active",
-        expiresAt,
-        createdAt,
-        revokedAt: null,
-        lastUsedAt: null,
-      },
-    };
   }
 }
 

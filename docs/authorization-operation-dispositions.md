@@ -533,8 +533,8 @@ OPEN-24).
 | `worker.poll` | mutation | none | per candidate request: `worker:execute` on the request's project for the executor, and `tests:run` on the same project for the stored submitter, evaluated separately | `remote_request`, `request_submitter`, `coordination` | - | declared: the assignment is recorded only after both evaluations succeed | no | H on the worker listener only; M, C and the ordinary API listener excluded | Not `collection(worker:execute)`. In better-auth the executor is an authenticated agent account; in open and token mode it is the installation actor on the worker listener; in every mode it is bound to an active registration; project and preset compatibility are checked; the assignment is recorded; each item is released separately ([section 4.6](#46-remote-verification-and-workers)). Machine-to-machine protocol with its own versioning, framing and sequence numbers. |
 | `worker.report` | mutation | `worker_attempt` | `allOf(worker:execute on worker_attempt, worker_assignment on worker_attempt)` | `coordination` | - | declared: sequence check before the report is accepted | no | H on the worker listener only; M and C excluded | Preserves exact assignment, sequence, immutable commit and cleanup checks. Finalization and cleanup of an assignment already begun complete after a revocation. |
 | `worker.register` | mutation | `project` | `installation workers:manage` | - | `agents: false`, `freshLogin` | declared: project and preset checks before the write | yes | H M† C (owner decision `17802524`) | Registers a worker for a project and presets. No token is issued and no caller grants are written. |
-| `worker.recovery_inspect` | read | `worker_attempt` | `installation workers:manage` | - | - | - | no | C offline only; H and M excluded (OPEN-11) | Stopped-controller process recovery on the host. |
-| `worker.recovery_reconcile` | mutation | `worker_attempt` | `installation workers:manage` | - | - | declared: recovery assessment before the audit write | yes | C offline only; H and M excluded (OPEN-11) | As `worker.recovery_inspect`. |
+| `worker.recovery_inspect` | read | none | `installation workers:manage` | - | - | - | no | C offline only; H and M excluded (OPEN-11) | Stopped-controller process recovery on the host. The authority is the held controller lock. The attempt lives in the worker's own journal, not in the broker's tables, so the input names it and the operation declares no resource. Opens the database read-only. |
+| `worker.recovery_reconcile` | mutation | none | `installation workers:manage` | - | - | declared: recovery assessment before the audit write | yes | C offline only; H and M excluded (OPEN-11) | As `worker.recovery_inspect`, with an ordinary opening. The held lock is checked again at the commit point. The signed audit names the local operator. |
 
 ## 4. Specification shared by several operations
 
@@ -1204,8 +1204,8 @@ full authority.
 | 12.6 | remote_worker.report: worker listener | REPLACED BY `worker.report` | Worker listener only. |
 | 12.7 | remote_verification.provision: CLI offline | REPLACED BY `worker.register` | Worker token file and `callerPrincipalIds` are gone (separate worker tokens removed, accepted target point 2). Becomes an online operation for a human `admin` (owner decision `17802524`). |
 | 12.8 | remote_verification.revoke_token: CLI offline | REMOVED: accepted target point 2 (separate worker tokens) | Better-auth: `account.token_revoke` on the executor agent account. Token mode: the installation token, rotated locally (14.3). Open mode has no token to revoke. |
-| 12.9 | remote_verification.inspect: CLI offline | REPLACED BY `worker.recovery_inspect` | Needs `workers:manage` (owner session removed). CLI offline only: stopped-controller recovery (OPEN-11). |
-| 12.10 | remote_verification.reconcile: CLI offline | REPLACED BY `worker.recovery_reconcile` | As 12.9. |
+| 12.9 | remote_verification.inspect: CLI offline | REPLACED BY `worker.recovery_inspect` | Built in D3-12a. Needs `workers:manage`, which the local operator has through the held controller lock; the owner session and the credential of the environment are gone. CLI offline only: stopped-controller recovery (OPEN-11). The answer is an allowlisted list of attempts instead of the raw journal. |
+| 12.10 | remote_verification.reconcile: CLI offline | REPLACED BY `worker.recovery_reconcile` | As 12.9. An audit that an owner session of an earlier release signed stays valid and cannot be repeated or replaced by the operator. |
 
 ### 5.13 Family 13: diagnostics and system
 
@@ -1869,12 +1869,10 @@ nor its usage writer. Synthetic-fixture acceptance does not approve live-host
 exposure. See the [worker boundary](authorization-contract.md#mounted-worker-boundary)
 for exact checks, limits, public refusals and executable evidence.
 
-Open release blocker, decision 4(b): decide whether `open` mode may serve the
-worker listener on a non-loopback address at all, or only with an explicit
-operator acknowledgement. Recommend: refuse a non-loopback worker binding in
-`open` mode unless the operator explicitly acknowledges the disclosed authority
-and data exposure; settle this before the release. This step does not implement
-that restriction.
+Decision 4(b), owner, 2026-12-26 (Knowledge reply `32a25577`): in `open` mode the
+controller refuses a worker listener on a non-loopback address unless the
+operator acknowledges it explicitly in the configuration. D3-12 implements it
+([worker boundary](authorization-contract.md#mounted-worker-boundary)).
 
 D2a mounts the other three reads of item 3: `project.list`, `project.status` and
 `project.worktrees`, on the API listener, the private unix socket, MCP and the CLI,

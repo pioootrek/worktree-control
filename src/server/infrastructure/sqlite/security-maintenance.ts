@@ -14,6 +14,7 @@ import { clearAccountGrants } from "./account-grants-migration";
 import { invalidateOperationIdempotency } from "./operation-idempotency-migration";
 import { clearCoordinationSessions, COORDINATION_SESSION_VERSION } from "./coordination-session-migration";
 import { CLAIM_SLOT_VERSION, releaseClaimSlots } from "./registration-claim-slot-migration";
+import { REMOTE_REGISTRATION_VERSION, remoteGenerationsExhausted, revokeRemoteWorkers } from "./remote-registration-migration";
 import { OPERATOR_PRINCIPAL_VERSION, operatorCollision } from "./operator-principal-migration";
 import { operatorCollisionFindings } from "./operator-upgrade-acts";
 import { cancelRemoteWork, interruptTestRuns, releaseReservations, revokeCredentials, revokeOldGrants } from "./authority-reset";
@@ -44,6 +45,7 @@ export function quarantineAuthority(database: Database.Database, receipt: string
   // the clock exists here both when this transaction created it and before.
   const mapping = version >= 51 ? planMappingQuarantine(database) : undefined;
   if (mapping === null) throw new SecurityFenceError("security_fence_recovery_required");
+  if (version >= REMOTE_REGISTRATION_VERSION && remoteGenerationsExhausted(database)) throw new SecurityFenceError("security_fence_recovery_required");
   // Quarantine ALL restored authentication material. Keep principals, IDs,
   // roles, membership rows, attribution, intent/run history, budgets and TOTP
   // steps. Regrant/reissue/recover are subsequent explicit protected acts.
@@ -72,6 +74,8 @@ export function quarantineAuthority(database: Database.Database, receipt: string
   // From step 61 the migration has already released and sealed every legacy row.
   if (version < 61) releaseReservations(database, now);
   cancelRemoteWork(database, now);
+  // Step 63: no restored worker registration stands either.
+  if (version >= REMOTE_REGISTRATION_VERSION) revokeRemoteWorkers(database);
   // Step 50: a quarantined installation needs the data upgrade again,
   // whatever the marker said, and no applied plan stands for it any more. The
   // acts run after every schema step, so the marker exists here both when this

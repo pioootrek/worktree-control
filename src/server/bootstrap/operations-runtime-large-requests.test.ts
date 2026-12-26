@@ -34,7 +34,7 @@ const none = (): Presented => ({ bearers: [], providerSession: null, legacySecre
  * takes a shared large slot (D3-2c), over the real composition and a strict
  * SQLite store in token and better-auth mode: a missing, invalid or revoked
  * credential is refused with its own public error, a valid one is admitted,
- * and the unix and worker listeners are refused. The composition is frozen;
+ * and the unix listener is refused. The composition is frozen;
  * that the check runs no separate mint is observed on the real listeners.
  */
 
@@ -96,9 +96,18 @@ describe("large-request credential check (D3-2c)", () => {
     expect(f.runtime.largeRequestCredentials("api", presentedBearer(f.agentSecret), null)).toMatchObject({ ok: false, error: { category: "unauthenticated", status: 401 } });
   });
 
-  it("checks no unix or worker request and refuses on a closed listener", async () => {
+  it("admits a worker as the token of its mode", async () => {
+    const token_ = await fixture("token"), accounts = await fixture("better-auth");
+    expect(token_.runtime.largeRequestCredentials("worker", none(), null)).toEqual(refusal("unauthenticated", "credential_required", 401));
+    expect(token_.runtime.largeRequestCredentials("worker", presentedBearer(token_.agentSecret), null)).toEqual(refusal("unauthenticated", "credential_not_accepted_here", 401));
+    expect(token_.runtime.largeRequestCredentials("worker", presentedBearer(token_.installationSecret), null)).toEqual({ ok: true });
+    expect(accounts.runtime.largeRequestCredentials("worker", presentedBearer(accounts.installationSecret), null)).toEqual(refusal("unauthenticated", "installation_token_in_account_mode", 401));
+    expect(accounts.runtime.largeRequestCredentials("worker", presentedBearer(accounts.agentSecret), null)).toEqual({ ok: true });
+  });
+
+  it("checks no unix request and refuses on a closed listener", async () => {
     const f = await fixture("token", { api: () => false, mcp: () => true, worker: () => true, unix: () => true });
-    for (const listener of ["unix", "worker", "offline"]) {
+    for (const listener of ["unix", "offline"]) {
       expect(f.runtime.largeRequestCredentials(listener as "api", presentedBearer(f.installationSecret), null))
         .toEqual(refusal("unauthenticated", "large_request_listener_excluded", 401));
     }

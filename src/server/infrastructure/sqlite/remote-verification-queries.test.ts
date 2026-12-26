@@ -1,695 +1,342 @@
 // test-tier: heavy (durable SQLite stores)
-import { establishFixtureSecurity } from "./fixtures/protected-security";
-import { openStoreAt49 } from "./fixtures/released-schema";
-import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
-import { stripMigrationProvenance } from "./fixtures/legacy-registry";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
-
+import type Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
-
-import {
-  RemoteVerificationAttemptError,
-  RemoteVerificationAttemptService,
-  RemoteVerificationError,
-  RemoteVerificationService,
-  type RemoteVerificationRequest,
-} from "@/server/modules/remote-verification";
+import type { AuthenticationPolicy } from "@/server/modules/authentication";
+import type { RemoteVerificationAttempt, RemoteVerificationRequest, RemoteWorkerRegistration } from "@/server/modules/remote-verification";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { AuthenticationQueries } from "./authentication-queries";
+import { establishFixtureSecurity } from "./fixtures/protected-security";
+import { stripMigrationProvenance } from "./fixtures/legacy-registry";
+import { legacyRemote } from "./fixtures/legacy-remote";
+import { openStoreAt49 } from "./fixtures/released-schema";
 import { SqliteStateStore } from "./index";
+import { initializeSchema } from "./migrations";
+import { RemoteConnectionQueries } from "./remote-connection-queries";
 import { RemoteVerificationQueries } from "./remote-verification-queries";
 
+/**
+ * The broker's records: registrations with their projects and generations,
+ * requests, attempts, what a changed authentication generation cancels, and
+ * the worker connection's writes and pages. The rules that decide these writes
+ * are the broker's and are tested with it.
+ */
 const SHA = "0123456789abcdef0123456789abcdef01234567";
-const directories: string[] = [];
-
+const T0 = "2026-12-20T10:00:00.000Z", T1 = "2026-12-20T10:01:00.000Z", T2 = "2026-12-20T10:02:00.000Z";
+const directories: string[] = [], databases: Database.Database[] = [];
+afterEach(() => {
+  for (const database of databases.splice(0)) database.close();
+  for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
+});
 function databasePath(): string {
   const directory = mkdtempSync(join(tmpdir(), "worktree-control-remote-verification-"));
   directories.push(directory);
   return join(directory, "state.sqlite3");
 }
 
-function provision(store: SqliteStateStore): string {
-  const localProject = store.addProject({
-    name: "Local checkout",
-    repositoryPath: "/code/project",
-    port: 3210,
-    executable: "pnpm",
-    args: ["run", "dev"],
+/** Two projects and two agent accounts in a current database. */
+function world() {
+  const database = unmanagedFixtureDatabase(":memory:");
+  databases.push(database);
+  initializeSchema(database, true);
+  seed(database);
+  return { database, store: new RemoteVerificationQueries(database), connection: new RemoteConnectionQueries(database), authentication: new AuthenticationQueries(database) };
+}
+function seed(database: Database.Database): void {
+  database.exec(`INSERT INTO remote_principals(id,kind,status) VALUES('agent-1','agent','active'),('agent-2','agent','active');
+    INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES('project-a','A','active',1,'${T0}','${T0}'),('project-b','B','active',1,'${T0}','${T0}');`);
+}
+const worker = (overrides: Partial<RemoteWorkerRegistration> = {}): RemoteWorkerRegistration => ({
+  id: "worker-1", name: "Worker", status: "active", accountId: "agent-1", generation: 1, registeredAt: T0, registeredBy: "installation", lastContactAt: null, ...overrides,
+});
+const project = (overrides: Partial<{ workerId: string; projectId: string; presetIds: string[] }> = {}) => ({ workerId: "worker-1", projectId: "project-a", presetIds: ["node:test"], ...overrides });
+const request = (id: string, overrides: Partial<RemoteVerificationRequest> = {}): RemoteVerificationRequest => ({
+  id, projectId: "project-a", workerId: "worker-1", requestedBy: "agent-1", commitSha: SHA, presetId: "node:test", phase: "pending", createdAt: T0, updatedAt: T0, ...overrides,
+});
+const attempt = (requestId: string, overrides: Partial<RemoteVerificationAttempt> = {}): RemoteVerificationAttempt => ({
+  id: `attempt-${requestId}`, requestId, workerId: "worker-1", workerGeneration: 1, sequence: 1, phase: "assigned", version: 1, localRunId: null, executedCommitSha: null,
+  failureKind: null, errorCode: null, acceptedAt: T1, lastReportedAt: T1, finishedAt: null, ...overrides,
+});
+const phases = (database: Database.Database) => Object.fromEntries((database.prepare("SELECT id,phase FROM remote_verification_requests ORDER BY id").all() as Array<{ id: string; phase: string }>).map(row => [row.id, row.phase]));
+const audits = (database: Database.Database, type: string) => (database.prepare("SELECT actor,details_json FROM controller_audit_events WHERE event_type=? ORDER BY id").all(type) as Array<{ actor: string; details_json: string }>)
+  .map(row => ({ actor: row.actor, details: JSON.parse(row.details_json) as unknown }));
+
+describe("remote worker registrations", () => {
+  it("keeps a registration and its projects through a restart, with one audit event for each write", () => {
+    const path = databasePath();
+    const first = new SqliteStateStore(path);
+    try {
+      seed(ownedFixtureDatabase(first));
+      expect(first.countRemoteWorkers()).toBe(0);
+      first.saveRemoteWorkerRegistration(worker(), project(), "installation");
+      first.saveRemoteWorkerRegistration(worker(), project({ projectId: "project-b", presetIds: ["node:lint", "node:test"] }), "installation");
+      expect(audits(ownedFixtureDatabase(first), "remote.worker_registered")).toEqual([
+        { actor: "installation", details: { workerId: "worker-1", name: "Worker", accountId: "agent-1", generation: 1, projectId: "project-a", presetIds: ["node:test"], closedAttempts: 0 } },
+        { actor: "installation", details: { workerId: "worker-1", name: "Worker", accountId: "agent-1", generation: 1, projectId: "project-b", presetIds: ["node:lint", "node:test"], closedAttempts: 0 } },
+      ]);
+    } finally { first.close(); }
+    const reopened = new SqliteStateStore(path);
+    try {
+      expect(reopened.getRemoteWorker("worker-1")).toEqual(worker());
+      expect(reopened.getRemoteWorker("worker-2")).toBeNull();
+      expect(reopened.countRemoteWorkers()).toBe(1);
+      expect(reopened.listRemoteWorkerProjects({ workerId: "worker-1" })).toEqual([project(), project({ projectId: "project-b", presetIds: ["node:lint", "node:test"] })]);
+      reopened.saveRemoteWorkerRegistration(worker(), project({ presetIds: [] }), "installation");
+      expect(reopened.listRemoteWorkerProjects({ projectId: "project-a" })).toEqual([]);
+      expect(reopened.listRemoteWorkerProjects({ projectId: "project-b" })).toHaveLength(1);
+    } finally { reopened.close(); }
   });
-  store.saveRemotePrincipal({ id: "agent-1", kind: "agent", status: "active" }, "local-user");
-  store.saveRemotePrincipal({ id: "worker-principal-1", kind: "worker", status: "active" }, "local-user");
-  store.saveRemoteProjectIdentity(
-    { id: "project-1", name: "Project", sourceRemote: "origin", status: "active" },
-    "local-user",
-  );
-  store.saveRemoteWorker({
-    id: "worker-1",
-    principalId: "worker-principal-1",
-    name: "Worker",
-    status: "active",
-    lastContactAt: null,
-  }, "local-user");
-  store.saveRemotePrincipalProjectGrant({
-    principalId: "agent-1",
-    projectId: "project-1",
-    permissions: ["submit", "read"],
-    revokedAt: null,
-  }, "local-user");
-  store.saveRemoteWorkerProjectGrant({
-    workerId: "worker-1",
-    projectId: "project-1",
-    localProjectId: localProject.id,
-    presetIds: ["node:test"],
-    revokedAt: null,
-  }, "local-user");
-  return localProject.id;
-}
 
-function request(id: string, commitSha = SHA): RemoteVerificationRequest {
-  return {
-    id,
-    projectId: "project-1",
-    workerId: "worker-1",
-    requestedBy: "agent-1",
-    commitSha,
-    presetId: "node:test",
-    idempotencyKey: "submission-1",
-    phase: "pending",
-    createdAt: "2026-09-11T00:00:00.000Z",
-    updatedAt: "2026-09-11T00:00:00.000Z",
-  };
-}
+  it("lists a project's workers by worker ID and only that project's", () => {
+    const { store } = world();
+    for (const id of ["worker-c", "worker-a", "worker-b"]) store.saveRemoteWorkerRegistration(worker({ id }), project({ workerId: id, projectId: id === "worker-b" ? "project-b" : "project-a" }), "installation");
+    expect(store.listRemoteWorkerProjects({ projectId: "project-a" }).map(entry => entry.workerId)).toEqual(["worker-a", "worker-c"]);
+  });
 
-function submit(store: SqliteStateStore, id = "request-1", commitSha = SHA): RemoteVerificationRequest {
-  return new RemoteVerificationService(store, () => "2026-09-11T00:00:00.000Z", () => id).submit({
-    projectId: "project-1",
-    workerId: "worker-1",
-    commitSha,
-    presetId: "node:test",
-    idempotencyKey: id,
-  }, { principalId: "agent-1" });
-}
+  it("changes the name, presets, status and projects without a new generation, and refuses another executor or a returning worker without one", () => {
+    const { database, store } = world();
+    store.saveRemoteWorkerRegistration(worker(), project(), "installation");
+    store.createRemoteVerificationRequest(request("r"));
+    store.createRemoteVerificationAttempt(attempt("r"));
+    store.saveRemoteWorkerRegistration(worker({ name: "Renamed", registeredAt: T1 }), project({ presetIds: ["node:lint"] }), "agent-2");
+    expect(store.getRemoteWorker("worker-1")).toEqual(worker({ name: "Renamed", registeredAt: T1 }));
+    expect(store.getRemoteVerificationAttempt("attempt-r")).toEqual(attempt("r"));
+    const before = database.prepare("SELECT * FROM remote_workers").all();
+    expect(() => store.saveRemoteWorkerRegistration(worker({ accountId: "agent-2" }), project(), "installation")).toThrow("needs a new generation");
+    expect(() => store.saveRemoteWorkerRegistration(worker({ generation: 0 }), project(), "installation")).toThrow("A registration needs a generation");
+    expect(() => store.saveRemoteWorkerRegistration(worker(), project({ workerId: "worker-2" }), "installation")).toThrow("belongs to another worker");
+    expect(database.prepare("SELECT * FROM remote_workers").all()).toEqual(before);
+    store.saveRemoteWorkerRegistration(worker({ status: "revoked" }), project(), "installation");
+    expect(() => store.saveRemoteWorkerRegistration(worker(), project(), "installation")).toThrow("needs a new generation");
+    store.saveRemoteWorkerRegistration(worker({ generation: 2 }), project(), "installation");
+    expect(() => store.saveRemoteWorkerRegistration(worker(), project(), "installation")).toThrow("needs a new generation");
+    expect(store.getRemoteWorker("worker-1")).toMatchObject({ status: "active", generation: 2 });
+  });
 
-function attemptService(store: ConstructorParameters<typeof RemoteVerificationAttemptService>[0], times: string[], ids: string[] = ["attempt-1"]) {
-  let timeIndex = 0;
-  let idIndex = 0;
-  const service = new RemoteVerificationAttemptService(
-    store,
-    () => times[Math.min(timeIndex++, times.length - 1)]!,
-    () => ids[Math.min(idIndex++, ids.length - 1)]!,
-  );
-  return {
-    assign: (input: Parameters<RemoteVerificationAttemptService["assign"]>[0]) => (
-      service.assign(input, { principalId: "worker-principal-1" })
-    ),
-    assignAs: (input: Parameters<RemoteVerificationAttemptService["assign"]>[0], principalId: string) => (
-      service.assign(input, { principalId })
-    ),
-    report: (input: Parameters<RemoteVerificationAttemptService["report"]>[0]) => (
-      service.report(input, { principalId: "worker-principal-1" })
-    ),
-    reportAs: (input: Parameters<RemoteVerificationAttemptService["report"]>[0], principalId: string) => (
-      service.report(input, { principalId })
-    ),
-    recoverInterruptedAttempts: service.recoverInterruptedAttempts.bind(service),
-  };
-}
+  it("closes the unfinished attempts of earlier generations as uncertain and their requests as completed, and nothing else", () => {
+    const { database, store } = world();
+    store.saveRemoteWorkerRegistration(worker(), project(), "installation");
+    store.saveRemoteWorkerRegistration(worker({ id: "worker-2" }), project({ workerId: "worker-2" }), "installation");
+    const open = ["assigned", "preparing", "running", "cancel_requested"] as const, finished = ["succeeded", "failed", "cancelled"] as const;
+    for (const phase of [...open, "uncertain", ...finished] as const) {
+      store.createRemoteVerificationRequest(request(phase));
+      expect(store.createRemoteVerificationAttempt(attempt(phase))).toBe(true);
+      const ended = (finished as readonly string[]).includes(phase);
+      if (phase !== "assigned") expect(store.updateRemoteVerificationAttempt(attempt(phase, { phase, version: 2, lastReportedAt: T2, finishedAt: ended ? T2 : null }), 1, ended ? phase === "cancelled" ? "cancelled" : "completed" : "assigned")).toBe(true);
+    }
+    store.createRemoteVerificationRequest(request("waiting"));
+    store.createRemoteVerificationRequest(request("other", { workerId: "worker-2" }));
+    store.createRemoteVerificationAttempt(attempt("other", { workerId: "worker-2" }));
+    const other = store.getRemoteVerificationAttempt("attempt-other"), ended = finished.map(phase => store.getRemoteVerificationAttempt(`attempt-${phase}`)), uncertain = store.getRemoteVerificationAttempt("attempt-uncertain");
 
-function expectAttemptCode(operation: () => unknown, code: RemoteVerificationAttemptError["code"]): void {
-  expect(operation).toThrowError(expect.objectContaining<Partial<RemoteVerificationAttemptError>>({ code }));
-}
+    store.saveRemoteWorkerRegistration(worker({ accountId: "agent-2", generation: 2 }), project(), "installation");
 
-afterEach(() => {
-  for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
+    for (const phase of open) expect(store.getRemoteVerificationAttempt(`attempt-${phase}`), phase).toMatchObject({ phase: "uncertain", version: phase === "assigned" ? 2 : 3, workerGeneration: 1, finishedAt: null });
+    expect(store.getRemoteVerificationAttempt("attempt-uncertain")).toEqual(uncertain);
+    expect(finished.map(phase => store.getRemoteVerificationAttempt(`attempt-${phase}`))).toEqual(ended);
+    expect(store.getRemoteVerificationAttempt("attempt-other")).toEqual(other);
+    expect(phases(database)).toEqual({ assigned: "completed", preparing: "completed", running: "completed", cancel_requested: "completed", uncertain: "completed",
+      succeeded: "completed", failed: "completed", cancelled: "cancelled", waiting: "pending", other: "assigned" });
+    expect(audits(database, "remote.worker_registered").at(-1)!.details).toMatchObject({ generation: 2, accountId: "agent-2", closedAttempts: 4 });
+    // An attempt of the new generation stays open when the registration is written again.
+    store.createRemoteVerificationAttempt(attempt("waiting", { workerGeneration: 2 }));
+    store.saveRemoteWorkerRegistration(worker({ accountId: "agent-2", generation: 2, name: "Renamed" }), project(), "installation");
+    expect(store.getRemoteVerificationAttempt("attempt-waiting")).toMatchObject({ phase: "assigned", version: 1 });
+  });
+
+  it("rolls the whole registration back when a part of it cannot be written", () => {
+    const { database, store } = world();
+    store.saveRemoteWorkerRegistration(worker(), project(), "installation");
+    store.createRemoteVerificationRequest(request("r"));
+    store.createRemoteVerificationAttempt(attempt("r"));
+    const state = () => ["remote_workers", "remote_worker_projects", "remote_verification_requests", "remote_verification_attempts", "controller_audit_events"].map(table => database.prepare(`SELECT * FROM ${table}`).all());
+    const before = state();
+    expect(() => store.saveRemoteWorkerRegistration(worker({ generation: 2 }), project({ projectId: "no-project" }), "installation")).toThrow(/FOREIGN KEY/);
+    database.exec("CREATE TEMP TRIGGER late BEFORE INSERT ON controller_audit_events BEGIN SELECT RAISE(ABORT,'late failure'); END");
+    expect(() => store.saveRemoteWorkerRegistration(worker({ generation: 2 }), project(), "installation")).toThrow("late failure");
+    expect(state()).toEqual(before);
+  });
+
+  it("reports a worker of an old release as revoked at generation 0, and registers the same ID over it, closing its old attempts", () => {
+    const { database, store } = world(), old = legacyRemote(database);
+    database.exec("INSERT INTO remote_principals(id,kind,status) VALUES('old-principal','worker','active')");
+    old.identity("remote-a");
+    old.worker("worker-1", "old-principal", "Old");
+    old.request({ id: "old", identity: "remote-a", workerId: "worker-1", requestedBy: "agent-1", at: T0, phase: "assigned" });
+    old.attempt({ id: "attempt-old", requestId: "old", workerId: "worker-1", phase: "running", at: T0 });
+    expect(store.getRemoteWorker("worker-1")).toEqual({ id: "worker-1", name: "Old", status: "revoked", accountId: null, generation: 0, registeredAt: null, registeredBy: null, lastContactAt: null });
+    expect(store.getRemoteVerificationAttempt("attempt-old")).toMatchObject({ workerGeneration: null, phase: "running" });
+    store.saveRemoteWorkerRegistration(worker(), project(), "installation");
+    expect(store.getRemoteWorker("worker-1")).toEqual(worker());
+    expect(store.getRemoteVerificationAttempt("attempt-old")).toMatchObject({ workerGeneration: null, phase: "uncertain", version: 2 });
+    expect(phases(database)).toEqual({ old: "completed" });
+  });
 });
 
-describe("remote verification SQLite persistence", () => {
-  it("persists identities and grants, then replays a request after restart", () => {
-    const path = databasePath();
-    const first = new SqliteStateStore(path);
-    provision(first);
-
-    const service = new RemoteVerificationService(first, () => "2026-09-11T00:00:00.000Z", () => "request-1");
-    const accepted = service.submit({
-      projectId: "project-1",
-      workerId: "worker-1",
-      commitSha: SHA,
-      presetId: "node:test",
-      idempotencyKey: "submission-1",
-    }, { principalId: "agent-1" });
-    expect(accepted.id).toBe("request-1");
-    first.close();
-
-    const reopened = new SqliteStateStore(path);
-    expect(reopened.getRemotePrincipal("agent-1")).toEqual({ id: "agent-1", kind: "agent", status: "active" });
-    expect(reopened.getRemoteProjectIdentity("project-1")).toEqual({
-      id: "project-1", name: "Project", sourceRemote: "origin", status: "active",
-    });
-    expect(reopened.getRemoteWorker("worker-1")).toMatchObject({
-      principalId: "worker-principal-1", status: "active", lastContactAt: null,
-    });
-    expect(reopened.getRemotePrincipalProjectGrant("agent-1", "project-1")?.permissions).toEqual(["submit", "read"]);
-    expect(reopened.getRemoteWorkerProjectGrant("worker-1", "project-1")).toMatchObject({
-      presetIds: ["node:test"], revokedAt: null,
-    });
-
-    const replay = new RemoteVerificationService(reopened, () => "2026-09-11T00:01:00.000Z", () => "request-2")
-      .submit({
-        projectId: "project-1",
-        workerId: "worker-1",
-        commitSha: SHA,
-        presetId: "node:test",
-        idempotencyKey: "submission-1",
-      }, { principalId: "agent-1" });
-    expect(replay).toEqual(accepted);
-    reopened.close();
+describe("remote verification requests and attempts", () => {
+  it("names the project of a new request, the mapped project of an old one and none for an unmapped one", () => {
+    const { database, store } = world(), old = legacyRemote(database);
+    store.saveRemoteWorkerRegistration(worker(), project(), "installation");
+    old.identity("mapped"); old.identity("unmapped");
+    database.exec(`UPDATE project_mapping_clock SET value=value+1 WHERE singleton=1;
+      UPDATE remote_project_identities SET parent_project_id='project-b',mapping_version=(SELECT value FROM project_mapping_clock WHERE singleton=1) WHERE id='mapped'`);
+    for (const identity of ["mapped", "unmapped"]) old.request({ id: `old-${identity}`, identity, workerId: "worker-1", requestedBy: "agent-1", at: T0, commitSha: SHA });
+    for (const requestedBy of ["agent-1", "installation", "operator"]) store.createRemoteVerificationRequest(request(requestedBy, { requestedBy }));
+    expect(store.getRemoteVerificationRequest("old-mapped")).toEqual(request("old-mapped", { projectId: "project-b" }));
+    expect(store.getRemoteVerificationRequest("old-unmapped")).toEqual(request("old-unmapped", { projectId: null }));
+    for (const requestedBy of ["agent-1", "installation", "operator"]) expect(store.getRemoteVerificationRequest(requestedBy)).toEqual(request(requestedBy, { requestedBy }));
+    expect(store.getRemoteVerificationRequest("missing")).toBeNull();
+    expect(() => store.createRemoteVerificationRequest(request("none", { projectId: null }))).toThrow("A new request needs a project.");
+    expect(() => store.createRemoteVerificationRequest(request("identity", { projectId: "mapped" }))).toThrow(/FOREIGN KEY/);
   });
 
-  it("scopes one idempotency winner per principal across raw persistence connections", () => {
-    const path = databasePath();
-    const first = new SqliteStateStore(path);
-    provision(first);
-    first.saveRemotePrincipal({ id: "agent-2", kind: "agent", status: "active" }, "local-user");
-    first.saveRemotePrincipalProjectGrant({
-      principalId: "agent-2",
-      projectId: "project-1",
-      permissions: ["submit"],
-      revokedAt: null,
-    }, "local-user");
-    expect(() => new SqliteStateStore(path)).toThrow("already running");
-    const secondConnection = unmanagedFixtureDatabase(path);
-    const second = new RemoteVerificationQueries(secondConnection);
-
-    expect(first.createOrReplayRemoteVerificationRequest(request("request-1"))).toEqual(request("request-1"));
-    expect(second.createOrReplayRemoteVerificationRequest(request("request-2"))).toEqual(request("request-1"));
-    expect(second.createOrReplayRemoteVerificationRequest(request("request-3", "a".repeat(40)))).toEqual(request("request-1"));
-    const otherPrincipalRequest = { ...request("request-4"), requestedBy: "agent-2" };
-    expect(second.createOrReplayRemoteVerificationRequest(otherPrincipalRequest)).toEqual(otherPrincipalRequest);
-
-    first.close();
-    secondConnection.close();
-    const database = unmanagedFixtureDatabase(path, { readonly: true });
-    expect(database.prepare("SELECT COUNT(*) AS count FROM remote_verification_requests").get()).toEqual({ count: 2 });
-    database.close();
+  it("creates one attempt for a pending request of its worker and assigns the request with it", () => {
+    const { store } = world();
+    store.saveRemoteWorkerRegistration(worker(), project(), "installation");
+    store.createRemoteVerificationRequest(request("r"));
+    store.createRemoteVerificationRequest(request("cancelled", { phase: "cancelled" }));
+    expect(store.findRemoteVerificationAttemptForRequest("r")).toBeNull();
+    expect(store.createRemoteVerificationAttempt(attempt("r", { workerId: "worker-2" }))).toBe(false);
+    expect(store.createRemoteVerificationAttempt(attempt("cancelled"))).toBe(false);
+    expect(store.createRemoteVerificationAttempt(attempt("missing"))).toBe(false);
+    expect(store.getRemoteVerificationRequest("r")).toEqual(request("r"));
+    expect(store.createRemoteVerificationAttempt(attempt("r"))).toBe(true);
+    expect(store.createRemoteVerificationAttempt(attempt("r", { id: "second", sequence: 2 }))).toBe(false);
+    expect(store.getRemoteVerificationRequest("r")).toEqual(request("r", { phase: "assigned", updatedAt: T1 }));
+    expect(store.findRemoteVerificationAttemptForRequest("r")).toEqual(attempt("r"));
+    expect(store.getRemoteVerificationAttempt("second")).toBeNull();
   });
 
-  it("persists revocation and lets the service return a stable authorization error", () => {
-    const path = databasePath();
-    const store = new SqliteStateStore(path);
-    provision(store);
-    store.saveRemotePrincipalProjectGrant({
-      principalId: "agent-1",
-      projectId: "project-1",
-      permissions: ["read"],
-      revokedAt: "2026-09-11T00:02:00.000Z",
-    }, "agent:admin");
-
-    const service = new RemoteVerificationService(store);
-    expect(() => service.submit({
-      projectId: "project-1",
-      workerId: "worker-1",
-      commitSha: SHA,
-      presetId: "node:test",
-      idempotencyKey: "submission-1",
-    }, { principalId: "agent-1" })).toThrowError(expect.objectContaining<Partial<RemoteVerificationError>>({
-      code: "project_forbidden",
-    }));
-    expect(store.getRemotePrincipalProjectGrant("agent-1", "project-1")?.revokedAt).toBe("2026-09-11T00:02:00.000Z");
-    store.close();
-
-    const database = unmanagedFixtureDatabase(path, { readonly: true });
-    const audit = database.prepare(`
-      SELECT actor, details_json FROM controller_audit_events
-      WHERE event_type = 'remote.principal_project_grant_saved'
-      ORDER BY id DESC LIMIT 1
-    `).get() as { actor: string; details_json: string };
-    expect(audit.actor).toBe("agent:admin");
-    expect(JSON.parse(audit.details_json)).toMatchObject({
-      principalId: "agent-1",
-      projectId: "project-1",
-      revokedAt: "2026-09-11T00:02:00.000Z",
-    });
-    database.close();
+  it("applies an attempt update only at the expected version, with the request's phase", () => {
+    const { store } = world();
+    store.saveRemoteWorkerRegistration(worker(), project(), "installation");
+    store.createRemoteVerificationRequest(request("r"));
+    store.createRemoteVerificationAttempt(attempt("r"));
+    const failed = attempt("r", { phase: "failed", version: 2, localRunId: "run", executedCommitSha: SHA, failureKind: "execution", errorCode: "tests_failed", lastReportedAt: T2, finishedAt: T2 });
+    expect(store.updateRemoteVerificationAttempt(failed, 2, "completed")).toBe(false);
+    expect(store.getRemoteVerificationAttempt("attempt-r")).toEqual(attempt("r"));
+    expect(store.getRemoteVerificationRequest("r")?.phase).toBe("assigned");
+    expect(store.updateRemoteVerificationAttempt(failed, 1, "completed")).toBe(true);
+    expect(store.getRemoteVerificationAttempt("attempt-r")).toEqual(failed);
+    expect(store.getRemoteVerificationRequest("r")).toEqual(request("r", { phase: "completed", updatedAt: T2 }));
   });
 
-  it("keeps security-sensitive identity bindings immutable", () => {
-    const path = databasePath();
-    const store = new SqliteStateStore(path);
-    provision(store);
-    store.saveRemotePrincipal(
-      { id: "other-worker-principal", kind: "worker", status: "active" },
-      "local-user",
-    );
-
-    expect(() => store.saveRemotePrincipal({ id: "agent-1", kind: "worker", status: "active" }, "local-user"))
-      .toThrow("Nie można zmienić rodzaju istniejącej tożsamości zdalnej.");
-    expect(() => store.saveRemoteProjectIdentity({
-      id: "project-1", name: "Project", sourceRemote: "upstream", status: "active",
-    }, "local-user")).toThrow("Nie można zmienić źródłowego remote istniejącego projektu zdalnego.");
-    expect(() => store.saveRemoteWorker({
-      id: "worker-1",
-      principalId: "other-worker-principal",
-      name: "Worker",
-      status: "active",
-      lastContactAt: null,
-    }, "local-user")).toThrow("Nie można zmienić tożsamości istniejącego workera zdalnego.");
-    expect(() => store.saveRemoteWorker({
-      id: "worker-2",
-      principalId: "worker-principal-1",
-      name: "Other worker",
-      status: "active",
-      lastContactAt: null,
-    }, "local-user")).toThrow("Tożsamość zdalna jest już przypisana do innego workera.");
-
-    expect(store.getRemotePrincipal("agent-1")?.kind).toBe("agent");
-    expect(store.getRemoteProjectIdentity("project-1")?.sourceRemote).toBe("origin");
-    expect(store.getRemoteWorker("worker-1")?.principalId).toBe("worker-principal-1");
-    store.close();
+  it("marks interrupted attempts uncertain after a restart, and leaves a requested cancellation and finished work", () => {
+    const { database, store } = world();
+    store.saveRemoteWorkerRegistration(worker(), project(), "installation");
+    for (const phase of ["assigned", "running", "cancel_requested", "succeeded"] as const) {
+      store.createRemoteVerificationRequest(request(phase));
+      store.createRemoteVerificationAttempt(attempt(phase));
+      if (phase !== "assigned") store.updateRemoteVerificationAttempt(attempt(phase, { phase, version: 2 }), 1, phase === "succeeded" ? "completed" : "assigned");
+    }
+    expect(store.markRemoteVerificationAttemptsUncertain(T2)).toBe(2);
+    expect(store.markRemoteVerificationAttemptsUncertain(T2)).toBe(0);
+    expect(["assigned", "running", "cancel_requested", "succeeded"].map(phase => store.getRemoteVerificationAttempt(`attempt-${phase}`)?.phase)).toEqual(["uncertain", "uncertain", "cancel_requested", "succeeded"]);
+    expect(phases(database)).toEqual({ assigned: "assigned", running: "assigned", cancel_requested: "assigned", succeeded: "completed" });
   });
 
-  it("writes no owner submitter at the current schema, so no owner can be granted remote submission", () => {
-    // Owner principals are historical since step 57 (D3-1a): the store writer
-    // refuses to create one, and an ID without an active principal row cannot
-    // submit, so no remote request is ever recorded for an owner.
-    const path = databasePath();
-    const store = new SqliteStateStore(path);
-    provision(store);
-    expect(() => store.saveRemotePrincipal({ id: "former-owner", kind: "owner", status: "active" }, "local-user"))
-      .toThrow("Owner principals are historical and cannot be written.");
-    expect(store.getRemotePrincipal("former-owner")).toBeNull();
-    expect(() => new RemoteVerificationService(store).submit({
-      projectId: "project-1", workerId: "worker-1", commitSha: SHA, presetId: "node:test", idempotencyKey: "former-owner",
-    }, { principalId: "former-owner" })).toThrowError(expect.objectContaining<Partial<RemoteVerificationError>>({ code: "principal_forbidden" }));
-    expect(store.findRemoteVerificationRequestByIdempotency("former-owner", "former-owner")).toBeNull();
-    store.close();
+  it("cancels an old release's work bound to a removed registration, and leaves requests for projects", () => {
+    const store = new SqliteStateStore(databasePath());
+    try {
+      const database = ownedFixtureDatabase(store), old = legacyRemote(database);
+      seed(database);
+      const registration = store.addProject({ name: "App", repositoryPath: "/synthetic/app", port: 3210, executable: "node", args: [] }).id;
+      const other = store.addProject({ name: "Other", repositoryPath: "/synthetic/other", port: 3211, executable: "node", args: [] }).id;
+      store.saveRemoteWorkerRegistration(worker(), project(), "installation");
+      store.createRemoteVerificationRequest(request("new"));
+      old.identity("remote-a"); old.identity("remote-b");
+      old.workerGrant("worker-1", "remote-a", registration, ["node:test"], T0);
+      for (const identity of ["remote-a", "remote-b"]) old.request({ id: `pending-${identity}`, identity, workerId: "worker-1", requestedBy: "agent-1", at: T0 });
+      old.request({ id: "running", identity: "remote-a", workerId: "worker-1", requestedBy: "agent-1", at: T0, phase: "assigned" });
+      old.attempt({ id: "attempt-running", requestId: "running", workerId: "worker-1", phase: "running", at: T0 });
+      store.removeProject(other, "local-user");
+      expect(phases(database)).toEqual({ new: "pending", "pending-remote-a": "pending", "pending-remote-b": "pending", running: "assigned" });
+      store.removeProject(registration, "local-user");
+      expect(phases(database)).toEqual({ new: "pending", "pending-remote-a": "cancelled", "pending-remote-b": "pending", running: "assigned" });
+      expect(store.getRemoteVerificationAttempt("attempt-running")).toMatchObject({ phase: "cancel_requested", version: 2 });
+      expect(audits(database, "project.removed").map(event => event.details)).toEqual([
+        expect.objectContaining({ cancelledRemoteRequests: 0, cancellationRequestedAttempts: 0 }), expect.objectContaining({ cancelledRemoteRequests: 1, cancellationRequestedAttempts: 1 })]);
+    } finally { store.close(); }
+  });
+});
+
+describe("a changed authentication generation", () => {
+  const policy = (generation: number, mode: AuthenticationPolicy["mode"] = "token"): AuthenticationPolicy => ({ mode, token: null, generation });
+  function submitted() {
+    const w = world();
+    w.authentication.saveAuthenticationPolicy(policy(1), "authentication.fixture", "fixture");
+    w.store.saveRemoteWorkerRegistration(worker(), project(), "installation");
+    for (const by of ["installation", "operator", "agent-1"]) for (const phase of ["pending", "assigned", "running", "finished"]) {
+      const id = `${by}-${phase}`;
+      w.store.createRemoteVerificationRequest(request(id, { requestedBy: by }));
+      if (phase === "pending") continue;
+      w.store.createRemoteVerificationAttempt(attempt(id));
+      if (phase !== "assigned") w.store.updateRemoteVerificationAttempt(attempt(id, { phase: phase === "running" ? "running" : "succeeded", version: 2 }), 1, phase === "running" ? "assigned" : "completed");
+    }
+    return w;
+  }
+  const cancellations = (database: Database.Database) => database.prepare("SELECT request_id FROM remote_verification_cancellations ORDER BY request_id").pluck().all();
+
+  it("cancels what the installation submitted and no worker confirmed, and leaves accounts, the local operator and running work", () => {
+    const { database, store, connection, authentication } = submitted(), before = phases(database);
+    authentication.saveAuthenticationPolicy(policy(1, "open"), "authentication.fixture", "fixture");
+    expect([phases(database), cancellations(database)]).toEqual([before, []]);
+    authentication.saveAuthenticationPolicy(policy(2), "authentication.fixture", "fixture");
+    expect(phases(database)).toEqual({ ...before, "installation-pending": "cancelled" });
+    expect(cancellations(database)).toEqual(["installation-assigned", "installation-pending"]);
+    // The assigned one ends when its worker receives the cancellation.
+    expect(store.getRemoteVerificationAttempt("attempt-installation-assigned")).toMatchObject({ phase: "assigned", version: 1 });
+    expect(connection.cancellationAttempts("worker-1")).toEqual(["attempt-installation-assigned"]);
+    authentication.saveAuthenticationPolicy(policy(3), "authentication.fixture", "fixture");
+    expect(cancellations(database)).toEqual(["installation-assigned", "installation-pending"]);
   });
 
-  it("cancels admitted work before removing its local worker mapping", () => {
-    const path = databasePath();
-    const store = new SqliteStateStore(path);
-    const localProjectId = provision(store);
-    const accepted = new RemoteVerificationService(store, () => "2026-09-11T00:00:00.000Z", () => "request-1")
-      .submit({
-        projectId: "project-1",
-        workerId: "worker-1",
-        commitSha: SHA,
-        presetId: "node:test",
-        idempotencyKey: "submission-1",
-      }, { principalId: "agent-1" });
+  it("rolls the cancellations back with a policy that could not be saved", () => {
+    const { database, authentication } = submitted(), before = phases(database);
+    database.exec("CREATE TEMP TRIGGER late BEFORE INSERT ON controller_audit_events BEGIN SELECT RAISE(ABORT,'late failure'); END");
+    expect(() => authentication.saveAuthenticationPolicy(policy(2), "authentication.fixture", "fixture")).toThrow("late failure");
+    expect([phases(database), cancellations(database)]).toEqual([before, []]);
+    expect(JSON.parse(database.prepare("SELECT value_json FROM controller_settings WHERE key='authentication'").pluck().get() as string)).toMatchObject({ generation: 1 });
+  });
+});
 
-    store.removeProject(localProjectId, "local-user");
-
-    expect(store.getRemoteWorkerProjectGrant("worker-1", "project-1")).toBeNull();
-    expect(store.getRemoteProjectIdentity("project-1")).not.toBeNull();
-    expect(store.findRemoteVerificationRequestByIdempotency("agent-1", "submission-1")).toEqual({
-      ...accepted,
-      phase: "cancelled",
-      updatedAt: expect.any(String),
-    });
-    store.close();
+describe("the worker connection", () => {
+  it("writes a contact time only when the stored one is older than 10 seconds or in the future", () => {
+    const { database, store, connection } = world();
+    store.saveRemoteWorkerRegistration(worker(), project(), "installation");
+    const epoch = () => database.prepare("SELECT epoch FROM security_checkpoint WHERE singleton=1").pluck().get();
+    const contact = (at: string) => { const before = epoch(); connection.contact("worker-1", at); return { written: epoch() !== before, stored: store.getRemoteWorker("worker-1")!.lastContactAt }; };
+    expect(contact("2026-12-20T10:00:00.000Z")).toEqual({ written: true, stored: "2026-12-20T10:00:00.000Z" });
+    expect(contact("2026-12-20T10:00:01.000Z")).toEqual({ written: false, stored: "2026-12-20T10:00:00.000Z" });
+    expect(contact("2026-12-20T10:00:10.000Z")).toEqual({ written: false, stored: "2026-12-20T10:00:00.000Z" });
+    expect(contact("2026-12-20T10:00:10.001Z")).toEqual({ written: true, stored: "2026-12-20T10:00:10.001Z" });
+    expect(contact("2026-12-20T09:00:00.000Z")).toEqual({ written: true, stored: "2026-12-20T09:00:00.000Z" });
   });
 
-  it("atomically replays one assignment across raw persistence connections", () => {
-    const path = databasePath();
-    const first = new SqliteStateStore(path);
-    provision(first);
-    const accepted = submit(first);
-    expect(() => new SqliteStateStore(path)).toThrow("already running");
-    const secondConnection = unmanagedFixtureDatabase(path);
-    const second = new RemoteVerificationQueries(secondConnection);
-    const firstService = attemptService(first, ["2026-09-11T00:01:00.000Z"], ["attempt-1"]);
-    const secondService = attemptService(second, ["2026-09-11T00:02:00.000Z"], ["attempt-2"]);
-
-    const assigned = firstService.assign({ requestId: accepted.id, workerId: "worker-1" });
-    expect(secondService.assign({ requestId: accepted.id, workerId: "worker-1" })).toEqual(assigned);
-    expect(first.getRemoteVerificationRequest(accepted.id)?.phase).toBe("assigned");
-
-    first.close();
-    secondConnection.close();
-    const database = unmanagedFixtureDatabase(path, { readonly: true });
-    expect(database.prepare("SELECT COUNT(*) AS count FROM remote_verification_attempts").get()).toEqual({ count: 1 });
-    database.close();
+  it("pages pending requests and cancellations in bounds, so another worker's history never hides a worker's work", () => {
+    const { store, connection } = world();
+    for (const id of ["worker-1", "worker-2"]) store.saveRemoteWorkerRegistration(worker({ id }), project({ workerId: id }), "installation");
+    const at = (index: number) => new Date(Date.parse(T0) + index * 1000).toISOString();
+    for (let index = 0; index < 150; index++) store.createRemoteVerificationRequest(request(`other-${index}`, { workerId: "worker-2", createdAt: at(index), updatedAt: at(index) }));
+    store.createRemoteVerificationRequest(request("mine", { createdAt: at(200), updatedAt: at(200) }));
+    store.createRemoteVerificationRequest(request("assigned", { createdAt: at(201), updatedAt: at(201) }));
+    store.createRemoteVerificationAttempt(attempt("assigned"));
+    connection.requestCancellation("assigned", T2);
+    expect(connection.pendingRequests("worker-1")).toEqual([]);
+    expect(connection.pendingRequests("worker-1")).toEqual(["mine", "assigned"]);
+    expect(connection.pendingRequests("worker-1")).toEqual([]);
+    expect(connection.cancellationAttempts("worker-1")).toEqual(["attempt-assigned"]);
+    expect(() => connection.cancellationAttempts("worker-1", 101)).toThrow(RangeError);
   });
+});
 
-  it("rejects stale reports and keeps immutable execution evidence", () => {
-    const path = databasePath();
-    const store = new SqliteStateStore(path);
-    provision(store);
-    const accepted = submit(store);
-    const service = attemptService(store, [
-      "2026-09-11T00:01:00.000Z",
-      "2026-09-11T00:02:00.000Z",
-      "2026-09-11T00:03:00.000Z",
-      "2026-09-11T00:04:00.000Z",
-    ]);
-    const assigned = service.assign({ requestId: accepted.id, workerId: "worker-1" });
-    const preparing = service.report({ attemptId: assigned.id, expectedVersion: 1, phase: "preparing" });
-    const running = service.report({
-      attemptId: assigned.id,
-      expectedVersion: preparing.version,
-      phase: "running",
-      localRunId: "local-run-1",
-      executedCommitSha: SHA,
-    });
-
-    expectAttemptCode(
-      () => service.report({ attemptId: assigned.id, expectedVersion: 1, phase: "cancel_requested" }),
-      "stale_attempt",
-    );
-    expectAttemptCode(() => service.report({
-      attemptId: assigned.id,
-      expectedVersion: running.version,
-      phase: "succeeded",
-      localRunId: "other-run",
-    }), "invalid_evidence");
-    expect(store.getRemoteVerificationAttempt(assigned.id)).toEqual(running);
-    store.close();
-  });
-
-  it("rejects a report from an authenticated non-owning worker", () => {
-    const path = databasePath();
-    const store = new SqliteStateStore(path);
-    provision(store);
-    store.saveRemotePrincipal({ id: "worker-principal-2", kind: "worker", status: "active" }, "local-user");
-    store.saveRemoteWorker({
-      id: "worker-2",
-      principalId: "worker-principal-2",
-      name: "Other worker",
-      status: "active",
-      lastContactAt: null,
-    }, "local-user");
-    const accepted = submit(store);
-    const service = attemptService(store, ["2026-09-11T00:01:00.000Z"]);
-    const assigned = service.assign({ requestId: accepted.id, workerId: "worker-1" });
-
-    expectAttemptCode(() => service.reportAs({
-      attemptId: assigned.id,
-      expectedVersion: assigned.version,
-      phase: "preparing",
-    }, "worker-principal-2"), "worker_forbidden");
-    expect(store.getRemoteVerificationAttempt(assigned.id)).toEqual(assigned);
-    store.close();
-  });
-
-  it("rejects assignment by an authenticated non-owning worker", () => {
-    const path = databasePath();
-    const store = new SqliteStateStore(path);
-    provision(store);
-    store.saveRemotePrincipal({ id: "worker-principal-2", kind: "worker", status: "active" }, "local-user");
-    store.saveRemoteWorker({
-      id: "worker-2",
-      principalId: "worker-principal-2",
-      name: "Other worker",
-      status: "active",
-      lastContactAt: null,
-    }, "local-user");
-    const accepted = submit(store);
-    const service = attemptService(store, ["2026-09-11T00:01:00.000Z"]);
-
-    expectAttemptCode(() => service.assignAs({
-      requestId: accepted.id,
-      workerId: "worker-1",
-    }, "worker-principal-2"), "worker_forbidden");
-    expect(store.findRemoteVerificationAttemptForRequest(accepted.id)).toBeNull();
-    expect(store.getRemoteVerificationRequest(accepted.id)?.phase).toBe("pending");
-    store.close();
-  });
-
-  it("rejects mismatched commit evidence before it becomes immutable", () => {
-    const path = databasePath();
-    const store = new SqliteStateStore(path);
-    provision(store);
-    const accepted = submit(store);
-    const service = attemptService(store, [
-      "2026-09-11T00:01:00.000Z",
-      "2026-09-11T00:02:00.000Z",
-      "2026-09-11T00:03:00.000Z",
-      "2026-09-11T00:04:00.000Z",
-    ]);
-    const assigned = service.assign({ requestId: accepted.id, workerId: "worker-1" });
-    const preparing = service.report({ attemptId: assigned.id, expectedVersion: 1, phase: "preparing" });
-    expectAttemptCode(
-      () => service.report({
-        attemptId: assigned.id,
-        expectedVersion: preparing.version,
-        phase: "running",
-        localRunId: "local-run-1",
-        executedCommitSha: "a".repeat(40),
-      }),
-      "invalid_evidence",
-    );
-    expect(store.getRemoteVerificationAttempt(assigned.id)).toEqual(preparing);
-
-    const running = service.report({
-      attemptId: assigned.id,
-      expectedVersion: preparing.version,
-      phase: "running",
-      localRunId: "local-run-1",
-      executedCommitSha: accepted.commitSha,
-    });
-    const succeeded = service.report({ attemptId: assigned.id, expectedVersion: running.version, phase: "succeeded" });
-    expect(succeeded.phase).toBe("succeeded");
-    expect(store.getRemoteVerificationRequest(accepted.id)?.phase).toBe("completed");
-    store.close();
-  });
-
-  it("completes a request whose exact commit uses a 64-character object id", () => {
-    const path = databasePath();
-    const store = new SqliteStateStore(path);
-    provision(store);
-    const sha256 = "b".repeat(64);
-    const accepted = submit(store, "request-sha256", sha256);
-    const service = attemptService(store, [
-      "2026-09-11T00:01:00.000Z",
-      "2026-09-11T00:02:00.000Z",
-      "2026-09-11T00:03:00.000Z",
-      "2026-09-11T00:04:00.000Z",
-    ]);
-    const assigned = service.assign({ requestId: accepted.id, workerId: "worker-1" });
-    const preparing = service.report({ attemptId: assigned.id, expectedVersion: 1, phase: "preparing" });
-    const running = service.report({
-      attemptId: assigned.id,
-      expectedVersion: preparing.version,
-      phase: "running",
-      localRunId: "local-run-sha256",
-      executedCommitSha: sha256,
-    });
-    const succeeded = service.report({ attemptId: assigned.id, expectedVersion: running.version, phase: "succeeded" });
-
-    expect(succeeded).toMatchObject({ phase: "succeeded", executedCommitSha: sha256 });
-    expect(store.getRemoteVerificationRequest(accepted.id)?.phase).toBe("completed");
-    store.close();
-  });
-
-  it("does not treat a cancellation request as confirmed termination", () => {
-    const path = databasePath();
-    const store = new SqliteStateStore(path);
-    provision(store);
-    const accepted = submit(store);
-    const service = attemptService(store, [
-      "2026-09-11T00:01:00.000Z",
-      "2026-09-11T00:02:00.000Z",
-      "2026-09-11T00:03:00.000Z",
-    ]);
-    const assigned = service.assign({ requestId: accepted.id, workerId: "worker-1" });
-    const requested = service.report({ attemptId: assigned.id, expectedVersion: 1, phase: "cancel_requested" });
-    expect(store.getRemoteVerificationRequest(accepted.id)?.phase).toBe("assigned");
-    expect(requested.finishedAt).toBeNull();
-    store.close();
-
-    const reopened = new SqliteStateStore(path);
-    const recovery = attemptService(reopened, ["2026-09-11T00:03:00.000Z"]);
-    expect(recovery.recoverInterruptedAttempts()).toBe(0);
-    expect(reopened.getRemoteVerificationAttempt(assigned.id)).toEqual(requested);
-
-    const cancelled = recovery.report({ attemptId: assigned.id, expectedVersion: requested.version, phase: "cancelled" });
-    expect(cancelled.finishedAt).toBe("2026-09-11T00:03:00.000Z");
-    expect(reopened.getRemoteVerificationRequest(accepted.id)?.phase).toBe("cancelled");
-    reopened.close();
-  });
-
-  it("preserves a cancellation path when an uncertain project's local mapping is removed", () => {
-    const path = databasePath();
-    const store = new SqliteStateStore(path);
-    const localProjectId = provision(store);
-    const accepted = submit(store);
-    const service = attemptService(store, ["2026-09-11T00:01:00.000Z", "2026-09-11T00:02:00.000Z"]);
-    const assigned = service.assign({ requestId: accepted.id, workerId: "worker-1" });
-    service.report({ attemptId: assigned.id, expectedVersion: assigned.version, phase: "preparing" });
-    store.close();
-
-    const reopened = new SqliteStateStore(path);
-    const recovery = attemptService(reopened, ["2026-09-11T00:03:00.000Z"]);
-    expect(recovery.recoverInterruptedAttempts()).toBe(1);
-    expect(reopened.getRemoteVerificationAttempt(assigned.id)?.phase).toBe("uncertain");
-    reopened.removeProject(localProjectId, "local-user");
-
-    expect(reopened.getRemoteVerificationAttempt(assigned.id)).toMatchObject({
-      phase: "cancel_requested",
-      version: 4,
-      finishedAt: null,
-    });
-    expect(reopened.getRemoteVerificationRequest(accepted.id)?.phase).toBe("assigned");
-    reopened.close();
-  });
-
-  it("keeps terminal attempts immutable", () => {
-    const path = databasePath();
-    const store = new SqliteStateStore(path);
-    provision(store);
-    const accepted = submit(store);
-    const service = attemptService(store, [
-      "2026-09-11T00:01:00.000Z",
-      "2026-09-11T00:02:00.000Z",
-      "2026-09-11T00:03:00.000Z",
-    ]);
-    const assigned = service.assign({ requestId: accepted.id, workerId: "worker-1" });
-    const preparing = service.report({ attemptId: assigned.id, expectedVersion: 1, phase: "preparing" });
-    const failed = service.report({
-      attemptId: assigned.id,
-      expectedVersion: preparing.version,
-      phase: "failed",
-      failureKind: "setup",
-      errorCode: "fetch_failed",
-    });
-
-    expectAttemptCode(
-      () => service.report({ attemptId: failed.id, expectedVersion: failed.version, phase: "preparing" }),
-      "invalid_transition",
-    );
-    expect(store.getRemoteVerificationAttempt(failed.id)).toEqual(failed);
-    store.close();
-  });
-
-  it("persists setup and execution failure kinds separately", () => {
-    const path = databasePath();
-    const store = new SqliteStateStore(path);
-    provision(store);
-    const firstRequest = submit(store, "request-setup");
-    const secondRequest = submit(store, "request-execution");
-    const service = attemptService(store, [
-      "2026-09-11T00:01:00.000Z",
-      "2026-09-11T00:02:00.000Z",
-      "2026-09-11T00:03:00.000Z",
-      "2026-09-11T00:04:00.000Z",
-      "2026-09-11T00:05:00.000Z",
-      "2026-09-11T00:06:00.000Z",
-      "2026-09-11T00:07:00.000Z",
-    ], ["attempt-setup", "attempt-execution"]);
-
-    const setupAssigned = service.assign({ requestId: firstRequest.id, workerId: "worker-1" });
-    const setupPreparing = service.report({ attemptId: setupAssigned.id, expectedVersion: 1, phase: "preparing" });
-    const setupFailed = service.report({
-      attemptId: setupAssigned.id,
-      expectedVersion: setupPreparing.version,
-      phase: "failed",
-      failureKind: "setup",
-      errorCode: "fetch_failed",
-    });
-    const executionAssigned = service.assign({ requestId: secondRequest.id, workerId: "worker-1" });
-    const executionPreparing = service.report({ attemptId: executionAssigned.id, expectedVersion: 1, phase: "preparing" });
-    const executionRunning = service.report({
-      attemptId: executionAssigned.id,
-      expectedVersion: executionPreparing.version,
-      phase: "running",
-      localRunId: "local-run-2",
-      executedCommitSha: SHA,
-    });
-    const executionFailed = service.report({
-      attemptId: executionAssigned.id,
-      expectedVersion: executionRunning.version,
-      phase: "failed",
-      failureKind: "execution",
-      errorCode: "test_failed",
-    });
-
-    expect(setupFailed).toMatchObject({ failureKind: "setup", errorCode: "fetch_failed" });
-    expect(executionFailed).toMatchObject({ failureKind: "execution", errorCode: "test_failed" });
-    expect(store.getRemoteVerificationRequest(firstRequest.id)?.phase).toBe("completed");
-    expect(store.getRemoteVerificationRequest(secondRequest.id)?.phase).toBe("completed");
-    store.close();
-  });
-
-  it("marks interrupted work uncertain on explicit restart recovery without changing terminal attempts", () => {
-    const path = databasePath();
-    const store = new SqliteStateStore(path);
-    provision(store);
-    const activeRequest = submit(store, "request-active");
-    const terminalRequest = submit(store, "request-terminal");
-    const service = attemptService(store, [
-      "2026-09-11T00:01:00.000Z",
-      "2026-09-11T00:02:00.000Z",
-      "2026-09-11T00:03:00.000Z",
-      "2026-09-11T00:04:00.000Z",
-      "2026-09-11T00:05:00.000Z",
-    ], ["attempt-active", "attempt-terminal"]);
-    const active = service.assign({ requestId: activeRequest.id, workerId: "worker-1" });
-    service.report({ attemptId: active.id, expectedVersion: 1, phase: "preparing" });
-    const terminal = service.assign({ requestId: terminalRequest.id, workerId: "worker-1" });
-    const terminalPreparing = service.report({ attemptId: terminal.id, expectedVersion: 1, phase: "preparing" });
-    service.report({
-      attemptId: terminal.id,
-      expectedVersion: terminalPreparing.version,
-      phase: "failed",
-      failureKind: "setup",
-      errorCode: "clone_failed",
-    });
-    store.close();
-
-    const reopened = new SqliteStateStore(path);
-    const recovery = attemptService(reopened, ["2026-09-11T00:10:00.000Z"]);
-    expect(recovery.recoverInterruptedAttempts()).toBe(1);
-    const uncertain = reopened.getRemoteVerificationAttempt(active.id)!;
-    expect(uncertain).toMatchObject({
-      phase: "uncertain",
-      version: 3,
-      lastReportedAt: "2026-09-11T00:10:00.000Z",
-      finishedAt: null,
-    });
-    expectAttemptCode(() => recovery.report({
-      attemptId: active.id,
-      expectedVersion: 2,
-      phase: "running",
-      localRunId: "local-run-active",
-      executedCommitSha: SHA,
-    }), "stale_attempt");
-    expect(recovery.report({
-      attemptId: active.id,
-      expectedVersion: uncertain.version,
-      phase: "running",
-      localRunId: "local-run-active",
-      executedCommitSha: SHA,
-    })).toMatchObject({ phase: "running", version: 4 });
-    expect(reopened.getRemoteVerificationAttempt(terminal.id)).toMatchObject({
-      phase: "failed",
-      failureKind: "setup",
-    });
-    expect(reopened.getRemoteVerificationRequest(activeRequest.id)?.phase).toBe("assigned");
-    expect(reopened.getRemoteVerificationRequest(terminalRequest.id)?.phase).toBe("completed");
-    reopened.close();
-  });
-
-  it("revalidates worker grants while assigning an attempt", () => {
-    const path = databasePath();
-    const store = new SqliteStateStore(path);
-    provision(store);
-    const accepted = submit(store);
-    store.saveRemoteWorkerProjectGrant({
-      ...store.getRemoteWorkerProjectGrant("worker-1", "project-1")!,
-      revokedAt: "2026-09-11T00:01:00.000Z",
-    }, "local-user");
-    const service = attemptService(store, ["2026-09-11T00:02:00.000Z"]);
-
-    expectAttemptCode(() => service.assign({ requestId: accepted.id, workerId: "worker-1" }), "worker_forbidden");
-    expect(store.findRemoteVerificationAttemptForRequest(accepted.id)).toBeNull();
-    store.close();
-  });
-
+describe("the historical migrations of remote verification", () => {
   it("repairs the launch preset when upgrading a database from the pre-merge remote branch", () => {
     const path = databasePath();
     const store = new SqliteStateStore(path);
-    const projectId = provision(store);
+    const projectId = store.addProject({ name: "Local checkout", repositoryPath: "/code/project", port: 3210, executable: "pnpm", args: ["run", "dev"] }).id;
     store.close();
 
     const branchDatabase = unmanagedFixtureDatabase(path);

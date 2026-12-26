@@ -2,6 +2,8 @@ import { EXPECTED_CONFIGURATION_IDS } from "../modules/operations/configuration-
 import { EXPECTED_TEST_RUN_IDS } from "../transports/test-run-expectations-fixture";
 import { EXPECTED_SYSTEM_IDS } from "../transports/system-expectations-fixture";
 import { EXPECTED_BACKUP_IDS } from "../transports/backup-expectations-fixture";
+import { EXPECTED_REMOTE_IDS } from "@/server/transports/remote-expectations-fixture";
+import { EXPECTED_WORKER_RECOVERY_IDS } from "../transports/worker-recovery-expectations-fixture";
 import { EXPECTED_USER_BACKUP_IDS } from "../transports/user-backup-expectations-fixture";
 import { EXPECTED_VAULT_IDS } from "../transports/vault-expectations-fixture";
 import { EXPECTED_PROJECT_TRANSFER_IDS } from "../transports/project-transfer-expectations-fixture";
@@ -278,8 +280,8 @@ describe("composition", () => {
       "project.restore", "project.status", "project.wait", "project.worktrees", "registration.attach", "registration.detach", "registration.move",
       "role.grant", "role.list", "role.revoke", "runtime.force_stop", "runtime.metrics", "runtime.restart", "runtime.start",
       "runtime.stop", "runtime.switch", "session.describe", ...EXPECTED_CONFIGURATION_IDS, ...EXPECTED_TEST_RUN_IDS, ...EXPECTED_SYSTEM_IDS, ...EXPECTED_USER_BACKUP_IDS, ...EXPECTED_VAULT_IDS,
-      ...EXPECTED_PROJECT_TRANSFER_IDS, ...EXPECTED_BACKUP_IDS].sort();
-    expect(expected).toHaveLength(141);
+      ...EXPECTED_PROJECT_TRANSFER_IDS, ...EXPECTED_BACKUP_IDS, ...EXPECTED_REMOTE_IDS, ...EXPECTED_WORKER_RECOVERY_IDS].sort();
+    expect(expected).toHaveLength(150);
     expect([...built.registry.ids()].sort()).toEqual(expected);
     expect("fingerprintKey" in built.runtime).toBe(false);
     expect("idempotency" in built.runtime).toBe(false);

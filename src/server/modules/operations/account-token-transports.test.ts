@@ -4,6 +4,7 @@ import { CAPACITY_TOOLS, DIAGNOSTIC_TOOLS, RUNTIME_LOGS_TOOLS, STORAGE_TOOLS } f
 import { TEST_RUN_TOOLS } from "@/server/transports/test-run-expectations-fixture";
 import { USER_BACKUP_TOOLS } from "@/server/transports/user-backup-expectations-fixture";
 import { VAULT_ACCOUNT_TOOLS } from "@/server/transports/vault-expectations-fixture";
+import { REMOTE_TOOLS } from "@/server/transports/remote-expectations-fixture";
 import { CONFIG_TOOLS, PROFILE_TOOLS, TEST_CONFIG_TOOLS } from "./configuration-expectations-fixture";
 import { existsSync, readFileSync } from "node:fs";
 import { createServer, request as httpRequest, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
@@ -58,7 +59,7 @@ const TOKEN_TOOLS = ["account_token_issue", "account_token_revoke"];
  * project wait after project_status (D3-3c, not M†), and describe.
  */
 const ORDINARY_TOOLS = [...BACKUP_TOOLS, ...CAPACITY_TOOLS, "claim_acquire", "claim_release", "claim_renew", ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROFILE_TOOLS, "project_archive", "project_create", "project_list",
-  "project_restore", "project_status", "project_wait", "project_worktrees", "registration_attach", "registration_detach", "registration_move",
+  "project_restore", "project_status", "project_wait", "project_worktrees", "registration_attach", "registration_detach", "registration_move", ...REMOTE_TOOLS,
   // D3-5: the five runtime tools; no runtime_force_stop on MCP.
   "runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch", ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS, ...USER_BACKUP_TOOLS, ...VAULT_ACCOUNT_TOOLS];
 const TOKEN = /^wts_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_[0-9a-f]{64}$/;

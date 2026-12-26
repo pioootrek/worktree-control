@@ -22,7 +22,7 @@ import { mintOfflineContext, type AuthenticationContext } from "./authentication
 import { OperationRegistry, type Operation } from "./operation";
 import type { ProjectListResult, ProjectStatusResult } from "@/shared/contracts/operations";
 import { A, createWorld, credentialSession, localOperatorSession, presented } from "./operations-fixture";
-import { createProjectReads, MAX_PROJECT_REGISTRATIONS, MAX_PROJECT_WORKTREES, PROJECT_WORKTREES_TIMEOUT_MS } from "./project-reads";
+import { createProjectReads, type ProjectReadPorts, MAX_PROJECT_REGISTRATIONS, MAX_PROJECT_WORKTREES, PROJECT_WORKTREES_TIMEOUT_MS } from "./project-reads";
 import type { ReleaseContext } from "./release";
 import { OperationRunner, type RunResult } from "./runner";
 
@@ -55,7 +55,7 @@ function reparent(database: Database.Database, registration: string, parent: str
   })();
 }
 
-function fixture(processes?: ProcessManager) {
+function fixture(processes?: ProcessManager, workers?: ProjectReadPorts["workers"]) {
   const root = mkdtempSync(join(tmpdir(), "project-reads-")); roots.push(root);
   const store = new SqliteStateStore(join(root, "state.sqlite"));
   closers.push(() => store.close());
@@ -83,7 +83,7 @@ function fixture(processes?: ProcessManager) {
     ? { phase: "running", worktreePath: "/code/alpha-feature", startedAt: AT } : { phase: "stopped", worktreePath: null, startedAt: null }) };
   const catalog = store.projectCatalogReader();
   const observations = vi.spyOn(catalog, "registrations");
-  const reads = createProjectReads({ catalog, placement, discovery });
+  const reads = createProjectReads({ catalog, placement, discovery, ...(workers ? { workers } : {}) });
   const registry = new OperationRegistry();
   const list = registry.register(reads.list), status = registry.register(reads.status), worktrees = registry.register(reads.worktrees);
   const runner = new OperationRunner({ ...world.runtime(), grants: sqliteGrants(new AccountGrantsQueries(database)),
@@ -606,6 +606,48 @@ describe("reads that replace the dashboard snapshot (D3-8b)", () => {
       if (item.projectId === null) expect(registration).toMatchObject(detail);
       else for (const field of Object.keys(detail)) expect(registration, field).not.toHaveProperty(field);
     }
+  });
+});
+
+describe("project.status workers (D3-12)", () => {
+  const worker = (workerId: string, accountId: string | null) => ({ workerId, name: `Name ${workerId}`, presetIds: ["node:test"], lastContactAt: null, connected: false, accountId: accountId as never,
+    // A field outside the allowlist: it must never be released.
+    generation: 3 });
+  const read = async (f: Fixture, context: AuthenticationContext, input: object = {}) => {
+    const result = await f.runner.run(f.status, context, { projectId: "project-a", ...input });
+    if (!result.ok) throw new Error(result.error.reason);
+    return result.value;
+  };
+
+  it("are shown to those who may run the project's tests, the executor's account to those who manage workers", async () => {
+    const rows = vi.fn(() => [worker("w-1", "exe"), worker("w-2", "gone"), worker("w-3", null)]);
+    const f = fixture(undefined, rows);
+    f.agent("exe", "executor"); f.agent("gone");
+    const { accountId: _accountId, generation: _generation, ...shown } = worker("w-1", "exe"); void _accountId; void _generation;
+    // An installation executes in the modes without accounts alone, an account with its role on the project.
+    expect((await read(f, f.agent("runner", "operator"))).workers).toEqual([
+      { ...shown, ready: true }, { ...shown, workerId: "w-2", name: "Name w-2", ready: false }, { ...shown, workerId: "w-3", name: "Name w-3", ready: false },
+    ]);
+    expect((await read(f, f.human("ada", "admin", null))).workers?.map(each => each.accountId)).toEqual(["exe", "gone", null]);
+    rows.mockClear();
+    expect(await read(f, f.human("rita", "reader"))).not.toHaveProperty("workers");
+    expect(await read(f, f.agent("compact", "operator"), { compact: true })).not.toHaveProperty("workers");
+    expect(rows).not.toHaveBeenCalled();
+  });
+
+  it("are ready by the mode they execute in, on an active project", async () => {
+    const f = fixture(undefined, () => [worker("w-1", "exe"), worker("w-3", null)]);
+    f.agent("exe", "executor"); f.grant("exe", "executor", "project-archived");
+    const ready = async (context: AuthenticationContext, projectId = "project-a") => (await read(f, context, { projectId })).workers?.map(each => each.ready);
+    // The grant outlives account mode; the account does not execute in token mode.
+    expect(await ready(f.world.installation("api").context)).toEqual([false, true]);
+    expect(await ready(f.human("ada", "admin", null))).toEqual([true, false]);
+    expect(await ready(f.human("eve", "admin", null), "project-archived")).toEqual([false, false]);
+  });
+
+  it("fails closed when they cannot be read", async () => {
+    const f = fixture(undefined, () => { throw new Error("disk /secret"); });
+    expect(await f.runner.run(f.status, f.agent("runner", "operator"), { projectId: "project-a" })).toMatchObject({ ok: false, error: { category: "internal", reason: "worker_read_failed" } });
   });
 });
 

@@ -1,0 +1,164 @@
+import { resolveAppPaths } from "../server/paths";
+import {
+  parseRemoteInput, REMOTE_INVALID_INPUT, remoteMutationIds, type RemoteInput, type RemoteOperationId,
+} from "../shared/contracts/remote-operations";
+import { decodeRemoteResult, REMOTE_LOGS_BYTES, type RemoteResult } from "../shared/contracts/remote-results";
+import { knowledgeInputRefusal, runLifecycleMutation, runOnlineRead, type RemoteMutationId, type ThreadsCreateOutput } from "./session-describe";
+
+export const REMOTE_VERIFICATION_USAGE = "Usage: remote-verification submit PROJECT_ID --worker ID --commit SHA --preset ID [--idempotency-key KEY]"
+  + " | status REQUEST_ID | logs REQUEST_ID | cancel REQUEST_ID [--idempotency-key KEY]"
+  + " | inspect [--attempt-id ID] | reconcile --attempt-id ID --operation-id ID (submit, status, logs and cancel take [--text])";
+export const WORKER_USAGE = "Usage: worker register PROJECT_ID --worker ID --name NAME (--preset ID... | --no-presets) [--account ACCOUNT_ID]"
+  + " [--replace-executor] [--idempotency-key KEY] [--text]";
+
+const KEY = /^[A-Za-z0-9._:-]{1,128}$/;
+type CommandOperation = Exclude<RemoteOperationId, "worker.poll" | "worker.report">;
+interface Command {
+  operation: CommandOperation;
+  /** What the one positional argument names. */
+  subject: "projectId" | "requestId";
+  /** Flags with a value, by the input field they set. `presetIds` may repeat. */
+  values: Readonly<Record<string, string>>;
+  switches?: readonly string[];
+}
+const COMMANDS: Readonly<Record<string, Command>> = Object.freeze({
+  "remote-verification submit": { operation: "remote_verification.submit", subject: "projectId", values: { "--worker": "workerId", "--commit": "commitSha", "--preset": "presetId" } },
+  "remote-verification status": { operation: "remote_verification.get", subject: "requestId", values: {} },
+  "remote-verification logs": { operation: "remote_verification.get_logs", subject: "requestId", values: {} },
+  "remote-verification cancel": { operation: "remote_verification.cancel", subject: "requestId", values: {} },
+  "worker register": {
+    operation: "worker.register", subject: "projectId", switches: ["--no-presets", "--replace-executor"],
+    values: { "--worker": "workerId", "--name": "name", "--preset": "presetIds", "--account": "accountId" },
+  },
+});
+
+/** Recovery (`inspect`, `reconcile`) needs a stopped controller and has its own entry. */
+export function isRemoteOperationCommand(args: readonly string[]): boolean {
+  return args[0] === "worker" || (args[0] === "remote-verification" && args[1] !== "inspect" && args[1] !== "reconcile");
+}
+const commandOf = (args: readonly string[]): Command | null => {
+  const name = `${args[0]} ${args[1]}`;
+  return Object.hasOwn(COMMANDS, name) ? COMMANDS[name]! : null;
+};
+const isWrite = (operation: RemoteOperationId): operation is RemoteMutationId => remoteMutationIds.some(id => id === operation);
+
+/** Whether the command writes, and therefore reports an effect with each refusal. */
+export function remoteOperationWrite(args: readonly string[]): boolean {
+  const command = commandOf(args);
+  return command !== null && isWrite(command.operation);
+}
+
+/** `args` starts with the command itself. Its grammar is a usage error; a value outside the shared contract is `invalid_remote_input`. */
+export function parseRemoteOperationCommand(args: readonly string[]) {
+  const usage = () => new Error(args[0] === "worker" ? WORKER_USAGE : REMOTE_VERIFICATION_USAGE);
+  const command = commandOf(args);
+  if (!command) throw usage();
+  const { operation, subject } = command, write = isWrite(operation);
+  const raw: Record<string, unknown> = {}, presets: string[] = [], options = new Map<string, string>(), switches = new Set<string>();
+  for (let index = 2; index < args.length; index++) {
+    const argument = args[index]!;
+    if (!argument.startsWith("--")) {
+      if (!argument || raw[subject] !== undefined) throw usage();
+      raw[subject] = argument;
+      continue;
+    }
+    if (argument === "--text" || command.switches?.includes(argument)) {
+      if (switches.has(argument)) throw usage();
+      switches.add(argument);
+      continue;
+    }
+    const value = args[++index];
+    if (!value || value.startsWith("--")) throw usage();
+    const field = Object.hasOwn(command.values, argument) ? command.values[argument]! : undefined;
+    if (field === "presetIds") presets.push(value);
+    else if (field !== undefined) {
+      if (raw[field] !== undefined) throw usage();
+      raw[field] = value;
+    } else if (argument === "--data-dir" || argument === "--state-dir" || (write && argument === "--idempotency-key")) {
+      if (options.has(argument)) throw usage();
+      options.set(argument, value);
+    } else throw usage();
+  }
+  const required = Object.values(command.values).filter(field => field !== "accountId" && field !== "presetIds");
+  if (raw[subject] === undefined || required.some(field => raw[field] === undefined)) throw usage();
+  if (operation === "worker.register") {
+    // Withdrawing the project is never the result of a forgotten flag.
+    if (presets.length > 0 === switches.has("--no-presets")) throw usage();
+    raw.presetIds = presets;
+    if (switches.has("--replace-executor")) raw.replaceExecutor = true;
+  }
+  const key = options.get("--idempotency-key");
+  if (key !== undefined && !KEY.test(key)) throw knowledgeInputRefusal(write, "invalid_request", "invalid_idempotency_key");
+  let input: RemoteInput<CommandOperation>;
+  try { input = parseRemoteInput(operation, raw); }
+  catch { throw knowledgeInputRefusal(write, "invalid_request", REMOTE_INVALID_INPUT); }
+  return { operation, input, key, text: switches.has("--text"), dataDir: options.get("--data-dir"), stateDir: options.get("--state-dir"),
+    success: (value: unknown) => answers(operation, input, value) };
+}
+
+/** A valid DTO about another request, worker or project is still a failed delivery. */
+function answers(operation: CommandOperation, input: RemoteInput<CommandOperation>, raw: unknown): boolean {
+  try {
+    const result: Record<string, unknown> = decodeRemoteResult(operation, raw);
+    return Object.entries({ ...(operation === "worker.register" ? { accountId: null } : {}), ...input }).every(([field, value]) =>
+      field === "replaceExecutor" || (Array.isArray(value) ? sameMembers(value, result[field]) : result[field] === value));
+  } catch { return false; }
+}
+function sameMembers(expected: readonly unknown[], actual: unknown): boolean {
+  return Array.isArray(actual) && actual.length === expected.length && expected.every(member => actual.includes(member));
+}
+
+/** Output of a remote test is untrusted: a control character must not reach the terminal. */
+const visible = (value: string) => value.replace(/[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, character =>
+  `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
+const table = (rows: readonly (readonly [string, string | number | null | undefined])[]) => rows
+  .filter((row): row is readonly [string, string | number] => row[1] !== null && row[1] !== undefined)
+  .map(([label, value]) => `${`${label}:`.padEnd(14)}${visible(String(value))}`).join("\n");
+
+/** The `--text` form of one result. JSON stays the default and the only complete form. */
+export function remoteResultText<N extends CommandOperation>(operation: N, raw: unknown): string {
+  switch (operation) {
+    case "remote_verification.submit": {
+      const result = decodeRemoteResult("remote_verification.submit", raw);
+      return table([["Request", result.requestId], ["State", result.phase], ["Project", result.projectId], ["Worker", result.workerId],
+        ["Commit", result.commitSha], ["Preset", result.presetId]]);
+    }
+    case "remote_verification.get": return statusText(decodeRemoteResult("remote_verification.get", raw));
+    case "remote_verification.get_logs": {
+      const { logs } = decodeRemoteResult("remote_verification.get_logs", raw);
+      return logs.length ? logs.map(visible).join("\n") : "No output was reported.";
+    }
+    case "remote_verification.cancel": {
+      const result = decodeRemoteResult("remote_verification.cancel", raw);
+      return table([["Request", result.requestId], ["State", result.phase], ["Cancellation", result.cancellationRequested ? "requested" : "not requested"]]);
+    }
+    default: {
+      const result = decodeRemoteResult("worker.register", raw);
+      return table([["Worker", result.workerId], ["Name", result.name], ["Project", result.projectId],
+        ["Presets", result.presetIds.join(", ") || "none, the project was withdrawn"], ["Acts as", result.accountId ?? "the installation"]]);
+    }
+  }
+}
+
+function statusText(result: RemoteResult<"remote_verification.get">): string {
+  const { attempt, report } = result;
+  return table([
+    ["Request", result.requestId], ["State", result.phase], ["Project", result.projectId], ["Worker", result.workerId], ["Commit", result.commitSha],
+    ["Preset", result.presetId], ["Submitted", result.createdAt], ["Worker seen", result.workerLastContactAt ?? "never"],
+    ["Attempt", attempt && `${attempt.phase} (${attempt.attemptId})`], ["Exit code", report?.exitCode], ["Signal", report?.signal],
+    ["Error", attempt?.errorCode && `${attempt.failureKind}: ${attempt.errorCode}`], ["Finished", attempt?.finishedAt],
+    ["Cancellation", result.cancellationRequested ? "requested" : null],
+    ["Warning", result.executionUncertain ? "the end of this execution is not confirmed; it is never repeated automatically" : null],
+  ]);
+}
+
+export async function runRemoteOperationCommand(args: readonly string[], output: ThreadsCreateOutput): Promise<void> {
+  const { operation, input, key, success, text, dataDir, stateDir } = parseRemoteOperationCommand(args);
+  const paths = resolveAppPaths(dataDir, stateDir);
+  // The shared runners write one JSON document, already checked by `success`.
+  const shown: ThreadsCreateOutput = text
+    ? { ...output, write: line => { output.write(remoteResultText(operation, JSON.parse(line))); } } : output;
+  if (isWrite(operation)) return runLifecycleMutation({ operation, input: { ...input }, key, success }, paths, shown);
+  return runOnlineRead({ path: `/api/operations/${operation}`, input: { ...input }, success,
+    ...(operation === "remote_verification.get_logs" ? { maxResponseBytes: REMOTE_LOGS_BYTES } : {}) }, paths, shown.write);
+}

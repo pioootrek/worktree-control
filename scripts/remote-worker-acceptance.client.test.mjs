@@ -41,14 +41,15 @@ function clientFixture(t, { markerHost = worker.host, markerBoot = worker.boot, 
   executedSha = fixedSha, finishSha = fixedSha, cleanup = 'confirmed', identity = broker, externalError = null } = {}) {
   const trial = fixture(t, { identity });
   const { root, save } = trial;
-  writeFileSync(join(root, 'owner.token'), 'inert-fixture-token\n', { mode: 0o600 });
-  const result = { phase: 'succeeded', executedCommitSha: executedSha, localRunId: 'fixture-run', exitCode: 0,
+  writeFileSync(join(root, 'installation.token'), 'inert-fixture-token\n', { mode: 0o600 });
+  save('provision-result.json', { projectId: 'project-1' });
+  const report = { phase: 'succeeded', executedCommitSha: executedSha, localRunId: 'fixture-run', exitCode: 0,
     execution: { cleanup }, source: { finishCommitSha: finishSha, attribution: 'observed_match' },
     presetFingerprint: 'c'.repeat(64), environmentFingerprint: 'd'.repeat(64) };
   const marker = { version: 1, role: 'test', executionId: '33333333-3333-3333-3333-333333333333',
     host: markerHost, boot: markerBoot, sha: markerSha, node: 'v24.19.0', pid: 12345, startTicks: '1', at: '2026-10-26T10:00:00.000Z' };
   save('mcp-fixture.json', {
-    status: { request: { commitSha: fixedSha }, attempt: { id: 'fixture-attempt', phase: 'succeeded' }, result },
+    status: { commitSha: fixedSha, attempt: { attemptId: 'fixture-attempt', phase: 'succeeded' }, report },
     output: { requestId: 'fixture-request', attemptId: 'fixture-attempt',
       logs: ['start', 'passed'].map(event => `WTC_ACCEPTANCE ${JSON.stringify({ ...marker, event })}`) },
   });
@@ -69,13 +70,13 @@ export class Client {
   async connect() {
     if (${JSON.stringify(externalError)} !== null) throw Object.assign(new Error(${JSON.stringify(externalError)}), { name: 'LocalAssertionError', code: 'co_located_trial_rejected' });
   }
-  async listTools() { return { tools: ['submit_remote_verification', 'get_remote_verification', 'get_remote_verification_logs', 'cancel_remote_verification'].map(name => ({ name })) }; }
+  async listTools() { return { tools: ['remote_verification_submit', 'remote_verification_get', 'remote_verification_get_logs', 'remote_verification_cancel'].map(name => ({ name })) }; }
   async callTool({ name, arguments: input }) {
     calls.push({ name, input });
     let value;
-    if (name === 'get_remote_verification') value = fixture.status;
-    else if (name === 'get_remote_verification_logs') value = fixture.output;
-    else if (name === 'submit_remote_verification') value = { id: 'fixture-request' };
+    if (name === 'remote_verification_get') value = fixture.status;
+    else if (name === 'remote_verification_get_logs') value = fixture.output;
+    else if (name === 'remote_verification_submit') value = { requestId: 'fixture-request' };
     else throw new Error('unexpected_fixture_operation');
     return { content: [{ type: 'text', text: JSON.stringify(value) }] };
   }
@@ -98,8 +99,8 @@ for (const markerHost of ['ubuntu', 'worker-other']) {
       assert.ok(evidence.output.markers.every(item => item.boot === worker.boot && item.sha === fixedSha));
       const calls = readJson(join(trial.root, 'sdk-calls.json'));
       assert.deepEqual(calls.map(call => call.name), action === 'replay'
-        ? ['get_remote_verification', 'submit_remote_verification', 'get_remote_verification', 'get_remote_verification_logs']
-        : ['get_remote_verification', 'get_remote_verification_logs']);
+        ? ['remote_verification_get', 'remote_verification_submit', 'remote_verification_get', 'remote_verification_get_logs']
+        : ['remote_verification_get', 'remote_verification_get_logs']);
     });
   }
 }
@@ -130,7 +131,6 @@ function auditFixture(t, { client = broker, cleanup = 'confirmed', acknowledgedS
   mkdirSync(join(root, 'broker-evidence'));
   mkdirSync(join(root, 'workspaces'));
   if (retainedWorkspace) save('workspaces/retained.json', { preserve: true });
-  writeFileSync(join(root, 'owner.token'), 'inert-fixture-token\n', { mode: 0o600 });
   const receipts = [], bodies = {}, runs = [], assessment = [];
   for (const name of ['failed', 'fixed', 'disconnect', 'cancel']) {
     const sha = name === 'failed' ? failedSha : fixedSha;
@@ -151,7 +151,7 @@ function auditFixture(t, { client = broker, cleanup = 'confirmed', acknowledgedS
       execution: { cleanup }, source: { finishCommitSha: sha }, sequence: 3, ...fingerprints }] };
     runs.push({ id: localRunId, telemetry: { cleanup }, source: { finish: { head: sha } },
       logs: parsed.map(item => `WTC_ACCEPTANCE ${JSON.stringify(item)}`) });
-    assessment.push({ attemptId, blocked: false, provenance: { host: worker.machine, boot: worker.boot } });
+    assessment.push({ attemptId, reconciled: false, provenance: { host: worker.machine, boot: worker.boot } });
   }
   save('audit-fixture.json', { receipts, bodies, runs, assessment });
   // Public adapter stand-ins are inert. All gate conditions, markers and failure
@@ -167,7 +167,6 @@ export class SqliteStateStore {
   getTestRun(id) { return fixture.runs.find(run => run.id === id); }
   close() {}
 }`,
-    'modules/identity/index.ts': 'export class IdentityService { authenticateBearer() { return {}; } }',
     'modules/remote-verification/index.ts': `${loadFixture}
 export class WorkerRecoveryService {
   inspectAll() {

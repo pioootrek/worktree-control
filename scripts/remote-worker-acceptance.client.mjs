@@ -3,7 +3,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { assert, failureDiagnostic, failedSha, fixedSha, hostIdentity, json, load, markers, privateFile, save } from './remote-worker-acceptance.mjs';
+import { assert, failureDiagnostic, failedSha, fixedSha, hostIdentity, json, load, markers, privateFile, save, workerId } from './remote-worker-acceptance.mjs';
 
 async function main() {
   const args = process.argv.slice(2);
@@ -22,14 +22,14 @@ async function main() {
   const timeout = Number(options['--timeout-seconds'] ?? (action === 'wait-disconnected' ? 60 : 900)) * 1000;
   assert(Number.isInteger(timeout) && timeout >= 1000 && timeout <= 900_000, 'invalid_deadline');
   const client = new Client({ name: 'wtc-cross-host-angular-acceptance', version: '1' });
-  const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${config.mcpPort}/mcp`), {
-    requestInit: { headers: { Authorization: `Bearer ${privateFile(join(config.root, 'owner.token')).trim()}` }, signal: AbortSignal.timeout(timeout) },
+  const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${config.mcpPort}/mcp/operations`), {
+    requestInit: { headers: { Authorization: `Bearer ${privateFile(join(config.root, 'installation.token')).trim()}` }, signal: AbortSignal.timeout(timeout) },
   });
   const started = Date.now();
   try {
     await client.connect(transport);
     const names = (await client.listTools()).tools.map(tool => tool.name);
-    for (const name of ['submit_remote_verification', 'get_remote_verification', 'get_remote_verification_logs', 'cancel_remote_verification']) assert(names.includes(name), 'required_mcp_tool_missing');
+    for (const name of ['remote_verification_submit', 'remote_verification_get', 'remote_verification_get_logs', 'remote_verification_cancel']) assert(names.includes(name), 'required_mcp_tool_missing');
     if (action === 'capabilities') {
       const evidence = { actualMcpClient: true, tools: names.filter(name => name.includes('remote_verification')), client: hostIdentity() };
       const path = join(config.root, 'evidence', 'capabilities.json');
@@ -46,41 +46,41 @@ async function main() {
     };
     const inputPath = join(config.root, 'evidence', `${caseName}-submission.json`);
     const requestPath = join(config.root, 'evidence', `${caseName}-request.json`);
-    const input = { projectId: 'angular-acceptance', workerId: 'acceptance-worker', commitSha: caseName === 'failed' ? failedSha : fixedSha,
+    const input = { projectId: JSON.parse(privateFile(join(config.root, 'provision-result.json'))).projectId, workerId, commitSha: caseName === 'failed' ? failedSha : fixedSha,
       presetId: ['disconnect', 'cancel'].includes(caseName) ? 'node:test:remote:slow' : 'node:test:remote', idempotencyKey: `angular-acceptance-20261026-${caseName}` };
     if (!existsSync(inputPath)) save(inputPath, { input, client: hostIdentity(), submittedAt: new Date().toISOString() });
     assert(JSON.stringify(json(inputPath).input) === JSON.stringify(input), 'saved_submission_mismatch');
     if (action === 'submit') {
-      const request = await call('submit_remote_verification', input);
-      if (!existsSync(requestPath)) save(requestPath, { requestId: request.id });
-      assert(json(requestPath).requestId === request.id, 'submission_replay_changed_request');
-      console.log(JSON.stringify({ case: caseName, requestId: request.id, requestedCommitSha: input.commitSha }));
+      const request = await call('remote_verification_submit', input);
+      if (!existsSync(requestPath)) save(requestPath, { requestId: request.requestId });
+      assert(json(requestPath).requestId === request.requestId, 'submission_replay_changed_request');
+      console.log(JSON.stringify({ case: caseName, requestId: request.requestId, requestedCommitSha: input.commitSha }));
       return;
     }
     assert(existsSync(requestPath), 'submit_case_first');
     const { requestId } = json(requestPath);
-    const read = () => call('get_remote_verification', { requestId });
+    const read = () => call('remote_verification_get', { requestId });
     const outputPath = join(config.root, 'evidence', `${caseName}-${action}.json`);
     assert(!existsSync(outputPath), 'phase_evidence_already_exists');
     let status;
     if (action === 'replay') {
       const before = await read();
       assert(['succeeded', 'failed', 'cancelled'].includes(before.attempt?.phase), 'replay_requires_terminal_result');
-      const request = await call('submit_remote_verification', input);
-      assert(request.id === requestId, 'replay_changed_request');
+      const request = await call('remote_verification_submit', input);
+      assert(request.requestId === requestId, 'replay_changed_request');
       await sleep(4000); // More than one real worker tick, without manipulating delivery.
       status = await read();
-      assert(status.attempt?.id === before.attempt.id && status.result?.localRunId === before.result.localRunId && JSON.stringify(status.result) === JSON.stringify(before.result), 'replay_changed_execution');
+      assert(status.attempt?.attemptId === before.attempt.attemptId && status.report?.localRunId === before.report.localRunId && JSON.stringify(status.report) === JSON.stringify(before.report), 'replay_changed_execution');
     } else if (action === 'cancel') {
       const before = await read();
       assert(before.executionUncertain && before.attempt?.phase === 'running', 'cancel_requires_observed_disconnect');
-      assert((await call('cancel_remote_verification', { requestId })).cancellationRequested, 'cancel_intent_not_saved');
+      assert((await call('remote_verification_cancel', { requestId })).cancellationRequested, 'cancel_intent_not_saved');
       status = await read();
       assert(status.cancellationRequested && status.executionUncertain, 'offline_cancel_not_observed');
     } else {
       while (Date.now() - started < timeout) {
         status = await read();
-        assert(status.request.commitSha === input.commitSha, 'requested_sha_changed');
+        assert(status.commitSha === input.commitSha, 'requested_sha_changed');
         assert(status.attempt?.phase !== 'uncertain', 'uncertain_attempt_stop_trial');
         const terminal = ['succeeded', 'failed', 'cancelled'].includes(status.attempt?.phase);
         if ((action === 'wait' && terminal) || (action === 'wait-running' && status.attempt?.phase === 'running') ||
@@ -91,9 +91,9 @@ async function main() {
       }
       assert(status, 'phase_deadline_preserve_state');
     }
-    const result = status.result;
-    const output = await call('get_remote_verification_logs', { requestId });
-    assert(output.requestId === requestId && output.attemptId === status.attempt?.id, 'log_identity_mismatch');
+    const result = status.report;
+    const output = await call('remote_verification_get_logs', { requestId });
+    assert(output.requestId === requestId && output.attemptId === status.attempt?.attemptId, 'log_identity_mismatch');
     assert(output.logs.length <= 200 && output.logs.every(line => line.length <= 2000) && Buffer.byteLength(JSON.stringify(output.logs)) <= 512 * 1024, 'unbounded_output');
     const parsed = markers(output.logs);
     if (action === 'wait' || action === 'replay') {
@@ -114,9 +114,9 @@ async function main() {
     const safe = {
       case: caseName, action, observedAt: new Date().toISOString(), elapsedMs: Date.now() - started,
       submissionElapsedMs: Date.now() - Date.parse(json(inputPath).submittedAt),
-      requestId, attemptId: status.attempt?.id, localRunId: result?.localRunId, input,
-      phase: status.attempt?.phase, requestedCommitSha: status.request.commitSha, executedCommitSha: result?.executedCommitSha,
-      cancellationRequested: status.cancellationRequested, executionUncertain: status.executionUncertain, lastContactAt: status.lastContactAt,
+      requestId, attemptId: status.attempt?.attemptId, localRunId: result?.localRunId, input,
+      phase: status.attempt?.phase, requestedCommitSha: status.commitSha, executedCommitSha: result?.executedCommitSha,
+      cancellationRequested: status.cancellationRequested, executionUncertain: status.executionUncertain, lastContactAt: status.workerLastContactAt,
       presetFingerprint: result?.presetFingerprint, environmentFingerprint: result?.environmentFingerprint,
       exitCode: result?.exitCode, signal: result?.signal, failureKind: result?.failureKind, errorCode: result?.errorCode,
       execution: result?.execution, source: result?.source, client: hostIdentity(),

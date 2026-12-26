@@ -22,12 +22,13 @@ export const OPERATIONS_LARGE_BODY_BYTES = (256 + 4) * 1024;
 /**
  * The operations that always take a large slot, by exact ID: an upload or
  * manifest above the ordinary request allowance, or a download, listing or metrics page
- * above the ordinary response allowance.
+ * above the ordinary response allowance. `worker.report` is one on the worker
+ * listener alone, which is the only one that serves it.
  */
 export const OPERATIONS_LARGE_OPERATIONS: readonly string[] = Object.freeze([
   ...configurationLargeReads, ...configurationValueWrites,
   "knowledge.attachment", "knowledge.attachments", "knowledge.check_attachment_batch", "knowledge.create_attachment", "runtime.metrics", "test_run.history_list",
-  "backup.overview", "user_backup.artifact", "user_backup.overview",
+  "backup.overview", "user_backup.artifact", "user_backup.overview", "remote_verification.get_logs", "worker.report",
 ]);
 const LARGE = new Set(OPERATIONS_LARGE_OPERATIONS);
 

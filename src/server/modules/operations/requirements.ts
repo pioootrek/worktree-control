@@ -39,6 +39,8 @@ export const resourceKinds: readonly ResourceKind[] = Object.freeze([
  *   `null` (`schedule-address.ts` encodes the three). Like an empty claim slot,
  *   a vacant place is a resolved fact and never a missing schedule.
  * - `remote_request`: a remote verification request, with its stored submitter.
+ * - `worker_attempt`: the execution of such a request by a worker, with the
+ *   executor of the registration it was assigned under.
  * - `test_intent`: a saved original test-run intent, with its origin.
  */
 export interface ResourceRef { kind: ResourceKind; id: string }
@@ -73,7 +75,8 @@ export interface IntentOrigin {
 }
 
 /**
- * Relation facts used by ownership and assignment predicates. Every session
+ * Relation facts used by ownership and assignment predicates. A worker holds
+ * no session: long work and a restarted worker outlive one. Every session
  * fact is a complete `CoordinationSessionRef` (ID, session generation and
  * binding), compared whole; there is no session ID or credential ID alone.
  */
@@ -81,8 +84,8 @@ export type ResourceRelation =
   | { kind: "claim"; holder: CoordinationSessionRef | null }
   /** The session that started the run, or `null` when it has none. */
   | { kind: "test_run"; origin: CoordinationSessionRef | null }
-  /** The assigned session, and the agent account it must belong to (`null`: a full-authority worker). */
-  | { kind: "worker_attempt"; assignee: { accountId: AccountId | null; session: CoordinationSessionRef } | null }
+  /** The one executor that may report the attempt: an agent account, or the installation (`accountId: null`). `null`: nobody any more. */
+  | { kind: "worker_attempt"; assignee: { accountId: AccountId | null } | null }
   | { kind: "schedule"; owner: StoredPrincipal | null }
   | { kind: "remote_request"; submitter: StoredPrincipal }
   | { kind: "test_intent"; origin: IntentOrigin };

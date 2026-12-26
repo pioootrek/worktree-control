@@ -1,9 +1,7 @@
-import type { AuthenticatedPrincipal } from "./modules/identity";
 import { type OperationActor, ProjectLifecycle } from "./modules/lifecycle";
 import { RuntimeEffects, type RuntimeEffectsPorts } from "./modules/runtime";
 import { StatusService, type StatusWaitPool } from "./modules/status";
 import { VerificationService } from "./modules/verification";
-import type { RemoteVerificationController } from "./modules/remote-verification";
 import { GODOT_WEB_ACTOR, type GodotWebService } from "./modules/godot-web";
 
 import type { TestQueueStatus, TestRun } from "@/shared/contracts";
@@ -64,7 +62,8 @@ export class ControlService {
      * `registration.attach` and `registration.move` on the operations runtime.
      */
     _retiredKnowledge?: undefined,
-    private readonly remoteVerification?: RemoteVerificationController,
+    /** The retired remote verification slot (D3-12), ignored: its operations run on the operations runtime. */
+    _retiredRemoteVerification?: unknown,
     /** The retired runtime authorizer slot (D3-8a), ignored: the operations runtime decides every diagnostic read. */
     _retiredRuntimeAuthorizer?: unknown,
     private readonly godotWeb?: GodotWebService,
@@ -80,15 +79,6 @@ export class ControlService {
 
   /** Core admission of the store this facade operates on; transports admit each request with it. */
   get admission(): DatabaseAdmission { return admissionOf(this.store); }
-
-  remoteVerificationEnabled(): boolean { return !!this.remoteVerification; }
-  submitRemoteVerification(input: unknown, actor: AuthenticatedPrincipal) { return this.requireRemoteVerification().submit(input, actor); }
-  getRemoteVerification(requestId: string, actor: AuthenticatedPrincipal) { return this.requireRemoteVerification().status(requestId, actor); }
-  cancelRemoteVerification(requestId: string, actor: AuthenticatedPrincipal) { return this.requireRemoteVerification().cancel(requestId, actor); }
-  private requireRemoteVerification(): RemoteVerificationController {
-    if (!this.remoteVerification) throw new Error("Remote verification is not enabled.");
-    return this.remoteVerification;
-  }
 
   testQueueStatus(): TestQueueStatus {
     return this.verification.testQueueStatus();

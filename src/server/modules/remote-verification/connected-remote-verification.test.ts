@@ -4,9 +4,11 @@ import { randomUUID } from "node:crypto";
 import { WorkerRecoveryService } from "./index";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { ControlService } from "@/server/control-service";
+import { createServer, type Server } from "node:http";
+import { AuthenticationRequestBudget } from "@/server/bootstrap/authentication-request-budget";
+import { initializeOperationRetention } from "@/server/bootstrap/operation-retention";
+import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import { acquireControllerLock, ControllerAlreadyRunningError } from "@/server/controller-lock";
-import { createMcpControllerServer } from "@/server/mcp-http-server";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { execFileSync, fork } from "node:child_process";
@@ -23,11 +25,15 @@ import { ProcessManager } from "@/server/process-manager";
 import { TestJobManager } from "@/server/test-job-manager";
 import { nullLogWriter } from "@/server/log-writer";
 import { NodeTestCommandAdapter, ProjectTestCommandResolver } from "@/server/test-command";
-import { createRemoteVerificationServer, HttpRemoteWorkerTransport } from "@/server/transports/remote-verification-http";
-import { RemoteVerificationController } from "./remote-verification-controller";
+import { createOperationsHttp } from "@/server/transports/operations-http";
+import { createOperationsMcp } from "@/server/transports/operations-mcp";
+import { createRemoteVerificationServer } from "@/server/transports/remote-verification-http";
+import { HttpRemoteWorkerTransport } from "@/server/transports/remote-worker-http";
+import { RemoteVerificationAttemptService } from "./remote-verification-attempt-service";
 import { RemoteVerificationWorker } from "./remote-worker";
-import { RECOVERY_STATE_MACHINE_ACTOR, recoveryStateMachinePort, retiredRecoveryCallers } from "./fixtures/recovery-authority";
 import { REMOTE_REPORT_MAX_ENVELOPE_BYTES } from "@/shared/contracts/remote-verification";
+import type { RemoteInput, RemoteOperationId } from "@/shared/contracts/remote-operations";
+import type { RemoteResult } from "@/shared/contracts/remote-results";
 import type { RemoteWorkerReport } from "@/shared/contracts/remote-verification";
 
 const cleanup: Array<() => Promise<void>> = [];
@@ -57,29 +63,45 @@ async function fixture(realCommands = false) {
   const controllerStore = new SqliteStateStore(join(root, "controller.sqlite3"));
   const workerStore = new SqliteStateStore(join(root, "worker.sqlite3"));
   cleanup.push(async () => { workerStore.close(); controllerStore.close(); });
-  // Current actors (D3-1a): token mode's installation token provisions the
-  // worker, and a scoped agent with a remote grant submits over MCP. Owner
-  // sessions are retired and nothing stands in for one.
-  const { identity, installation, authentication } = tokenModeIdentity(controllerStore);
-  const workerPrincipal = identity.createWorker(installation);
-  const issued = identity.issueWorkerToken({ principalId: workerPrincipal.id, label: "fixture-only" }, installation);
-  const submitterAgent = scopedAgent(controllerStore, { identity, installation }, { id: "remote-submitter" });
-  const submitter = submitterAgent.actor;
-  const workerActor = identity.authenticateBearer(issued.token);
+  // The controller is in token mode: one installation token submits requests, registers the worker and is what the worker signs in with.
+  const { identity, installation, authentication, installationToken } = tokenModeIdentity(controllerStore);
+  const at = new Date().toISOString();
+  controllerStore.saveKnowledgeProject({ id: "remote-project", name: "Fixture", status: "active", revision: 1, createdAt: at, updatedAt: at }, "fixture");
   const local = workerStore.addProject({ name: "Worker fixture", repositoryPath: human, port: 3199, executable: "", args: [], launchPreset: "none" });
-  const brokerLocal = controllerStore.addProject({ name: "Broker fixture identity", repositoryPath: seed, port: 3198, executable: "", args: [], launchPreset: "none" });
-  for (const [store, localProjectId] of [[controllerStore, brokerLocal.id], [workerStore, local.id]] as const) {
-    if (store === workerStore) store.saveRemotePrincipal(workerPrincipal, "fixture");
-    store.saveRemoteProjectIdentity({ id: "remote-project", name: "Fixture", sourceRemote: "origin", status: "active" }, "fixture");
-    store.saveRemoteWorker({ id: "worker", principalId: workerPrincipal.id, name: "Fixture", status: "active", lastContactAt: null }, "fixture");
-    store.saveRemoteWorkerProjectGrant({ workerId: "worker", projectId: "remote-project", localProjectId, presetIds: ["node:test"], revokedAt: null }, "fixture");
-  }
-  controllerStore.saveRemotePrincipalProjectGrant({ principalId: submitter.principalId, projectId: "remote-project", permissions: ["submit", "read"], revokedAt: null }, "fixture");
-  const controller = new RemoteVerificationController(controllerStore, controllerStore.remoteConnection, identity);
-  const server = createRemoteVerificationServer({ controller, identity, allowLoopbackHttpFixture: true });
-  await new Promise<void>(resolve => server.server.listen(0, "127.0.0.1", resolve));
+  const retention = await initializeOperationRetention({ store: controllerStore, now: Date.now, logs: nullLogWriter });
+  const operations = buildOperationsRuntime({
+    store: controllerStore, activeMode: "token", now: Date.now, logs: nullLogWriter, provider: null, retention,
+    listeners: { api: () => true, mcp: () => true, worker: () => true, unix: () => true },
+    eligibility: { controllerEligible: () => true, providerSessionEligible: () => false }, requestBudget: new AuthenticationRequestBudget(16, 4),
+    projectReads: { placement: { statusSummary: () => ({ phase: "stopped" as const, worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
+  });
+  if (!operations.supported) throw new Error("token mode expected");
+  const listen = async (server: Pick<Server, "listen" | "address">) => {
+    await new Promise<void>(resolve => { server.listen(0, "127.0.0.1", () => resolve()); });
+    return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  };
+  const mounted = async (adapter: { handle: ReturnType<typeof createOperationsHttp>["handle"]; stop(): void; drain(): Promise<unknown> }) => {
+    const server = createServer((request, response) => { void adapter.handle(request, response); });
+    cleanup.push(async () => { adapter.stop(); await adapter.drain(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
+    return listen(server);
+  };
+  const api = await mounted(createOperationsHttp({ runtime: operations, listener: "api" }));
+  const server = createRemoteVerificationServer({ operations, allowLoopbackHttpFixture: true });
+  const origin = await listen(server.server);
   cleanup.push(server.close);
-  const origin = `http://127.0.0.1:${(server.server.address() as { port: number }).port}`;
+  const post = (base: string, operation: string, input: unknown, bearer: string | null, key?: string) => fetch(`${base}/api/operations/${operation}`, {
+    method: "POST", headers: { "Content-Type": "application/json", ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}), ...(key ? { "Idempotency-Key": key } : {}) }, body: JSON.stringify(input),
+  });
+  let token = installationToken;
+  /** One operation as the installation: its result, or an error with the reason of the refusal. */
+  const call = async <N extends RemoteOperationId>(operation: N, input: RemoteInput<N>, key?: string): Promise<RemoteResult<N>> => {
+    const reply = await post(operation.startsWith("worker.") && operation !== "worker.register" ? origin : api, operation, input, token, key);
+    const body = await reply.json() as RemoteResult<N> & { error?: { reason: string } };
+    if (!reply.ok) throw new Error(body.error?.reason ?? `status ${reply.status}`);
+    return body;
+  };
+  const register = (presetIds = ["node:test"]) => call("worker.register", { projectId: "remote-project", workerId: "worker", name: "Fixture", presetIds });
+  await register();
   const processes = new ProcessManager(() => undefined, nullLogWriter);
   const lifecycle = new ProjectLifecycle(workerStore, processes);
   const admission = new GitCommandAdmission();
@@ -89,7 +111,7 @@ async function fixture(realCommands = false) {
   cleanup.push(async () => { if (!workerRetired) await jobs.shutdown(); reader.close(); });
   const mappings = [{ projectId: "remote-project", localProjectId: local.id, sourceCachePath: cache, sourceRemote: "origin", presetIds: ["node:test"] }];
   const execution = new SystemRemoteWorkerExecution("worker", mappings, workerStore, lifecycle, reader, new ProjectTestCommandResolver([realCommands ? new NodeTestCommandAdapter() : new FixtureNodeAdapter()]), new SystemRemoteVerificationWorkspacePreparer(workspaces, admission), workspaces, new WorkerRecoveryService(workerStore.remoteConnection, new LinuxWorkerRecoveryHost(join(root, "worker.sqlite3"))));
-  const httpTransport = new HttpRemoteWorkerTransport(origin, "worker", () => issued.token, true);
+  const httpTransport = new HttpRemoteWorkerTransport(origin, "worker", () => token, true);
   let disconnected = false;
   let pollDisconnected = false;
   let loseAck = false;
@@ -103,24 +125,31 @@ async function fixture(realCommands = false) {
   };
   const worker = new RemoteVerificationWorker("worker", workerStore.remoteConnection, jobs, id => workerStore.getTestRun(id), execution, transport);
   cleanup.push(() => worker.close());
-  const submit = (sha: string, key = sha) => controller.submit({ projectId: "remote-project", workerId: "worker", commitSha: sha, presetId: "node:test", idempotencyKey: key }, submitter);
-  const finish = async (requestId: string) => {
-    await vi.waitFor(async () => { await worker.tick(); expect(controller.status(requestId, submitter).request.phase).toBe("completed"); }, { timeout: 15_000, interval: 40 });
-    return controller.status(requestId, submitter);
+  const submit = async (sha: string, key = sha) => {
+    const { requestId: id } = await call("remote_verification.submit", { projectId: "remote-project", workerId: "worker", commitSha: sha, presetId: "node:test" }, key);
+    return { id };
   };
+  /** The request with its report and that report's output, which are two reads. */
+  const status = async (requestId: string) => {
+    const { report, ...request } = await call("remote_verification.get", { requestId });
+    const { sequence, logs } = await call("remote_verification.get_logs", { requestId });
+    return { ...request, result: report && sequence === report.sequence ? { ...report, logs } : null };
+  };
+  const finish = async (requestId: string) => {
+    await vi.waitFor(async () => { await worker.tick(); expect((await status(requestId)).phase).toBe("completed"); }, { timeout: 15_000, interval: 40 });
+    return status(requestId);
+  };
+  const recover = () => new RemoteVerificationAttemptService(controllerStore, controllerStore.remoteConnection).recoverInterruptedAttempts();
   const retireWorker = async () => { await worker.close(); await jobs.shutdown(); workerStore.close(); workerRetired = true; };
   const connectMcp = async () => {
-    const service = new ControlService(controllerStore, reader, processes, nullLogWriter, undefined, undefined, undefined, undefined, undefined, undefined, undefined, controller);
-    const mcp = createMcpControllerServer({ service, port: 0, accessToken: "fixture-legacy-unused", identity, authentication });
-    await new Promise<void>(resolve => mcp.server.listen(0, "127.0.0.1", resolve));
-    cleanup.push(mcp.close);
-    const endpoint = new URL(`http://127.0.0.1:${(mcp.server.address() as { port: number }).port}/mcp`);
+    const endpoint = new URL("/mcp/operations", await mounted(createOperationsMcp({ runtime: operations })));
     const client = new Client({ name: "remote-verification-fixture", version: "1.0.0" });
-    await client.connect(new StreamableHTTPClientTransport(endpoint, { requestInit: { headers: { Authorization: `Bearer ${submitterAgent.token}` } } }));
+    await client.connect(new StreamableHTTPClientTransport(endpoint, { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
     cleanup.push(() => client.close());
     return client;
   };
-  return { root, seed, human, cache, workspaces, failedSha, fixedSha, connectMcp, retireWorker, controllerStore, workerStore, identity, installation, submitter, workerActor, issued, controller, server, origin, jobs, worker, transport, execution, mappings, submit, finish,
+  return { root, seed, human, workspaces, failedSha, fixedSha, connectMcp, retireWorker, controllerStore, workerStore, identity, installation, installationToken,
+    rotate: () => { token = authentication.rotateToken("fixture").token; }, post, call, register, status, recover, origin, worker, transport, execution, mappings, submit, finish,
     disconnect: (value: boolean) => { disconnected = value; }, disconnectPoll: (value: boolean) => { pollDisconnected = value; }, loseAck: () => { loseAck = true; }, commit };
 }
 
@@ -129,38 +158,35 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
     const f = await fixture(true);
     const client = await f.connectMcp();
     expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(expect.arrayContaining([
-      "submit_remote_verification", "get_remote_verification", "get_remote_verification_logs", "cancel_remote_verification",
+      "remote_verification_submit", "remote_verification_get", "remote_verification_get_logs", "remote_verification_cancel",
     ]));
-    const call = async (name: string, args: Record<string, string>) => {
-      const result = await client.callTool({ name, arguments: args });
+    const call = async <N extends RemoteOperationId>(name: N, args: RemoteInput<N> & { idempotencyKey?: string }) => {
+      const result = await client.callTool({ name: name.replace(".", "_"), arguments: args });
       expect(result.isError).not.toBe(true);
-      const content = result.content as Array<{ type: string; text: string }>;
-      return JSON.parse(content[0].text);
+      return result.structuredContent as unknown as RemoteResult<N>;
     };
-    const requests = [];
+    const requests: string[] = [];
     for (const [sha, expected] of [[f.failedSha, "failed"], [f.fixedSha, "succeeded"]]) {
       const input = { projectId: "remote-project", workerId: "worker", commitSha: sha, presetId: "node:test", idempotencyKey: sha };
-      const request = await call("submit_remote_verification", input);
-      requests.push(request.id);
-      expect((await call("submit_remote_verification", input)).id).toBe(request.id);
+      const { requestId } = await call("remote_verification.submit", input);
+      requests.push(requestId);
+      expect((await call("remote_verification.submit", input)).requestId).toBe(requestId);
       await vi.waitFor(async () => {
         await f.worker.tick();
-        const status = await call("get_remote_verification", { requestId: request.id });
-        expect(status.attempt).toMatchObject({ phase: expected, executedCommitSha: sha });
+        expect((await call("remote_verification.get", { requestId })).attempt).toMatchObject({ phase: expected, executedCommitSha: sha });
       }, { timeout: 15_000, interval: 50 });
-      const output = await call("get_remote_verification_logs", { requestId: request.id });
-      expect(output.logs.join("\n")).toContain(expected === "failed" ? "FAIL:" : "PASS:");
-      const result = await call("get_remote_verification", { requestId: request.id });
-      console.info("remote-fixture-result", JSON.stringify({ fixtureOnly: true, requestId: request.id,
-        attemptId: result.attempt.id, requestedCommitSha: sha, executedCommitSha: result.result.executedCommitSha,
-        phase: result.attempt.phase, exitCode: result.result.exitCode }));
+      expect((await call("remote_verification.get_logs", { requestId })).logs.join("\n")).toContain(expected === "failed" ? "FAIL:" : "PASS:");
+      const result = await call("remote_verification.get", { requestId });
+      console.info("remote-fixture-result", JSON.stringify({ fixtureOnly: true, requestId,
+        attemptId: result.attempt?.attemptId, requestedCommitSha: sha, executedCommitSha: result.report?.executedCommitSha,
+        phase: result.attempt?.phase, exitCode: result.report?.exitCode }));
     }
     expect(requests[0]).not.toBe(requests[1]);
     expect(f.workerStore.listTestRuns()).toHaveLength(2);
-    const pending = await call("submit_remote_verification", { projectId: "remote-project", workerId: "worker", commitSha: f.fixedSha, presetId: "node:test", idempotencyKey: "cancel-before-delivery" });
-    expect(await call("cancel_remote_verification", { requestId: pending.id })).toMatchObject({ cancellationRequested: true });
+    const { requestId: pending } = await call("remote_verification.submit", { projectId: "remote-project", workerId: "worker", commitSha: f.fixedSha, presetId: "node:test", idempotencyKey: "cancel-before-delivery" });
+    expect(await call("remote_verification.cancel", { requestId: pending })).toMatchObject({ phase: "cancelled", cancellationRequested: true });
     await f.worker.tick();
-    expect((await call("get_remote_verification", { requestId: pending.id })).request.phase).toBe("cancelled");
+    expect((await call("remote_verification.get", { requestId: pending })).phase).toBe("cancelled");
     expect(f.workerStore.listTestRuns()).toHaveLength(2);
   }, 40_000);
 
@@ -181,7 +207,7 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
     git(f.seed, "push", "-q", "origin", "main");
     await f.retireWorker();
     const tokenFile = join(f.root, "private-worker-token"), configFile = join(f.root, "worker-config.json");
-    writeFileSync(tokenFile, f.issued.token, { mode: 0o600 });
+    writeFileSync(tokenFile, f.installationToken, { mode: 0o600 });
     writeFileSync(configFile, JSON.stringify({ version: 1, worker: { workerId: "worker", origin: f.origin, tokenFile, workspaceRoot: f.workspaces, allowLoopbackHttpFixture: true, mappings: f.mappings } }));
     const launch = async () => {
       const child = fork(fileURLToPath(new URL("./fixtures/remote-worker-process.ts", import.meta.url)), [join(f.root, "worker.sqlite3"), join(f.root, "worker.lock"), configFile], { execArgv: ["--import", "tsx"], stdio: ["ignore", "ignore", "pipe", "ipc"] });
@@ -211,13 +237,13 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
       };
       return { child, exited, ready, freeze };
     };
-    const request = f.submit(sha);
+    const request = await f.submit(sha);
     const first = await launch();
-    await vi.waitFor(() => expect(f.controller.status(request.id, f.submitter).attempt?.phase).toBe("running"), { timeout: 10_000 });
+    await vi.waitFor(async () => expect((await f.status(request.id)).attempt?.phase).toBe("running"), { timeout: 10_000 });
     await vi.waitFor(() => expect(existsSync(descendantFile)).toBe(true), { timeout: 10_000 });
     // An unfinished ordinary transaction shows the format-3 announcement (S1-3).
     expect(await first.freeze(edge)).toEqual({ crash: `crash-${edge}`, fenceState: edge === "pending" ? "announced" : edge,
-      attemptId: f.controller.status(request.id, f.submitter).attempt!.id });
+      attemptId: (await f.status(request.id)).attempt!.attemptId });
     // Both singleton owners remain held at the crash boundary.
     expect(() => acquireControllerLock(join(f.root, "worker.lock"))).toThrow(ControllerAlreadyRunningError);
     expect(() => new SqliteStateStore(join(f.root, "worker.sqlite3"))).toThrow(ControllerAlreadyRunningError);
@@ -253,27 +279,18 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
         const host = new LinuxWorkerRecoveryHost(join(f.root, "worker.sqlite3"));
         const attemptId = inspectionStore.remoteConnection.receipts()[0].assignment.attemptId;
         const before = inspectionStore.remoteConnection.receipt(attemptId);
-        // Owner-only recovery has no current authority until D3-12: the worker
-        // installation's own token-mode actor and every retired or non-owner
-        // shape are refused by the real identity service.
-        const local = tokenModeIdentity(inspectionStore);
-        const real = new WorkerRecoveryService(inspectionStore.remoteConnection, host, local.identity);
-        for (const actor of [local.installation, ...retiredRecoveryCallers(), RECOVERY_STATE_MACHINE_ACTOR]) {
-          expect(() => real.inspect(attemptId, actor)).toThrow();
-          expect(() => real.reconcile(attemptId, "same-boot-refused", actor)).toThrow();
-        }
-        // The recovery state machine, behind the test-only port, still refuses the same boot.
-        const recovery = new WorkerRecoveryService(inspectionStore.remoteConnection, host, recoveryStateMachinePort());
-        expect(recovery.inspect(attemptId, RECOVERY_STATE_MACHINE_ACTOR)).toMatchObject({ blocked: true, recoverable: false, code: "recovery_same_boot_unconfirmed" });
-        expect(() => recovery.reconcile(attemptId, "same-boot-refused", RECOVERY_STATE_MACHINE_ACTOR)).toThrow("recovery_same_boot_unconfirmed");
+        const recovery = new WorkerRecoveryService(inspectionStore.remoteConnection, host), commit = vi.fn();
+        expect(recovery.inspect(attemptId)).toMatchObject({ blocked: true, recoverable: false, code: "recovery_same_boot_unconfirmed" });
+        expect(() => recovery.reconcile(attemptId, "same-boot-refused", commit)).toThrow("recovery_same_boot_unconfirmed");
+        expect(commit).not.toHaveBeenCalled();
         expect(inspectionStore.remoteConnection.receipt(attemptId)).toEqual(before);
       } finally { inspectionStore.close(); }
     } finally { inspectionLock.release(); }
     const second = await launch();
     expect(second.ready.admissionBlockReason).toBe("remote_execution_cleanup_unconfirmed");
-    await vi.waitFor(() => expect(f.controller.status(request.id, f.submitter).attempt?.phase).toBe("uncertain"), { timeout: 10_000 });
-    const next = f.submit(f.fixedSha, "after-worker-crash");
-    await vi.waitFor(() => expect(f.controller.status(next.id, f.submitter).attempt).toMatchObject({ phase: "failed", failureKind: "setup" }), { timeout: 10_000 });
+    await vi.waitFor(async () => expect((await f.status(request.id)).attempt?.phase).toBe("uncertain"), { timeout: 10_000 });
+    const next = await f.submit(f.fixedSha, "after-worker-crash");
+    await vi.waitFor(async () => expect((await f.status(next.id)).attempt).toMatchObject({ phase: "failed", failureKind: "setup" }), { timeout: 10_000 });
     expect(readFileSync(startedFile, "utf8")).toBe("run\n");
     writeFileSync(releaseDescendant, "release");
     await vi.waitFor(() => expect(existsSync(finishedFile)).toBe(true), { timeout: 10_000 });
@@ -282,28 +299,28 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
 
   it("executes distinct pushed failing/fixed SHAs through the finite queue, preserves human work, bounds output and replays submissions/delivery", async () => {
     const f = await fixture(); vi.stubEnv("CONTROLLER_SECRET", "must-not-inherit");
-    const failed = f.submit(f.failedSha);
-    expect(f.submit(f.failedSha).id).toBe(failed.id);
+    const failed = await f.submit(f.failedSha);
+    expect((await f.submit(f.failedSha)).id).toBe(failed.id);
     const failedResult = await f.finish(failed.id);
     expect(failedResult.attempt).toMatchObject({ phase: "failed", executedCommitSha: f.failedSha, failureKind: "execution" });
     expect(failedResult.result?.logs.join("\n")).toContain("FAIL:undefined");
-    const fixed = f.submit(f.fixedSha);
+    const fixed = await f.submit(f.fixedSha);
     const fixedResult = await f.finish(fixed.id);
     expect(fixedResult.attempt).toMatchObject({ phase: "succeeded", executedCommitSha: f.fixedSha });
-    expect(fixedResult.attempt?.localRunId).not.toBe(failedResult.attempt?.localRunId);
+    expect(fixedResult.result?.localRunId).not.toBe(failedResult.result?.localRunId);
     expect(fixedResult.result).toMatchObject({ presetFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/), environmentFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/), exitCode: 0 });
     expect(fixedResult.result!.logs.length).toBeLessThanOrEqual(200);
     expect(fixedResult.result!.logs.every(line => line.length <= 2000)).toBe(true);
     expect(fixedResult.result!.logs.join("\n")).toContain("PASS:undefined");
     expect(git(f.human, "rev-parse", "HEAD")).toBe(f.failedSha);
     expect(readFileSync(join(f.human, "uncommitted.txt"), "utf8")).toBe("preserve human work");
-    expect(existsSync(join(f.workspaces, fixedResult.attempt!.id))).toBe(false);
+    expect(existsSync(join(f.workspaces, fixedResult.attempt!.attemptId))).toBe(false);
     expect(f.workerStore.listTestRuns()).toHaveLength(2);
     await f.worker.tick(); expect(f.workerStore.listTestRuns()).toHaveLength(2);
   }, 30_000);
 
   it("durably retries a disconnected result and lost ACK without another execution, rejects changed terminal reports", async () => {
-    const f = await fixture(); const request = f.submit(f.fixedSha);
+    const f = await fixture(); const request = await f.submit(f.fixedSha);
     f.disconnect(true); await expect(f.worker.tick()).rejects.toThrow("disconnected");
     await vi.waitFor(() => expect(f.workerStore.listTestRuns()[0]?.telemetry?.finalizedAt).toBeTruthy(), { timeout: 10_000 });
     await expect(f.worker.tick()).rejects.toThrow();
@@ -313,8 +330,9 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
     const result = await f.finish(request.id);
     expect(result.attempt?.phase).toBe("succeeded");
     expect(f.workerStore.listTestRuns()).toHaveLength(1);
-    expect(f.controller.report("worker", result.result!, f.workerActor)).toEqual({ acceptedSequence: result.result!.sequence });
-    expect(() => f.controller.report("worker", { ...result.result!, logs: ["changed"] }, f.workerActor)).toThrow("report_conflict");
+    const again = (report: RemoteWorkerReport) => f.call("worker.report", { version: 2, workerId: "worker", report });
+    expect(await again(result.result!)).toEqual({ version: 2, acceptedSequence: result.result!.sequence });
+    await expect(again({ ...result.result!, logs: ["changed"] })).rejects.toThrow("report_conflict");
   }, 30_000);
 
   it.each(["poll", "report"] as const)("pins completion before its first collection while an HTTP %s is in flight, then recovers exact SHA evidence", async location => {
@@ -322,7 +340,7 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
     const finishFile = join(f.root, "allow-finish");
     const sha = f.commit(`const fs=require('node:fs');const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(finishFile)})){clearInterval(timer);console.log('PASS');}},10);`, "controlled completion");
     git(f.seed, "push", "-q", "origin", "main");
-    const request = f.submit(sha);
+    const request = await f.submit(sha);
     const poll = f.transport.poll, upload = f.transport.report;
     let hold = location === "report";
     let entered!: () => void, release!: () => void;
@@ -375,9 +393,9 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
       reopened.saveTestRun({ ...newest, id: "after-recovery", queuedAt: new Date(Date.parse(newest.queuedAt) + 1).toISOString() });
       expect(reopened.getTestRun(runId)).toBeNull();
       expect(reopened.listTestRuns(projectId, 500)).toHaveLength(50);
-      f.controller.recover();
+      f.recover();
       await restarted.tick();
-      expect(f.controller.status(request.id, f.submitter)).toMatchObject({ attempt: { phase: "succeeded", executedCommitSha: sha }, result: terminal });
+      expect(await f.status(request.id)).toMatchObject({ attempt: { phase: "succeeded", executedCommitSha: sha }, result: terminal });
       expect(jobs.blockAdmission).not.toHaveBeenCalled();
       expect(jobs.enqueue).not.toHaveBeenCalled(); expect(execution.resolve).not.toHaveBeenCalled();
     } finally { await restarted.close(); reopened.close(); }
@@ -387,15 +405,16 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
     const f = await fixture();
     const sha = f.commit(`for(let i=0;i<240;i++)console.log(${JSON.stringify(character)}.repeat(2100));`, "escaped or multibyte logs");
     git(f.seed, "push", "-q", "origin", "main");
-    const request = f.submit(sha);
+    const request = await f.submit(sha);
     f.disconnect(true);
     await expect(f.worker.tick()).rejects.toThrow("disconnected");
     await vi.waitFor(() => expect(f.workerStore.listTestRuns()[0]?.telemetry?.finalizedAt).toBeTruthy(), { timeout: 10_000 });
     await expect(f.worker.tick()).rejects.toThrow("disconnected");
     const assignment = f.workerStore.remoteConnection.receipts()[0].assignment;
     const terminal = f.workerStore.remoteConnection.receipt(assignment.attemptId)!.reports.at(-1)!;
-    const envelope = (report: RemoteWorkerReport) => JSON.stringify({ version: 1, workerId: "worker", report });
-    const originalTail = f.workerStore.listTestRuns()[0].logs.slice(-200).map(line => line.slice(0, 2000));
+    const envelope = (report: RemoteWorkerReport) => JSON.stringify({ version: 2, workerId: "worker", report });
+    // Where the output's chunks split decides whether the cut of a line leaves half a character, which a report replaces.
+    const originalTail = f.workerStore.listTestRuns()[0].logs.slice(-200).map(line => Buffer.from(line.slice(0, 2000)).toString());
     expect(Buffer.byteLength(envelope({ ...terminal, logs: originalTail }))).toBeGreaterThan(REMOTE_REPORT_MAX_ENVELOPE_BYTES);
     if (character === "\0") expect(Buffer.byteLength(envelope({ ...terminal, logs: originalTail }))).toBeGreaterThan(2 * 1024 * 1024);
     expect(Buffer.byteLength(envelope(terminal))).toBeLessThanOrEqual(REMOTE_REPORT_MAX_ENVELOPE_BYTES);
@@ -440,7 +459,7 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
       };
       return input;
     });
-    const result = await f.finish(f.submit(f.fixedSha).id);
+    const result = await f.finish((await f.submit(f.fixedSha)).id);
     expect(result.attempt?.phase).toBe("succeeded");
     expect(beforeSpawn).not.toBeNull();
     const runId = f.workerStore.listTestRuns()[0].id;
@@ -456,38 +475,38 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
 
   it("rejects unpushed commits as setup failure without substituting branch HEAD", async () => {
     const f = await fixture(); const missing = f.commit("process.exit(0)", "not pushed");
-    const result = await f.finish(f.submit(missing).id);
+    const result = await f.finish((await f.submit(missing)).id);
     expect(result.attempt).toMatchObject({ phase: "failed", failureKind: "setup", executedCommitSha: null });
     expect(f.workerStore.listTestRuns()[0].startedAt).toBeNull();
   }, 30_000);
 
   it("revalidates local presets/profiles and reservations, and never uses the human checkout as a source cache", async () => {
     const f = await fixture();
-    const original = f.workerStore.getRemoteWorkerProjectGrant("worker", "remote-project")!;
-    f.workerStore.saveRemoteWorkerProjectGrant({ ...original, presetIds: [] }, "fixture");
-    const refused = await f.finish(f.submit(f.failedSha).id);
+    // The broker allows the preset; this machine's own mapping does not.
+    f.mappings[0].presetIds = [];
+    const refused = await f.finish((await f.submit(f.failedSha)).id);
     expect(refused.attempt).toMatchObject({ phase: "failed", failureKind: "setup" });
     expect(f.workerStore.listTestRuns()).toHaveLength(0);
-    f.workerStore.saveRemoteWorkerProjectGrant(original, "fixture");
+    f.mappings[0].presetIds = ["node:test"];
     const local = f.workerStore.listProjects()[0];
     // A live coordination-session claim through the claim slot writer, the only claim issuer at schema 61 (D3-4/D3-5).
     const claimed = f.workerStore.claimSlots().acquire({ registrationId: local.id, claimId: randomUUID(), worktreePath: f.human, reason: null,
       holder: { id: randomUUID(), generation: 1, binding: { kind: "credential", path: "provider_session", credentialId: "human-fixture", generation: 1 } },
       ttlMs: 600_000, now: Date.now() });
     if (claimed.outcome !== "acquired") throw new Error(`Fixture claim refused: ${claimed.outcome}`);
-    const reserved = await f.finish(f.submit(f.fixedSha).id);
+    const reserved = await f.finish((await f.submit(f.fixedSha)).id);
     expect(reserved.attempt).toMatchObject({ phase: "failed", failureKind: "setup" });
     expect(f.workerStore.listTestRuns()[0].startedAt).toBeNull();
     expect(f.workerStore.claimSlots().forceRelease({ registrationId: local.id, claimId: claimed.claim.claimId, now: Date.now(), by: "fixture" }).outcome).toBe("released");
     const profiles = configurationFixture(f.workerStore, local.id);
     profiles.testProfile({ name: "secret-profile", policy: { mode: "inherit-server-profile", serverProfile: "default" }, environment: {}, nodeEnv: null, requiredVariables: [] });
     profiles.assign("node:test", "secret-profile");
-    const secretProfile = await f.finish(f.submit(f.fixedSha, "secret-profile").id);
+    const secretProfile = await f.finish((await f.submit(f.fixedSha, "secret-profile")).id);
     expect(secretProfile.attempt).toMatchObject({ phase: "failed", failureKind: "setup" });
     expect(f.workerStore.listTestRuns().every(run => run.startedAt === null)).toBe(true);
     profiles.assign("node:test", null);
     f.mappings[0].sourceCachePath = f.human;
-    const humanCache = await f.finish(f.submit(f.fixedSha, "human-cache-forbidden").id);
+    const humanCache = await f.finish((await f.submit(f.fixedSha, "human-cache-forbidden")).id);
     expect(humanCache.attempt).toMatchObject({ phase: "failed", failureKind: "setup" });
     expect(f.workerStore.listTestRuns().every(run => run.startedAt === null)).toBe(true);
     expect(git(f.human, "rev-parse", "HEAD")).toBe(f.failedSha);
@@ -497,7 +516,7 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
     const f = await fixture();
     const sha = f.commit("const {spawn}=require('node:child_process');const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});console.log('DESCENDANT:'+child.pid);setInterval(()=>{},1000);", "long check with descendant");
     git(f.seed, "push", "-q", "origin", "main");
-    const request = f.submit(sha);
+    const request = await f.submit(sha);
     await f.worker.tick();
     let descendant = 0;
     await vi.waitFor(() => {
@@ -506,15 +525,13 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
       expect(line).toBeTruthy(); descendant = Number(line!.slice("DESCENDANT:".length));
     }, { timeout: 10_000 });
     f.disconnectPoll(true);
-    f.controller.cancel(request.id, f.submitter);
-    expect(f.controller.status(request.id, f.submitter)).toMatchObject({ cancellationRequested: true, request: { phase: "assigned" } });
+    expect(await f.call("remote_verification.cancel", { requestId: request.id })).toEqual({ requestId: request.id, phase: "assigned", cancellationRequested: true });
     expect(() => process.kill(descendant, 0)).not.toThrow();
-    const recovered = new RemoteVerificationController(f.controllerStore, f.controllerStore.remoteConnection, f.identity);
-    recovered.recover();
-    expect(recovered.status(request.id, f.submitter).cancellationRequested).toBe(true);
+    f.recover();
+    expect(await f.status(request.id)).toMatchObject({ cancellationRequested: true, phase: "assigned", attempt: { phase: "uncertain" } });
     await expect(f.worker.tick()).rejects.toThrow("poll disconnected");
     f.disconnectPoll(false);
-    await vi.waitFor(async () => { await f.worker.tick(); expect(recovered.status(request.id, f.submitter).attempt?.phase).toBe("cancelled"); }, { timeout: 10_000 });
+    await vi.waitFor(async () => { await f.worker.tick(); expect((await f.status(request.id)).attempt?.phase).toBe("cancelled"); }, { timeout: 10_000 });
     expect(f.workerStore.listTestRuns()[0].telemetry?.cleanup).toBe("confirmed");
     await vi.waitFor(() => {
       try { process.kill(descendant, 0); }
@@ -525,25 +542,30 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
     expect(f.workerStore.listTestRuns()).toHaveLength(1);
   }, 30_000);
 
-  it("fails closed on protocol/authentication/assignment/grant/revocation, including output reads", async () => {
-    const f = await fixture(); const request = f.submit(f.failedSha);
-    // An agent the installation token issued, with no remote grant.
-    const { token: agentToken, actor } = scopedAgent(f.controllerStore, f, { id: "no-grant-agent", label: "no grant" });
-    expect(() => f.controller.status(request.id, actor)).toThrow("request_forbidden");
-    expect(() => f.controller.submit({ projectId: "remote-project", workerId: "worker", commitSha: f.failedSha, presetId: "node:test", idempotencyKey: "forbidden" }, actor)).toThrow();
-    const post = (bearer: string, version: number, workerId = "worker") => fetch(`${f.origin}/remote-verification/v1/poll`, { method: "POST", headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" }, body: JSON.stringify({ version, workerId }) });
-    expect((await post(agentToken, 1)).status).toBe(401);
-    expect((await post(f.issued.token, 2)).status).toBe(400);
-    expect((await post(f.issued.token, 1, "other-worker")).status).toBe(400);
-    expect(() => f.controller.report("worker", { attemptId: "unassigned", sequence: 1, phase: "preparing", localRunId: "run" }, f.workerActor)).toThrow("assignment_forbidden");
-    expect(() => f.controller.submit({ projectId: "remote-project", workerId: "worker", commitSha: f.failedSha, presetId: "node:build", idempotencyKey: "wrong-preset" }, f.submitter)).toThrow();
-    f.controllerStore.saveRemoteWorkerProjectGrant({ ...f.controllerStore.getRemoteWorkerProjectGrant("worker", "remote-project")!, revokedAt: new Date().toISOString() }, "fixture");
-    expect(f.controller.poll("worker", f.workerActor).assignments).toEqual([]);
-    f.identity.revokeWorkerToken(f.issued.credential.id, f.installation, f.workerActor.principalId);
-    expect((await post(f.issued.token, 1)).status).toBe(401);
-    expect(() => f.controller.poll("worker", f.workerActor)).toThrow();
-    f.controllerStore.saveRemotePrincipalProjectGrant({ ...f.controllerStore.getRemotePrincipalProjectGrant(f.submitter.principalId, "remote-project")!, revokedAt: new Date().toISOString() }, "fixture");
-    expect(() => f.controller.status(request.id, f.submitter)).toThrow("request_forbidden");
+  it("fails closed on protocol, credential, worker, assignment, preset, withdrawal and token rotation", async () => {
+    const f = await fixture(), waiting = await f.submit(f.failedSha);
+    const poll = async (bearer: string | null, version = 2, workerId = "worker") => {
+      const reply = await f.post(f.origin, "worker.poll", { version, workerId }, bearer);
+      return { status: reply.status, reason: (await reply.json() as { error?: { reason: string } }).error?.reason };
+    };
+    // An agent's token opens nothing in token mode.
+    const { token: agentToken } = scopedAgent(f.controllerStore, f, { id: "no-grant-agent", label: "no grant" });
+    for (const bearer of [null, agentToken]) expect((await poll(bearer)).status).toBe(401);
+    expect((await poll(f.installationToken, 1)).status).toBe(400);
+    expect(await poll(f.installationToken, 2, "other-worker")).toEqual({ status: 403, reason: "worker_not_registered" });
+    expect((await f.status(waiting.id)).attempt).toBeNull();
+    await expect(f.call("worker.report", { version: 2, workerId: "worker", report: { attemptId: "unassigned", sequence: 1, phase: "preparing", localRunId: "run", logs: [] } })).rejects.toThrow("resource_not_found");
+    await expect(f.call("remote_verification.submit", { projectId: "remote-project", workerId: "worker", commitSha: f.failedSha, presetId: "node:build" }, "wrong-preset")).rejects.toThrow("preset_unavailable");
+    // Withdrawn, the project gives the worker no work; the request waits.
+    await f.register([]);
+    expect((await f.transport.poll()).assignments).toEqual([]);
+    expect(await f.status(waiting.id)).toMatchObject({ phase: "pending", attempt: null });
+    await f.register();
+    // A rotated installation token ends the old one at once and cancels what it asked for and nobody started.
+    f.rotate();
+    expect((await poll(f.installationToken)).status).toBe(401);
+    expect((await f.transport.poll()).assignments).toEqual([]);
+    expect(await f.status(waiting.id)).toMatchObject({ phase: "cancelled", attempt: null });
     expect(() => new HttpRemoteWorkerTransport("http://example.invalid", "worker", () => "secret", true)).toThrow("https_required");
   });
 });

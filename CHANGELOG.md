@@ -34,6 +34,13 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ### Changed
 
+- **Breaking: worker recovery needs no owner session on the authorization
+  integration branch.** `remote-verification inspect` and `reconcile` work again
+  on a stopped controller: whoever holds its lock is the authority, and no
+  credential is read. `inspect` now answers `attempts` and `truncated`, without
+  signatures or credential IDs, and a refusal is JSON with a fixed reason.
+  Recoveries an owner signed earlier stay valid. See
+  [offline recovery on Linux](docs/remote-verification-plan.md#offline-recovery-on-linux).
 - **Breaking: installation backups are shared operations on the authorization
   integration branch.** Copies and restores need installation `backups:manage`,
   which the installation token, the local operator and `admin` accounts have.
@@ -216,8 +223,8 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ### Known issues
 
-- **Release blocker, open owner decision: in `open` mode the HTTPS worker
-  listener now answers `session.describe` to anyone who can reach it.** Before
+- **In `open` mode the HTTPS worker listener needs no credential, so it stays
+  on loopback unless the operator accepts the exposure.** Before
   this integration build that port refused every caller without a worker
   token. Now, in `open` mode, a caller with no credential that can reach the
   worker port and complete TLS receives the installation's authority
@@ -225,17 +232,14 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   installation permissions, up to 500 project IDs with the permissions held on
   each (fewer when the response byte budget is reached), `projectsTruncated`
   and `freshLogin`. It receives no project names, paths, secrets or history,
-  and it cannot poll or report work. Affected: an installation in `open` mode
-  that configures the worker listener on an address other than loopback.
-  `token` and `better-auth` modes are not affected in this way; there the port
-  accepts only the installation token or an agent token. Until the decision:
-  in `open` mode bind the worker listener to `127.0.0.1` or `::1`, or switch the
-  installation to `token` or `better-auth` mode before exposing the worker
-  port. The owner decided on 2026-11-20 to settle this before the release
-  (decision 4(b) in the [authorization contract](docs/authorization-contract.md));
-  the recommended outcome is to refuse a non-loopback worker listener in
-  `open` mode unless the operator explicitly acknowledges the exposure. This
-  build implements no restriction.
+  but with the ID of a registered worker it can take that worker's queued work
+  and report results for it. Affected: an installation in `open` mode that
+  configures the worker listener on an address other than loopback. The
+  controller now refuses to start there. Bind the listener to `127.0.0.1` or
+  `::1`, switch the installation to `token` or `better-auth` mode, or accept the
+  exposure with `"acknowledgeOpenModeExposure": true` in the `listener` of the
+  remote verification configuration. In the other two modes the port accepts
+  only the installation token or an agent token.
 
 - **A stop the controller cannot catch, or a storage failure, during a
   protected write can leave the installation refusing to start until

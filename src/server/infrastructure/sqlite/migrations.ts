@@ -1,3 +1,4 @@
+import { applyRemoteRegistrationMigration } from "./remote-registration-migration";
 import { applyTestRunOriginMigration } from "./test-run-origin-migration";
 import { applyClaimCutoverMigration } from "./claim-cutover-migration";
 import { applySecurityFenceMigration } from "./security-fence-migration";
@@ -387,7 +388,7 @@ export interface SchemaInitializationOptions {
   acts?: (database: Database.Database) => void;
   /**
    * The highest step to apply, validated with `schemaTarget`. Defaults to
-   * `SUPPORTED_SCHEMA_VERSION`; a lower explicit target (49 to 59) stops
+   * `SUPPORTED_SCHEMA_VERSION`; a lower explicit target (49 to 62) stops
    * there. The acts and `validateDatabase` run at this version.
    */
   target?: number;
@@ -442,6 +443,7 @@ export function initializeSchema(database: Database.Database, fresh = !database.
       if (target >= 60) applyClaimSlotMigration(database);
       if (target >= 61) applyClaimCutoverMigration(database);
       if (target >= 62) applyTestRunOriginMigration(database);
+      if (target >= 63) applyRemoteRegistrationMigration(database);
       if (options.acts) {
         // Acts begin from a consistent database, so a violation found by the
         // check in validateDatabase below is the acts' own. Nothing repairs it.

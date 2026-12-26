@@ -96,10 +96,19 @@ export const CLI_HELP = [
   "  transfer           One Knowledge project as a directory on this host, lock-first: export PROJECT_ID DIRECTORY,",
   "                     create DIRECTORY (a project this installation does not have), import PROJECT_ID DIRECTORY (adds what the project",
   "                     lacks and never overwrites); [--idempotency-key KEY], refused offline; every author must already exist",
-  "  remote-verification  Offline provisioning as installation authority: anonymous in open mode, the installation token in token mode,",
-  "                     refused in better-auth: provision --file FILE (agent callers), revoke-token --credential-id ID;",
-  "                     worker recovery inspect/reconcile is unavailable without an owner session;",
+  "  remote-verification  Verification of a pushed commit on another machine, through the running controller:",
+  "                     submit PROJECT_ID --worker ID --commit SHA --preset ID, status REQUEST_ID, logs REQUEST_ID, cancel REQUEST_ID;",
+  "                     SHA is a full commit ID; a worker and its presets are listed by projects status PROJECT_ID.",
+  "                     submit and cancel take [--idempotency-key KEY]; without one, repeating an uncertain submit can start a second run",
+  "                     recovery of a stopped worker as JSON, with the controller lock as authority and no credential, on Linux:",
+  "                     inspect [--attempt-id ID], reconcile --attempt-id ID --operation-id ID (after a reboot of the same host);",
   "                     start opts in with --remote-verification-config FILE",
+  "  worker             register PROJECT_ID --worker ID --name NAME --preset ID [--preset ID ...] through the running controller: which",
+  "                     worker may verify the project and with which presets; one project per call, --no-presets withdraws it.",
+  "                     --account ACCOUNT_ID names the agent account the worker signs in with: required in better-auth mode, refused in",
+  "                     open and token mode; --replace-executor confirms another account or mode for a known worker, whose unfinished",
+  "                     work then ends as uncertain; [--idempotency-key KEY]",
+  "                     The four remote-verification commands above and worker register print JSON, or a short summary with --text",
   "  sandbox            Throwaway loopback controller for test suites; prints one JSON line, removes everything on stop",
   "  upgrade            Offline database upgrade (stop the controller first): inspect [--decisions FILE]; apply --expect PLAN_HASH --backup-dir DIR",
   "                     decisions FILE (JSON, all keys optional): links [{registrationId, projectId}], bindings [{remoteIdentityId, registrationId}],",
@@ -157,6 +166,12 @@ export const USER_CLEANUP_REMOVED = "backup user-cleanup was removed. Use: user-
 
 export const MCP_DIAGNOSTICS_REMOVED = "mcp diagnostics was removed. Use: system diagnostics.mcp --input-stdin";
 
+/** Worker tokens and the grants of `provision` ended with D3-12: a worker presents what the authentication mode accepts. */
+export const REMOVED_REMOTE_VERIFICATION_ACTIONS: Readonly<Record<string, string>> = Object.freeze({
+  provision: "remote-verification provision was removed. Use: worker register PROJECT_ID --worker ID --name NAME --preset ID",
+  "revoke-token": "remote-verification revoke-token was removed: workers have no tokens of their own. Use: account token-revoke ACCOUNT_ID TOKEN_ID (better-auth mode), or auth token rotate (token mode)",
+});
+
 /** The logical project transfer left `backup` with D3-10b; `now` and `list` became `create` and `overview` with D3-11. */
 export const REMOVED_BACKUP_ACTIONS: Readonly<Record<string, string>> = Object.freeze({
   now: "backup now was removed. Use: backup create",
@@ -175,6 +190,7 @@ export function removedCommandRefusal(args: readonly string[]): string | null {
   if (command === "project") return Object.prototype.hasOwnProperty.call(REMOVED_PROJECT_ACTIONS, action) ? REMOVED_PROJECT_ACTIONS[action]! : PROJECT_REMOVED;
   if (command === "backup" && action === "user-cleanup") return USER_CLEANUP_REMOVED;
   if (command === "backup" && Object.hasOwn(REMOVED_BACKUP_ACTIONS, action)) return REMOVED_BACKUP_ACTIONS[action]!;
+  if (command === "remote-verification" && Object.hasOwn(REMOVED_REMOTE_VERIFICATION_ACTIONS, action)) return REMOVED_REMOTE_VERIFICATION_ACTIONS[action]!;
   if (command === "mcp" && action === "diagnostics") return MCP_DIAGNOSTICS_REMOVED;
   return null;
 }

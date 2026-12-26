@@ -1,17 +1,16 @@
 ---
 audience: "owner, contributors, and coding agents"
-last_reviewed: "2026-12-18"
+last_reviewed: "2026-12-26"
 source_of_truth: "remote verification and worker direction from the owner discussion on 2026-09-05"
 status: "active"
 ---
 
 # Remote verification of pushed commits
 
-**Integration branch limitation (D3-1a).** The worker recovery commands
-below still require an owner session. After [owner sessions are retired](authentication.md#retire-owner-sessions-integration-branch),
-the controller refuses recovery inspection and reconciliation, including
-for the local operator. D3-12 will replace that authorization path. The
-historical crash and reboot results below apply to their recorded builds.
+**Integration branch (D3-12).** The worker recovery commands below need the
+lock of the stopped controller and no credential. [Owner sessions are retired](authentication.md#retire-owner-sessions-integration-branch).
+The historical crash and reboot results below apply to their recorded builds,
+which used an owner session.
 
 ## Implementation status, 2026-10-26
 
@@ -428,11 +427,11 @@ runbook for exact source attribution and run IDs.
 
 After a restart, accepted work with unknown process cleanup blocks new finite
 jobs in the worker installation, even if the remote configuration is omitted.
-There is no automatic release. The owner recovery operation below can reconcile
+There is no automatic release. The recovery operation below can reconcile
 one attempt with sufficient evidence; all other unresolved attempts retain the
 block. Do not delete receipts or assume a PID/port proves process ownership.
 
-### Offline owner recovery on Linux
+### Offline recovery on Linux
 
 The supported recovery evidence is a different kernel boot on the same Linux
 host and the original installation. Same-boot uncertainty remains blocked even
@@ -442,8 +441,9 @@ changes its execution outcome. A reboot is an operator prerequisite, not an
 action performed by this command. This fragment does not provide a same-boot
 recovery procedure.
 
-With the controller stopped, use a current owner session credential through
-`WORKTREE_CONTROL_OWNER_TOKEN` and the installation's normal data/state options:
+With the controller stopped, run the commands as the account that owns the
+installation, with its normal data/state options. The controller lock is the
+authority. No credential is read from the environment:
 
 ```bash
 worktree-control remote-verification inspect
@@ -451,15 +451,22 @@ worktree-control remote-verification inspect --attempt-id ATTEMPT
 worktree-control remote-verification reconcile --attempt-id ATTEMPT --operation-id OPERATION
 ```
 
-`inspect` returns bounded receipt metadata, exact attempt/run identity, original
-cleanup/outcome, validated provenance, recovery prerequisites and any saved
-audit. Its `blocked` field conservatively describes receipt evidence without
-using retained local run details to infer cleanup. It opens SQLite read-only,
-performs no migrations, creates no recovery key or journal and does not update
-credential last-used timestamps. Both operations acquire the existing controller
-and database singleton locks. A live controller or another database owner causes
-refusal. Agent, worker, installation-wide and anonymous authority cannot recover
-or inspect through these operations. There is no `--yes` or force-clear option.
+`inspect` answers `{ "attempts": [...], "truncated": false }`, with one attempt
+when `--attempt-id` names it and at most 100 otherwise. The attempts that can be
+reconciled come first, then the other blocked ones. Each entry has the exact
+attempt/run identity, the original cleanup/outcome, a `code`, the boot and
+retained paths of validated provenance, and any saved audit. Its `blocked` field
+conservatively describes receipt evidence without using retained local run
+details to infer cleanup. It opens SQLite read-only, performs no migrations and
+creates no recovery key or journal.
+
+`reconcile` answers the audit. Both commands acquire the existing controller
+and database singleton locks. A live controller refuses them with
+`worker_recovery_offline_required`; another database owner causes refusal too.
+A refusal is one JSON line on standard error with a fixed `reason`, and for
+`reconcile` with the effect. No listener serves these operations, so no agent,
+worker or installation token can recover or inspect. There is no `--yes` or
+force-clear option.
 
 Before the first Git, setup or test subprocess, the worker commits a local
 recovery journal through its existing SQLite connection with FULL durability.
@@ -488,8 +495,11 @@ Reconciliation records process exit separately from filesystem disposition.
 This fragment retains all artifact slots and the original source cache in place,
 without traversing their contents or claiming removal. Some slots may already
 be absent. The signed audit explicitly records `same-host-different-boot` and
-`retained-excluded`, the owner/credential IDs, operation ID, observed boot and
-time. It is local metadata alongside the receipt, outside report bodies and
+`retained-excluded`, the local operator (`operator` / `local_lock`), operation
+ID, observed boot and time. An audit that an owner session of an earlier release
+signed stays valid, with its owner. No operation ID repeats or replaces it. An
+older release does not recognize the operator's audit and keeps the attempt
+blocked. It is local metadata alongside the receipt, outside report bodies and
 acknowledgements. The original uncertain report stays uncertain, and the broker
 continues to receive that immutable report. No result is upgraded to a pass.
 

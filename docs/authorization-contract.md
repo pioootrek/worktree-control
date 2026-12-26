@@ -7,7 +7,7 @@ status: "active"
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains 141 operations.
+**Unreleased breaking change.** The registry contains 143 operations.
 The original four reads now run alongside [thread creation](#knowledge-thread-write-d2b-2),
 26 other [Knowledge content operations](#knowledge-content-and-approvals-d3-2a),
 five [attachment operations](#knowledge-attachments-d3-2c),
@@ -25,6 +25,8 @@ three [coordination operations](#coordination-authority-d1c-1),
 six [DEV Vault operations](#dev-vault-d3-9),
 seven [export schedule operations](#user-schedules-and-exports-d3-10),
 ten [installation backup operations](#installation-backups-and-restore-d3-11),
+two [worker recovery operations](#worker-recovery-d3-12), which only the
+offline CLI serves,
 three [project transfers](#project-transfer-d3-10b), which only the unix socket
 and the offline CLI serve, and
 one [event stream](#event-stream-d3-8b), which only the API listener serves.
@@ -104,10 +106,6 @@ new-namespace observations, not statements about legacy public/status routes.
 
 Recorded release blockers, with owners:
 
-- Owner decision 4(b): non-loopback worker binding in open mode, with the
-  exposure and interim guidance [below](#mounted-worker-boundary).
-  The owner decides before the release (left open on 2026-11-20); no
-  restriction is implemented.
 - Knowledge project ID grammar: the owner owns the recorded hand migration;
   the Knowledge create/Hub import implementation owns prevention and an approved
   repair procedure. Release remains blocked on conforming IDs, prevention and
@@ -855,24 +853,23 @@ the conformance suite and unchanged legacy worker suites. No additional approved
 module importer is needed: the worker and CLI wiring consume the existing
 transport value API, not the operations module or composition.
 
-**Open release blocker, owner decision 4(b).** Decide whether `open` mode may
-serve the worker listener on a non-loopback address at all, or only with an
-explicit operator acknowledgement. Recommend: refuse a non-loopback worker
-binding in `open` mode unless the operator explicitly acknowledges the disclosed
-authority and data exposure; settle this before the release. D1a-6 does not
-implement that restriction. On 2026-11-20 the owner chose to leave the
-decision open until the release.
+**Owner decision 4(b), 2026-12-26.** In `open` mode the controller refuses a
+worker listener on a non-loopback address, at start and before anything
+listens. The operator can allow it with `"acknowledgeOpenModeExposure": true`
+in the `listener` of the remote verification configuration. Only literal
+loopback addresses (`127.0.0.0/8`, `::1`) count: a hostname, `localhost`
+included, and a wildcard address do not. `token` and `better-auth` mode are
+unaffected.
 
-What is exposed today: in `open` mode an anonymous caller that reaches the
-worker port and completes TLS receives the installation DTO: actor kind
+What the acknowledgement accepts: an anonymous caller that reaches the worker
+port and completes TLS receives the installation DTO: actor kind
 `installation`, mode, `listener: "worker"`, `fullAuthority: true`, the
 installation permissions, the bounded project-ID prefix with each project's
 permissions (at most 500 entries and the serialized-DTO byte budget),
 `projectsTruncated` and `freshLogin`. No project names, paths, secrets,
-history, credential or session identifiers. Poll and report still require a
-stored worker token. Interim operator guidance, repeated in the changelog and
-[authentication](authentication.md): in `open` mode keep the worker listener on
-loopback, or use `token` or `better-auth` mode before exposing it.
+history, credential or session identifiers. In `open` mode such a caller also
+is the installation for `worker.poll` and `worker.report`: naming a registered
+worker, it can take that worker's queued work and report results for it.
 
 ### Mounted MCP boundary (D1a-7b)
 
@@ -3670,6 +3667,37 @@ to the commit point, and the principal is `operator`. A copy that was not
 made is an error, never a receipt. A running controller
 refuses `remote_rebind` with `conflict` / `backup_offline_required`, and nothing
 falls back from the socket to offline.
+
+### Worker recovery (D3-12)
+
+`worker.recovery_inspect` and `worker.recovery_reconcile`
+([section 3.12](authorization-operation-dispositions.md#312-remote-verification-and-workers))
+release a remote attempt whose cleanup a stopped worker could not confirm. Both
+need installation `workers:manage` and exclude every listener, so
+`remote-verification inspect` and `reconcile` of a stopped controller are the
+only way in. [Offline recovery on Linux](remote-verification-plan.md#offline-recovery-on-linux)
+describes use and evidence.
+
+- **Authority** is the held controller lock. No credential is read. A running
+  controller refuses with `conflict` / `worker_recovery_offline_required`, and
+  the socket is not tried. Reconciling checks the lock again at its commit
+  point, after the assessment and immediately before the audit is written.
+- **No resource.** The attempt is in the worker's own journal, which the
+  resolver does not know, so the input names it.
+- **Opening.** Inspection opens the database read-only: no migration, repair
+  or write. Reconciling uses the ordinary opening. Both stop at the
+  [security fence](authentication.md#after-an-unclean-stop-or-a-storage-failure),
+  at an unfinished restore and at a schema that needs `upgrade`.
+- **Audit.** Version 2 names `operator` / `local_lock`. Version 1, signed by an
+  owner session of an earlier release, stays valid. The operator cannot
+  repeat it: any operation ID on such an attempt is
+  `conflict` / `recovery_operation_conflict`.
+- **Release.** The [input](../src/shared/contracts/worker-recovery-operations.ts)
+  and [result](../src/shared/contracts/worker-recovery-results.ts) schemas are
+  strict. Inspection returns at most 100 attempts, those that can be reconciled
+  first, and `truncated`. The operator is on the host, so the retained paths
+  are included. Signatures, credential IDs and the digests of host,
+  installation and assignment are not. Refusals are fixed codes.
 
 ### Commit point
 

@@ -49,6 +49,7 @@ export type RemoteOperationId = keyof typeof remoteSchemas;
 export const remoteOperationIds = Object.freeze(Object.keys(remoteSchemas) as RemoteOperationId[]);
 /** The machine protocol: the worker listener serves these two and no other surface does. */
 export const workerProtocolIds = Object.freeze(["worker.poll", "worker.report"] as const satisfies readonly RemoteOperationId[]);
+export type WorkerProtocolId = (typeof workerProtocolIds)[number];
 export const remoteMutationIds = Object.freeze(["remote_verification.submit", "remote_verification.cancel", "worker.register"] as const satisfies readonly RemoteOperationId[]);
 type RemoteInputs = { [K in RemoteOperationId]: z.output<(typeof remoteSchemas)[K]> };
 export type RemoteInput<N extends RemoteOperationId> = RemoteInputs[N];

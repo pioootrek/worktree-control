@@ -128,16 +128,12 @@ describe("runtime-issued provider-session actors on the production identity", ()
       await denied(write(f, f.actor), "knowledge_forbidden");
       await f.run(() => {
         expect(() => f.identity.authorizeKnowledge(f.actor, f.project.id, "knowledge:approve")).toThrow(expect.objectContaining({ code: "knowledge_forbidden" }));
-        for (const operation of [
-          () => f.identity.createWorker(f.actor),
-          () => f.identity.issueWorkerToken({ principalId: "missing", label: "forbidden" }, f.actor),
-        ]) expect(operation).toThrow(expect.objectContaining({ code: "owner_authentication_required" }));
         // The legacy grant, role and runtime delegation administration is removed (D3-1b): roles change only through role.grant and role.revoke.
         // The legacy agent token and scoped runtime credential administration is removed (D3-1c): agent tokens change only through
-        // account.token_issue and account.token_revoke.
+        // account.token_issue and account.token_revoke. Workers and their tokens went with D3-12: worker.register names an agent account.
         for (const retired of ["setKnowledgeGrant", "listKnowledgeGrants", "revokeKnowledgeGrant", "setKnowledgeRole", "listKnowledgeRoles", "revokeKnowledgeRole",
           "setRuntimeDelegation", "revokeRuntimeDelegation", "listRuntimeAccess",
-          "issueAgentToken", "issueRuntimeCredential", "rotateRuntimeCredential", "revokeCredential"]) expect(retired in f.identity, retired).toBe(false);
+          "issueAgentToken", "issueRuntimeCredential", "rotateRuntimeCredential", "revokeCredential", "createWorker", "issueWorkerToken", "revokeWorkerToken"]) expect(retired in f.identity, retired).toBe(false);
         expect(() => f.identity.authorizeRuntime(f.actor, "any", "runtime:control")).toThrow(expect.objectContaining({ code: "runtime_forbidden" }));
       });
       await untouched(f);
