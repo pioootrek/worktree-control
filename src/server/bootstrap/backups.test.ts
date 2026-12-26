@@ -54,7 +54,7 @@ describe("the failures of the backups", () => {
     [new BackupError("backup_forbidden"), "forbidden/backup_forbidden"], [new BackupError("backup_busy"), "busy/backup_busy"], [new BackupError("backup_limit"), "conflict/backup_limit"],
     [new BackupError("backup_limit", 409, { reason: "filesystem_space", current: 1, required: 2, maximum: 3 }), "conflict/backup_limit_filesystem_space"],
     [new BackupError("backup_invalid"), "conflict/backup_invalid"], [new BackupError("backup_failed"), "unavailable/backup_failed"], [new BackupError("backup_missing"), "not_found/backup_not_found"], [new BackupError("backup_destination"), "conflict/backup_destination_not_configured"],
-    [new RestoreRequestError("conflict"), "conflict/backup_request_conflict"], [new RestoreRequestError("changed"), "conflict/backup_changed"], [new RestoreRequestError("limit"), "conflict/backup_limit_restore_history"],
+    [new RestoreRequestError("conflict", SECRET), "conflict/backup_request_conflict"], [new RestoreRequestError("changed", SECRET), "conflict/backup_changed"], [new RestoreRequestError("limit", SECRET), "conflict/backup_limit_restore_history"],
     [new OperationError("conflict", "remote_configuration_invalid"), "conflict/remote_configuration_invalid"],
     [new Error(SECRET), "unavailable/backup_failed"], [Object.assign(new Error(SECRET), { code: "backup_busy" }), "unavailable/backup_failed"], [SECRET, "unavailable/backup_failed"], [null, "unavailable/backup_failed"],
   ] as const)("answers %s with a fixed code", (error, expected) => {
