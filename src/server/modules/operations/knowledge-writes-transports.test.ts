@@ -706,6 +706,11 @@ describe("knowledge.create_thread on MCP", () => {
       // D3-10: the schedule write and the cleanup of an export's files.
       "user_backup.save": { projectId: "project-a", scope: "knowledge-discussions", targetId: "local", enabled: true, intervalSeconds: 60, retainCount: 1, retainDays: 1 },
       "user_export.recovery_cleanup": { executionId: CLAIM_ID, confirmation: "0".repeat(64) },
+      // D3-11: the installation backups. The rebind is offline alone and never in the registry of a controller.
+      "backup.create": {},
+      "backup.restore": { backupId: `backup-${CLAIM_ID}`, confirmation: "replace-entire-installation" },
+      "backup.remote_reupload": { backupId: `backup-${CLAIM_ID}` },
+      "backup.remote_retry": { backupId: `backup-${CLAIM_ID}`, generation: 1 },
       // D3-10b: the project transfers, on the private socket and offline alone.
       "knowledge.project_export": { projectId: "project-a", directory: "/bundle" },
       "knowledge.project_import": { projectId: "project-a", directory: "/bundle" },
@@ -716,7 +721,7 @@ describe("knowledge.create_thread on MCP", () => {
     for (const id of ["claim.acquire", "claim.release", "claim.renew", "coordination.close", "coordination.open", "coordination.renew", "knowledge.create_thread",
       ...EXPECTED_KNOWLEDGE_CONTENT_WRITES, ...EXPECTED_KNOWLEDGE_ATTACHMENT_WRITES, "project.archive", "project.create", "project.restore", "registration.attach",
       "registration.detach", "registration.move", "runtime.restart", "runtime.start", "runtime.stop", "runtime.switch"]) expect(mutations, id).toContain(id);
-    expect(Object.keys(valid)).toHaveLength(70);
+    expect(Object.keys(valid)).toHaveLength(74);
     expect(Object.keys(valid).filter(id => !offMcp.includes(id)).sort()).toEqual(mutations);
     // The two forced mutations and the transfers are registered, mutations, and off MCP; their parse refuses the reserved name as well.
     for (const id of offMcp) {

@@ -631,7 +631,6 @@ deletes them, so D3-11 adds no code. The design, for the owner to decide:
 | Legacy `/mcp` in `mcp-runtime.ts` | Principals still use remote verification there. An installation finds no tool or resource | D3-12 replaces the tools. E removes the empty router and F removes legacy mode |
 | Internal `IdentityService.describeIdentity` calls | `remote-verification-controller.ts` rechecks existing actors | D3-12 replaces this reader. D3-10a removed `UserSchedules.authorize`. D3-1a retired owner sessions and preserved historical author IDs |
 | Sensitive output field allowlists (D5) and source-reading residues (D8) | different application resources and awaited effects | each affected family, with exact DTO and await-site assertions |
-| Backup handoff adapter (deferred D3) | post-shutdown release differs from ordinary operations | D3-11 |
 
 D3-8b removed the last aggregate readers. Both dashboards compose
 `project.list`, `project.status`, `project.worktrees` with `insights`,
