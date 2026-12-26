@@ -119,8 +119,8 @@ function contractRoleScopes(): Array<[string, string]> {
 
 describe("schema step 52: grants storage", () => {
   it("pins step 52 and its coverage, and leaves steps 49, 50 and 51 as they were", () => {
-    // Step 62 is the supported version.
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(62);
+    // Step 63 is the supported version.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(63);
     expect(accountGrantsMigration).toMatchObject({ version: 52, name: "account-grants-structure" });
     // Pinned: a change to the step's text is a visible edit here.
     expect(accountGrantsChecksum).toBe("8a65a27c2243118bd3f14dba323df6f00e3e6b608351c5c23463997a36115cff");
@@ -133,8 +133,8 @@ describe("schema step 52: grants storage", () => {
     expect(SECURITY_TABLES).not.toContain("account_grants");
     // Step 55 appends the idempotency table's coverage (idempotency-fence-migration.test.ts), step 57 the owner continuity record's (owner-continuity-migration.test.ts),
     // step 58 the role-set revisions' (role-revision-migration.test.ts), step 59 the coordination sessions' (coordination-session-migration.test.ts),
-    // step 60 the claim slots' (registration-claim-slot-migration.test.ts).
-    expect(SECURITY_COVERAGE.map(step => step.version)).toEqual([49, 50, 51, 52, 55, 57, 58, 59, 60, 61, 62]);
+    // step 60 the claim slots' (registration-claim-slot-migration.test.ts), step 63 the workers' projects (remote-registration-migration.test.ts).
+    expect(SECURITY_COVERAGE.map(step => step.version)).toEqual([49, 50, 51, 52, 55, 57, 58, 59, 60, 61, 62, 63]);
     expect(SECURITY_COVERAGE[3]).toEqual({ version: 52, tables: ACCOUNT_GRANTS_SECURITY_TABLES, triggers: accountGrantsFenceTriggers });
     expect(ACCOUNT_GRANTS_SECURITY_TABLES).toEqual(["account_grants"]);
     // Step 56 appends the reserved operator's guards (operator-principal-migration.test.ts), step 57 the owner continuity guards (owner-continuity-migration.test.ts),
@@ -213,7 +213,7 @@ describe("schema step 52: grants storage", () => {
     expect(() => validateBackup(backup.root, parsed, false, TARGET)).not.toThrow();
     for (const ceiling of [49, 51]) expect(message(() => validateSnapshot(backup.path, parsed, ceiling))).toMatch(SCHEMA_REFUSAL);
     expect(() => validateSnapshot(backup.path, parsed)).not.toThrow();
-    expect(() => parseManifest(backup.manifest, 63)).toThrow("Unsupported schema target.");
+    expect(() => parseManifest(backup.manifest, 64)).toThrow("Unsupported schema target.");
   });
 
   it("applies step 52 fresh and from 49, 50 and 51 with one structure, on connections without the fence function, and writes no row", () => {

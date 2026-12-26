@@ -26,9 +26,9 @@ const triggers = (database: Database.Database) => new Map((database.prepare("SEL
 const RECOGNITION = /Unsupported or unrecognized database schema/;
 
 describe("schema step 54: transaction epoch triggers", () => {
-  it("is an explicit target below the supported 62, with its name, checksum and structural step", () => {
-    // Step 62 is the supported version.
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(62);
+  it("is an explicit target below the supported 63, with its name, checksum and structural step", () => {
+    // Step 63 is the supported version.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(63);
     expect(FENCE_EPOCH_VERSION).toBe(54);
     expect(schemaTarget(54)).toBe(54);
     expect(upgradeTarget(54)).toBe(54);
@@ -141,7 +141,7 @@ describe("schema step 54: transaction epoch triggers", () => {
     expect(triggers(database)).toEqual(new Map(schemaTriggersAt(53).map(trigger => [trigger.name, trigger.sql])));
   });
 
-  it("is rewound by the synthetic fixture to a database recognised at 53 with the historical triggers, from 54 and from the default 62", () => {
+  it("is rewound by the synthetic fixture to a database recognised at 53 with the historical triggers, from 54 and from the default 63", () => {
     const at54 = at(54);
     rewindFenceEpoch(at54);
     expect(inspectSchema(at54, 53)).toEqual({ version: 53, fresh: false });

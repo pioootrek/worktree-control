@@ -16,12 +16,12 @@ import {
   applyOperatorPrincipalMigration, OPERATOR_AUTHORITY_COLUMNS, OPERATOR_GUARD_MESSAGES, OPERATOR_PRINCIPAL_INSERT, OPERATOR_PRINCIPAL_VERSION, OPERATOR_REBUILT_TABLES,
   OPERATOR_TABLE_DEFINITIONS, OperatorCollisionError, operatorCollision, operatorPrincipalChecksum, operatorPrincipalMigration, operatorPrincipalTriggers, rebuildOperatorTables,
 } from "./operator-principal-migration";
-import { RemoteVerificationQueries } from "./remote-verification-queries";
 import { inspectSchema } from "./schema-inspection";
 import { schemaTriggersAt, securityTriggersAt, SECURITY_COVERAGE, STEP_TRIGGERS } from "./security-coverage";
 import { structuralSteps, upgradeTarget } from "./upgrade-plan";
 import { rewindOperatorPrincipal } from "./fixtures/schema-rewind";
 import { seedLegacyOwner } from "./fixtures/legacy-identity";
+import { legacyRemote } from "./fixtures/legacy-remote";
 
 /**
  * Step 56 (S2-1): the reserved local operator author. The step's metadata and
@@ -80,9 +80,9 @@ const applyStep = (database: Database.Database, fresh = false) => {
 };
 
 describe("schema step 56: the reserved operator author", () => {
-  it("is step 56, an explicit target and upgrade target below the supported 62, with its name, checksum and structural step", () => {
-    // Step 62 is the supported version.
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(62);
+  it("is step 56, an explicit target and upgrade target below the supported 63, with its name, checksum and structural step", () => {
+    // Step 63 is the supported version.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(63);
     expect(OPERATOR_PRINCIPAL_VERSION).toBe(56);
     expect(schemaTarget(56)).toBe(56);
     expect(upgradeTarget(56)).toBe(56);
@@ -323,26 +323,16 @@ describe("schema step 56: the reserved operator author", () => {
     expect(database.prepare("SELECT principal_id FROM principal_credentials UNION ALL SELECT principal_id FROM knowledge_role_bindings").pluck().all()).toEqual(["agent-1", "agent-1"]);
   });
 
-  it("refuses the reserved author as the requester of a legacy remote verification request, in the writer and in direct writes", () => {
+  it("refuses the reserved author as the requester of a legacy remote verification request, by the schema guard", () => {
     const database = at();
     database.pragma("foreign_keys=ON");
-    const remote = new RemoteVerificationQueries(database);
-    remote.saveRemotePrincipal({ id: "agent-1", kind: "agent", status: "active" }, "local-cli");
-    remote.saveRemotePrincipal({ id: "worker-principal", kind: "worker", status: "active" }, "local-cli");
-    remote.saveRemoteProjectIdentity({ id: "remote-a", name: "A", sourceRemote: "origin", status: "active" }, "local-cli");
-    remote.saveRemoteWorker({ id: "worker-1", principalId: "worker-principal", name: "W", status: "active", lastContactAt: null }, "local-cli");
-    const request = (requestedBy: string, id: string) => ({ id, projectId: "remote-a", workerId: "worker-1", requestedBy, commitSha: "a".repeat(40), presetId: "node:test",
-      idempotencyKey: "key-1", phase: "pending" as const, createdAt: AT, updatedAt: AT });
+    const identity = new IdentityQueries(database), remote = legacyRemote(database);
+    identity.savePrincipal({ id: "agent-1", kind: "agent", status: "active" }, "local-cli");
+    identity.savePrincipal({ id: "worker-principal", kind: "worker", status: "active" }, "local-cli");
+    remote.identity("remote-a", "A");
+    remote.worker("worker-1", "worker-principal", "W");
     const requests = () => database.prepare("SELECT id,requested_by FROM remote_verification_requests ORDER BY id").all();
-    let thrown: unknown;
-    try { remote.createOrReplayRemoteVerificationRequest(request("operator", "request-0")); } catch (error) { thrown = error; }
-    expect(thrown).toBeInstanceOf(ReservedOperatorPrincipalError);
-    expect(thrown).toMatchObject({ code: "reserved_operator_principal" });
-    expect(requests()).toEqual([]);
-    // The writer's positive control: an account's request is created once and replayed by its key.
-    expect(remote.createOrReplayRemoteVerificationRequest(request("agent-1", "request-1"))).toMatchObject({ id: "request-1", requestedBy: "agent-1" });
-    expect(remote.createOrReplayRemoteVerificationRequest(request("agent-1", "request-2"))).toMatchObject({ id: "request-1", requestedBy: "agent-1" });
-    // Direct writes past the writer: the schema guard refuses the reserved author as the requester.
+    remote.request({ id: "request-1", identity: "remote-a", workerId: "worker-1", requestedBy: "agent-1", at: AT });
     const insert = (requestedBy: string, id: string, clause = "INSERT") => run(database, `${clause} INTO remote_verification_requests(id,project_id,worker_id,requested_by,commit_sha,preset_id,idempotency_key,phase,created_at,updated_at)
       VALUES(?,'remote-a','worker-1',?,?,'node:test',?,'pending',?,?)`, id, requestedBy, "b".repeat(40), `key-${id}`, AT, AT);
     expect(insert("operator", "request-3")).toBe(OPERATOR_GUARD_MESSAGES.authority);
@@ -425,13 +415,12 @@ describe("schema step 56: the reserved operator author", () => {
   it("refuses the reserved author in every account writer before anything is written, and never returns it as an account", () => {
     const database = at();
     database.pragma("foreign_keys=ON");
-    const identity = new IdentityQueries(database), humans = new HumanAccountQueries(database), remote = new RemoteVerificationQueries(database);
+    const identity = new IdentityQueries(database), humans = new HumanAccountQueries(database);
     const audit = () => database.prepare("SELECT count(*) FROM controller_audit_events").pluck().get();
     const before = { principals: principals(database), audit: audit() };
     expect(identity.getPrincipal("operator")).toBeNull();
     expect(identity.listPrincipals()).toEqual([INSTALLATION_ROW]);
     expect(identity.listPrincipals("owner")).toEqual([]);
-    expect(remote.getRemotePrincipal("operator")).toBeNull();
     const credential = { id: "credential-1", principalId: "operator", kind: "agent_token", label: "x", tokenPrefix: "wtc_x", verifierHash: "c".repeat(64), status: "active",
       expiresAt: null, createdAt: AT, revokedAt: null, lastUsedAt: null } as CredentialAuthenticationRecord;
     const writers: Array<[string, () => unknown]> = [
@@ -443,10 +432,6 @@ describe("schema step 56: the reserved operator author", () => {
       ["saveKnowledgeProjectGrant", () => identity.saveKnowledgeProjectGrant({ principalId: "operator" } as unknown as KnowledgeProjectGrant, "local-cli")],
       ["saveKnowledgeRoleBinding", () => identity.saveKnowledgeRoleBinding({ principalId: "operator", projectId: "project-a", role: "operator" } as unknown as KnowledgeRoleBinding, 0, "local-cli")],
       ["createHumanPrincipal", () => humans.createHumanPrincipal({ id: "operator", kind: "human", status: "active" }, "local-cli")],
-      ["saveRemotePrincipal", () => remote.saveRemotePrincipal({ id: "operator", kind: "agent", status: "active" } as Parameters<RemoteVerificationQueries["saveRemotePrincipal"]>[0], "local-cli")],
-      // The writer refuses the worker's and the grant's principal itself, before the schema's guard would.
-      ["saveRemoteWorker", () => remote.saveRemoteWorker({ id: "worker-1", principalId: "operator", name: "W", status: "active", lastContactAt: null }, "local-cli")],
-      ["saveRemotePrincipalProjectGrant", () => remote.saveRemotePrincipalProjectGrant({ principalId: "operator", projectId: "remote-a", permissions: [], revokedAt: null }, "local-cli")],
     ];
     for (const [name, write] of writers) {
       let thrown: unknown;
@@ -456,7 +441,6 @@ describe("schema step 56: the reserved operator author", () => {
     }
     expect({ principals: principals(database), audit: audit() }).toEqual(before);
     expect(database.prepare("SELECT count(*) FROM principal_credentials").pluck().get()).toBe(0);
-    expect(database.prepare("SELECT (SELECT count(*) FROM remote_workers) + (SELECT count(*) FROM remote_principal_project_grants)").pluck().get()).toBe(0);
     // Ordinary accounts are still saved and listed, without the reserved author.
     identity.savePrincipal({ id: "agent-1", kind: "agent", status: "active" }, "local-cli");
     expect(identity.listPrincipals()).toEqual([{ id: "agent-1", kind: "agent", status: "active" }, INSTALLATION_ROW]);
@@ -465,7 +449,7 @@ describe("schema step 56: the reserved operator author", () => {
   it("guards principal IDs and kinds only: a credential, worker or other object whose own ID is the reserved ID is written for a real account", () => {
     const database = at();
     database.pragma("foreign_keys=ON");
-    const identity = new IdentityQueries(database), remote = new RemoteVerificationQueries(database);
+    const identity = new IdentityQueries(database), remote = legacyRemote(database);
     const credential = (id: string, principalId: string, kind: CredentialAuthenticationRecord["kind"], hash: string) => ({ id, principalId, kind, label: "x", tokenPrefix: "wtc_x", verifierHash: hash.repeat(64),
       status: "active", expiresAt: null, createdAt: AT, revokedAt: null, lastUsedAt: null }) as CredentialAuthenticationRecord;
     // The first owner and its session credential, the credential called by the reserved ID, as the retired bootstrap wrote them (test-only legacy seed).
@@ -475,14 +459,12 @@ describe("schema step 56: the reserved operator author", () => {
     expect(database.prepare("SELECT id,principal_id FROM principal_credentials ORDER BY id").all())
       .toEqual([{ id: "credential-operator", principal_id: "agent-1" }, { id: "operator", principal_id: "owner-1" }]);
     // A worker called by the reserved ID, its principal's project grant, and a request to that worker by an account.
-    remote.saveRemotePrincipal({ id: "worker-principal", kind: "worker", status: "active" }, "local-cli");
-    remote.saveRemoteProjectIdentity({ id: "remote-a", name: "A", sourceRemote: "origin", status: "active" }, "local-cli");
-    remote.saveRemoteWorker({ id: "operator", principalId: "worker-principal", name: "W", status: "active", lastContactAt: null }, "local-cli");
-    remote.saveRemotePrincipalProjectGrant({ principalId: "worker-principal", projectId: "remote-a", permissions: [], revokedAt: null }, "local-cli");
-    expect(remote.getRemoteWorker("operator")).toMatchObject({ id: "operator", principalId: "worker-principal" });
-    expect(remote.getRemotePrincipalProjectGrant("worker-principal", "remote-a")).toMatchObject({ principalId: "worker-principal", projectId: "remote-a" });
-    expect(remote.createOrReplayRemoteVerificationRequest({ id: "request-1", projectId: "remote-a", workerId: "operator", requestedBy: "agent-1", commitSha: "a".repeat(40), presetId: "node:test",
-      idempotencyKey: "key-1", phase: "pending", createdAt: AT, updatedAt: AT })).toMatchObject({ id: "request-1", workerId: "operator", requestedBy: "agent-1" });
+    identity.savePrincipal({ id: "worker-principal", kind: "worker", status: "active" }, "local-cli");
+    remote.identity("remote-a", "A");
+    remote.worker("operator", "worker-principal", "W");
+    remote.principalGrant("worker-principal", "remote-a", []);
+    remote.request({ id: "request-1", identity: "remote-a", workerId: "operator", requestedBy: "agent-1", at: AT });
+    expect(database.prepare("SELECT worker_id,requested_by FROM remote_verification_requests").all()).toEqual([{ worker_id: "operator", requested_by: "agent-1" }]);
     // The reserved row itself is untouched, and still binds nothing.
     expect(database.prepare("SELECT id,kind,status FROM remote_principals WHERE id='operator'").all()).toEqual([OPERATOR_ROW]);
     expect(() => validateDatabase(database, 56)).not.toThrow();

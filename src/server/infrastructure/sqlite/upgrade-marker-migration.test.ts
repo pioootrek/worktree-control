@@ -125,7 +125,7 @@ describe("schema step 50: upgrade marker", () => {
   it("does not apply or recognise step 50 at target 49, and refuses a step-50 database there like an unknown newer schema", () => {
     const current = fresh49();
     try {
-      expect(SUPPORTED_SCHEMA_VERSION).toBe(62);
+      expect(SUPPORTED_SCHEMA_VERSION).toBe(63);
       expect(inspectSchema(current, 49)).toEqual({ version: 49, fresh: false });
       expect(current.prepare("SELECT 1 FROM sqlite_master WHERE name='upgrade_marker'").get()).toBeUndefined();
       expect(triggers(current)).toEqual(byName(securityTriggers));

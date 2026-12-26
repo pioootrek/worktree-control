@@ -5,6 +5,7 @@ import { remoteAssignmentSchema, type RemoteWorkerReport } from "@/shared/contra
 function payload<T>(row: unknown): T | null {
   return row ? JSON.parse((row as { payload_json: string }).payload_json) as T : null;
 }
+const CONTACT_WRITE_MS = 10_000;
 /** Borrows the singleton owner's SQLite connection. */
 export class RemoteConnectionQueries implements RemoteConnectionStore {
   private readonly pendingCursors = new Map<string, [string, string]>();
@@ -12,7 +13,11 @@ export class RemoteConnectionQueries implements RemoteConnectionStore {
   constructor(private readonly database: Database.Database) {}
   atomic<T>(operation: () => T): T { return this.database.transaction(operation).immediate(); }
   contact(workerId: string, at: string): void {
-    this.database.prepare("UPDATE remote_workers SET last_contact_at=? WHERE id=?").run(at, workerId);
+    // A worker polls every second and each write advances the security fence, so
+    // only a time older than 10 seconds is replaced, or one a clock that moved
+    // back left in the future.
+    this.database.prepare("UPDATE remote_workers SET last_contact_at=@at WHERE id=@workerId AND (last_contact_at IS NULL OR last_contact_at<@before OR last_contact_at>@at)")
+      .run({ workerId, at, before: new Date(Date.parse(at) - CONTACT_WRITE_MS).toISOString() });
   }
   pendingRequests(workerId: string): string[] {
     // Seek through bounded pages even when every candidate is no longer authorized.

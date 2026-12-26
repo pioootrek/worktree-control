@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND, OPERATOR_PROVENANCE_METHODS, type OperatorProvenanceMethod } from "@/shared/contracts/operator-provenance";
 import { schemaTarget } from "./migration-registry";
+import { rebuildStatements, rebuildTables } from "./table-rebuild";
 
 /**
  * Step 56 (S2-1): the reserved local operator author. It is provisional until
@@ -138,7 +139,6 @@ const COLUMNS: Readonly<Record<RebuiltTable, readonly string[]>> = Object.freeze
     "actor_principal_id", "status", "cursor", "total_items", "created_at", "updated_at", "published_at", "error", "authentication_method"],
 });
 const IMPLICIT_ROWID: ReadonlySet<RebuiltTable> = new Set(["remote_principals", "knowledge_import_batches"]);
-const replacement = (table: RebuiltTable) => `${table}_s56`;
 
 /**
  * The tables whose rows bind a principal to authority (a credential, grant,
@@ -168,6 +168,16 @@ export const OPERATOR_AUTHORITY_COLUMNS: ReadonlyArray<readonly [table: string, 
   ["human_test_run_intents", ["principal_id"]],
   ["remote_verification_requests", ["requested_by"]],
 ] as const);
+
+/**
+ * Until this step (63) a request named its requester as authority over it.
+ * From it on the requester is who submitted, and the local operator may: its
+ * right is decided when the work is assigned.
+ */
+export const OPERATOR_SUBMITTER_VERSION = 63;
+const SUBMITTER_TABLE = "remote_verification_requests";
+/** The guards of {@link SUBMITTER_TABLE}, which that step retires. */
+export const OPERATOR_SUBMITTER_GUARDS: readonly string[] = Object.freeze(["insert", "update"].map(event => `reserved_operator_${SUBMITTER_TABLE}_${event}`));
 
 /** The refusals of the guard triggers, as SQLite reports them. */
 export const OPERATOR_GUARD_MESSAGES = Object.freeze({
@@ -208,16 +218,11 @@ export const operatorPrincipalTriggers: ReadonlyArray<{ name: string; sql: strin
 /** The fresh-installation initialization of the reserved row (run only on a fresh installation, before the table's triggers return). */
 export const OPERATOR_PRINCIPAL_INSERT = `INSERT INTO remote_principals(id,kind,status) VALUES(${ID},${KIND},'active')`;
 
-/** The statements of one table's rebuild, in order; its indexes and triggers are then re-created from their stored text. */
-const rebuildStatements = (table: RebuiltTable, definition: string = OPERATOR_TABLE_DEFINITIONS[table], where = "") => {
-  const columns = [...(IMPLICIT_ROWID.has(table) ? ["rowid"] : []), ...COLUMNS[table]].join(",");
-  return [
-    `CREATE TABLE ${replacement(table)} ${definition}`,
-    `INSERT INTO ${replacement(table)}(${columns}) SELECT ${columns} FROM ${table}${where ? ` WHERE ${where}` : ""}`,
-    `DROP TABLE ${table}`,
-    `ALTER TABLE ${replacement(table)} RENAME TO ${table}`,
-  ];
-};
+/** The rebuild of one table: every column copied as it is. */
+const rebuildOf = (table: RebuiltTable, definition: string = OPERATOR_TABLE_DEFINITIONS[table], where = "") => ({
+  table, columns: COLUMNS[table],
+  statements: rebuildStatements(table, "_s56", definition, [...(IMPLICIT_ROWID.has(table) ? ["rowid"] : []), ...COLUMNS[table]].map(column => [column, column] as const), where),
+});
 /**
  * `sql` is the complete text the step executes, in order, and the checksum
  * covers it. It is never executed as one script: the stored indexes and
@@ -227,7 +232,7 @@ const rebuildStatements = (table: RebuiltTable, definition: string = OPERATOR_TA
  */
 export const operatorPrincipalMigration = {
   version: OPERATOR_PRINCIPAL_VERSION, name: "reserved-operator-principal",
-  sql: [...OPERATOR_REBUILT_TABLES.flatMap(table => rebuildStatements(table)), OPERATOR_PRINCIPAL_INSERT, ...operatorPrincipalTriggers.map(trigger => trigger.sql)]
+  sql: [...OPERATOR_REBUILT_TABLES.flatMap(table => rebuildOf(table).statements), OPERATOR_PRINCIPAL_INSERT, ...operatorPrincipalTriggers.map(trigger => trigger.sql)]
     .map(statement => `${statement};`).join("\n"),
 };
 export const operatorPrincipalChecksum = createHash("sha256")
@@ -272,54 +277,23 @@ export function operatorCollision(database: Database.Database): { kind: unknown;
   return row;
 }
 
-const WORD = (table: string) => new RegExp(`(^|[^A-Za-z0-9_$])${table}($|[^A-Za-z0-9_$])`);
-type SchemaObject = { name: string; sql: string };
-const byName = (a: SchemaObject, b: SchemaObject) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
-
 /**
- * Rebuilds the tables with `definitions`, in the one schema transaction with
- * foreign keys off, keeping everything else: every row (`where` may leave
- * rows out; only the synthetic rewind uses it), the rowids, the explicit
- * indexes, the tables' own triggers and every trigger elsewhere whose text
- * names one of them (dropped first, since it survives the DROP but would make
- * the RENAME fail), all re-created from their stored text in creation order,
- * and the exact `knowledge_history` watermark (the copy alone would leave the
- * highest copied ID, not the highest ever issued, and none for an empty
- * table), with its value and storage class as stored, above 2^53 too.
- * Each table must hold exactly the columns of step 55 before it is rebuilt;
- * the copy names them, so the rebuilt table has the definition's column
- * order whatever order a lineage stored. `beforeTriggers` runs after the copy and before any
- * trigger on the tables exists again. Afterwards the indexes and those triggers must be
- * exactly what they were, by name and text. Exported for the synthetic rewind.
+ * Rebuilds the step's tables with `definitions` (see `rebuildTables`) and
+ * restores the exact `knowledge_history` watermark: the copy alone would leave
+ * the highest copied ID, not the highest ever issued, and none for an empty
+ * table. Its value and storage class stay as stored, above 2^53 too. `where`
+ * may leave rows out; only the synthetic rewind uses it. `beforeTriggers` runs
+ * before any trigger on the tables exists again. Exported for that rewind.
  */
 export function rebuildOperatorTables(database: Database.Database, definitions: Readonly<Record<RebuiltTable, string>>,
   options: { beforeTriggers?: () => void; where?: Partial<Record<RebuiltTable, string>> } = {}): void {
-  if (!database.inTransaction || database.pragma("foreign_keys", { simple: true })) throw new Error("The step-56 rebuild requires the ordered schema transaction with FK enforcement disabled.");
-  const tables = new Set<string>(OPERATOR_REBUILT_TABLES);
-  const placeholders = OPERATOR_REBUILT_TABLES.map(() => "?").join(",");
-  const indexes = database.prepare(`SELECT name,sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL AND tbl_name IN (${placeholders}) ORDER BY rowid`)
-    .all(...OPERATOR_REBUILT_TABLES) as SchemaObject[];
-  const triggers = (database.prepare("SELECT name,tbl_name AS tableName,sql FROM sqlite_master WHERE type='trigger' ORDER BY rowid").all() as Array<SchemaObject & { tableName: string }>)
-    .filter(trigger => tables.has(trigger.tableName) || OPERATOR_REBUILT_TABLES.some(table => WORD(table).test(trigger.sql)));
   // Read as a 64-bit integer (BigInt), so a watermark above 2^53 is rebound exactly, as an INTEGER.
   const watermark = database.prepare("SELECT seq FROM sqlite_sequence WHERE name='knowledge_history'").safeIntegers(true).get() as { seq: unknown } | undefined;
-
-  for (const trigger of triggers) if (!tables.has(trigger.tableName)) database.exec(`DROP TRIGGER "${trigger.name.replaceAll('"', '""')}"`);
-  for (const table of OPERATOR_REBUILT_TABLES) {
-    const columns = (database.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>).map(column => column.name);
-    if ([...columns].sort().join(",") !== [...COLUMNS[table]].sort().join(",")) throw new Error(`Unexpected ${table} columns; refusing to rebuild it.`);
-    for (const statement of rebuildStatements(table, definitions[table], options.where?.[table])) database.exec(statement);
-  }
-  for (const index of indexes) database.exec(index.sql);
-  database.prepare("DELETE FROM sqlite_sequence WHERE name IN ('knowledge_history','knowledge_history_s56')").run();
-  if (watermark) database.prepare("INSERT INTO sqlite_sequence(name,seq) VALUES('knowledge_history',?)").run(watermark.seq);
-  options.beforeTriggers?.();
-  for (const trigger of triggers) database.exec(trigger.sql);
-
-  const restoredIndexes = database.prepare(`SELECT name,sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL AND tbl_name IN (${placeholders}) ORDER BY name`).all(...OPERATOR_REBUILT_TABLES);
-  if (JSON.stringify(restoredIndexes) !== JSON.stringify([...indexes].sort(byName))) throw new Error("The step-56 rebuild did not restore the indexes of its tables.");
-  const restored = new Map((database.prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger'").all() as SchemaObject[]).map(row => [row.name, row.sql]));
-  if (triggers.some(trigger => restored.get(trigger.name) !== trigger.sql)) throw new Error("The step-56 rebuild did not restore the triggers of its tables.");
+  rebuildTables(database, "step-56", OPERATOR_REBUILT_TABLES.map(table => rebuildOf(table, definitions[table], options.where?.[table])), () => {
+    database.prepare("DELETE FROM sqlite_sequence WHERE name IN ('knowledge_history','knowledge_history_s56')").run();
+    if (watermark) database.prepare("INSERT INTO sqlite_sequence(name,seq) VALUES('knowledge_history',?)").run(watermark.seq);
+    options.beforeTriggers?.();
+  });
 }
 
 /**
@@ -346,14 +320,15 @@ export function applyOperatorPrincipalMigration(database: Database.Database, fre
  * a database breaks, or null. With a `complete` upgrade marker the reserved
  * row must exist, exactly as the initializations write it; with a `pending`
  * one it may be absent (the upgrade's act creates it) but is never anything
- * else. No authority row names it. The table CHECKs, the history CHECK and
+ * else. No authority row of that version names it. The table CHECKs, the history CHECK and
  * the guards' presence are the schema's and recognition's.
  */
-export function operatorPrincipalViolation(database: Database.Database, marker: unknown): string | null {
+export function operatorPrincipalViolation(database: Database.Database, marker: unknown, version: number): string | null {
   const rows = database.prepare("SELECT id,kind,status FROM remote_principals WHERE id=? OR kind=? LIMIT 2").all(OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND) as Array<{ id: unknown; kind: unknown; status: unknown }>;
   if (rows.length > 1 || rows.some(row => row.id !== OPERATOR_PRINCIPAL_ID || row.kind !== OPERATOR_PRINCIPAL_KIND || row.status !== "active")) return "operator principal";
   if (marker === "complete" && rows.length !== 1) return "operator principal";
   for (const [table, columns] of OPERATOR_AUTHORITY_COLUMNS) {
+    if (table === SUBMITTER_TABLE && version >= OPERATOR_SUBMITTER_VERSION) continue;
     if (database.prepare(`SELECT 1 FROM ${table} WHERE ${columns.map(column => `${column}=?`).join(" OR ")} LIMIT 1`).get(...columns.map(() => OPERATOR_PRINCIPAL_ID))) return "operator authority";
   }
   return null;

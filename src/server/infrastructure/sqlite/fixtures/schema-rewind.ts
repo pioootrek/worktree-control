@@ -1,9 +1,11 @@
+import { REMOTE_COLUMNS_BEFORE, REMOTE_REBUILT_TABLES, remoteRegistrationFenceTriggers } from "../remote-registration-migration";
+import { rebuildStatements, rebuildTables } from "../table-rebuild";
 import { testRunOriginTriggers } from "../test-run-origin-migration";
 import { claimCutoverTriggers } from "../claim-cutover-migration";
 import { rmSync } from "node:fs";
 import Sqlite from "better-sqlite3";
 import { initializeSchema } from "../migrations";
-import { OPERATOR_REBUILT_TABLES, operatorPrincipalTriggers, rebuildOperatorTables, type OperatorRebuiltTable } from "../operator-principal-migration";
+import { OPERATOR_REBUILT_TABLES, OPERATOR_SUBMITTER_GUARDS, operatorPrincipalTriggers, rebuildOperatorTables } from "../operator-principal-migration";
 import { securityTriggers } from "../security-fence-migration";
 import { upgradeMarkerTriggers } from "../upgrade-marker-migration";
 import { MAPPED_TABLES, projectMappingFenceTriggers, projectMappingTriggers } from "../mapping-structure-migration";
@@ -33,24 +35,66 @@ export const WITHOUT_AUTHENTICATION_PROVIDER_STORAGE = `DROP TABLE authenticatio
   DROP TABLE "authentication_ba_verification"; DROP TABLE "authentication_ba_user";
   DELETE FROM schema_migrations WHERE version >= 38;`;
 
-/** The step-55 text of the tables step 56 rebuilds, from a fresh reference database: what a step-55 build writes. */
-function step55Definitions(): Record<OperatorRebuiltTable, string> {
-  const reference = new Sqlite(":memory:");
-  try {
-    initializeSchema(reference, true, undefined, { target: 55 });
-    return Object.fromEntries(OPERATOR_REBUILT_TABLES.map(table => {
-      const sql = reference.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").pluck().get(table) as string;
-      return [table, sql.slice(sql.indexOf("("))];
-    })) as Record<OperatorRebuiltTable, string>;
-  } finally { reference.close(); }
+const definitions = new Map<number, ReadonlyMap<string, string>>();
+/** The text of the tables a rewind rebuilds, after their names, as a build of `target` writes it; from a fresh reference database. */
+function definitionsAt<Table extends string>(target: number, tables: readonly Table[]): Record<Table, string> {
+  let known = definitions.get(target);
+  if (!known) {
+    const reference = new Sqlite(":memory:");
+    try {
+      initializeSchema(reference, true, undefined, { target });
+      known = new Map((reference.prepare("SELECT name,sql FROM sqlite_master WHERE type='table'").all() as Array<{ name: string; sql: string }>).map(row => [row.name, row.sql.slice(row.sql.indexOf("("))]));
+      definitions.set(target, known);
+    } finally { reference.close(); }
+  }
+  return Object.fromEntries(tables.map(table => [table, known.get(table)!])) as Record<Table, string>;
+}
+
+/** Runs a rewind that rebuilds tables: in the caller's transaction, or in one of its own with foreign keys off. */
+function rebuilding(database: Database.Database, rewind: () => void): void {
+  if (database.inTransaction) { rewind(); return; }
+  const foreignKeys = database.pragma("foreign_keys", { simple: true });
+  database.pragma("foreign_keys=OFF");
+  try { database.transaction(rewind).immediate(); } finally { database.pragma(`foreign_keys=${foreignKeys ? "ON" : "OFF"}`); }
 }
 
 /**
- * Removes step 60 from a synthetic fixture; a no-op below it. Its triggers go
+ * Removes step 63 from a synthetic fixture; a no-op below it. The rebuilt
+ * tables get their step-62 text back by the step's own rebuild, and the two
+ * retired guards return. A fixture that holds a registration, a request for a
+ * project or one of the local operator has no step-62 form and is refused.
+ */
+export function rewindRemoteRegistrations(database: Database.Database): void {
+  if (!database.prepare("SELECT 1 FROM schema_migrations WHERE version=63").get()) return;
+  if (database.prepare(`SELECT 1 FROM remote_worker_projects UNION ALL SELECT 1 FROM remote_workers WHERE generation>0
+    UNION ALL SELECT 1 FROM remote_verification_requests WHERE project_id IS NOT NULL OR idempotency_key IS NULL OR requested_by='operator'
+    UNION ALL SELECT 1 FROM remote_verification_attempts WHERE worker_generation IS NOT NULL LIMIT 1`).get()) {
+    throw new Error("A fixture with worker registrations or their requests cannot be rewound below step 63.");
+  }
+  const older = definitionsAt(62, REMOTE_REBUILT_TABLES);
+  rebuilding(database, () => {
+    for (const trigger of remoteRegistrationFenceTriggers) database.exec(`DROP TRIGGER IF EXISTS ${trigger.name}`);
+    database.exec("DROP TABLE remote_worker_projects");
+    rebuildTables(database, "step-62", REMOTE_REBUILT_TABLES.map(table => {
+      const columns = REMOTE_COLUMNS_BEFORE[table];
+      return {
+        table, columns: [...columns, ...{ remote_workers: ["account_id", "generation", "registered_at", "registered_by"], remote_verification_requests: ["identity_project_id"], remote_verification_attempts: ["worker_generation"] }[table]],
+        statements: rebuildStatements(table, "_s62", older[table], ["rowid", ...columns]
+          .map(column => [column, table === "remote_verification_requests" && column === "project_id" ? "identity_project_id" : column] as const)),
+      };
+    }));
+    for (const guard of operatorPrincipalTriggers) if (OPERATOR_SUBMITTER_GUARDS.includes(guard.name)) database.exec(guard.sql);
+    database.exec("DELETE FROM schema_migrations WHERE version=63");
+  });
+}
+
+/**
+ * Removes step 60 (and 61 to 63 above it) from a synthetic fixture; a no-op below it. Its triggers go
  * first, then its tables (the indexes go with the slot table), with any slots
  * in them: nothing refers to a slot, and the registrations they name stay.
  */
 export function rewindClaimSlots(database: Database.Database): void {
+  rewindRemoteRegistrations(database);
   if (database.prepare("SELECT 1 FROM schema_migrations WHERE version=62").get()) {
     for (const trigger of testRunOriginTriggers) database.exec(`DROP TRIGGER IF EXISTS ${trigger.name}`);
     database.exec("DROP TABLE test_run_origins; DELETE FROM schema_migrations WHERE version=62");
@@ -118,17 +162,13 @@ export function rewindOperatorPrincipal(database: Database.Database): void {
   if (database.prepare("SELECT 1 FROM knowledge_history WHERE principal_id='operator' LIMIT 1").get()) throw new Error("A fixture with operator history cannot be rewound below step 56.");
   // A batch by the reserved author records local_lock, which the step-55 table refuses.
   if (database.prepare("SELECT 1 FROM knowledge_import_batches WHERE actor_principal_id='operator' LIMIT 1").get()) throw new Error("A fixture with operator import batches cannot be rewound below step 56.");
-  const definitions = step55Definitions();
-  const rewind = () => {
+  const older = definitionsAt(55, OPERATOR_REBUILT_TABLES);
+  rebuilding(database, () => {
     for (const guard of operatorPrincipalTriggers) database.exec(`DROP TRIGGER IF EXISTS ${guard.name}`);
-    rebuildOperatorTables(database, definitions, { where: { remote_principals: "id<>'operator'" } });
+    rebuildOperatorTables(database, older, { where: { remote_principals: "id<>'operator'" } });
     database.exec("DELETE FROM schema_migrations WHERE version=56");
     if (database.prepare("PRAGMA foreign_key_check").get()) throw new Error("The rewound fixture still references the reserved operator author.");
-  };
-  if (database.inTransaction) { rewind(); return; }
-  const foreignKeys = database.pragma("foreign_keys", { simple: true });
-  database.pragma("foreign_keys=OFF");
-  try { database.transaction(rewind).immediate(); } finally { database.pragma(`foreign_keys=${foreignKeys ? "ON" : "OFF"}`); }
+  });
 }
 
 /**

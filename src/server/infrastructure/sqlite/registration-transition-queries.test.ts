@@ -128,7 +128,7 @@ const vault = (database: Database.Database) => database.prepare("INSERT INTO dev
 const workerGrant = (database: Database.Database, revokedAt: string | null) =>
   database.prepare("INSERT INTO remote_worker_project_grants(worker_id,project_id,local_project_id,preset_ids_json,revoked_at) VALUES('worker-1','remote-1','reg-1','[]',?)").run(revokedAt);
 const remoteRequest = (database: Database.Database, phase: string) =>
-  database.prepare(`INSERT INTO remote_verification_requests(id,project_id,worker_id,requested_by,commit_sha,preset_id,idempotency_key,phase,created_at,updated_at)
+  database.prepare(`INSERT INTO remote_verification_requests(id,identity_project_id,worker_id,requested_by,commit_sha,preset_id,idempotency_key,phase,created_at,updated_at)
     VALUES('request-1','remote-1','worker-1','agent-1',?,'node:test','request-key',?,?,?)`).run("a".repeat(40), phase, EARLIER, EARLIER);
 const remoteAttempt = (database: Database.Database, phase: string) =>
   database.prepare(`INSERT INTO remote_verification_attempts(id,request_id,worker_id,sequence,phase,version,accepted_at,last_reported_at) VALUES('attempt-1','request-1','worker-1',1,?,1,?,?)`)

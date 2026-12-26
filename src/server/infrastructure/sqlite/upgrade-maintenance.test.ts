@@ -137,7 +137,7 @@ const backups = (paths: AppPaths, calls: string[] = []): UpgradeBackup => async 
 const apply = (paths: AppPaths, expect: string, backup: UpgradeBackup = backups(paths)) => applySqliteUpgrade(paths, { expect }, backup, TARGET);
 /**
  * What an ordinary opening (the store, as the controller start opens it, at the
- * supported 62) answers at a point of the upgrade at the test target 50: a
+ * supported 63) answers at a point of the upgrade at the test target 50: a
  * fence refusal while the witness is pending, otherwise `upgrade_required`
  * (a database at 50 is never current at 60).
  */
