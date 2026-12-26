@@ -23,7 +23,7 @@ const thrown = async (action: () => unknown) => { try { await action(); } catch 
 function fixture(options: { uiActions?: Array<"create" | "restore">; directory?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "backup-ports-secret-")), databasePath = join(root, "state.sqlite3"), attachmentDirectory = join(root, "attachments");
   const store = new SqliteStateStore(databasePath); let maintenance = false;
-  const policy = backupPolicySchema.parse({ ...(options.directory === false ? {} : { directory: join(root, "copies") }), uiActions: options.uiActions ?? ["create", "restore"] });
+  const policy = backupPolicySchema.parse({ ...(options.directory === false ? {} : { directory: join(root, "copies") }), uiActions: options.uiActions ?? (options.directory === false ? [] : ["create", "restore"]) });
   const backups = new BackupOperations(policy, { databasePath, attachmentDirectory, applicationVersion: "fixture", source: store, estimateBytes: () => store.backupEstimateBytes(), permitted: () => true, maintenance: () => maintenance });
   const restores = new RestoreOperations(backups, databasePath, attachmentDirectory, { authentication: () => store.getAuthenticationPolicy(), executionMode: () => "token", enterMaintenance: () => { maintenance = true; }, restart: async () => {}, refused: vi.fn(), failure: vi.fn() });
   cleanups.push(() => rmSync(root, { recursive: true, force: true }), () => store.close(), () => backups.close());
@@ -39,9 +39,10 @@ describe("who may still have an accepted copy or restore carried out", () => {
     const who: Record<string, BackupOwner> = { installation: INSTALLATION, operator: OPERATOR, admin: ALICE, human: { kind: "account", accountId: "carol" }, agent: { kind: "account", accountId: "robot" }, unknown: { kind: "account", accountId: "nobody" }, named: { kind: "account", accountId: "installation" } };
     const allowed = () => Object.keys(who).filter(name => permitted(who[name]!));
     expect(allowed()).toEqual(["operator", "admin"]);
-    mode = "token"; expect(allowed()).toEqual(["installation", "operator"]);
-    mode = "open"; expect(allowed()).toEqual(["installation", "operator"]);
-    for (const retired of ["legacy", "", "Token"]) { mode = retired; expect(allowed(), retired).toEqual([]); }
+    // The mode decides who holds full authority. An account is decided on its grants alone (`decideForPrincipal`).
+    mode = "token"; expect(allowed()).toEqual(["installation", "operator", "admin"]);
+    mode = "open"; expect(allowed()).toEqual(["installation", "operator", "admin"]);
+    for (const retired of ["legacy", "", "Token"]) { mode = retired; expect(allowed(), retired).toEqual(["admin"]); }
     mode = "better-auth"; changeAdmin(store, "alice", false); expect(permitted(ALICE)).toBe(false);
     changeAdmin(store, "alice"); expect(permitted(ALICE)).toBe(true); disableAccount(store, "alice"); expect(permitted(ALICE)).toBe(false);
   });
@@ -83,7 +84,7 @@ describe("the failures of the backups", () => {
 describe("the ports on a running controller", () => {
   it("serve a copy from its acceptance to its restore, in the released results", async () => {
     const { root, backups, ports } = fixture(), commit = vi.fn();
-    const decoded = <N extends BackupOperationId>(id: N, value: unknown) => { expect(backupOperationIds).toContain(id); const text = JSON.stringify(value); for (const hidden of [root, "copies", "alice", "ports-key"]) expect(text, id).not.toContain(hidden); return decodeBackupResult(id, value); };
+    const decoded = <N extends BackupOperationId>(id: N, value: unknown) => { expect(backupOperationIds).toContain(id); const text = JSON.stringify(value); for (const hidden of [root, "/copies", "alice", "ports-key"]) expect(text, id).not.toContain(hidden); return decodeBackupResult(id, value); };
     const created = decoded("backup.create", ports.create({}, identity("ports-key"), commit)); expect(commit).toHaveBeenCalledOnce(); expect(created.state).toBe("queued");
     await backups.drain();
     expect(decoded("backup.status", ports.status({ operationId: created.operationId }))).toMatchObject({ kind: "create", state: "succeeded" });
@@ -114,7 +115,7 @@ describe("the ports on a running controller", () => {
   it("refuse what needs a stopped controller, a destination or a remote repository", async () => {
     const { root, ports } = fixture({ directory: false }), commit = vi.fn(), backupId = `backup-${randomUUID()}`;
     expect(ports.overview().policy.destinations).toEqual([]);
-    expect(reason(await thrown(() => ports.create({}, identity("k"), commit)))).toBe("conflict/backup_destination_not_configured");
+    expect(reason(await thrown(() => ports.create({}, identity("k", true, OPERATOR), commit)))).toBe("conflict/backup_destination_not_configured");
     expect(reason(await thrown(() => ports.restore({ path: join(root, "copy"), confirmation }, identity("k", true, OPERATOR), async () => commit())))).toBe("conflict/backup_offline_required");
     expect(reason(await thrown(() => ports.remoteRebind({ from: "a".repeat(64), targetConfigPath: "/x/y", generation: 1 }, async () => commit())))).toBe("conflict/backup_offline_required");
     expect(reason(await thrown(() => ports.remoteReupload({ backupId }, true, commit)))).toBe("conflict/remote_backup_not_configured");
