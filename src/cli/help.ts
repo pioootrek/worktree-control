@@ -58,7 +58,14 @@ export const CLI_HELP = [
   "  admin-role         Operator installation admin role as JSON, lock-first (better-auth mode only):",
   "                     grant|revoke ACCOUNT_ID --expected-revision REV [--idempotency-key KEY]; REV is account get's adminRevision;",
   "                     offline, a key is refused before any write",
-  "  backup             Installation backups: create, restore, now, list, status, monitor, remote",
+  "  backup             Copies of the whole installation as JSON; every command takes [--data-dir PATH] [--state-dir PATH]:",
+  "                     overview, preview BACKUP_ID, status OPERATION_ID or status --idempotency-key KEY --request create|restore,",
+  "                     monitor, remote status, remote reupload BACKUP_ID, remote retry BACKUP_ID --generation N: running controller",
+  "                     create [DIRECTORY] [--idempotency-key KEY]: without DIRECTORY, the running controller's --backup-dir",
+  "                     restore BACKUP_ID --confirm replace-entire-installation: running controller, which then stops for good",
+  "                     restore DIRECTORY --confirm replace-entire-installation [--idempotency-key KEY]: stopped controller;",
+  "                     repeat it with the same key after an interruption",
+  "                     remote rebind --from DESTINATION_ID --target-config FILE --generation N: stopped controller, restore completed",
   "  doctor             Check Node.js, Git and the application state",
   "  test-run           OPERATION --input-stdin [--data-dir PATH] [--state-dir PATH] through the running controller",
   "                     test_run.enqueue, test_run.cancel (session required), test_run.read, test_run.wait, test_run.logs,",
@@ -150,8 +157,10 @@ export const USER_CLEANUP_REMOVED = "backup user-cleanup was removed. Use: user-
 
 export const MCP_DIAGNOSTICS_REMOVED = "mcp diagnostics was removed. Use: system diagnostics.mcp --input-stdin";
 
-/** The logical project transfer left `backup` with D3-10b. */
+/** The logical project transfer left `backup` with D3-10b; `now` and `list` became `create` and `overview` with D3-11. */
 export const REMOVED_BACKUP_ACTIONS: Readonly<Record<string, string>> = Object.freeze({
+  now: "backup now was removed. Use: backup create",
+  list: "backup list was removed. Use: backup overview",
   "export-project": "backup export-project was removed. Use: transfer export PROJECT_ID DIRECTORY",
   "import-project": "backup import-project was removed. Use: transfer create DIRECTORY, or transfer import PROJECT_ID DIRECTORY",
 });

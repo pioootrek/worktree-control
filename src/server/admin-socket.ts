@@ -1,6 +1,7 @@
 import type { TestRunOperationId } from "../shared/contracts/test-run-operations";
 import type { ConfigurationOperationId } from "../shared/contracts/configuration-operations";
 import type { SystemOperationId } from "../shared/contracts/system-operations";
+import type { BackupOperationId } from "../shared/contracts/backup-operations";
 import type { UserBackupOperationId } from "../shared/contracts/user-backup-operations";
 import type { VaultOperationId } from "../shared/contracts/vault-operations";
 import type { ProjectTransferId } from "../shared/contracts/project-transfer";
@@ -83,7 +84,7 @@ export async function listenAdminSocket(
         // Retired commands are terminal even when the supplied handler accepts arbitrary input.
         if (typeof body === "object" && body !== null && "command" in body
           && (body.command === "identity-admin" || body.command === "test-run-admin" || body.command === "mcp-diagnostics"
-            || body.command === "project")) {
+            || body.command === "project" || body.command === "backup" || body.command === "backup-remote" || body.command === "backup-monitor")) {
           return reply(404, { error: "Unknown admin operation." });
         }
         provider = typeof body === "object" && body !== null && "command" in body && body.command === "auth-provider";
@@ -202,7 +203,7 @@ function replyHeaders(raw: readonly string[]): AdminReplyHeaders {
 export interface AdminSocketReply {
   path: "/api/operations/session.describe" | "/api/operations/project.list" | "/api/operations/project.status" | "/api/operations/project.worktrees"
     | "/api/operations/project.wait"
-    | `/api/operations/${ClaimOperationId | RuntimeOperationId | ConfigurationOperationId | TestRunOperationId | SystemOperationId | UserBackupOperationId | VaultOperationId | ProjectTransferId}`
+    | `/api/operations/${ClaimOperationId | RuntimeOperationId | ConfigurationOperationId | TestRunOperationId | SystemOperationId | UserBackupOperationId | Exclude<BackupOperationId, "backup.remote_rebind"> | VaultOperationId | ProjectTransferId}`
     | "/api/operations/knowledge.create_thread" | `/api/operations/knowledge.${KnowledgeContentName}`
     | `/api/operations/knowledge.${KnowledgeAttachmentName}`
     | "/api/operations/account.list" | "/api/operations/account.get" | "/api/operations/account.create" | "/api/operations/account.disable"

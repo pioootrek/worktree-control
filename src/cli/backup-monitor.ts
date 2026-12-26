@@ -86,11 +86,16 @@ export function evaluateBackupMonitor(metadata: BackupMonitorMetadata, options: 
 export async function probeBackupMonitor(socketPath: string, options: BackupMonitorOptions, clock: () => number = Date.now): Promise<BackupMonitorReport> {
   if (!options.enabled) return report(clock(), false);
   let raw: unknown;
-  try { raw = await requestAdminSocket(socketPath, { command: "backup-monitor" }, options.timeoutMs, 16 * 1024); }
+  try {
+    raw = await requestAdminSocket(socketPath, {}, options.timeoutMs, 16 * 1024, { path: "/api/operations/backup.monitor", decode(status, value) {
+      if (status !== 200) throw new Error("Refused.");
+      return value;
+    } });
+  }
   catch (error) {
     const result = report(clock(), true), code = (error as NodeJS.ErrnoException).code;
     result.controller = "unavailable"; result.severity = "unknown"; result.exitCode = 3;
-    result.alerts = [code === "admin_timeout" ? "monitor_timeout" : error instanceof SyntaxError || code === "admin_response_limit" ? "invalid_metadata" : "controller_unavailable"];
+    result.alerts = [code === "admin_timeout" ? "monitor_timeout" : code === "admin_invalid_response" || code === "admin_response_limit" ? "invalid_metadata" : "controller_unavailable"];
     return result;
   }
   const parsed = backupMonitorMetadataSchema.safeParse(raw);

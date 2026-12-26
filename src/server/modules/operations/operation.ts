@@ -237,6 +237,8 @@ export interface AdmittedCommitScope extends EffectScope {
    * metadata transaction opens, never inside it.
    */
   recheckAttachment?(): void;
+  /** Only on backup.create: the runner's key, or a fresh one for an unkeyed request. The accepted copy is recorded under it. */
+  readonly requestKey?: string;
 }
 
 /**
@@ -249,6 +251,8 @@ export interface IdleCommitScope extends IdleEffectScope {
   commit(): Promise<void>;
   /** Only on test_run.admin_stop. The audit ID is the runner's key or a fresh ID for an unkeyed stop. */
   readonly adminRequestId?: string;
+  /** Only on backup.restore, as on `AdmittedCommitScope`. */
+  readonly requestKey?: string;
 }
 
 /**

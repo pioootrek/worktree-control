@@ -1,5 +1,6 @@
 import type { TestRunMutationId } from "../shared/contracts/test-run-operations";
 import type { SystemMutationId } from "../shared/contracts/system-operations";
+import type { BackupMutationId } from "../shared/contracts/backup-operations";
 import type { UserBackupMutationId } from "../shared/contracts/user-backup-operations";
 import type { VaultMutationId } from "../shared/contracts/vault-operations";
 import type { ProjectTransferId } from "../shared/contracts/project-transfer";
@@ -571,8 +572,8 @@ export async function runOnlineRead(read: Pick<LockFirstRead, "path" | "input" |
   try { lock = acquireControllerLock(paths.controllerLockPath); }
   catch (error) {
     if (!(error instanceof ControllerAlreadyRunningError)) throw localFailure("offline_lock_unavailable");
-    // An operator inspecting cleanup must still be able to act with a stale session file.
-    const bound = read.path === "/api/operations/test_run.admin_inspect" ? undefined : true;
+    // An operator inspecting cleanup or backups must still be able to act with a stale session file.
+    const bound = read.path === "/api/operations/test_run.admin_inspect" || read.path.startsWith("/api/operations/backup.") ? undefined : true;
     const result = await requestLockOwner({ ...read, bound }, paths, timeoutMs);
     try { write(JSON.stringify(result, null, 2)); }
     catch { throw localFailure("output_unavailable"); }
@@ -918,7 +919,7 @@ export type AccountProviderSeams = Pick<AuthenticationAdministrationOptions, "lo
 /** One retained mutation of the lock-first CLI. */
 interface LockFirstMutation {
   operation: `knowledge.${KnowledgeOperationCommandName}` | "account.create" | "account.disable" | TokenMutationId | RoleMutationId | AccountProviderOperationId
-    | ProjectMutationId | ClaimOperationId | RuntimeMutationId | ConfigurationMutationId | TestRunMutationId | SystemMutationId | UserBackupMutationId | VaultMutationId | ProjectTransferId;
+    | ProjectMutationId | ClaimOperationId | RuntimeMutationId | ConfigurationMutationId | TestRunMutationId | SystemMutationId | UserBackupMutationId | BackupMutationId | VaultMutationId | ProjectTransferId;
   input: Record<string, unknown>;
   /** Sent as the `Idempotency-Key` header, or to the offline runner, which refuses it without retention. */
   key?: string;
@@ -947,6 +948,17 @@ interface LockFirstMutation {
    */
   projects?: true;
   online?: "required" | "optional" | "unbound";
+  /**
+   * Installation backups only (D3-11). Runs under the held lock without the
+   * store, which may be damaged, older or fenced.
+   */
+  offline?: (lock: ControllerLock) => Promise<{ ok: true; value: unknown } | { ok: false; error: PublicOperationError }>;
+}
+
+/** A backup operation (D3-11). The operator of the installation needs no coordination session, and a copy to check may be large. */
+export function runBackupMutation(mutation: Pick<LockFirstMutation, "input" | "key" | "success" | "offline"> & { operation: BackupMutationId },
+  paths: AppPaths, output: ThreadsCreateOutput): Promise<void> {
+  return runLockFirstMutation({ ...mutation, online: "unbound" }, paths, output, 15_000 + runtimeExtensionMs(mutation.operation));
 }
 
 export function runLifecycleMutation(mutation: Pick<LockFirstMutation, "input" | "key" | "success"> & {
@@ -987,6 +999,8 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
   try { lock = acquireControllerLock(paths.controllerLockPath); }
   catch (error) {
     if (!(error instanceof ControllerAlreadyRunningError)) throw notSubmitted("unavailable", "offline_lock_unavailable");
+    // The one operation that needs the lock itself: no controller serves it.
+    if (operation === "backup.remote_rebind") throw notSubmitted("conflict", "backup_offline_required");
     let presented: OperatorSessionFile | null = null;
     if (mutation.online && mutation.online !== "unbound") {
       try { presented = boundPresentation(paths); }
@@ -1016,6 +1030,7 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
     try { emit(result); } catch { throw committedOutputFailure(); }
     return;
   }
+  if (mutation.offline) return runStorelessMutation(mutation.offline, paths, lock, output);
   if (mutation.online) return refuseOffline(lock, true);
   if (mutation.provider !== undefined) return runOfflineProviderMutation(mutation, mutation.provider, paths, lock, output);
   let store: SqliteStateStore | null = null;
@@ -1074,6 +1089,28 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
       throw new ProviderAdminError("disposal_unconfirmed", undefined, false);
     }
   }
+}
+
+/** The offline path of a backup operation (D3-11): the answer is written once the lock is released. */
+async function runStorelessMutation(run: NonNullable<LockFirstMutation["offline"]>, paths: AppPaths, lock: ControllerLock, output: ThreadsCreateOutput): Promise<void> {
+  let outcome;
+  try {
+    // A replaced database is not trusted, copied or replaced again before the controller finished that restore.
+    try { assertBackupHandoffCompleted(paths.databasePath); }
+    catch (error) {
+      if (error instanceof BackupHandoffPendingError) throw error;
+      throw localFailure("restore_handoff_unreadable");
+    }
+    outcome = await run(lock);
+  } finally {
+    try { await closeOfflineStore(null, lock); }
+    catch {
+      retainAuthenticationOwnership({ store: null, lock });
+      throw new ProviderAdminError("disposal_unconfirmed", undefined, false);
+    }
+  }
+  if (!outcome.ok) throw new SessionDescribeError(outcome.error);
+  output.write(JSON.stringify(outcome.value, null, 2));
 }
 
 /**

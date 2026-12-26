@@ -1,28 +1,32 @@
-import { realpathSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
-import { acquireControllerLock } from "@/server/controller-lock";
+import { join } from "node:path";
 import { acquireDatabaseOwnership, getOwnedRestoreStatus } from "@/server/infrastructure/sqlite";
 import { assertNoUnfinishedControllerRestoreRequests } from "@/server/restore-requests";
+import { BackupError } from "./policy";
 import { assertNoUnfinishedBackupHandoff } from "./restore-operations";
-import { rebindRemoteLedger } from "./remote-records";
+import { prepareRemoteRebind } from "./remote-records";
 
-export async function rebindRemoteBackup(input: { controllerLockPath: string; databasePath: string; from: string; destinationId: string; generation: number }, authenticate: (directory: string) => Promise<void>): Promise<{ destinationId: string; generation: number; archivedRepositories: number; newTargetInitiallyProtected: false }> {
+export interface RemoteRebind { databasePath: string; from: string; destinationId: string; generation: number }
+
+/**
+ * Continues the remote copies in another repository. The caller holds the
+ * controller lock. An unfinished restore is refused under the canonical
+ * database lock, before the new repository is contacted; the change is checked
+ * before `commit`, the caller's last decision, and written right after it.
+ */
+export async function rebindRemoteBackup(input: RemoteRebind, authenticate: (directory: string) => Promise<void>, commit: () => Promise<void>): Promise<{ destinationId: string; generation: number; archivedRepositories: number; newTargetInitiallyProtected: false }> {
   const inspect = (path: string) => {
     const restore = getOwnedRestoreStatus(path);
-    if (restore && restore.state !== "verified") throw new Error("Unfinished restore prevents remote rebind.");
-    const terminal = assertNoUnfinishedBackupHandoff(path); assertNoUnfinishedControllerRestoreRequests(path, terminal);
+    if (restore && restore.state !== "verified") throw new BackupError("backup_busy", 409);
+    const terminal = assertNoUnfinishedBackupHandoff(path);
+    try { assertNoUnfinishedControllerRestoreRequests(path, terminal); } catch { throw new BackupError("backup_busy", 409); }
   };
-  // Early refusal, then repeat authoritatively under the canonical DB lock.
-  const absolute = resolve(input.databasePath);
-  inspect(join(realpathSync(dirname(absolute)), basename(absolute)));
-  const controller = acquireControllerLock(input.controllerLockPath);
+  const ownership = acquireDatabaseOwnership(input.databasePath, { inspectOnly: true, inspect });
   try {
-    const ownership = acquireDatabaseOwnership(input.databasePath, { inspectOnly: true, inspect });
-    try {
-      const directory = `${ownership.path}.backup-operations`;
-      await authenticate(directory);
-      const ledger = rebindRemoteLedger(join(directory, "remote.json"), input.from, input.destinationId, input.generation);
-      return { destinationId: ledger.destinationId, generation: ledger.rebindGeneration, archivedRepositories: ledger.archives.length, newTargetInitiallyProtected: false };
-    } finally { ownership.lock.release(); }
-  } finally { controller.release(); }
+    const directory = `${ownership.path}.backup-operations`;
+    const { ledger, write } = prepareRemoteRebind(join(directory, "remote.json"), input.from, input.destinationId, input.generation);
+    await authenticate(directory);
+    await commit();
+    write();
+    return { destinationId: ledger.destinationId, generation: ledger.rebindGeneration, archivedRepositories: ledger.archives.length, newTargetInitiallyProtected: false };
+  } finally { ownership.lock.release(); }
 }

@@ -64,9 +64,9 @@ const pl = {
   "backups.restoreEffect.stops": "Zatrzyma",
   "backups.restoreEffect.stops.what": "Zarządzane serwery i testy.",
   "backups.restoreEffect.revokes": "Unieważni",
-  "backups.restoreEffect.revokes.what": "Przywrócone sesje i poświadczenia zakresowe.",
+  "backups.restoreEffect.revokes.what": "Wszystkie sesje, hasła, tokeny i poświadczenia agentów, także bieżący token instalacji.",
   "backups.restoreEffect.keeps": "Zachowa",
-  "backups.restoreEffect.keeps.what": "Bieżący token instalacji i parametry uruchomienia.",
+  "backups.restoreEffect.keeps.what": "Parametry uruchomienia. Kontroler pozostanie zatrzymany, aż operator wznowi go na hoście poleceniem auth fence.",
 } as const;
 
 const en: Record<keyof typeof pl, string> = {
@@ -135,9 +135,9 @@ const en: Record<keyof typeof pl, string> = {
   "backups.restoreEffect.stops": "Stops",
   "backups.restoreEffect.stops.what": "Managed servers and tests.",
   "backups.restoreEffect.revokes": "Revokes",
-  "backups.restoreEffect.revokes.what": "Restored sessions and scoped credentials.",
+  "backups.restoreEffect.revokes.what": "Every session, password, token and agent credential, the current installation token included.",
   "backups.restoreEffect.keeps": "Keeps",
-  "backups.restoreEffect.keeps.what": "The current installation token and startup parameters.",
+  "backups.restoreEffect.keeps.what": "The startup parameters. The controller stays stopped until the operator resumes it on the host with auth fence.",
 };
 
 export const backups = { pl, en };

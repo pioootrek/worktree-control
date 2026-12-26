@@ -1,7 +1,7 @@
 "use client";
 
 import { ChevronDown, Plus, RefreshCw, RotateCcw } from "lucide-react";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { FilterSelect } from "@/components/filter-select";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -12,17 +12,29 @@ import { Label } from "@/components/ui/label";
 import { Value } from "@/components/value";
 import { Verdict } from "@/components/verdict";
 import { formatAge, ViewEmpty, ViewLoading } from "@/components/view-state";
+import { backupOperation, ProjectReadError } from "@/features/projects/project-reads-client";
 import { formatBytes } from "@/features/telemetry/telemetry-model";
 import { useI18n } from "@/i18n/provider";
 import { readStoredValue, writeStoredValue } from "@/lib/browser-storage";
 import { cn } from "@/lib/utils";
-import type { BackupCommand, BackupEntry, BackupOperation, BackupOverview, RestoreOperation, RestorePreview } from "@/shared/contracts/backups";
-import { backupCommandSchema } from "@/shared/contracts/backups";
+import { RESTORE_CONFIRMATION } from "@/shared/contracts/backup-operations";
+import type { BackupJobDto, BackupResult, RestoreJobDto } from "@/shared/contracts/backup-results";
+import { backupIdSchema } from "@/shared/contracts/backups";
 
-import { BackupClientError, backupRequest } from "./backup-client";
-import { backupVerdict, type CopyFilter, filterCopies, formatInterval, lastGoodCopy } from "./backup-model";
+import { type BackupEntry, type BackupOverview, backupVerdict, type CopyFilter, filterCopies, formatInterval, lastGoodCopy } from "./backup-model";
 
-const STORAGE_NAME = "backup-request";
+const STORAGE_NAME = "backup-operation";
+/** A create or restore under its key, kept for the tab until its outcome is known. */
+type SavedRequest = { request: "create"; idempotencyKey: string } | { request: "restore"; backupId: string; idempotencyKey: string };
+
+function savedRequest(raw: unknown): SavedRequest | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const { request, backupId, idempotencyKey } = raw as Record<string, unknown>;
+  if (typeof idempotencyKey !== "string" || !/^[a-f0-9]{48}$/.test(idempotencyKey)) return null;
+  if (request === "create") return { request, idempotencyKey };
+  const copy = request === "restore" ? backupIdSchema.safeParse(backupId) : null;
+  return copy?.success ? { request: "restore", backupId: copy.data, idempotencyKey } : null;
+}
 // The local dashboard also supports HTTP, where randomUUID is unavailable.
 const requestKey = () => Array.from(crypto.getRandomValues(new Uint8Array(24)), byte => byte.toString(16).padStart(2, "0")).join("");
 const focusNode = (node: HTMLElement | null) => { node?.focus(); };
@@ -31,8 +43,9 @@ const focusNode = (node: HTMLElement | null) => { node?.focus(); };
 export function BackupsSection({ token }: { token: string }) {
   const { t, locale } = useI18n();
   const [overview, setOverview] = useState<(BackupOverview & { readAt: number }) | null>(null);
-  const [preview, setPreview] = useState<RestorePreview | null>(null);
-  const [operation, setOperation] = useState<BackupOperation | RestoreOperation | null>(null);
+  const credential = useMemo(() => ({ kind: "installation" as const, token }), [token]);
+  const [preview, setPreview] = useState<BackupResult<"backup.preview"> | null>(null);
+  const [operation, setOperation] = useState<BackupJobDto | RestoreJobDto | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [filter, setFilter] = useState<CopyFilter>("all");
@@ -41,35 +54,37 @@ export function BackupsSection({ token }: { token: string }) {
   const filterPlace = useRef<HTMLDivElement>(null);
   const busy = useRef(false);
   const generation = useRef(0);
-  const saved = useRef<BackupCommand | null>(null);
-  const [retry, setRetry] = useState<BackupCommand | null>(null);
+  const saved = useRef<SavedRequest | null>(null);
+  const [retry, setRetry] = useState<SavedRequest | null>(null);
   const takeFocusBack = useCallback((node: HTMLElement | null) => {
     if (!node) return;
     node.focus();
     setPreviewed(null);
   }, []);
   const fail = useCallback((cause: unknown) => {
-    const code = cause instanceof BackupClientError ? (cause.status === 403 ? "backup_forbidden" : cause.code) : "disconnected";
-    if (code === "backup_forbidden") { setOverview(null); setPreview(null); setOperation(null); setRetry(null); setPreviewed(null); }
-    setError(t(code === "backup_forbidden" ? "backups.forbidden" : code === "backup_busy" ? "backups.busy" : code === "disconnected" ? "backups.disconnected" : "backups.failed"));
+    const refused = cause instanceof ProjectReadError ? cause : null;
+    const denied = refused !== null && (refused.status === 401 || refused.status === 403);
+    if (denied) { setOverview(null); setPreview(null); setOperation(null); setRetry(null); setPreviewed(null); }
+    setError(t(denied ? "backups.forbidden" : refused?.category === "busy" ? "backups.busy"
+      : refused === null || refused.status === 0 ? "backups.disconnected" : "backups.failed"));
   }, [t]);
   const load = useCallback(async () => {
-    const data = await backupRequest<BackupOverview>(token);
+    const data = await backupOperation(credential, "backup.overview", {});
     const input = saved.current;
-    let status: BackupOperation | RestoreOperation | null = null;
-    let statusError: BackupClientError | null = null;
-    if (input && (input.action === "create" || input.action === "restore")) {
+    let status: BackupJobDto | RestoreJobDto | null = null;
+    let statusError: ProjectReadError | null = null;
+    if (input) {
       try {
-        status = await backupRequest<BackupOperation | RestoreOperation>(token, { action: "status", idempotencyKey: input.idempotencyKey, ...(input.action === "restore" ? { backupId: input.backupId } : {}) });
+        status = await backupOperation(credential, "backup.status", { request: input.request, idempotencyKey: input.idempotencyKey });
       } catch (cause) {
-        // A pre-admission failure has no receipt. Keep the authorized catalog
-        // and original command available for an explicit retry, without success.
-        if (!(cause instanceof BackupClientError) || cause.status !== 404 || cause.code !== "backup_invalid") throw cause;
+        // A request refused before it was accepted has no record. Keep the catalogue
+        // and the original request for an explicit retry, without success.
+        if (!(cause instanceof ProjectReadError) || cause.status !== 404) throw cause;
         statusError = cause;
       }
     }
     return { data: { ...data, readAt: Date.now() }, status, input, statusError };
-  }, [token]);
+  }, [credential]);
   const apply = useCallback((result: Awaited<ReturnType<typeof load>>) => {
     setOverview(result.data); setOperation(result.status); setRetry(result.input); setError(null);
     if (result.statusError) fail(result.statusError);
@@ -84,30 +99,34 @@ export function BackupsSection({ token }: { token: string }) {
     try {
       const value = readStoredValue(window.sessionStorage, STORAGE_NAME);
       const stored = value ? JSON.parse(value) : null;
-      const parsed = stored?.credential === token.slice(0, 40) ? backupCommandSchema.safeParse(stored.input) : null;
-      saved.current = parsed?.success ? parsed.data : null;
+      saved.current = stored?.credential === token.slice(0, 40) ? savedRequest(stored.input) : null;
     } catch { saved.current = null; }
     let disposed = false;
     void load().then(result => { if (!disposed && generation.current === current) apply(result); }, cause => { if (!disposed && generation.current === current) fail(cause); });
     return () => { disposed = true; };
   }, [token, load, apply, fail]);
-  const submit = async (input: BackupCommand, retain = false) => {
+  const run = async (work: (current: () => boolean) => Promise<void>) => {
     if (busy.current) return;
     busy.current = true; setPending(true); setError(null);
-    const current = generation.current;
-    try {
-      if (retain) { saved.current = input; setRetry(input); writeStoredValue(window.sessionStorage, STORAGE_NAME, JSON.stringify({ credential: token.slice(0, 40), input })); }
-      if (input.action === "preview") {
-        const data = await backupRequest<RestorePreview>(token, input);
-        if (generation.current === current) { setPreview(data); setPreviewed(input.backupId); }
-      } else {
-        const data = await backupRequest<BackupOperation | RestoreOperation>(token, input);
-        if (generation.current === current) { setOperation(data); setPreview(null); }
-        if (input.action === "create") await refresh();
-      }
-    } catch (cause) { if (generation.current === current) fail(cause); }
+    const started = generation.current;
+    const current = () => generation.current === started;
+    try { await work(current); }
+    catch (cause) { if (current()) fail(cause); }
     finally { busy.current = false; setPending(false); }
   };
+  const showPreview = (backupId: string) => run(async current => {
+    const data = await backupOperation(credential, "backup.preview", { backupId });
+    if (current()) { setPreview(data); setPreviewed(backupId); }
+  });
+  const submit = (input: SavedRequest) => run(async current => {
+    saved.current = input; setRetry(input);
+    writeStoredValue(window.sessionStorage, STORAGE_NAME, JSON.stringify({ credential: token.slice(0, 40), input }));
+    const options = { idempotencyKey: input.idempotencyKey };
+    const data = input.request === "create" ? await backupOperation(credential, "backup.create", {}, options)
+      : await backupOperation(credential, "backup.restore", { backupId: input.backupId, confirmation: RESTORE_CONFIRMATION }, options);
+    if (current()) { setOperation(data); setPreview(null); }
+    if (input.request === "create") await refresh();
+  });
 
   const readAt = overview?.readAt ?? 0;
   const date = (value: string | null) => value ? new Date(value).toLocaleString(locale) : t("backups.unknown");
@@ -126,16 +145,16 @@ export function BackupsSection({ token }: { token: string }) {
         <RestorePreviewPanel key={preview.backup.id} backup={preview.backup} pending={pending}
           when={preview.backup.createdAt ? `${date(preview.backup.createdAt)} (${age(preview.backup.createdAt)})` : t("backups.unknown")}
           onCancel={() => setPreview(null)}
-          onConfirm={() => void submit({ action: "restore", backupId: preview.backup.id, idempotencyKey: requestKey(), confirmation: "replace-entire-installation" }, true)} />
+          onConfirm={() => void submit({ request: "restore", backupId: preview.backup.id, idempotencyKey: requestKey() })} />
       ) : (
         <>
           {overview && <BackupState overview={overview} />}
           <div className="flex flex-wrap items-center gap-2">
-            {overview?.policy.uiActions.includes("create") && (
-              <Button type="button" disabled={pending || overview.maintenance} onClick={() => void submit({ action: "create", idempotencyKey: requestKey() }, true)}><Plus aria-hidden />{t("backups.create")}</Button>
+            {overview?.policy.networkActions.includes("create") && (
+              <Button type="button" disabled={pending} onClick={() => void submit({ request: "create", idempotencyKey: requestKey() })}><Plus aria-hidden />{t("backups.create")}</Button>
             )}
-            {retry && (retry.action === "create" || retry.action === "restore") && (
-              <Button type="button" variant="outline" disabled={pending} onClick={() => void submit(retry, true)}><RotateCcw aria-hidden />{t("backups.retry")}</Button>
+            {retry && (
+              <Button type="button" variant="outline" disabled={pending} onClick={() => void submit(retry)}><RotateCcw aria-hidden />{t("backups.retry")}</Button>
             )}
             <Button type="button" variant="outline" disabled={pending} onClick={() => void refresh()}><RefreshCw aria-hidden />{t("backups.refresh")}</Button>
             {overview && (overview.copies.length > 1 || filter !== "all") && (
@@ -145,13 +164,12 @@ export function BackupsSection({ token }: { token: string }) {
               </div>
             )}
           </div>
-          {overview?.maintenance && <p className="text-muted-foreground">{t("backups.busy")}</p>}
           {!overview && !error && <ViewLoading shape="table" />}
           {overview && (overview.copies.length === 0 ? <ViewEmpty title={t("backups.empty")} description={t("backups.emptyHelp")} /> : (
             <CopyList copies={filterCopies(overview.copies, filter)} previewed={previewed} onReturn={takeFocusBack} date={date} age={age}
               onClearFilter={() => { setFilter("all"); filterPlace.current?.querySelector("button")?.focus(); }}
-              onRestore={overview.policy.uiActions.includes("restore") ? id => void submit({ action: "preview", backupId: id }) : undefined}
-              restoreDisabled={pending || overview.maintenance} />
+              onRestore={overview.policy.networkActions.includes("restore") ? id => void showPreview(id) : undefined}
+              restoreDisabled={pending} />
           ))}
           {overview && <ServicePolicy overview={overview} date={date} />}
         </>

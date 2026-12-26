@@ -46,6 +46,10 @@ import {
   isUserBackupOperationId, parseUserBackupInput, userBackupMutationIds,
   type UserBackupInput, type UserBackupMutationId, type UserBackupOperationId,
 } from "@/shared/contracts/user-backup-operations";
+import {
+  backupMutationIds, isBackupOperationId, parseBackupInput, type BackupInput, type BackupMutationId, type BackupOperationId,
+} from "@/shared/contracts/backup-operations";
+import { BACKUP_OVERVIEW_BYTES, decodeBackupResult, type BackupResult } from "@/shared/contracts/backup-results";
 import { decodeUserBackupResult, USER_BACKUP_OVERVIEW_BYTES, USER_EXPORT_RESPONSE_BYTES, type UserBackupResult } from "@/shared/contracts/user-backup-results";
 import { pageLargeRequests, type LargeRequestPriority } from "@/features/projects/large-request-gate";
 import { knowledgeThreadContentConfirms, knowledgeWriteConfirmationFault } from "@/features/knowledge/knowledge-write-confirmation";
@@ -247,6 +251,9 @@ import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attach
  * Export schedules (D3-10). `userBackupOperation` sends one of the seven operations of the schedules, their results
  * and the recovery of files: the five reads under the read rules, the two writes under the single-send and key rules of
  * a project mutation. `user_backup.artifact` alone answers with content, which nothing here keeps.
+ *
+ * Installation backups (D3-11). `backupOperation` sends one of their nine operations a listener serves: the reads and
+ * the preview under the read rules, the four writes under the single-send and key rules of a project mutation.
  *
  * Nothing here sends to the retired `/api/knowledge` route: every request is
  * `POST /api/operations/{id}`. `tabCoordinationEnd` gives the handle's end
@@ -534,7 +541,7 @@ export async function openEventStream(credential: ProjectReadCredential, signal:
  */
 async function post(prepared: Prepared,
   operation: ProjectReadOperationId | CoordinationOperationId | KnowledgeOperationId | ProjectMutationId | ClaimOperationId | RuntimeOperationId | ConfigurationOperationId
-    | TestRunOperationId | SystemOperationId | VaultOperationId | UserBackupOperationId,
+    | TestRunOperationId | SystemOperationId | VaultOperationId | UserBackupOperationId | BackupClientOperationId,
   input: object,
   signal: AbortSignal | undefined,
   options: { presentation?: string; mutation?: boolean; idempotencyKey?: string; serialized?: string; responseBytes?: number } = {}): Promise<unknown> {
@@ -2022,6 +2029,70 @@ export async function userBackupOperation<N extends UserBackupOperationId>(crede
     }
   }, write);
   // The two answers with a bound of their own are the large ones.
+  return responseBytes === undefined ? send() : pageLargeRequests.run(priority, signal, send);
+}
+
+// Installation backups (D3-11) ----------------------------------------------------
+
+/** `backup.remote_rebind` needs a stopped controller, so no listener serves it. */
+export type BackupClientOperationId = Exclude<BackupOperationId, "backup.remote_rebind">;
+export type BackupClientMutationId = Exclude<BackupMutationId, "backup.remote_rebind">;
+
+export function isBackupMutationId(operation: unknown): operation is BackupClientMutationId {
+  return operation !== "backup.remote_rebind" && typeof operation === "string" && (backupMutationIds as readonly string[]).includes(operation);
+}
+
+/**
+ * The checked copy of a backup answer for the parsed request: `decodeBackupResult` decides its shape, and the answer
+ * must be about the copy, the request or the generation asked for.
+ */
+function backupAnswer<N extends BackupClientOperationId>(operation: N, request: BackupInput<N>, answer: unknown): BackupResult<N> {
+  let result: BackupResult<N>;
+  try { result = decodeBackupResult(operation, answer); } catch { throw malformed(); }
+  const sent = request as { backupId?: string; operationId?: string; request?: string; generation?: number };
+  const got = result as { backup?: { id: string }; backupId?: string | null; operationId?: string; kind?: string; retryGeneration?: number };
+  if (sent.backupId !== undefined && (got.backup?.id ?? got.backupId) !== sent.backupId) throw mismatched();
+  if (sent.operationId !== undefined && got.operationId !== sent.operationId) throw mismatched();
+  if (sent.request !== undefined && got.kind !== sent.request) throw mismatched();
+  // A repeated generation answers with the transfer as it is now, which a later retry may have moved on.
+  if (sent.generation !== undefined && (got.retryGeneration ?? 0) < sent.generation) throw mismatched();
+  return result;
+}
+
+/**
+ * One operation of the installation backups (D3-11) as `POST /api/operations/<id>`, under the same credential, bounds
+ * and tab coordination as every other request here. The input must pass the shared `parseBackupInput`.
+ *
+ * A read never carries a key as the request's own: `backup.status` names an earlier request's key in its input. A write
+ * takes at most one, is sent at most once and reports an unclassified failure after sending with the effect `unknown`.
+ * A preview and a restore verify the whole copy first and may take minutes. The overview takes one of the page's large
+ * slots.
+ */
+export async function backupOperation<N extends BackupClientOperationId>(credential: ProjectReadCredential, operation: N, input: object,
+  options: { idempotencyKey?: string; signal?: AbortSignal; tab?: TabCoordination; priority?: LargeRequestPriority } = {}): Promise<BackupResult<N>> {
+  const prepared = prepare(credential);
+  if (!isBackupOperationId(operation) || (operation as string) === "backup.remote_rebind") throw localError("unknown_operation");
+  const raw = plainInput(input);
+  const { idempotencyKey: key, signal, tab, priority = "high" } = options;
+  const write = isBackupMutationId(operation);
+  if (write && Object.prototype.hasOwnProperty.call(raw, "idempotencyKey")) throw localError("invalid_input");
+  if (key !== undefined && (!write || typeof key !== "string" || !IDEMPOTENCY_KEY.test(key))) throw localError("invalid_idempotency_key");
+  let serialized: string;
+  // The parsed body as sent: the answer is confirmed against it, never against `raw`, which the caller may change.
+  let request: BackupInput<N>;
+  try { serialized = JSON.stringify(raw); request = parseBackupInput<N>(operation, JSON.parse(serialized)); } catch { throw localError("invalid_input"); }
+  const responseBytes = operation === "backup.overview" ? BACKUP_OVERVIEW_BYTES : undefined;
+  const send = () => coordinated(prepared, tab, signal, async presentation => {
+    try {
+      const answer = await post(prepared, operation, raw, signal, {
+        ...(presentation === undefined ? {} : { presentation }), ...(write ? { mutation: true } : {}),
+        ...(key === undefined ? {} : { idempotencyKey: key }), serialized, ...(responseBytes === undefined ? {} : { responseBytes }),
+      });
+      return backupAnswer(operation, request, answer);
+    } catch (error) {
+      throw write ? sentWriteFailure(error) : error;
+    }
+  }, write);
   return responseBytes === undefined ? send() : pageLargeRequests.run(priority, signal, send);
 }
 

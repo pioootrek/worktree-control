@@ -1,6 +1,9 @@
 import type { VerdictTone } from "@/components/verdict";
 import type { Locale } from "@/i18n/messages";
-import type { BackupEntry, BackupOverview } from "@/shared/contracts/backups";
+import type { BackupCopyDto, BackupResult } from "@/shared/contracts/backup-results";
+
+export type BackupEntry = BackupCopyDto;
+export type BackupOverview = BackupResult<"backup.overview">;
 
 /** The newest copy that this version can restore and that passed its verification. */
 export function lastGoodCopy(copies: readonly BackupEntry[]): (BackupEntry & { createdAt: string }) | null {

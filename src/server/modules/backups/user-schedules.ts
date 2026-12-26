@@ -14,6 +14,7 @@ import { readRecord, writeRecord, recordHash } from "./records";
 import { ledgerSchema, type ScheduleLedger, type StoredExecution, type StoredSchedule } from "./user-schedule-ledger";
 import { migrateUserSchedules, legacyLedgerSchemas } from "./user-schedule-migration";
 import { UserBackupError, userBackupPolicySchema, type UserBackupPolicy } from "./user-policy";
+import { ownerKey } from "./backup-owner";
 
 const MAX_SCHEDULES = 256;
 const RECENT_EXECUTIONS = 50;
@@ -270,7 +271,6 @@ export class UserSchedules {
   private arm(): void { if (this.closed) return; this.timer = setTimeout(() => this.scheduledTick(), 1000); this.timer.unref(); }
 }
 
-function ownerKey(owner: ScheduleOwner): string { return owner.kind === "account" ? `account:${owner.accountId}` : owner.kind; }
 function reasonOf(error: unknown): UserExportReason {
   if (error instanceof Suspension) return error.reason;
   if (error instanceof UserBackupError) return error.code === "missing" || error.code === "owner" ? "failed" : error.code;

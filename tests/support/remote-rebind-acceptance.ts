@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { BackupOperation } from "../../src/shared/contracts/backups";
+import type { BackupJobDto as BackupOperation } from "../../src/shared/contracts/backup-results";
 import type { RemoteBackupStatus } from "../../src/server/modules/backups";
 import { startControllerFixture, waitFor } from "./controller-fixture";
 import { realResticAvailable, resticFixture } from "./restic-fixture";

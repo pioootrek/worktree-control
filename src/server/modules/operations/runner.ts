@@ -584,6 +584,12 @@ const RECHECKED_MUTATIONS: ReadonlySet<string> = new Set(["test_run.cancel", "go
  * D3-7, D3-8a: the mutations whose accepted work starts later, in its owner's
  * own admission. Only these receive `AdmittedCommitScope.workDispatch`.
  */
+/** D3-11: an accepted copy or restore is found again by the key of its request, so its handler gets the runner's key or a fresh one. */
+const REQUEST_KEY_MUTATIONS: ReadonlySet<string> = new Set(["backup.create", "backup.restore"]);
+/** Idle effects with a declared commit point and no lease, besides the administrative stop: each owns its exclusion itself. */
+const UNLEASED_IDLE_MUTATIONS: ReadonlySet<string> = new Set(["test_run.admin_stop", "backup.restore", "backup.remote_rebind"]);
+/** Queries bounded by their own `timeoutMs` alone: checking a whole copy takes longer than the runtime's query deadline. */
+const LONG_QUERIES: ReadonlySet<string> = new Set(["backup.preview"]);
 const DEFERRED_WORK_MUTATIONS: ReadonlySet<string> = new Set(["test_run.enqueue", "storage.refresh", "godot_web.rebuild"]);
 /**
  * D3-5: the claim releases, whose admitted effect commits at entry and which
@@ -1577,11 +1583,12 @@ export class OperationRunner {
    * suspended through `idle`, so other admissions, provider borrows included,
    * proceed while the work waits. Runs the work once.
    */
-  private queryRun<R>(operation: object, definition: QueryDefinition<unknown>, plan: unknown,
+  private queryRun<R>(operation: { readonly id: string }, definition: QueryDefinition<unknown>, plan: unknown,
     signal: AbortSignal | undefined): Promise<{ ok: true; value: R } | { ok: false; error: unknown }> {
     return this.runtime.admission.idle(async (): Promise<{ ok: true; value: R } | { ok: false; error: unknown }> => {
       const controller = new AbortController();
-      const limit = Math.min(definition.timeout ?? Number.POSITIVE_INFINITY, this.runtime.queryDeadlineMs ?? 30_000);
+      const ceiling = this.runtime.queryDeadlineMs ?? 30_000;
+      const limit = LONG_QUERIES.has(operation.id) ? definition.timeout ?? ceiling : Math.min(definition.timeout ?? Number.POSITIVE_INFINITY, ceiling);
       let timedOut = false;
       const onAbort = () => controller.abort();
       signal?.addEventListener("abort", onAbort, { once: true });
@@ -1811,16 +1818,16 @@ export class OperationRunner {
     if (recheckAtCommit && (plan.mode !== "admitted" || plan.commitPoint !== "declared" || (acquiringWrite ? typeof method !== "function" : method !== undefined))) {
       throw new OperationError("internal", "invalid_operation");
     }
-    const adminStop = id === "test_run.admin_stop";
-    if (adminStop) {
+    const unleased = typeof id === "string" && UNLEASED_IDLE_MUTATIONS.has(id);
+    if (unleased) {
       if (plan.mode !== "idle" || plan.commitPoint !== "declared" || method !== undefined) throw new OperationError("internal", "invalid_operation");
     }
     // D3-2c: the upload checks its authority around its commit point inside one admitted phase, so any other shape fails closed.
     const attachment = id === ATTACHMENT_UPLOAD;
     if (attachment && (plan.mode !== "admitted" || plan.commitPoint !== "declared")) throw new OperationError("internal", "invalid_operation");
-    // The administrative stop joins the job owner's own serialization. Only lifecycle mutations take an idle lease.
+    // The administrative stop joins the job owner's own serialization, a restore the one of the backups. Only lifecycle mutations take an idle lease.
     const lifecycle = lifecycleShape(id, plan);
-    if (admittedOnly && plan.mode === "idle" && !adminStop && (!lifecycle || typeof method !== "function")) throw new OperationError("internal", "invalid_operation");
+    if (admittedOnly && plan.mode === "idle" && !unleased && (!lifecycle || typeof method !== "function")) throw new OperationError("internal", "invalid_operation");
     let acquire: MutationPlan<I>["acquire"] = null;
     if (admittedOnly && method !== undefined) {
       // D3-3a, D3-4: a wait before a synchronous admitted declared effect of the acquiring mutations; D3-5: before the
@@ -2208,6 +2215,7 @@ export class OperationRunner {
         throw classifyBeforeCommit(crossing.refusal ?? error);
       };
       const closed = () => new OperationError("internal", "effect_scope_closed");
+      const requestKey = REQUEST_KEY_MUTATIONS.has(operation.id) ? { requestKey: idempotencyKey ?? randomUUID() } : {};
       /** `EffectScope.transition`: records a result for a declared slot, past the commit point and before settling. */
       const transition = (name: string, result: TransitionResult): void => {
         if (crossing.closed) throw closed();
@@ -2391,7 +2399,7 @@ export class OperationRunner {
               };
               const dispatch = DEFERRED_WORK_MUTATIONS.has(operation.id) ? this.workDispatch(context, gate, phase.resources, idempotencyKey) : undefined;
               const scope = plan.commitPoint === "declared"
-                ? Object.freeze({ ...base, commit: admittedCommit, ...(attachment ? { recheckAttachment: recheckAdmitted } : {}),
+                ? Object.freeze({ ...base, commit: admittedCommit, ...requestKey, ...(attachment ? { recheckAttachment: recheckAdmitted } : {}),
                   ...(dispatch ? { workDispatch: dispatch } : {}) })
                 : Object.freeze(base);
               let value: unknown;
@@ -2466,7 +2474,7 @@ export class OperationRunner {
               ...this.scope(phase, signal, { open: false }), transition, recheck: recheck as IdleEffectScope["recheck"], decideNow,
             };
             const audit = operation.id === "test_run.admin_stop" ? { adminRequestId: idempotencyKey ?? randomUUID() } : {};
-            const scope = plan.commitPoint === "declared" ? Object.freeze({ ...base, commit, ...audit }) : Object.freeze(base);
+            const scope = plan.commitPoint === "declared" ? Object.freeze({ ...base, commit, ...audit, ...requestKey }) : Object.freeze(base);
             if (!delivery) {
               await idleWithCompletion(admission, async () => {
                 let value: R;

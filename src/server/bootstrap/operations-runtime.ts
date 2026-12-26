@@ -6,12 +6,12 @@ import { AuthenticationProviderError, type VerifiedProviderSession } from "../mo
 import {
   AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createAccountProviderOperations, createAccountTokenOperations,
   createConfigurationOperations, createCoordinationOperations, createEventsSubscribe, createKnowledgeAttachmentOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectMutations, createProjectReads, createProjectTransferOperations, createProjectWait,
-  createRoleOperations, createRuntimeOperations, createSystemOperations, createTestRunOperations, createUserBackupOperations, createVaultOperations, InstallationVerifier, OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
+  createBackupOperations, createRoleOperations, createRuntimeOperations, createSystemOperations, createTestRunOperations, createUserBackupOperations, createVaultOperations, InstallationVerifier, OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
   sqliteGrants, SqliteResourceResolver, admissionFailureOf, classify, coordinationFacts, currentAuthorityWithCredential, mintOfflineContext, publicError,
   resolveAcceptance,
   type AccountProviderPort, type Actor, type AuthenticationContext, type CoordinationKind, type CoordinationPresentation, type CoordinationPurpose,
   type CoordinationRow, type EventSource, type ListenerBoundary, type OperationRuntime, type PresentedCredentials,
-  type ProviderDecisionPhase, type RegistrationPlacementReader, type SystemOperationPorts, type TestRunOperationPorts, type UserBackupOperationPorts, type VaultOperationPorts, type WorktreeGit,
+  type BackupOperationPorts, type ProviderDecisionPhase, type RegistrationPlacementReader, type SystemOperationPorts, type TestRunOperationPorts, type UserBackupOperationPorts, type VaultOperationPorts, type WorktreeGit,
 } from "../modules/operations";
 import { StatusWaitPool } from "../modules/status";
 import { authenticationModes, type AuthenticationMode, type ListenerKind, type PublicOperationError } from "../../shared/contracts/operations";
@@ -192,6 +192,8 @@ export interface OperationsRuntimeOptions {
   vault?: VaultOperationPorts;
   /** The online controller's export schedules, their files and the recovery of those files (D3-10). Partial compositions fail closed. */
   userBackups?: UserBackupOperationPorts;
+  /** The controller's backups of the whole installation (D3-11); `launchRestore` starts an accepted restore, and does nothing without one. Partial compositions fail closed. */
+  backups?: { ports: BackupOperationPorts; launchRestore(): void };
   /** The online controller's event hub (D3-8b). Absent: `events.subscribe` stays registered and refuses as `stream_closed`. */
   events?: EventSource;
 }
@@ -373,6 +375,7 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   for (const operation of Object.values(createSystemOperations(options.system))) registry.register(operation);
   for (const operation of Object.values(createVaultOperations(options.vault))) registry.register(operation);
   for (const operation of Object.values(createUserBackupOperations(options.userBackups))) registry.register(operation);
+  for (const operation of Object.values(createBackupOperations(options.backups?.ports))) registry.register(operation);
   registry.register(createEventsSubscribe({ source: options.events ?? { subscribe: () => "closed" }, resolver: runtime.resolver }));
   // The project and registration mutations (D3-3b): the six D3-3a definitions over bootstrap's ports, in every supported
   // mode; each excludes the worker listener. Without configured options they stay registered and refuse unavailable.
@@ -789,6 +792,12 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
     awaitProviderSessionEligibility,
     resolveSession,
     requestBudget: options.requestBudget,
+    /**
+     * A transport calls it once a request of `operationId` and its response
+     * have settled, delivered or not. An accepted restore stops the
+     * controller, so it starts only after its answer.
+     */
+    settled(operationId: string): void { if (operationId === "backup.restore") options.backups?.launchRestore(); },
     /**
      * See `largeRequestCredentials` above: `listener` is `api` or `mcp` (any
      * other is refused), `presented` the request's raw credentials, and

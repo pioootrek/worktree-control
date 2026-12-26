@@ -25,7 +25,7 @@ import { assessReconciledReceipts, remoteExecutionSettled } from "./remote-execu
 import { controllerRestoreBoundary } from "../server/restore-requests";
 import { parseUserBackupOptions } from "./user-backup-options";
 import { UserSchedules, BackupOperations, RestoreOperations, recoverBackupHandoff, finishBackupHandoff, assertBackupHandoffCompleted } from "../server/modules/backups";
-import { backupAdminHandler } from "../server/backup-admin";
+import { backupOwnerPermitted, backupPorts } from "../server/bootstrap/backups";
 import { parseBackupPolicyOptions, validateBackupPolicyDestination } from "./backup-policy-options";
 import { parseRemoteBackupOptions } from "./remote-backup-options";
 import { ResticBackupTransport } from "../server/infrastructure/backups";
@@ -56,7 +56,7 @@ import { retainAuthenticationOwnership } from "../server/bootstrap/authenticatio
 import { ProviderAdminError, providerAdminErrorBody } from "../server/modules/authentication";
 import { bootstrapInstallationToken, bootstrapServiceInstallationToken } from "./first-run-token";
 import { parseSandboxArgs, runSandboxCommand } from "./sandbox";
-import { runBackupCommand } from "./backup-management";
+import { backupWrite, runBackupCommand } from "./backup-commands";
 import { runBackupMonitor } from "./backup-monitor";
 import { pairingUrl } from "./pairing-url";
 import { runDoctorCommand } from "./project-management";
@@ -136,6 +136,12 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   if (command === "vault") {
     sessionOutput = vaultWrite(process.argv[3]) ? createThreadsCreateOutput() : createSessionDescribeOutput();
     await runVaultCommand(process.argv.slice(3), sessionOutput);
+    return;
+  }
+  if (command === "backup" && process.argv[3] !== "monitor") {
+    const args = process.argv.slice(3);
+    sessionOutput = backupWrite(args) ? createThreadsCreateOutput() : createSessionDescribeOutput();
+    await runBackupCommand(args, sessionOutput);
     return;
   }
   if (command === "user-backup") {
@@ -280,7 +286,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   const paths = knowledgeArgs
     ? resolveAppPaths(knowledgeArgs.dataDir, knowledgeArgs.stateDir)
     : resolveAppPaths(option("--data-dir"), option("--state-dir"));
-  if (["remote-verification", "knowledge", "auth", "backup", "doctor"].includes(command) || (command === "config" && process.argv[3] === "mcp")) assertBackupHandoffCompleted(paths.databasePath);
+  if (["remote-verification", "knowledge", "auth", "doctor"].includes(command) || (command === "config" && process.argv[3] === "mcp")) assertBackupHandoffCompleted(paths.databasePath);
   if (command === "config" && process.argv[3] === "path") {
     writeCliLine(paths.databasePath);
     return;
@@ -303,10 +309,6 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   }
   if (command === "remote-verification") {
     await runRemoteVerificationCommand(withoutPathOptions(process.argv.slice(3)), paths, writeCliLine);
-    return;
-  }
-  if (command === "backup") {
-    await runBackupCommand(withoutPathOptions(process.argv.slice(3)), paths, packageJson.version, writeCliLine);
     return;
   }
   if (command === "doctor") {
@@ -382,7 +384,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     backups = new BackupOperations(backupPolicy, {
       databasePath: paths.databasePath, attachmentDirectory: paths.knowledgeAttachmentDirectory, applicationVersion: packageJson.version,
       source: store, estimateBytes: () => store.backupEstimateBytes(),
-      authorize: actor => authentication.isCurrentInstallationActor(actor), maintenance: () => maintenance,
+      permitted: backupOwnerPermitted(store, () => authentication.mode()), maintenance: () => maintenance,
       remoteTransport: remoteBackup.loaded ? new ResticBackupTransport(remoteBackup.loaded) : undefined,
       admission: store.admission,
     });
@@ -483,6 +485,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
       execute();
       await main(controllerLock);
     },
+    refused: (operationId, reason) => logs.controller("backup.restore_refused", { operationId, reason }),
     failure: createControllerRestoreFailure({
       shutdown: handoff => shutdown(handoff), controllerLock,
       report: message => console.error(message), exit: code => process.exit(code),
@@ -546,6 +549,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
       changed: events.publish }),
     vault: vaultPorts(store, devVault, events.publish),
     userBackups: userSchedules && userBackupPorts(store, userSchedules),
+    backups: { ports: backupPorts(backups, restores), launchRestore: () => restores.launch() },
     events,
     configuration: {
       vaultEntries: registrationId => devVault.configurationEntries(registrationId),
@@ -583,7 +587,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     authentication,
     browserAuthentication,
     publicOrigin,
-    backups, restores, maintenance: () => maintenance,
+    maintenance: () => maintenance,
     admission: store.admission,
     operations,
     operationsCookieBoundary: publicOrigin ? { origin: publicOrigin, cookieBytes: CONTROLLER_AUTHENTICATION_POLICY.limits.cookieBytes } : undefined,
@@ -643,10 +647,8 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
         logs.controller("authentication.policy_changed", { command, mode: authentication.mode() });
       },
     });
-    const backupHandler = backupAdminHandler(backups, restores);
     adminSocket = await listenAdminSocket(paths.adminSocketPath, body => {
       if (body && typeof body === "object" && "command" in body && body.command === "auth-provider") return providerAdministration.execute(body);
-      if (body && typeof body === "object" && "command" in body && (body.command === "backup" || body.command === "backup-remote" || body.command === "backup-monitor")) return backupHandler(body);
       if (maintenance) throw new Error("Controller is in maintenance.");
       return store.admission.run(() => authenticationHandler(body));
     }, operations);
