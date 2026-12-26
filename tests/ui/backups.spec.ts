@@ -908,6 +908,10 @@ test.describe("off this host", () => {
     await expect(page.getByText(en("backups.verdict.offHost", { age: "3 hours ago" }))).toHaveCount(0);
     await expect(layer).toHaveAttribute("data-tone", "idle");
     await expect(layer).toContainText(en("backups.layer.stale"));
+    // The next copy is due in hours, but a failure that passes is not left until then.
+    backups.override = null;
+    await expect(page.getByText(en("backups.verdict.offHost", { age: "3 hours ago" }))).toBeVisible({ timeout: 15_000 });
+    await expect(layer).toHaveAttribute("data-tone", "good");
   });
 });
 

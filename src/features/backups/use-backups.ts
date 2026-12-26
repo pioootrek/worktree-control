@@ -26,6 +26,8 @@ export interface BackupsRead extends State {
 
 /** A regained focus and a tab shown again come together, and may follow a read the user just asked for. */
 const FOCUS_REST_MS = 2_000;
+/** A failure that passes by itself, so the read is repeated. */
+const passes = (failure: BackupsFailure | null): boolean => failure?.read === "busy" || failure?.read === "unavailable";
 const failureOf = (cause: unknown): BackupsFailure => { if (cause instanceof BackupsFailure) return cause; throw cause; };
 
 /**
@@ -89,8 +91,8 @@ export function useBackups(session: BackupsSession, paused: boolean): BackupsRea
 
   useEffect(() => {
     if (paused) return;
-    const { overview, remote, failure } = state;
-    const passing = failure?.read === "busy" || failure?.read === "unavailable";
+    const { overview, remote, failure, remoteFailure } = state;
+    const passing = passes(failure) || (failure === null && passes(remoteFailure));
     const wait = passing ? slowing(attempt.current) : failure === null && overview !== null ? nextReadIn(overview, remote, Date.now(), attempt.current) : null;
     if (wait === null) return;
     const timer = window.setTimeout(() => {
