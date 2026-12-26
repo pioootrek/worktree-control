@@ -7,7 +7,8 @@ import { SystemRemoteVerificationWorkspacePreparer, SystemRemoteWorkerExecution 
 import type { SqliteStateStore } from "@/server/sqlite-store";
 import { ProjectTestCommandResolver } from "@/server/test-command";
 import type { TestJobManager } from "@/server/test-job-manager";
-import { createRemoteVerificationServer, HttpRemoteWorkerTransport } from "@/server/transports/remote-verification-http";
+import { createRemoteVerificationServer } from "@/server/transports/remote-verification-http";
+import { HttpRemoteWorkerTransport } from "@/server/transports/remote-worker-http";
 import type { OperationsHttpRuntime } from "@/server/transports/operations-http";
 import { readRemoteWorkerToken, type RemoteVerificationConfig } from "./remote-verification";
 
