@@ -3,7 +3,7 @@ import type { GitCommandAdmission, GitWorktreeReader } from "@/server/git-worktr
 import type { AuthenticationMode } from "@/server/modules/authentication";
 import type { LogWriter } from "@/server/log-writer";
 import type { ProjectLifecycle } from "@/server/modules/lifecycle";
-import { RemoteVerificationWorker, type WorkerRecoveryService } from "@/server/modules/remote-verification";
+import { RemoteVerificationWorker, type RemoteWorkerExchangeEvent, type WorkerRecoveryService } from "@/server/modules/remote-verification";
 import { SystemRemoteVerificationWorkspacePreparer, SystemRemoteWorkerExecution } from "@/server/infrastructure/git";
 import type { SqliteStateStore } from "@/server/sqlite-store";
 import { ProjectTestCommandResolver } from "@/server/test-command";
@@ -13,6 +13,17 @@ import { HttpRemoteWorkerTransport } from "@/server/transports/remote-worker-htt
 import type { OperationsHttpRuntime } from "@/server/transports/operations-http";
 import { readRemoteWorkerToken, type RemoteVerificationConfig } from "./remote-verification";
 import { assertWorkerListenerExposure } from "./worker-listener-exposure";
+
+const EXCHANGE_LOG_EVENTS = {
+  refused: "remote_verification.worker_exchange_refused",
+  unreachable: "remote_verification.worker_exchange_unreachable",
+  credential_unusable: "remote_verification.worker_credential_unusable",
+  restored: "remote_verification.worker_exchange_restored",
+  report_refused: "remote_verification.worker_report_refused",
+} as const satisfies Record<RemoteWorkerExchangeEvent["state"], string>;
+function logExchange(logs: Pick<LogWriter, "controller">, { state, ...details }: RemoteWorkerExchangeEvent): void {
+  logs.controller(EXCHANGE_LOG_EVENTS[state], details);
+}
 
 export function createRemoteVerificationRuntime(config: RemoteVerificationConfig | null, dependencies: {
   store: SqliteStateStore; mode: AuthenticationMode; logs: Pick<LogWriter, "controller">; jobs: TestJobManager; lifecycle: ProjectLifecycle; git: GitWorktreeReader; admission: GitCommandAdmission; recovery: WorkerRecoveryService;
@@ -35,7 +46,8 @@ export function createRemoteVerificationRuntime(config: RemoteVerificationConfig
   const worker = workerConfig ? new RemoteVerificationWorker(workerConfig.workerId, store.remoteConnection, jobs, id => store.getTestRun(id),
     new SystemRemoteWorkerExecution(workerConfig.workerId, workerConfig.mappings, store, lifecycle, git, new ProjectTestCommandResolver(),
       new SystemRemoteVerificationWorkspacePreparer(workerConfig.workspaceRoot, admission), workerConfig.workspaceRoot, recovery),
-    new HttpRemoteWorkerTransport(workerConfig.origin, workerConfig.workerId, credential, workerConfig.allowLoopbackHttpFixture), receipt => recovery.isReconciled(receipt), store.admission) : null;
+    new HttpRemoteWorkerTransport(workerConfig.origin, workerConfig.workerId, credential, workerConfig.allowLoopbackHttpFixture), receipt => recovery.isReconciled(receipt), store.admission,
+    undefined, event => logExchange(logs, event)) : null;
   return {
     listenerOpen: () => listener?.server.listening === true,
     stopOperations: () => listener?.stopOperations(),

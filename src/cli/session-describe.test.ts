@@ -766,6 +766,12 @@ describe("projects CLI mount (D2a)", () => {
       await runProjectsCommand(["status", "project-a"], f.paths, f.write);
       expect(JSON.parse(f.lines.pop()!)).toEqual(next);
     }
+    const worker = { workerId: "worker", name: "Builder", presetIds: ["node:test"], lastContactAt: null, connected: false, ready: true };
+    for (const workers of [[], [worker], [{ ...worker, accountId: null }, { ...worker, workerId: "worker-2", accountId: "agent" }]]) {
+      next = page([detail("r-2")], { compact: false, workers });
+      await runProjectsCommand(["status", "project-a"], f.paths, f.write);
+      expect(JSON.parse(f.lines.pop()!)).toEqual(next);
+    }
     const list = (projectId: string | null, registration: unknown) => ({ items: [{ projectId, name: "Alpha", status: projectId ? "active" : null,
       registrations: [registration], registrationsTruncated: false }], nextCursor: null });
     // Only a parentless item carries the placement detail, and it always does.
@@ -787,6 +793,8 @@ describe("projects CLI mount (D2a)", () => {
       ["a failure of a running server", [], page([{ ...failed, phase: "running" }], { compact: false })],
       ["a failed server without its failure", [], page([{ ...failed, failure: null }], { compact: false })],
       ["an unlisted failure code", [], page([{ ...failed, failure: { code: "other" } }], { compact: false })],
+      ["workers in a compact page", ["--compact"], page([], { workers: [worker] })],
+      ["an unknown field of a worker", [], page([], { compact: false, workers: [{ ...worker, executor: "installation" }] })],
       ["another project", ["--compact"], page([], { projectId: "project-b" })],
       ["the other form", ["--compact"], page([], { compact: false })],
       ["detail entries for a compact request", ["--compact"], page([detail("r-2")])],

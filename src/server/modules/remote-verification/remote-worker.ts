@@ -13,12 +13,29 @@ export interface RemoteWorkerExecution {
   /** Resolves local-only mapping and returns queue-owned, deferred preparation. */
   resolve(assignment: RemoteAssignment, receipt: WorkerReceipt, running: (evidence: Partial<RemoteWorkerReport>) => void): Promise<EnqueueTestInput>;
 }
+/** The public part of a refusal: codes, never the text of an answer. */
+interface PublicRefusal { status: number; category: string | null; reason: string | null }
+/**
+ * What an operator has to see of the exchange with the broker. `refused`,
+ * `unreachable` (no valid answer), `credential_unusable` and `restored` are
+ * told once per change of state; `report_refused` once per attempt.
+ */
+export type RemoteWorkerExchangeEvent =
+  | { state: "refused" } & PublicRefusal
+  | { state: "unreachable" } | { state: "credential_unusable" } | { state: "restored" }
+  | { state: "report_refused"; attemptId: string } & PublicRefusal;
 /** What the loop reads of a transport's error when the broker answered and refused. Anything else is a lost answer. */
-interface BrokerRefusal { status: number; retry: string | null; retryAfterSeconds: number | null }
+interface BrokerRefusal extends PublicRefusal { retry: string | null; retryAfterSeconds: number | null }
 function refusalOf(error: unknown): BrokerRefusal | null {
   if (!(error instanceof Error) || !("status" in error) || typeof error.status !== "number") return null;
-  const { retry, retryAfterSeconds } = error as Error & Partial<BrokerRefusal>;
-  return { status: error.status, retry: retry ?? null, retryAfterSeconds: retryAfterSeconds ?? null };
+  const { category, reason, retry, retryAfterSeconds } = error as Error & Partial<BrokerRefusal>;
+  return { status: error.status, category: category ?? null, reason: reason ?? null, retry: retry ?? null, retryAfterSeconds: retryAfterSeconds ?? null };
+}
+/** Any other error is named by a fixed code alone: its text can hold an address. */
+function exchangeFailure(error: unknown): RemoteWorkerExchangeEvent {
+  const refusal = refusalOf(error);
+  if (refusal) return { state: "refused", status: refusal.status, category: refusal.category, reason: refusal.reason };
+  return { state: error instanceof Error && "credentialUnusable" in error ? "credential_unusable" : "unreachable" };
 }
 /**
  * Repeating this report soon cannot succeed: not a missing or rotated
@@ -46,6 +63,9 @@ export class RemoteVerificationWorker {
   private readonly refused = new Map<string, { count: number; until: number }>();
   /** The broker asked for a pause of the whole exchange (`Retry-After` of a refused poll). */
   private pausedUntil = 0;
+  /** The failure of the last poll as it was told, or null while the broker answers. */
+  private failing: string | null = null;
+  private readonly refusalsTold = new Set<string>();
   private stopped = false;
   constructor(
     private readonly workerId: string,
@@ -58,6 +78,7 @@ export class RemoteVerificationWorker {
     /** Database phases are admitted one by one; polling, uploads and preparation hold no admission. */
     private readonly admission: DatabaseAdmission = directAdmission,
     private readonly now: () => number = () => performance.now(),
+    private readonly observe: (event: RemoteWorkerExchangeEvent) => void = () => undefined,
   ) {
     const savedReceipts = connection.receipts();
     if (hasUnconfirmedRemoteExecution(savedReceipts, run, reconciled)) jobs.blockAdmission("remote_execution_cleanup_unconfirmed");
@@ -103,10 +124,12 @@ export class RemoteVerificationWorker {
     });
     if (this.now() < this.pausedUntil) return;
     const poll = await this.transport.poll().catch((error: unknown) => {
+      this.follow(exchangeFailure(error));
       const seconds = refusalOf(error)?.retryAfterSeconds;
       if (seconds) this.pausedUntil = this.now() + Math.min(seconds * 1000, MAX_BACKOFF_MS);
       throw error;
     });
+    this.follow(null);
     for (const attemptId of poll.cancellations) {
       const receipt = await this.admitted(() => {
         const current = this.receipts.has(attemptId) ? this.connection.receipt(attemptId) : null;
@@ -168,11 +191,26 @@ export class RemoteVerificationWorker {
     if (failure) throw failure;
   }
 
+  /** Tells a changed state of the exchange. The same failure on every poll is told once. */
+  private follow(failure: RemoteWorkerExchangeEvent | null): void {
+    const next = failure && JSON.stringify(failure);
+    if (next === this.failing) return;
+    this.failing = next;
+    this.tell(failure ?? { state: "restored" });
+  }
+  private tell(event: RemoteWorkerExchangeEvent): void {
+    try { this.observe(event); } catch { /* Diagnostics never change the exchange. */ }
+  }
+
   /** Delays the next upload of one attempt after a refusal. Its evidence stays in the outbox until the broker takes it. */
   private postpone(attemptId: string, error: unknown): void {
     const refusal = refusalOf(error);
     if (!refusal) return;
     const previous = this.refused.get(attemptId)?.count ?? 0, final = definitive(refusal), count = final ? previous + 1 : previous;
+    if (final && !this.refusalsTold.has(attemptId)) {
+      this.refusalsTold.add(attemptId);
+      this.tell({ state: "report_refused", attemptId, status: refusal.status, category: refusal.category, reason: refusal.reason });
+    }
     const backoff = final ? REFUSAL_BACKOFF_MS * 2 ** Math.min(previous, 10) : 0;
     const delay = Math.min(Math.max(backoff, (refusal.retryAfterSeconds ?? 0) * 1000), MAX_BACKOFF_MS);
     if (delay) this.refused.set(attemptId, { count, until: this.now() + delay });
