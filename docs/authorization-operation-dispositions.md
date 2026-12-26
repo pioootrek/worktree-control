@@ -482,11 +482,11 @@ still requires an accepted method.
 | Id | Kind | Resources | Requirement | Needs | Flags | Commit | Retain | Surfaces | Projection and notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `backup.overview` | read | none | `installation backups:manage` | - | - | - | no | H M C | Omits the destination directory. |
-| `backup.create` | mutation | none | `installation backups:manage` | - | - | declared: policy and destination checks before the copy | yes | H M C | Remote surfaces take a configured destination id; only the local operator may name a path. Rechecks before the copy starts, which does not happen today. |
+| `backup.create` | mutation | none | `installation backups:manage` | - | - | declared: policy and destination checks before the copy | yes | H M C | Remote surfaces take a configured destination id; only the local operator may name a path. The copy runs later: the stored principal is decided on again in the admitted phase that starts it. |
 | `backup.preview` | query | none | `installation backups:manage` | `query` | - | - | no | H M C | OPEN-23: persists nothing. Verification and temporary scratch work run outside admission. |
-| `backup.restore` | mutation | none | `installation backups:manage` | - | - | declared: the commit point is the first durable write of the restore request | yes | H M C | OPEN-23: durable restore admission. The specialized handoff makes the last authorization and fence check before draining; completion after shutdown runs under the recorded specification, not a live session ([section 4.6](#44-export-schedules-ownership)). |
-| `backup.status` | read | none | `installation backups:manage` | - | - | - | no | H M C | |
-| `backup.monitor` | read | none | `installation backups:manage` | - | - | - | no | H M C | Monitor metadata and thresholds. |
+| `backup.restore` | mutation | none | `installation backups:manage` | - | - | declared: the commit point is the first durable write of the restore request | yes | H M C | OPEN-23: durable restore admission. The specialized handoff makes the last authorization and fence check before draining; completion after shutdown runs under the recorded specification, not a live session ([contract](authorization-contract.md#installation-backups-and-restore-d3-11)). Only the local operator may name a path, offline. |
+| `backup.status` | read | none | `installation backups:manage` | - | - | - | no | H M C | By operation ID, or by the caller's own earlier key; another principal's key is `not_found`. |
+| `backup.monitor` | read | none | `installation backups:manage` | - | - | - | no | H M C | Monitor metadata. The thresholds belong to the CLI command `backup monitor`, which sets its exit code by them. |
 | `backup.remote_status` | read | none | `installation backups:manage` | - | - | - | no | H M C | |
 | `backup.remote_reupload` | mutation | none | `installation backups:manage` | - | - | declared: unknown backup refused before the upload | yes | H M C | Destinations are configured destination ids. |
 | `backup.remote_retry` | mutation | none | `installation backups:manage` | - | - | declared: generation check before the retry | yes | H M C | |
@@ -715,7 +715,9 @@ nothing. `backup.restore` is the registry operation of durable restore
 admission; its commit point is the first durable write of the restore request.
 The specialized handoff makes the last authorization and fence check before it
 drains, and completion after shutdown runs under the recorded specification,
-not under a live session. The exact adapter is deferred.
+not under a live session. The adapter was built in D3-11; the
+[contract](authorization-contract.md#installation-backups-and-restore-d3-11)
+describes it.
 
 ### 4.5 Project transfer and import
 
@@ -1107,11 +1109,11 @@ matrix's order; `7.38` to `7.41` are its four CLI-only items.
 | Row | Current operation | Disposition | Target and behaviour change |
 | --- | --- | --- | --- |
 | 9.1 | backup.overview: HTTP `GET`; socket; CLI `backup list` | REPLACED BY `backup.overview` | Needs `backups:manage`. Reachable by an admin in better-auth (HTTP is unreachable there today). |
-| 9.2 | backup.create: HTTP; socket `create` and `now`; CLI | REPLACED BY `backup.create` | `create <dir>` and `now` collapse into one operation. Remote surfaces take a configured destination id; only the local operator names a path. |
+| 9.2 | backup.create: HTTP; socket `create` and `now`; CLI | REPLACED BY `backup.create` | `create <dir>` and `now` collapse into one operation. Remote surfaces take a configured destination id; only the local operator names a path. `POST /api/backups` and the socket commands `backup`, `backup-remote` and `backup-monitor` retired in D3-11. |
 | 9.3 | backup.preview: HTTP only | REPLACED BY `backup.preview` | A query; persists nothing (OPEN-23). |
 | 9.4 | backup.restore: HTTP; socket; CLI offline | REPLACED BY `backup.restore` | Offline restore no longer uses a no-op authorize (`backup-management.ts:80`): it runs as operator. The commit point is the first durable write of the restore request; the specialized handoff keeps its own last check (OPEN-23). |
 | 9.5 | backup.status: HTTP; socket; CLI | REPLACED BY `backup.status` | |
-| 9.6 | backup.monitor: socket; CLI | REPLACED BY `backup.monitor` | Now on HTTP and MCP. |
+| 9.6 | backup.monitor: socket; CLI | REPLACED BY `backup.monitor` | Now on HTTP and MCP. The CLI options and exit codes stay. |
 | 9.7 | backup.remote_status: socket; CLI | REPLACED BY `backup.remote_status` | |
 | 9.8 | backup.remote_reupload: socket; CLI | REPLACED BY `backup.remote_reupload` | |
 | 9.9 | backup.remote_retry: socket; CLI | REPLACED BY `backup.remote_retry` | |
@@ -1476,7 +1478,8 @@ up are added.
     Rows 6.4, 6.6.
 18. **Installation backups in better-auth.** Reachable by an admin over HTTP
     (unreachable today); offline restore no longer uses a no-op authorize;
-    backup creation gains a recheck before the copy. Rows 9.1 to 9.10.
+    backup creation gains a recheck before the copy. `/api/backups` and
+    `backup now|list` are gone. Rows 9.1 to 9.10.
 19. **User backups accept the installation token** and no longer only owner
     session or agent token; ownership and rechecks are in item 41. Rows 10.1 to
     10.4.
@@ -1725,7 +1728,7 @@ decision is in the sections it names.
 | OPEN-20 | Issuing a token replaces the active one atomically; account creation issues none; no expiry by default, optional expiry; token delivered once | agent | `e06943b7`, `29cf8fa5` delta 7 |
 | OPEN-21 | A query requiring `tests:run` and the predicate `intent_origin`; implementation deferred (D2) | agent | `29cf8fa5`; `ce8aa214` |
 | OPEN-22 | Inspect needs `tests:read` with holder identity under `claims:manage`; stopping, recovering another session's run and force stop need `runtime:administer`; queued cancellation, join, cleanup retry and safe none preserved | agent | `e06943b7`, `ce8aa214` F12, `29cf8fa5` |
-| OPEN-23 | `backup.preview` is a query and persists nothing; `backup.restore` is a mutation whose commit point is the first durable write of the restore request; the handoff makes the last authorization and fence check; completion runs under the recorded specification. Adapter deferred (D3) | agent | `29cf8fa5`; `ce8aa214` |
+| OPEN-23 | `backup.preview` is a query and persists nothing; `backup.restore` is a mutation whose commit point is the first durable write of the restore request; the handoff makes the last authorization and fence check; completion runs under the recorded specification. Adapter built in D3-11 (D3) | agent | `29cf8fa5`; `ce8aa214` |
 | OPEN-24 | All role grants and revocations are human-only with a fresh login; a maintainer may grant and revoke the five project roles on its own project; the last active `admin` cannot be disabled or have its role revoked except by the operator; account and role reads are human-only without a fresh login | agent | `e06943b7`, corrected by `29cf8fa5` |
 
 ### 9.2 Owner questions A and B (decided)
@@ -1753,12 +1756,12 @@ closed D7.
 | --- | --- | --- |
 | D1 | Coordination sessions (OPEN-2): the session store, transport wiring, browser tab storage, CLI private file, expiry and restart behaviour, and what `coordination.close` does to the session's claims | the slice that builds the first consumer (claims) |
 | D2 | Original-intent lookup (OPEN-21, task `6d680061`): the `test_run.lookup_intent` query, the intent store and its digest adapter, the autofix adapter's authentication as the original principal. The predicate `intent_origin` and digest version 1 are implemented (#129) | the test-runs slice |
-| D3 | Restore admission and handoff adapter (OPEN-23): exact adapter, the specialized handoff's last check, post-shutdown completion authority | the backups slice |
+| D3 | Restore admission and handoff adapter (OPEN-23): exact adapter, the specialized handoff's last check, post-shutdown completion authority | done in D3-11: the request is accepted while the controller serves; after its answer has settled, one admitted phase decides on the stored principal again, reads the security checkpoint and enters maintenance; after the drain the recorded specification alone decides (see [the contract](authorization-contract.md#installation-backups-and-restore-d3-11)) |
 | D4 | `vault.recover_key`: preserve encryption, expose no plaintext, resurrect no grants, and define what a failed or interrupted recovery leaves | done in D3-9: both keys are external files, all Vaults move in one transaction or none does, repeating it skips what already moved, and a Vault that neither key opens stays as it was (see [the contract](authorization-contract.md#dev-vault-d3-9)) |
 | D5 | Exact field allowlists of every sensitive read (section 4.9 fixes categories) and the projector of `test_run.admin_inspect` | each family's pull request |
 | D6 | Secret-safe store details: the source and rotation of the digest key, protected storage of receipts (section 4.3). Keyed-digest fingerprints and receipt-only retention are implemented (#129) | done in D1b: the key file `<database>.operation-key` (32 bytes, mode 0600, outside backups), rotation by replacing it while the controller is stopped, receipts stored as validated JSON in the step-53 table (see [the contract](authorization-contract.md#sqlite-idempotency-store-d1b)) |
 | D7 | Removal of `projects:remove` from code, documentation and fixtures together | done in the first pull request of slice 4 (#129) |
-| D8 | Source-reading residues from the matrix: the position inside `startRuntime` after readiness, which `restore-operations.ts` authorize calls run after awaits, the history, summary, metrics and comparison schemas, and the Hub import internals | the family pull request that touches them |
+| D8 | Source-reading residues from the matrix: the position inside `startRuntime` after readiness, the history, summary, metrics and comparison schemas, and the Hub import internals | the family pull request that touches them |
 
 ### 9.4 Decided after the revision
 
@@ -1988,7 +1991,7 @@ for implementation are carried as D8 in [section 9.3](#93-deferred-implementatio
 | --- | --- | --- |
 | 1 Callback positions in `operateClaimed` and `placeClaimed` | Answered. `operateClaimed` calls `authority()` first (`runtime-service.ts:41`) and a combined claim and authority `verify` (`:45`) before the stop (`:64`), at `:77`, `:85`, `:87`, passes it to `startRuntime` (`:101`) and calls `authority()` once more at the end (`:134`). `placeClaimed` runs `verify` at `:146`, `:159` and passes it to `startRuntime` (`:171`). HTTP `operateLocked` calls `actor.revalidate` at `:269` and `:285` and passes `verify` to the spawn at `:314`. | The position inside `startRuntime` after readiness was not read. |
 | 2 Force release and `operate` against an agent claim | Answered. `releaseReservation(..., force)` removes any active claim without owner or kind checks (`sqlite-state-store.ts:1408-1415`). Non-force release of an agent claim by `local-user` throws (`:1414`). HTTP `operate` by `local-user` against another owner's claim fails with `claim_stale` through `authorizeReservation` (`:1359-1366`). | Nothing. |
-| 3 Backup `authorize` and `uiActions` | Partly. `authorize` is `authentication.isCurrentInstallationActor` (`cli/index.ts:277`); `uiActions` is policy data, default empty, and requires `--backup-dir` (`policy.ts:12-14`). | Which `restore-operations.ts` authorize calls run after awaits. |
+| 3 Backup `authorize` and `uiActions` | Partly. `authorize` is `authentication.isCurrentInstallationActor` (`cli/index.ts:277`); `uiActions` is policy data, default empty, and requires `--backup-dir` (`policy.ts:12-14`). | Nothing. Before D3-11 `RestoreOperations` repeated the check on the live credential after the awaited verification of a preview, after the awaited acceptance and in the launch before the drain. D3-11 replaced these with the caller's commit point and the stored principal. |
 | 4 Enforcement of `knowledge:import` | Answered. No operation checks it; project import requires an owner session (`project-transfer.ts:70`); the permission appears only in role tables (`policy.ts:13`) and legacy grant seeding (`sqlite-state-store.ts:239`). | Hub import (`hub-import*`) was not read. |
 | 5 Account-mode dashboard live updates | Not answered. `/api/events` is unreachable with a provider cookie; `use-dashboard.ts:382` polls diagnostics and metrics every 5 s, which does not show how runtime state arrives. | Not answered from source; no longer blocks anything, because `events.subscribe` is decided as a registry stream (OPEN-9). |
 | 6 Redaction of `statusQueries.logs` | Answered. None: `logTail` returns raw lines (`process-manager.ts:151-155`) and the executable and arguments are written into the log (`:180`); `status-service.ts:166-180` only bounds size. | Nothing. |

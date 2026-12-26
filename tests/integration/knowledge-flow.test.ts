@@ -350,7 +350,9 @@ describe("built knowledge controller and CLI", () => {
     // The snapshot copies each content-addressed object once, byte for byte, under the hash it is named by.
     const root = await mkdtemp(join(tmpdir(), "built-attachment-backup-"));
     try {
-      const destination = join(root, "backup"), manifest = JSON.parse(await f.cli(["backup", "create", destination])) as { formatVersion: number; attachments: Array<{ file: string; size: number; sha256: string }> };
+      const destination = join(root, "backup");
+      expect(JSON.parse(await f.cli(["backup", "create", destination]))).toMatchObject({ state: "succeeded", error: null });
+      const manifest = JSON.parse(await readFile(join(destination, "manifest.json"), "utf8")) as { formatVersion: number; attachments: Array<{ file: string; size: number; sha256: string }> };
       expect(manifest.formatVersion).toBe(1);
       expect(manifest.attachments.map(({ sha256, size }) => ({ sha256, size })).sort((a, b) => a.sha256.localeCompare(b.sha256)))
         .toEqual([{ sha256: proof.sha256, size: proof.bytes.length }, { sha256: later.sha256, size: later.bytes.length }].sort((a, b) => a.sha256.localeCompare(b.sha256)));

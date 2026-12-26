@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import { startControllerFixture, waitFor, type ControllerFixture } from "../support/controller-fixture";
-import type { BackupOperation } from "../../src/shared/contracts/backups";
+import type { BackupJobDto, BackupResult } from "../../src/shared/contracts/backup-results";
 import type { BackupMonitorReport } from "../../src/cli/backup-monitor";
 
 let fixture: ControllerFixture | undefined;
@@ -12,13 +12,17 @@ it("probes the built controller independently, respects local-only policy and de
   expect(disabled).toMatchObject({ controller: "not-checked", severity: "disabled", alerts: [] });
   await expect(f.cli(["backup", "monitor", "--enabled"])).rejects.toMatchObject({ code: 2, stdout: expect.stringContaining("local_missing") });
   const key = "monitor-proof";
-  await f.cli(["backup", "now", "--idempotency-key", key]);
-  await waitFor(async () => { const result = JSON.parse(await f.cli(["backup", "status", "--idempotency-key", key])) as BackupOperation; return result.state === "succeeded" ? result : null; }, 10_000, () => "Monitor fixture copy failed.");
+  await f.cli(["backup", "create", "--idempotency-key", key]);
+  await waitFor(async () => { const result = JSON.parse(await f.cli(["backup", "status", "--idempotency-key", key, "--request", "create"])) as BackupJobDto; return result.state === "succeeded" ? result : null; }, 10_000, () => "Monitor fixture copy failed.");
   const healthy = JSON.parse(await f.cli(["backup", "monitor", "--enabled"])) as BackupMonitorReport;
   expect(healthy).toMatchObject({ controller: "available", severity: "healthy", exitCode: 0, alerts: [], ages: { remoteSeconds: null }, metadata: { remote: { enabled: false } }, remoteReachability: "not-checked", recovery: "not-measured" });
   expect(healthy.ages.localSeconds).toBeGreaterThanOrEqual(0);
   expect(JSON.stringify(healthy)).not.toContain(f.installationToken);
-  expect((await f.requestResult("/api/backups", { method: "POST", body: JSON.stringify({ action: "backup-monitor", enabled: true }) })).status).toBe(400);
+  // The probe reads what the operation answers; no caller sets its policy, and its old route is retired.
+  expect(await f.operation<BackupResult<"backup.monitor">>("backup.monitor", {})).toMatchObject({ status: 200, body: { format: 1, scheduleEnabled: true, maintenance: false,
+    local: { lastAttempt: { state: "succeeded", error: null }, error: null }, remote: { enabled: false, pending: 0 } } });
+  expect(await f.operation("backup.monitor", { enabled: true })).toMatchObject({ status: 400, body: { error: { reason: "invalid_backup_input" } } });
+  expect(await f.requestResult("/api/backups", { method: "POST", body: JSON.stringify({ action: "backup-monitor", enabled: true }) })).toEqual({ status: 404, ok: false, body: { code: "not_found" } });
   await f.stop();
   await expect(f.cli(["backup", "monitor", "--enabled"])).rejects.toMatchObject({ code: 3, stdout: expect.stringContaining("controller_unavailable") });
   expect(JSON.parse(await f.cli(["backup", "monitor"]))).toMatchObject({ severity: "disabled", alerts: [] });

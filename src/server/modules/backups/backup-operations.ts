@@ -4,18 +4,20 @@ import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, rmSync, statfsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
-import type { BackupOperation, BackupOverview } from "@/shared/contracts/backups";
-import { backupKeySchema, backupLimitSchema, isMaintenanceBackupId } from "@/shared/contracts/backups";
-import type { AuthenticatedPrincipal } from "@/server/modules/identity";
-import { createControllerBackup } from "@/server/controller-backup";
+import type { BackupCopyDto, BackupJobDto } from "@/shared/contracts/backup-results";
+import { backupLimitSchema, isMaintenanceBackupId, type BackupLimit } from "@/shared/contracts/backups";
+import { createControllerBackup, type ControllerBackupManifest } from "@/server/controller-backup";
 import { privateDirectory, syncDirectory } from "@/server/private-storage";
 import { BackupCatalog, manifestBytes } from "./catalog";
 import { BackupError, backupPolicySchema, type BackupPolicy } from "./policy";
+import { ownerKey, ownsRecord, type BackupOwner } from "./backup-owner";
 import { readRecord, recordHash, writeRecord } from "./records";
 import { RemoteBackups } from "./remote-backups";
 import type { RemoteBackupTransport } from "./remote-policy";
 import type { BackupMonitorMetadata } from "./monitor";
 
+/** Requests of released versions carry keys up to 256 characters; the operations accept fewer. */
+const backupKeySchema = z.string().min(1).max(256);
 const operationSchema = z.object({
   operationId: z.uuid(), backupId: z.string(), actorId: z.string(), key: backupKeySchema,
   state: z.enum(["queued", "running", "succeeded", "failed", "interrupted"]),
@@ -32,12 +34,23 @@ const MANUAL_HISTORY_LIMIT = 1024;
 const SERVICE_HISTORY_LIMIT = 1000 + 50 + 32;
 const ledgerSchema = z.object({ format: z.literal(1), nextAt: z.number().nullable(), intervalSeconds: z.number().nullable(), scheduledThrough: z.number().nullable().default(null), scheduleError: z.enum(["backup_failed", "backup_limit"]).nullable().default(null), scheduleLimit: backupLimitSchema.optional(), retention: z.enum(["idle", "succeeded", "failed"]), operations: z.array(operationSchema).max(MANUAL_HISTORY_LIMIT + SERVICE_HISTORY_LIMIT) }).strict();
 type Ledger = z.infer<typeof ledgerSchema>;
-export type BackupActor = AuthenticatedPrincipal | "local-admin" | "scheduler";
+export interface BackupOverview {
+  policy: Omit<BackupPolicy, "directory"> & { destinationConfigured: boolean };
+  schedule: { nextAt: string | null; lastOperation: BackupJobDto | null; error: Ledger["scheduleError"]; limit?: BackupLimit; retention: Ledger["retention"] };
+  copies: BackupCopyDto[]; operations: BackupJobDto[];
+}
+/** Who asked for a copy. The service schedule is the operator's own startup policy and holds no authority to lose. */
+export type BackupRequester = BackupOwner | "scheduler";
 export interface BackupDependencies {
   databasePath: string; attachmentDirectory: string; applicationVersion: string;
   source: { backup: (destination: string, options?: { progress: () => number }) => Promise<void> };
   estimateBytes: () => number;
-  authorize: (actor: AuthenticatedPrincipal) => boolean;
+  /**
+   * Whether the stored principal may still manage backups, on its current
+   * account, grants and mode. Synchronous; called inside the admitted phase
+   * that starts the copy.
+   */
+  permitted: (owner: BackupOwner) => boolean;
   maintenance: () => boolean;
   manageSchedule?: boolean;
   clock?: () => number;
@@ -45,8 +58,9 @@ export interface BackupDependencies {
   /** Authorization, estimate and backup initiation are admitted; the copy itself runs under the gate's backup hold. */
   admission?: DatabaseAdmission;
 }
-const publicOperation = ({ operationId, backupId, state, createdAt, finishedAt, error, limit }: Operation): BackupOperation => ({ operationId, backupId, state, createdAt, finishedAt, error, ...(limit ? { limit: { ...limit } } : {}) });
-const actorId = (actor: BackupActor) => typeof actor === "string" ? actor : `installation:${actor.credentialId}`;
+const publicOperation = ({ operationId, backupId, state, createdAt, finishedAt, error, limit }: Operation): BackupJobDto => ({ operationId, backupId, state, createdAt, finishedAt, error, ...(limit ? { limit: { ...limit } } : {}) });
+const requesterId = (requester: BackupRequester) => requester === "scheduler" ? requester : ownerKey(requester);
+const requestedBy = (requester: BackupRequester, recorded: string) => requester === "scheduler" ? recorded === requester : ownsRecord(requester, recorded);
 
 /** One bounded executor for service, web and local administration. No SQLite ownership here. */
 export class BackupOperations {
@@ -60,7 +74,7 @@ export class BackupOperations {
   private active: Promise<void> | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
-  private readonly actors = new Map<string, BackupActor>();
+  private readonly requesters = new Map<string, BackupRequester>();
   private readonly exports: Array<{ ownerId: string; execute: () => Promise<void>; interrupt: () => void; settled?: () => void }> = [];
   private exportOwner: string | null = null;
   private readonly now: () => number;
@@ -99,12 +113,12 @@ export class BackupOperations {
       enqueue: (execute, interrupt, settled) => this.enqueueExport("installation-transfer", 1, execute, interrupt, settled),
     });
   }
-  authorize(actor: BackupActor, action?: "create" | "restore"): void {
-    if (typeof actor === "string") return;
-    if (actor.authenticationMethod !== "installation_token" || !this.deps.authorize(actor) || (action && !this.policy.uiActions.includes(action))) throw new BackupError("backup_forbidden", 403);
-  }
+  /** Whether a stored principal may still manage backups. Synchronous, inside an admitted phase. */
+  permitted(owner: BackupOwner): boolean { return this.deps.permitted(owner); }
+  /** The controller is stopping or already in maintenance: nothing new starts. */
+  get stopping(): boolean { return this.closed || this.deps.maintenance(); }
   assertAdmission(): void {
-    if (this.closed || this.persistenceFailed || this.deps.maintenance()) throw new BackupError("backup_busy", 503);
+    if (this.stopping || this.persistenceFailed) throw new BackupError("backup_busy", 503);
   }
   /** User exports share this executor and capacity; they never enter the test queue. */
   enqueueExport(ownerId: string, ownerLimit: number, execute: () => Promise<void>, interrupt: () => void, settled?: () => void): void {
@@ -114,20 +128,26 @@ export class BackupOperations {
       || this.exports.filter(value => value.ownerId === ownerId).length + (this.exportOwner === ownerId ? 1 : 0) >= ownerLimit) throw new BackupError("backup_limit", 409);
     this.exports.push({ ownerId, execute, interrupt, settled }); this.pump();
   }
-  overview(actor: BackupActor): BackupOverview {
-    this.authorize(actor);
+  overview(): BackupOverview {
     const { directory, ...policy } = this.policy;
     const protectedIds = this.protectedIds();
     const copies = this.catalog.list().map(copy => {
-      const record = this.ledger.operations.find(operation => operation.backupId === copy.id && operation.state === "succeeded");
+      const record = this.recorded(copy.id);
       if (!record) return { ...copy, protected: true };
       try { if (record.manifestHash !== recordHash(this.catalog.manifest(copy.id))) return { ...copy, verification: "failed" as const, protected: true }; }
       catch { return { ...copy, verification: "failed" as const, protected: true }; }
       return { ...copy, verification: "verified" as const, protected: isMaintenanceBackupId(copy.id) || !record.scheduled || protectedIds.has(copy.id) };
     });
-    return { policy: { ...policy, destinationConfigured: Boolean(directory) }, schedule: { nextAt: this.ledger.nextAt === null ? null : new Date(this.ledger.nextAt).toISOString(), lastOperation: this.lastScheduled(), error: this.ledger.scheduleError, ...(this.ledger.scheduleLimit ? { limit: { ...this.ledger.scheduleLimit } } : {}), retention: this.ledger.retention }, maintenance: this.deps.maintenance(), copies, operations: this.ledger.operations.slice(-50).reverse().map(publicOperation) };
+    return { policy: { ...policy, destinationConfigured: Boolean(directory) }, schedule: { nextAt: this.ledger.nextAt === null ? null : new Date(this.ledger.nextAt).toISOString(), lastOperation: this.lastScheduled(), error: this.ledger.scheduleError, ...(this.ledger.scheduleLimit ? { limit: { ...this.ledger.scheduleLimit } } : {}), retention: this.ledger.retention }, copies, operations: this.ledger.operations.slice(-50).reverse().map(publicOperation) };
   }
-  /** CLI-only metadata; no catalog scan, manifest hydration, paths, identities or keys. */
+  private recorded(backupId: string): Operation | undefined { return this.ledger.operations.find(operation => operation.backupId === backupId && operation.state === "succeeded"); }
+  /** Checks a copy of the catalogue and that it is still the one recorded under its ID. A copy without a record has only its own checks. */
+  async verifyCopy(backupId: string, signal?: AbortSignal): Promise<ControllerBackupManifest> {
+    const manifest = await this.catalog.verifyAsync(backupId, signal), record = this.recorded(backupId);
+    if (record && record.manifestHash !== recordHash(manifest)) throw new BackupError("backup_invalid", 409);
+    return manifest;
+  }
+  /** No catalog scan, manifest hydration, paths, identities or keys. */
   monitorMetadata(): BackupMonitorMetadata {
     const records = this.ledger.operations.filter(operation => this.policy.directory && operation.destination === join(this.policy.directory, operation.backupId));
     // Scheduled jobs can overtake older manual admissions. Completion, not array
@@ -149,45 +169,55 @@ export class BackupOperations {
       local: { dataAt, lastAttempt: latest ? { dataAt: latest.createdAt, state: latest.state, error: latest.error } : null, error },
       remote: { enabled: remote.enabled, dataAt: remote.enabled ? remote.lastConfirmed?.dataAt ?? null : null, confirmedAt: remote.enabled ? remote.lastConfirmed?.confirmedAt ?? null : null, pending: remote.pending, error: remote.error } };
   }
-  create(actor: BackupActor, key: string, destination?: string): BackupOperation {
-    this.authorize(actor, "create"); backupKeySchema.parse(key);
-    const previous = this.ledger.operations.find(operation => operation.actorId === actorId(actor) && operation.key === key);
+  /**
+   * Accepts one copy; it runs later. `commit` is called once, immediately
+   * before the first durable write, and also when the ledger already holds this
+   * request. A path is the operator's choice, which the caller has checked.
+   */
+  create(requester: BackupRequester, key: string, destination?: string, commit: () => void = () => undefined): BackupJobDto {
+    backupKeySchema.parse(key);
+    const previous = this.requested(requester, key);
     if (previous) {
-      if (destination && resolve(destination) !== previous.destination) throw new BackupError("backup_invalid");
-      return publicOperation(previous);
+      if (destination && resolve(destination) !== previous.destination) throw new BackupError("backup_invalid", 409);
+      commit(); return publicOperation(previous);
     }
     this.assertAdmission();
-    if (!destination && !this.policy.directory) throw new BackupError("backup_invalid");
-    if (destination && actor !== "local-admin") throw new BackupError("backup_forbidden", 403);
+    if (!destination && !this.policy.directory) throw new BackupError("backup_destination", 409);
     if (!destination && this.remote.enabled) {
       const reserved = this.ledger.operations.filter(value => value.remoteRequired && !this.remote.hasReceipt(value.backupId) && (value.state === "queued" || value.state === "running" || value.state === "succeeded")).length;
       this.remote.assertCapacity(reserved);
     }
-    const scheduledAt = actor === "scheduler" && /^service:[0-9]+$/.test(key) ? Number(key.slice(8)) : null;
-    if (actor === "scheduler" && (scheduledAt === null || scheduledAt <= (this.ledger.scheduledThrough ?? -1))) throw new BackupError("backup_invalid", 409);
+    const scheduledAt = requester === "scheduler" && /^service:[0-9]+$/.test(key) ? Number(key.slice(8)) : null;
+    if (requester === "scheduler" && (scheduledAt === null || scheduledAt <= (this.ledger.scheduledThrough ?? -1))) throw new BackupError("backup_invalid", 409);
+    // Pruned only in memory here; the save below makes it durable with the new request.
     this.pruneScheduledHistory();
-    const scheduled = actor === "scheduler";
+    const scheduled = requester === "scheduler";
     const history = this.ledger.operations.filter(operation => operation.scheduled === scheduled).length;
     const historyLimit = scheduled ? SERVICE_HISTORY_LIMIT : MANUAL_HISTORY_LIMIT;
     if (history >= historyLimit) throw new BackupError("backup_limit", 409, { reason: scheduled ? "service_history" : "manual_history", current: history, required: 1, maximum: historyLimit });
     const queued = this.ledger.operations.filter(operation => operation.state === "queued" || operation.state === "running").length + this.exports.length + (this.exportOwner ? 1 : 0);
     if (queued >= this.policy.queueLimit) throw new BackupError("backup_limit", 409, { reason: "queue", current: queued, required: 1, maximum: this.policy.queueLimit });
     const id = `backup-${randomUUID()}`;
-    const operation: Operation = { operationId: randomUUID(), backupId: id, actorId: actorId(actor), key, state: "queued", createdAt: this.iso(), finishedAt: null, error: null, destination: destination ? resolve(destination) : join(this.policy.directory!, id), scheduled: actor === "scheduler", manifestHash: null, remoteRequired: !destination && this.remote.enabled };
+    const operation: Operation = { operationId: randomUUID(), backupId: id, actorId: requesterId(requester), key, state: "queued", createdAt: this.iso(), finishedAt: null, error: null, destination: destination ? resolve(destination) : join(this.policy.directory!, id), scheduled, manifestHash: null, remoteRequired: !destination && this.remote.enabled };
+    commit();
     this.ledger.operations.push(operation);
     if (scheduledAt !== null) this.ledger.scheduledThrough = scheduledAt;
     try { this.save(); } catch {
       operation.state = "interrupted"; operation.error = "backup_interrupted"; operation.finishedAt = this.iso();
       this.persistenceFailed = true; throw new BackupError("backup_failed", 503);
     }
-    this.actors.set(operation.operationId, actor);
+    this.requesters.set(operation.operationId, requester);
     this.pump(); return publicOperation(operation);
   }
-  status(actor: BackupActor, key: string): BackupOperation {
-    this.authorize(actor); backupKeySchema.parse(key);
-    const operation = this.ledger.operations.find(operation => operation.actorId === actorId(actor) && operation.key === key);
-    if (!operation) throw new BackupError("backup_invalid", 404);
+  /** One request by its ID, or by the key its own requester gave it. */
+  status(request: { operationId: string } | { requester: BackupOwner; key: string }): BackupJobDto {
+    const operation = "operationId" in request ? this.ledger.operations.find(value => value.operationId === request.operationId) : this.requested(request.requester, request.key);
+    if (!operation) throw new BackupError("backup_missing", 404);
     return publicOperation(operation);
+  }
+  private requested(requester: BackupRequester, key: string): Operation | undefined {
+    // The newest first: a key from before D3-11 may repeat between the socket and the dashboard.
+    return this.ledger.operations.findLast(operation => operation.key === key && requestedBy(requester, operation.actorId));
   }
   start(): void {
     this.reconcileRemote(); this.remote.start();
@@ -224,16 +254,18 @@ export class BackupOperations {
       this.active = this.admission.outside(() => Promise.resolve().then(task.execute)).catch(() => { this.persistenceFailed = true; }).finally(() => { this.active = null; this.exportOwner = null; this.pump(); task.settled?.(); });
       return;
     }
-    const actor = this.actors.get(operation.operationId);
+    const requester = this.requesters.get(operation.operationId);
     // The executor never inherits (or suspends) the admission of whoever triggered this pump.
-    this.active = this.admission.outside(() => this.execute(operation, actor)).finally(() => { this.active = null; this.actors.delete(operation.operationId); this.pump(); });
+    this.active = this.admission.outside(() => this.execute(operation, requester)).finally(() => { this.active = null; this.requesters.delete(operation.operationId); this.pump(); });
   }
-  private async execute(operation: Operation, actor: BackupActor | undefined): Promise<void> {
+  private async execute(operation: Operation, requester: BackupRequester | undefined): Promise<void> {
+    // The request ended when it was accepted. Its principal must still hold the permission now.
+    const decide = () => { if (requester !== "scheduler" && (!requester || !this.deps.permitted(requester))) throw new BackupError("backup_forbidden", 403); };
     try {
       // Current authority and the size estimate are read in one admitted phase; contention waits, never retries a backup.
       const estimate = await admitWithRetry(this.admission, () => {
-        if (!actor || this.deps.maintenance()) throw new BackupError("backup_busy");
-        this.authorize(actor, "create");
+        if (!requester || this.deps.maintenance()) throw new BackupError("backup_busy");
+        decide();
         return this.deps.estimateBytes();
       }, { reserved: true });
       operation.state = "running"; this.save();
@@ -245,8 +277,9 @@ export class BackupOperations {
       const available = disk.bavail * disk.bsize;
       if (available < estimate + 16 * 1024 ** 2) throw new BackupError("backup_limit", 400, { reason: "filesystem_space", current: 0, required: estimate + 16 * 1024 ** 2, maximum: available });
       // Only initiation needs admission; the gate holds providers off until the driver's copy settles.
+      // Other work ran since the estimate, so the admission that starts the copy decides again.
       const source = { backup: (destination: string, options?: { progress: () => number }) => admitWithRetry(this.admission,
-        () => ({ pending: this.deps.source.backup(destination, options) }), { reserved: true }).then(({ pending }) => pending) };
+        () => { decide(); return { pending: this.deps.source.backup(destination, options) }; }, { reserved: true }).then(({ pending }) => pending) };
       const manifest = await createControllerBackup(source, operation.destination, { applicationVersion: this.deps.applicationVersion, attachmentDirectory: this.deps.attachmentDirectory, maxBytes: this.policy.maxBytes - current, deadline, now: this.now });
       operation.manifestHash = recordHash(manifest); operation.state = "succeeded"; operation.error = null;
     } catch (error) {
@@ -290,7 +323,7 @@ export class BackupOperations {
     return ids;
   }
 
-  private lastScheduled(): BackupOperation | null { const last = [...this.ledger.operations].reverse().find(value => value.scheduled); return last ? publicOperation(last) : null; }
+  private lastScheduled(): BackupJobDto | null { const last = [...this.ledger.operations].reverse().find(value => value.scheduled); return last ? publicOperation(last) : null; }
   private reconcileRemote(): void {
     if (!this.remote.enabled) return;
     for (const operation of this.ledger.operations) {

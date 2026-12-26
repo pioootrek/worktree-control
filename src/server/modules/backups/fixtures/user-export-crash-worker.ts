@@ -5,7 +5,7 @@ import { BackupOperations, backupPolicySchema, UserSchedules, userBackupPolicySc
 
 const root = process.argv[2]!, boundary = process.argv[3]!;
 let now = Date.now();
-const backups = new BackupOperations(backupPolicySchema.parse({}), { databasePath: join(root, "state.sqlite3"), attachmentDirectory: join(root, "attachments"), applicationVersion: "test", source: { backup: async () => {} }, estimateBytes: () => 1, authorize: () => true, maintenance: () => false, clock: () => now });
+const backups = new BackupOperations(backupPolicySchema.parse({}), { databasePath: join(root, "state.sqlite3"), attachmentDirectory: join(root, "attachments"), applicationVersion: "test", source: { backup: async () => {} }, estimateBytes: () => 1, permitted: () => true, maintenance: () => false, clock: () => now });
 const policy = userBackupPolicySchema.parse({ enabled: true, scopes: ["knowledge-discussions"], projects: ["project"], targets: [{ id: "local", directory: join(root, "exports") }], minIntervalSeconds: 60 });
 const schedules = new UserSchedules(policy, backups, { refusal: () => null, exportDiscussions: () => ({ project: { id: "project", name: "Fixture" }, threads: [], replies: [] }), clock: () => now });
 schedules.saveSchedule({ projectId: "project", scope: "knowledge-discussions", targetId: "local", enabled: true, intervalSeconds: 60, retainCount: 1, retainDays: 1 }, { owner: { kind: "account", accountId: "owner" } }, () => {});

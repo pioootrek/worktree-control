@@ -41,17 +41,17 @@ export function readRemoteLedger(path: string): RemoteLedger | null {
 }
 export function writeRemoteLedger(path: string, ledger: RemoteLedger): void { const checked = remoteLedgerSchema.parse(ledger); assertRemoteLedgerCapacity(checked); writeRecord(path, checked); }
 /** Caller owns both existing singleton locks. One publication includes all old pins. */
-export function rebindRemoteLedger(path: string, from: string, destinationId: string, generation: number): RemoteLedger {
+/** Checks a rebind and returns the ledger it leads to. `write` publishes it, or repeats an accepted one without a change. */
+export function prepareRemoteRebind(path: string, from: string, destinationId: string, generation: number): { ledger: RemoteLedger; write(): void } {
   digest.parse(from); digest.parse(destinationId);
   if (!Number.isSafeInteger(generation) || generation < 1) throw new BackupError("backup_invalid");
   const ledger = readRemoteLedger(path);
   if (!ledger) throw new BackupError("backup_invalid", 404);
   const request = recordHash({ from, destinationId, generation });
-  if (generation === ledger.rebindGeneration && request === ledger.lastRebind) return ledger;
+  if (generation === ledger.rebindGeneration && request === ledger.lastRebind) return { ledger, write() { /* Already written. */ } };
   if (generation !== ledger.rebindGeneration + 1 || from !== ledger.destinationId || from === destinationId) throw new BackupError("backup_invalid", 409);
   if (ledger.archives.length >= REMOTE_LIMITS.archives) throw new BackupError("backup_limit", 409);
   const { installationId, receipts, lastConfirmed } = ledger;
   const next: RemoteLedger = { ...ledger, destinationId, receipts: [], lastConfirmed: null, archives: [...ledger.archives.map(archive => ({ ...archive, receipts: releaseRemoteProofCache(archive.receipts) })), { installationId, destinationId: from, receipts: releaseRemoteProofCache(receipts), lastConfirmed }], rebindGeneration: generation, lastRebind: request };
-  writeRemoteLedger(path, next);
-  return next;
+  return { ledger: next, write: () => writeRemoteLedger(path, next) };
 }

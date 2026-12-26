@@ -480,7 +480,7 @@ interface Opening { file: string; kind: OpeningKind; context: string; args: stri
 const OPENINGS: ReadonlyArray<Opening & { class: OpeningClass; why: string }> = Object.freeze([
   { file: "src/cli/auth-management.ts", kind: "SqliteStateStore.open", context: "body of runAuthCommand", args: "paths.databasePath,lock", class: "ordinary", why: "auth status, token and mode" },
   { file: "src/cli/auth-management.ts", kind: "SqliteStateStore.open", context: "body of runProviderCommand", args: "paths.databasePath,lock", class: "ordinary", why: "auth provider administration" },
-  { file: "src/cli/backup-management.ts", kind: "OwnedSqliteDatabase", context: "body of runBackupCommand", args: "paths.databasePath", class: "maintenance", why: "offline whole-installation backup create" },
+  { file: "src/server/bootstrap/offline-backups.ts", kind: "OwnedSqliteDatabase", context: "body of runOfflineBackup", args: "paths.databasePath", class: "maintenance", why: "offline whole-installation backup create" },
   { file: "src/cli/knowledge-management.ts", kind: "SqliteStateStore.open", context: "body of runHubImportExecuteCommand", args: "paths.databasePath,lock", class: "ordinary", why: "knowledge execute-import" },
   { file: "src/cli/mcp-config.ts", kind: "SqliteStateStore.open", context: "body of currentMode", args: "paths.databasePath,lock", class: "ordinary", why: "config mcp of a stopped controller" },
   { file: "src/cli/remote-verification.ts", kind: "SqliteStateStore.open", context: "body of runRemoteVerificationCommand", args: "paths.databasePath,lock", class: "ordinary", why: "remote reconcile" },

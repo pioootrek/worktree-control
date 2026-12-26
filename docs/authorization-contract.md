@@ -1,13 +1,13 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-12-25"
+last_reviewed: "2026-12-26"
 source_of_truth: "shared operations and authorization for the unreleased breaking auth unification, Knowledge task 040062b4"
 status: "active"
 ---
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains 131 operations.
+**Unreleased breaking change.** The registry contains 141 operations.
 The original four reads now run alongside [thread creation](#knowledge-thread-write-d2b-2),
 26 other [Knowledge content operations](#knowledge-content-and-approvals-d3-2a),
 five [attachment operations](#knowledge-attachments-d3-2c),
@@ -24,11 +24,12 @@ three [coordination operations](#coordination-authority-d1c-1),
 [12 system operations](#storage-capacity-logs-diagnostics-and-godot-web-d3-8),
 six [DEV Vault operations](#dev-vault-d3-9),
 seven [export schedule operations](#user-schedules-and-exports-d3-10),
+ten [installation backup operations](#installation-backups-and-restore-d3-11),
 three [project transfers](#project-transfer-d3-10b), which only the unix socket
 and the offline CLI serve, and
 one [event stream](#event-stream-d3-8b), which only the API listener serves.
 The coordination operations serve the API, the online unix socket and MCP protocol
-messages. The MCP catalogue contains 122 tool descriptors for a full-authority caller.
+messages. The MCP catalogue contains 131 tool descriptors for a full-authority caller.
 Only `session.describe` reaches the worker listener. It
 is served through `POST /api/operations/session.describe` on the API listener,
 private unix socket and configured HTTPS worker listener, through the MCP
@@ -3584,6 +3585,91 @@ because Node has no rename that refuses to.
 
 A stored result replays under its key in every row that completed. Attachment
 objects are named by their content, so a later import reuses them.
+
+### Installation backups and restore (D3-11)
+
+The ten operations of
+[section 3.10](authorization-operation-dispositions.md#310-backups-and-exports)
+all need installation `backups:manage`. The
+[input schemas](../src/shared/contracts/backup-operations.ts) and
+[result schemas](../src/shared/contracts/backup-results.ts) are strict. No
+result, error, retained record or log line carries a host path, a principal, a
+key or the address of the remote repository. The
+[README](../README.md#optional-installation-backups) describes use.
+
+| Operation | API, MCP | Socket | Offline CLI | Releases |
+| --- | --- | --- | --- | --- |
+| `backup.overview`, `monitor`, `remote_status`, `status`, `preview` | yes | yes | no | Copies, requests, schedule, limits; transfers and repository digests in `remote_status` alone |
+| `backup.create` | to the destination `default` | also to a path | to a path | The accepted request; offline its end |
+| `backup.restore` | from a catalogued copy | the same | from a path | The accepted request; offline its end |
+| `backup.remote_reupload`, `remote_retry` | yes | yes | no | Copy ID, state and `retryGeneration` |
+| `backup.remote_rebind` | no | no | yes | The new repository's digest and the generation |
+
+**Paths and policy.** `path` from anyone but the local operator is
+`forbidden` / `backup_path_not_permitted`, the installation token included.
+`--backup-ui-actions` is what the operator of the host allows over the network,
+beside the permission: `create` covers `create`, `remote_reupload` and
+`remote_retry`, `restore` covers `restore`. Without it the answer is
+`conflict` / `backup_policy`. The local operator is not limited by it.
+
+**Stored principal.** A copy and a restore run after their answer. They record
+the durable principal (`installation`, `operator` or the account), never a
+credential or a session. The principal is decided on again for
+`backups:manage`, on current grants and mode, in the admitted phase that starts
+the irreversible step. A refusal never falls back to installation authority.
+
+**Restore.** The adapter has three steps, because a controller in maintenance
+is no longer eligible to answer:
+
+1. *Accept.* The copy is verified outside admission. The caller is decided on
+   for the last time and the request and its handoff are written durably. The
+   first of these writes is the commit point. The controller keeps serving, so
+   the answer is delivered.
+2. *Launch.* The transport reports the answer to `backup.restore` once its
+   response has settled, delivered or not. Only the accepted request that was
+   answered starts, and once. An answer that has not settled after a minute, or that was a refusal after the commit point, no longer holds it then. One admitted phase then decides on the stored principal, reads the
+   authentication policy, which checks the
+   [security fence](authentication.md#after-an-unclean-stop-or-a-storage-failure),
+   records `maintenance` and closes admission. A refusal ends the request as
+   `failed`, nothing stops, and the controller logs `backup.restore_refused`.
+3. *Execute.* After the drain the recorded specification alone decides: the
+   copy, its manifest hash, the principal and the operation ID. A session or a
+   grant that ends during the drain does not stop half a restore. Deployment
+   policy is not consulted again, so a replay after a crash can always finish.
+
+| Controller killed | Live data | The next start |
+| --- | --- | --- |
+| Before the request is written | unchanged | Nothing to do |
+| After it, up to the end of the drain | unchanged | The request is `interrupted`; a new key asks again (offline the same one) |
+| In `executing`, nothing replaced yet and the copy no longer usable | unchanged | The request is `failed` and the controller starts |
+| In `executing` otherwise | the old or the new installation, never a mix | Finishes the restore, then stops at the security fence |
+
+After a restore the controller stays stopped until the operator of the host
+runs `auth fence inspect` and `auth fence resume`. Every credential is
+invalid, those of the copy included.
+
+The handoff record has format 3. Formats 1 and 2 of released versions are read
+and finished by their own rules and never written.
+
+**Status.** Request records are files beside the database, so a restore does
+not rewind them. `backup.status` finds a request by its operation ID, or by the
+caller's own key for `create` or `restore`. Under a key, full authority is one
+principal under its present and former names; an account finds only its own.
+
+**Preview.** `backup.preview` checks every file of the copy in a bounded
+process and persists nothing. One check runs at a time; another one, or a
+restore, answers `busy` meanwhile. The check and a restore's acceptance may
+take as long as `--backup-timeout-seconds` allows, at most an hour, and the
+deadlines of the listeners are extended for them. The check ends when its
+caller does.
+
+**Offline.** The three offline operations use the same definitions and runner
+over no store: the database may be damaged, older or fenced, so its accounts
+decide nothing. Authority is the held controller lock, checked at each step up
+to the commit point, and the principal is `operator`. A copy that was not
+made is an error, never a receipt. A running controller
+refuses `remote_rebind` with `conflict` / `backup_offline_required`, and nothing
+falls back from the socket to offline.
 
 ### Commit point
 

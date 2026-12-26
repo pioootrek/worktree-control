@@ -279,9 +279,11 @@ describe("TestJobManager", () => {
 
   it("does not stop active runs when the global limit is lowered", async () => {
     const { store, project, manager, worktree, command } = fixture();
+    // Both runs last until the test cancels them, so a stalled machine cannot end them between two looks.
+    const lasting: TestCommand = { ...command(60_000), preset: { ...command(60_000).preset, timeoutMs: 60_000 } };
     manager.setLimit(2);
-    const first = manager.enqueue({ projectId: project.id, worktree: worktree("/tmp/a"), command: command(250), environment: resolved(), actor: "local-user" });
-    const second = manager.enqueue({ projectId: project.id, worktree: worktree("/tmp/b"), command: command(250), environment: resolved(), actor: "local-user" });
+    const first = manager.enqueue({ projectId: project.id, worktree: worktree("/tmp/a"), command: lasting, environment: resolved(), actor: "local-user" });
+    const second = manager.enqueue({ projectId: project.id, worktree: worktree("/tmp/b"), command: lasting, environment: resolved(), actor: "local-user" });
 
     await vi.waitFor(() => expect(manager.status()).toMatchObject({ running: 2, queued: 0 }));
     manager.setLimit(1);
@@ -290,6 +292,8 @@ describe("TestJobManager", () => {
     expect(store.getTestRun(first.id)?.phase).toBe("running");
     expect(store.getTestRun(second.id)?.phase).toBe("running");
     expect(store.getTestRun(third.id)?.phase).toBe("queued");
+    await manager.cancel(first.id, "local-user");
+    await manager.cancel(second.id, "local-user");
     await vi.waitFor(() => expect(store.getTestRun(third.id)?.phase).toBe("passed"), { timeout: 3_000 });
     await manager.shutdown();
     store.close();

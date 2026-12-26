@@ -1,4 +1,5 @@
 // test-tier: heavy (child processes, network listeners)
+import { BACKUP_TOOLS } from "@/server/transports/backup-expectations-fixture";
 import { CAPACITY_TOOLS, DIAGNOSTIC_TOOLS, RUNTIME_LOGS_TOOLS, STORAGE_TOOLS } from "@/server/transports/system-expectations-fixture";
 import { TEST_RUN_TOOLS } from "@/server/transports/test-run-expectations-fixture";
 import { USER_BACKUP_TOOLS } from "@/server/transports/user-backup-expectations-fixture";
@@ -194,15 +195,11 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
   const oldAuthentication = { mode: () => authentication.mode(),
     authenticateInstallation: vi.fn((secret: string) => authentication.authenticateInstallation(secret)),
     anonymousInstallation: vi.fn(() => authentication.anonymousInstallation()) };
-  // The legacy API write the boundary cases target: POST /api/backups, still on the legacy router after D3-9.
-  // Its one service effect is counted and must never run in a refusal.
-  const legacyWrite = vi.fn(() => ({ accepted: true }));
   // Real unix HTTP/parser/capacity/close; execute and its maintenance gate are
   // stubbed. The CLI command dispatcher is not exported independently of startup.
   const legacy = vi.fn((body: unknown) => { if (state.maintenance) throw new Error("Controller is in maintenance."); return hooks.legacy ? hooks.legacy(body) : { echo: body }; });
   writeFileSync(join(root, "index.html"), "fixture");
-  const controller = createControllerServer({ backups: { authorize: () => undefined, create: legacyWrite } as unknown as Parameters<typeof createControllerServer>[0]["backups"],
-    restores: {} as Parameters<typeof createControllerServer>[0]["restores"],
+  const controller = createControllerServer({
     webRoot: root, host: "127.0.0.1", port: 0, accessToken: "synthetic-pairing",
     operationsCookieBoundary: cookieMount ? { origin: "https://controller.test", cookieBytes: 8192 } : undefined, authentication: oldAuthentication, operations: fault === "unmounted" ? undefined : runtime, maintenance: () => state.maintenance, admission: store.admission });
   await new Promise<void>(r => controller.server.listen(0, "127.0.0.1", r));
@@ -229,13 +226,14 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
   }
   const drivers = {
     api: createBoundaryDriver({ kind: "api", server: controller.server, close: () => controller.close(),
-      legacyPath: "/api/backups", acceptedCredentials: mode === "open" ? ["none"] : mode === "token" ? ["installation"] : mode === "better-auth" ? ["agent"] : [] }),
+      // The legacy router serves nothing since D3-11: this is an unknown endpoint, still behind its admission and authentication.
+      legacyPath: "/api/unlisted", acceptedCredentials: mode === "open" ? ["none"] : mode === "token" ? ["installation"] : mode === "better-auth" ? ["agent"] : [] }),
     unix: createBoundaryDriver({ kind: "unix", server: admin.server, socketPath, close: () => admin.close(),
       legacyPath: "/auth", acceptedCredentials: mode === "legacy" ? [] : ["none"] }),
   };
   const send = (listener: keyof typeof drivers, options?: Parameters<BoundaryDriver["send"]>[0]) => drivers[listener].send(options);
   const grant = () => store.admission.run(() => db.prepare("INSERT INTO account_grants(account_id,role,scope_kind,project_id,granted_at) VALUES('agent','reader','project','project-a',?)").run(iso(NOW)));
-  return { root, formerOwner, storedLegacy, unknownMachine, drivers, store, state, db, built, runtime, send, hooks, oldAuthentication, legacy, controller, admin, installation, agent, credentialId, grant, clock, socketPath, provider, legacyWrite, session, world, logs };
+  return { root, formerOwner, storedLegacy, unknownMachine, drivers, store, state, db, built, runtime, send, hooks, oldAuthentication, legacy, controller, admin, installation, agent, credentialId, grant, clock, socketPath, provider, session, world, logs };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 const wire = (f: Fixture, listener: keyof Fixture["drivers"], ...args: Parameters<BoundaryDriver["wire"]>) => f.drivers[listener].wire(...args);
@@ -745,18 +743,18 @@ describe("real API and unix acceptance", () => {
     } finally { process.off("uncaughtExceptionMonitor", unhandled); }
   });
 
-  it("keeps legacy paths working in legacy mode, five per listener (unix executor stubbed)", async () => {
+  it("keeps the remaining legacy paths working in legacy mode (unix executor stubbed)", async () => {
     const f = await fixture("legacy");
     f.legacy.mockClear();
-    const supported = ["status", "backup", "auth-provider"];
+    const supported = ["status", "auth-provider"];
     for (const command of supported) {
       const reply = await f.send("unix", { path: "/auth", body: JSON.stringify({ command }) }).reply;
       expect(reply.status).toBe(200);
       expect(reply.body).toEqual({ result: { echo: { command } } });
     }
     expect(f.legacy.mock.calls.map(([body]) => body)).toEqual(supported.map(command => ({ command })));
-    // identity-admin was removed with owner sessions (D3-1a) and project with its dashboard read (D3-8b): the socket refuses both before the executor.
-    for (const command of ["identity-admin", "project"]) {
+    // Removed with owner sessions (D3-1a), the dashboard read (D3-8b) and the installation backups (D3-11): the socket refuses them before the executor.
+    for (const command of ["identity-admin", "project", "backup", "backup-remote", "backup-monitor"]) {
       const removed = await f.send("unix", { path: "/auth", body: JSON.stringify({ command }) }).reply;
       expect(removed.status).toBe(404);
       expect(removed.body).toEqual({ error: "Unknown admin operation." });
@@ -779,8 +777,8 @@ describe("boundary conformance through real listeners", () => {
     const mint = vi.spyOn(f.runtime, "mint");
     // Unix neighbour maintenance is a stubbed executor gate; API gate is real.
     const effect = vi.fn(); f.hooks.legacy = effect;
-    // Backups keep their own maintenance rule; every other API path that the legacy router still answers is gated.
-    const old = await f.send(listener, { path: listener === "api" ? "/api/unlisted" : driver.legacyPath }).reply;
+    // Every API path that the legacy router still answers is gated.
+    const old = await f.send(listener, { path: driver.legacyPath }).reply;
     assertRefused(old, effect.mock.calls.length);
     if (listener === "api") { expect(old.status).toBe(503); expect(old.body).toEqual({ code: "backup_busy", error: "backup_busy" }); }
     f.state.maintenance = false;
@@ -796,16 +794,10 @@ describe("boundary conformance through real listeners", () => {
     const driver = f.drivers[listener], reply = await driver.send({ body }).reply;
     expect(reply.status).toBe(413); expect(reply.body).toEqual(refusal("request_too_large", "payload_too_large", 413, "none"));
     assertRefused(reply, mint.mock.calls.length);
+    // The API's legacy router reads no body any more (D3-11).
+    if (listener === "api") return;
     const effect = vi.fn(); f.hooks.legacy = effect;
-    // The legacy write has the same 64 KiB ceiling: one byte more of the same command never reaches the service.
-    const command = '{"action":"create","idempotencyKey":"fixture"}';
-    const legacyBody = listener === "api" ? command.padEnd(64 * 1024 + 1) : body;
-    assertRefused(await f.send(listener, { path: driver.legacyPath, body: legacyBody }).reply,
-      listener === "api" ? f.legacyWrite.mock.calls.length : effect.mock.calls.length);
-    if (listener === "api") {
-      expect((await f.send(listener, { path: driver.legacyPath, body: command.padEnd(64 * 1024) }).reply).status).toBe(202);
-      expect(f.legacyWrite).toHaveBeenCalledOnce();
-    }
+    assertRefused(await f.send(listener, { path: driver.legacyPath, body }).reply, effect.mock.calls.length);
   });
 
   it("controlled adapter: bounds a slow body and response on real HTTP (stubbed limits/dispatch)", async () => {
@@ -880,20 +872,20 @@ describe("boundary conformance through real listeners", () => {
         expect(reply.body).toEqual(refusal("admission_refused", "busy", 503, "retry"));
         expect(reply.status).toBe(legacy.status); expect(reply.headers["retry-after"]).toBe(legacy.headers["retry-after"]);
       }
-      expect(f.legacyWrite).not.toHaveBeenCalled(); expect(f.legacy).not.toHaveBeenCalled();
+      expect(f.legacy).not.toHaveBeenCalled();
       // D3-3b: each retired legacy path answers 404 not_found before admission, so contention never reaches it and it
-      // carries no Retry-After; the still-live legacy write above was refused by admission itself.
+      // carries no Retry-After; the unknown endpoint above was refused by admission itself.
       // Node's client sends a DELETE unchunked, so the driver's default `{}` body would arrive unframed after the
       // request and break the connection; the DELETE probe sends an empty body, as the other DELETE cases do.
       const admitted = vi.spyOn(f.store.admission, "run");
       for (const [method, path, body] of [["POST", "/api/projects", "{}"], ["DELETE", "/api/projects/fixture", ""], ["POST", "/api/knowledge", "{}"], ["POST", "/api/identity/admin", "{}"],
-        ["POST", "/api/projects/fixture/metadata/refresh", "{}"], ["POST", "/api/dev-vault", "{}"], ["POST", "/api/user-backups", "{}"], ["GET", "/api/dashboard", ""], ["GET", "/api/events", ""]]) {
+        ["POST", "/api/projects/fixture/metadata/refresh", "{}"], ["POST", "/api/dev-vault", "{}"], ["POST", "/api/user-backups", "{}"], ["POST", "/api/backups", "{}"], ["GET", "/api/backups", ""], ["GET", "/api/dashboard", ""], ["GET", "/api/events", ""]]) {
         const retired = await f.drivers.api.send({ method, path, body }).reply
           .catch((error: unknown) => { throw new Error(`${method} ${path}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }); });
         expect(retired.status, `${method} ${path}`).toBe(404); expect(retired.body, `${method} ${path}`).toEqual({ code: "not_found" });
         expect(retired.headers["retry-after"], `${method} ${path}`).toBeUndefined();
       }
-      expect(admitted).not.toHaveBeenCalled(); expect(f.legacyWrite).not.toHaveBeenCalled();
+      expect(admitted).not.toHaveBeenCalled();
     } finally { release.done(); await borrow; }
   });
 
@@ -2012,9 +2004,9 @@ describe("MCP listener boundary conformance", () => {
     const claimTools = ["claim_acquire", "claim_release", "claim_renew"];
     const runtimeTools = ["runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch"];
     expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(mode === "better-auth"
-      ? [...CAPACITY_TOOLS, ...claimTools, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROFILE_TOOLS, ...projectTools, ...runtimeTools, ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS, ...USER_BACKUP_TOOLS, ...VAULT_ACCOUNT_TOOLS]
+      ? [...BACKUP_TOOLS, ...CAPACITY_TOOLS, ...claimTools, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROFILE_TOOLS, ...projectTools, ...runtimeTools, ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS, ...USER_BACKUP_TOOLS, ...VAULT_ACCOUNT_TOOLS]
       : ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
-      ...CAPACITY_TOOLS, ...claimTools, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, ...EXPECTED_KNOWLEDGE_TOOLS, ...PROFILE_TOOLS, ...projectTools, "role_grant", "role_list", "role_revoke", ...runtimeTools, ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS, ...USER_BACKUP_TOOLS, ...VAULT_TOOLS]);
+      ...BACKUP_TOOLS, ...CAPACITY_TOOLS, ...claimTools, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, ...EXPECTED_KNOWLEDGE_TOOLS, ...PROFILE_TOOLS, ...projectTools, "role_grant", "role_list", "role_revoke", ...runtimeTools, ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS, ...USER_BACKUP_TOOLS, ...VAULT_TOOLS]);
     expect((await client.callTool({ name: "session_describe", arguments: {} })).structuredContent).toMatchObject({ listener: "mcp", mode });
     // The pinned SDK sent initialize unbound (an open), then the handle with notifications/initialized, the listing and the
     // call; its GET for a stream was answered 405 before any mint.

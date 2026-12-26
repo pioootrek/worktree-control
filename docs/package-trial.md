@@ -270,9 +270,12 @@ older executable is never a rollback. Recovery happens with `0.2.0`:
   [protected resume](https://github.com/pioootrek/worktree-control/blob/v0.2.0/docs/authentication.md#protected-operator-workflow).
 - **Restoring the pre-upgrade backup** into this installation uses `0.2.0`
   `backup restore` and is then fenced like any restore: the next start refuses
-  until a protected resume quarantines the restored credentials. Restoring a
-  `0.1.1` snapshot with `0.2.0` is covered by the public-baseline installed
-  acceptance, in both existing and empty directories. With the service stopped:
+  until a protected resume quarantines the restored credentials. The commands
+  below are those of `0.2.0`; the
+  [unreleased integration build](#after-a-restore) also needs a confirmation.
+  Restoring a `0.1.1` snapshot with `0.2.0` is covered by the public-baseline
+  installed acceptance, in both existing and empty directories. With the
+  service stopped:
 
   ```bash
   worktree-control backup restore "$HOME/worktree-control-backups/0.1.1-before-0.2.0"
@@ -364,8 +367,9 @@ stop and preserve the original database. The upgrade leaves those IDs intact.
 With the controller stopped and every command on the same data and state
 directories:
 
-1. While `0.1.1` is still installed, create an application backup and keep
-   it: `worktree-control backup create <new private directory>`.
+1. While `0.1.1` is still installed, create an application backup with its
+   command and keep it:
+   `worktree-control backup create <new private directory>`.
 2. Install the integration build into the same prefix. Do not start it.
 3. `worktree-control auth fence inspect`: expect
    `security_fence_establishment_required`, `establishmentAllowed: true` and
@@ -398,15 +402,20 @@ collides. Continue at step 5. The backup at step 6 is named
 
 ### After a restore
 
-`backup restore` replaces the database; the restored one is fenced. Then:
+`backup restore` replaces the database; the restored one is fenced. In this
+build it needs a confirmation, online and offline. With the controller stopped:
 
 ```bash
+worktree-control backup restore <directory> --confirm replace-entire-installation
 worktree-control auth fence inspect
 worktree-control auth fence resume --expect <preflight> --mode token
 worktree-control upgrade inspect
 worktree-control upgrade apply --expect <plan hash> --backup-dir <dir>
 worktree-control auth token generate
 ```
+
+A running controller restores a catalogued copy by its ID; the
+[restore procedure](../README.md#restore-an-installation) covers both.
 
 Resume quarantines the restored authority and leaves the marker `pending`.
 Complete the upgrade before issuing credentials. If the restored database

@@ -187,7 +187,7 @@ try {
     await main.start(["--backup-dir", backups, ...remote.startupArguments]);
     const projectId = seed.records[0].project.id;
     postWrite = (await main.knowledge("create_task", { projectId, title: "Post-upgrade write preserved", description: "Must be accounted for before old recovery", idempotencyKey: "new-write" }, seed.records[0].token)).value;
-    const copy = await main.json(["backup", "now", "--idempotency-key", "source-deleted-recovery"]);
+    const copy = await main.json(["backup", "create", "--idempotency-key", "source-deleted-recovery"]);
     confirmed = await waitFor(async () => { const value = await main.json(["backup", "remote", "status"]); return value.lastConfirmed?.backupId === copy.backupId ? value.lastConfirmed : null; }, 45000, () => "Installed remote copy not confirmed.");
     currentCopy = join(backups, copy.backupId); await main.stop();
   });
@@ -202,11 +202,11 @@ try {
     const corrupt = join(root, "corrupt-copy"); derivativeCopies.push(corrupt); await cp(currentCopy, corrupt, { recursive: true });
     const manifest = JSON.parse(await readFile(join(corrupt, "manifest.json"), "utf8")); manifest.formatVersion = 999; await writeFile(join(corrupt, "manifest.json"), JSON.stringify(manifest));
     const before = await readFile(main.database);
-    await assert.rejects(main.cli(["backup", "restore", corrupt])); assert.deepEqual(await readFile(main.database), before);
+    await assert.rejects(main.cli(["backup", "restore", corrupt, "--confirm", "replace-entire-installation"])); assert.deepEqual(await readFile(main.database), before);
     await main.start();
     // A separate state directory still cannot replace the active canonical DB.
     const other = installation(currentRoot, join(root, "other-state")); other.data = main.data;
-    await assert.rejects(other.cli(["backup", "restore", currentCopy]), error => error.code === 1 && !error.killed); await main.stop();
+    await assert.rejects(other.cli(["backup", "restore", currentCopy, "--confirm", "replace-entire-installation"]), error => error.code === 1 && !error.killed); await main.stop();
     assert.deepEqual(await readFile(main.database), before);
   });
   await step("corrupt-database-and-future-schema-refusals", async () => {
@@ -220,7 +220,7 @@ try {
       // Keep the declared supported schema to exercise DB inspection, not JSON validation alone.
       await writeFile(manifestPath, JSON.stringify(manifest));
       const before = await readFile(main.database), sourceHash = digest(bytes);
-      await assert.rejects(main.cli(["backup", "restore", copy]), error => error.code === 1 && !error.killed);
+      await assert.rejects(main.cli(["backup", "restore", copy, "--confirm", "replace-entire-installation"]), error => error.code === 1 && !error.killed);
       assert.deepEqual(await readFile(main.database), before); assert.equal(digest(await readFile(path)), sourceHash);
     }
   });
@@ -231,7 +231,7 @@ try {
       const sentinel = (await oldTarget.knowledge("create_task", { projectId: seed.records[0].project.id, title: "Old target generation sentinel", description: point, idempotencyKey: "old-sentinel" }, seed.records[0].token)).value;
       await oldTarget.stop(); assert.equal(databaseState(oldTarget, historicalNative).schema, 24);
       const restored = installation(currentRoot, oldTarget.base);
-      await killBoundary(restored, point, ["backup", "restore", currentCopy, "--data-dir", restored.data, "--state-dir", restored.state]);
+      await killBoundary(restored, point, ["backup", "restore", currentCopy, "--confirm", "replace-entire-installation", "--data-dir", restored.data, "--state-dir", restored.state]);
       await restored.start(); await verifySeed(restored);
       await assert.rejects(restored.knowledge("task", { projectId: sentinel.projectId, taskId: sentinel.id }, seed.records[0].token), knowledgeFailure("not_found"));
       assert.equal((await restored.knowledge("task", { projectId: postWrite.projectId, taskId: postWrite.id }, seed.records[0].token)).title, postWrite.title);
@@ -252,7 +252,7 @@ try {
   await step("source-deleted-HTTPS-restore-with-installed-runtime", async () => {
     await remote.run(["restore", confirmed.snapshotId, "--target", download, "--verify"]);
     assert.equal(digest(await readFile(join(download, "manifest.json"))), remoteManifestHash);
-    await recovered.cli(["backup", "restore", download]); await recovered.start(); await verifySeed(recovered);
+    await recovered.cli(["backup", "restore", download, "--confirm", "replace-entire-installation"]); await recovered.start(); await verifySeed(recovered);
     assert.equal((await recovered.knowledge("task", { projectId: postWrite.projectId, taskId: postWrite.id }, seed.records[0].token)).title, postWrite.title); await recovered.stop();
   });
   const final = databaseState(recovered, currentNative); preservedAudit(initial, final);

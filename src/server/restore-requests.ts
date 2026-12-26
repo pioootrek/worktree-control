@@ -1,9 +1,9 @@
 import { securityRecoveryBoundary } from "./infrastructure/sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fsyncSync, linkSync, lstatSync, mkdtempSync, openSync, opendirSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
-import { BACKUP_LIMITS, parseManifest, readBoundedJson, sha256Schema, validateBackup, validateBackupFiles, ensureStagingCapacity, stageVerifiedBackup, type ControllerBackupManifest } from "./infrastructure/sqlite";
+import { BACKUP_LIMITS, parseManifest, readBoundedJson, sha256Schema, validateBackup, validateBackupFiles, backupCheckUnfinished, ensureStagingCapacity, stageVerifiedBackup, type ControllerBackupManifest } from "./infrastructure/sqlite";
 import { acquireDatabaseOwnership } from "./infrastructure/sqlite";
 import { durableJson, privateDirectory, syncDirectory } from "./private-storage";
 import { getOwnedRestoreStatus, prepareOwnedRestore, recoverOwnedRestore, restoreActorSchema, type RestoreActor } from "./infrastructure/sqlite";
@@ -15,14 +15,24 @@ const recordSchema = z.object({
   createdAt: z.iso.datetime(), source: z.string().min(1).max(4096), manifestHash: sha256Schema,
   state: z.enum(["requested", "verified", "failed", "interrupted"]),
 }).strict();
+/** A refusal of the request itself, before anything was written. */
+export class RestoreRequestError extends Error {
+  constructor(readonly code: "conflict" | "changed" | "invalid" | "limit", message: string) { super(message); this.name = "RestoreRequestError"; }
+}
 const checksum = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 type Record = z.infer<typeof recordSchema>;
 export interface RestoreRequestStatus { operationId: string; backupId: string; state: Record["state"]; createdAt: string }
 export interface RestoreRequestPolicy {
-  /** Must enforce operator installation authority and deployment policy, also at execution. */
+  /** Must enforce installation authority and deployment policy, also at execution. */
   authorize(actorId: string, backupId: string): void;
   /** Resolves a catalog ID inside operator-controlled destinations; never a client path. */
   resolveBackup(backupId: string): string;
+  /**
+   * Called once, after verification and immediately before the first durable
+   * write (also for a request that is already recorded): the caller's last
+   * decision. A rejection leaves nothing changed.
+   */
+  commit?(): void | Promise<void>;
 }
 const status = (record: Record): RestoreRequestStatus => ({ operationId: record.operationId, backupId: record.actor.backupId, state: record.state, createdAt: record.createdAt });
 const keyFor = (actor: RestoreActor) => checksum([actor.actorId, actor.idempotencyKey]);
@@ -44,64 +54,71 @@ function readRecord(path: string, repairAlias = true): Record {
   return envelope.payload;
 }
 function sameRequest(record: Record, actor: RestoreActor): void {
-  if (record.actor.actorId !== actor.actorId || record.actor.idempotencyKey !== actor.idempotencyKey || record.actor.backupId !== actor.backupId) throw new Error("Restore idempotency key conflicts with a different request.");
+  if (record.actor.actorId !== actor.actorId || record.actor.idempotencyKey !== actor.idempotencyKey || record.actor.backupId !== actor.backupId) throw new RestoreRequestError("conflict", "Restore idempotency key conflicts with a different request.");
 }
 function assertRequestCapacity(directory: string): void {
   const entries = opendirSync(directory); let count = 0;
-  try { while (entries.readSync()) if (++count >= 1024) throw new Error("Restore request history limit reached; operator review is required."); }
+  try { while (entries.readSync()) if (++count >= 1024) throw new RestoreRequestError("limit", "Restore request history limit reached; operator review is required."); }
   finally { entries.closeSync(); }
 }
 
-/** Admission only: may run with an open database, never changes live files or starts processes. */
-function prepareRequest(databasePath: string, actorId: string, value: unknown, policy: RestoreRequestPolicy) {
-  const input = requestInputSchema.parse(value), actor = restoreActorSchema.parse({ actorId, backupId: input.backupId, idempotencyKey: input.idempotencyKey });
-  policy.authorize(actorId, input.backupId);
-  const directory = requestDirectory(databasePath), path = join(directory, `${keyFor(actor)}.json`);
-  try { const record = readRecord(path); sameRequest(record, actor);
-    if (record.state === "failed" || record.state === "interrupted") {
-      // A retry is a new durable intent; the previous handoff cannot acknowledge it.
-      record.state = "requested"; record.operationId = randomUUID(); record.createdAt = new Date().toISOString();
-      durableJson(path, { payload: record, sha256: checksum(record) });
-    }
-    syncDirectory(directory); syncDirectory(dirname(directory)); return { existing: status(record), actor, directory, path, source: record.source }; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-  assertRequestCapacity(directory);
-  return { existing: null, actor, directory, path, source: resolve(policy.resolveBackup(input.backupId)) };
+/** The recorded request of `actor`, or null. A different request under the same key is refused. */
+function recorded(path: string, actor: RestoreActor): Record | null {
+  try { const record = readRecord(path); sameRequest(record, actor); return record; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
 }
-export function requestControllerRestore(databasePath: string, actorId: string, value: unknown, policy: RestoreRequestPolicy): RestoreRequestStatus {
-  const context = prepareRequest(databasePath, actorId, value, policy);
-  if (context.existing) return context.existing;
-  const { source, directory } = context, manifest = parseManifest(readBoundedJson(join(source, "manifest.json"), BACKUP_LIMITS.manifestBytes));
+const live = (record: Record) => record.state === "requested" || record.state === "verified";
+
+/** Verification in this process, for a command that holds the controller lock and serves nothing meanwhile. */
+function verifyHere(source: string, directory: string): ControllerBackupManifest {
+  try { return checkedHere(source, directory); }
+  catch (error) { throw backupCheckUnfinished(error) ? error : new RestoreRequestError("invalid", "The copy does not pass its checks."); }
+}
+function checkedHere(source: string, directory: string): ControllerBackupManifest {
+  const manifest = parseManifest(readBoundedJson(join(source, "manifest.json"), BACKUP_LIMITS.manifestBytes));
   validateBackupFiles(source, manifest); ensureStagingCapacity(directory, manifest);
   const preview = mkdtempSync(join(directory, ".preview-"));
   try {
     const staged = stageVerifiedBackup(source, preview, manifest); durableJson(join(preview, "manifest.json"), staged); validateBackup(preview, staged, true);
   } finally { rmSync(preview, { recursive: true, force: true }); }
-  return publishRequest(context, manifest);
+  return manifest;
 }
 
-/** Live admission delegates expensive snapshot validation to a bounded adapter. */
-export async function requestControllerRestoreAsync(databasePath: string, actorId: string, value: unknown, policy: RestoreRequestPolicy, verify: (source: string) => Promise<ControllerBackupManifest>): Promise<RestoreRequestStatus> {
-  const context = prepareRequest(databasePath, actorId, value, policy);
-  if (context.existing) return context.existing;
-  const manifest = await verify(context.source);
-  policy.authorize(actorId, context.actor.backupId);
-  if (resolve(policy.resolveBackup(context.actor.backupId)) !== context.source || checksum(parseManifest(readBoundedJson(join(context.source, "manifest.json"), BACKUP_LIMITS.manifestBytes))) !== checksum(manifest)) throw new Error("Restore source changed during validation.");
-  return publishRequest(context, manifest);
-}
-
-function publishRequest({ actor, source, directory, path }: ReturnType<typeof prepareRequest>, manifest: ControllerBackupManifest): RestoreRequestStatus {
-  // Async verification yields to other requests; enforce the durable bound again.
-  try { const existing = readRecord(path); sameRequest(existing, actor); return status(existing); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+/**
+ * Records the request to replace the installation. May run with an open
+ * database: it never changes live files or starts processes. The copy is
+ * verified before anything is written, also when a failed or interrupted
+ * request is renewed under its key. A live controller passes `verify`, which
+ * delegates the expensive validation to a bounded process.
+ */
+export async function requestControllerRestore(databasePath: string, actorId: string, value: unknown, policy: RestoreRequestPolicy,
+  verify?: (source: string) => Promise<ControllerBackupManifest>): Promise<RestoreRequestStatus> {
+  const input = requestInputSchema.parse(value), actor = restoreActorSchema.parse({ actorId, backupId: input.backupId, idempotencyKey: input.idempotencyKey });
+  policy.authorize(actorId, input.backupId);
+  const directory = requestDirectory(databasePath), path = join(directory, `${keyFor(actor)}.json`);
+  const settled = () => { syncDirectory(directory); syncDirectory(dirname(directory)); };
+  const known = recorded(path, actor);
+  if (known && live(known)) { await policy.commit?.(); settled(); return status(known); }
+  if (!known) assertRequestCapacity(directory);
+  const source = resolve(policy.resolveBackup(input.backupId));
+  const manifest = await (verify ? verify(source) : verifyHere(source, directory)), manifestHash = checksum(manifest);
+  policy.authorize(actorId, actor.backupId);
+  if (resolve(policy.resolveBackup(actor.backupId)) !== source || checksum(parseManifest(readBoundedJson(join(source, "manifest.json"), BACKUP_LIMITS.manifestBytes))) !== manifestHash) throw new RestoreRequestError("changed", "Restore source changed during validation.");
+  if (known && known.manifestHash !== manifestHash) throw new RestoreRequestError("conflict", "Restore idempotency key conflicts with a different request.");
+  await policy.commit?.();
+  // Verification and the commit yield to other requests; look again before writing.
+  const current = recorded(path, actor);
+  if (current && live(current)) { settled(); return status(current); }
+  const record: Record = { formatVersion: 1, operationId: randomUUID(), actor, createdAt: new Date().toISOString(), source, manifestHash, state: "requested" };
+  // A retry is a new durable intent; the previous handoff cannot acknowledge it.
+  if (current) { durableJson(path, { payload: record, sha256: checksum(record) }); settled(); return status(record); }
   assertRequestCapacity(directory);
-  const record: Record = { formatVersion: 1, operationId: randomUUID(), actor, createdAt: new Date().toISOString(), source, manifestHash: checksum(manifest), state: "requested" };
   const temporary = join(directory, `.request-${record.operationId}`);
   const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
   try { writeFileSync(fd, JSON.stringify({ payload: record, sha256: checksum(record) })); fsyncSync(fd); } finally { closeSync(fd); }
   try { linkSync(temporary, path); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-  finally { rmSync(temporary, { force: true }); syncDirectory(directory); syncDirectory(dirname(directory)); }
+  finally { rmSync(temporary, { force: true }); settled(); }
   const accepted = readRecord(path); sameRequest(accepted, actor); return status(accepted);
 }
 
@@ -129,44 +146,53 @@ export function executeControllerRestoreRequest(databasePath: string, attachment
   } finally { ownership.lock.release(); }
 }
 
-/** Bounded status for reconnection, with current operator authorization and no DB open. */
-export function getControllerRestoreRequestStatus(databasePath: string, actor: RestoreActor, policy: RestoreRequestPolicy): RestoreRequestStatus {
-  restoreActorSchema.parse(actor); policy.authorize(actor.actorId, actor.backupId);
-  const canonical = join(privateDirectory(dirname(resolve(databasePath))), basename(databasePath));
-  const record = readRecord(join(requestDirectory(canonical), `${keyFor(actor)}.json`)); sameRequest(record, actor);
+/** Every recorded request, bounded. `repairAlias` false inspects without completing an interrupted publication. */
+function* requests(databasePath: string, repairAlias = true): Generator<{ path: string; record: Record }> {
+  const directory = `${resolve(databasePath)}.restore-requests`;
+  let entries;
+  try { entries = opendirSync(directory); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+  let visited = 0;
+  try { for (;;) {
+    const entry = entries.readSync(); if (!entry) break;
+    if (++visited > 1024) throw new Error("Restore request history exceeds its bound.");
+    if (!/^[0-9a-f]{64}\.json$/.test(entry.name)) continue;
+    const path = join(directory, entry.name); yield { path, record: readRecord(path, repairAlias) };
+  } } finally { entries.closeSync(); }
+}
+
+/** The newest recorded request `matches` accepts; no database opens. The caller has authorized the read. */
+export function findControllerRestoreRequest(databasePath: string, matches: (request: Pick<Record, "operationId" | "actor" | "source" | "state">) => boolean): RestoreRequestStatus | null {
+  let found: Record | null = null;
   // A visible journal rename can precede a failed directory fsync. Only the
   // locked executor acknowledges completion and repairs a missing receipt.
-  return status(record);
+  for (const { record } of requests(databasePath)) if (matches(record) && (!found || record.createdAt > found.createdAt)) found = record;
+  return found && status(found);
+}
+
+/**
+ * Under the exclusive lock: a request that was recorded, but whose
+ * replacement was never prepared, ends as interrupted. Its key may be used
+ * again; left as it is, it would hold back every later inspection.
+ */
+export function interruptUnpreparedRestoreRequests(databasePath: string): void {
+  for (const { path, record } of [...requests(databasePath)]) {
+    if (record.state !== "requested" || getOwnedRestoreStatus(databasePath, record.operationId)) continue;
+    record.state = "interrupted"; durableJson(path, { payload: record, sha256: checksum(record) });
+  }
 }
 
 /** Retention protection from durable S3b receipts, including interrupted requests. */
 export function controllerRestoreBoundary(databasePath: string): { generation: string } {
   const recovery = securityRecoveryBoundary(resolve(databasePath));
-  const directory = `${resolve(databasePath)}.restore-requests`;
-  let entries;
-  try { entries = opendirSync(directory); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return { generation: checksum(recovery ? [recovery.receipt] : []) }; throw error; }
-  const ids: string[] = recovery ? [recovery.receipt] : []; let visited = 0;
-  try { for (;;) {
-    const entry = entries.readSync(); if (!entry) break;
-    if (++visited > 1024) throw new Error("Restore request history exceeds its bound.");
-    if (!/^[0-9a-f]{64}\.json$/.test(entry.name)) continue;
-    ids.push(readRecord(join(directory, entry.name)).operationId);
-  } } finally { entries.closeSync(); }
+  const ids: string[] = recovery ? [recovery.receipt] : [];
+  for (const { record } of requests(databasePath)) ids.push(record.operationId);
   // Conservative fence includes admitted restores that subsequently failed.
   return { generation: checksum(ids.sort()) };
 }
 
 export function protectedControllerRestoreBackupIds(databasePath: string): Set<string> {
-  const directory = `${resolve(databasePath)}.restore-requests`;
-  let entries;
-  try { entries = opendirSync(directory); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Set(); throw error; }
   const result = new Set<string>();
-  let visited = 0;
-  try { for (;;) {
-    const entry = entries.readSync(); if (!entry) break;
-    if (++visited > 1024) throw new Error("Restore request history exceeds its bound.");
-    if (/^[0-9a-f]{64}\.json$/.test(entry.name)) result.add(readRecord(join(directory, entry.name)).actor.backupId);
-  } } finally { entries.closeSync(); }
+  for (const { record } of requests(databasePath)) result.add(record.actor.backupId);
   return result;
 }
 
@@ -193,15 +219,7 @@ export function acknowledgeVerifiedControllerRestoreRequest(databasePath:string,
 
 /** Offline inspection must not acknowledge or resume any admitted replacement. */
 export function assertNoUnfinishedControllerRestoreRequests(databasePath: string, terminal?: { operationId: string; actor: RestoreActor } | null): void {
-  const directory = `${resolve(databasePath)}.restore-requests`;
-  let entries;
-  try { entries = opendirSync(directory); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
-  let visited = 0;
-  try { for (;;) {
-    const entry = entries.readSync(); if (!entry) break;
-    if (++visited > 1024) throw new Error("Restore request history exceeds its bound.");
-    if (!/^[0-9a-f]{64}\.json$/.test(entry.name)) continue;
-    const record = readRecord(join(directory, entry.name), false);
+  for (const { record } of requests(databasePath, false)) {
     if (record.state === "requested" && !(terminal?.operationId === record.operationId && terminal.actor.actorId === record.actor.actorId && terminal.actor.backupId === record.actor.backupId && terminal.actor.idempotencyKey === record.actor.idempotencyKey)) throw new Error("Unfinished restore prevents offline inspection.");
-  } } finally { entries.closeSync(); }
+  }
 }

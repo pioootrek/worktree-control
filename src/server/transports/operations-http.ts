@@ -4,6 +4,8 @@ import { configurationLargeReads, configurationStructureWrites, configurationVal
 import { isConfigurationOperationId } from "@/shared/contracts/configuration-operations";
 import { isSystemOperationId } from "@/shared/contracts/system-operations";
 import { isUserBackupOperationId } from "@/shared/contracts/user-backup-operations";
+import { isBackupOperationId } from "@/shared/contracts/backup-operations";
+import { BACKUP_OVERVIEW_BYTES } from "@/shared/contracts/backup-results";
 import { USER_BACKUP_OVERVIEW_BYTES, USER_EXPORT_RESPONSE_BYTES } from "@/shared/contracts/user-backup-results";
 import { isVaultOperationId, VAULT_BODY_BYTES, vaultValueWrites } from "@/shared/contracts/vault-operations";
 import { RUNTIME_METRICS_RESPONSE_BYTES, runtimeExtensionMs, TEST_ARGUMENT_BODY_BYTES } from "./runtime-limits";
@@ -104,6 +106,8 @@ export type OperationsHttpRuntime = { supported: false; mint: Mint } | {
   registry: Pick<OperationRegistry, "get" | "idsOn">;
   /** `waitRelease` serves the two one-event waits, `streamRelease` serves `events.subscribe`. */
   runner: Pick<OperationRunner, "readRelease" | "queryRelease" | "mutationRelease" | "waitRelease" | "streamRelease">;
+  /** Called once per mutation that was answered with its value, after its work and its response settled, delivered or not. Never throws. */
+  settled?(operationId: string, value: object): void;
 };
 
 export function isOperationsWait(id: string): boolean {
@@ -217,7 +221,7 @@ export const OPERATIONS_HTTP_LIMITS = Object.freeze({ bodyBytes: 64 * 1024, unix
   operationResponseBytes: Object.freeze({
     ...Object.fromEntries(configurationLargeReads.map(id => [id, CONFIGURATION_VALUE_BYTES])),
     "test_run.history_list": TEST_RUN_RESULT_MAX_BYTES,
-    "user_backup.overview": USER_BACKUP_OVERVIEW_BYTES, "user_backup.artifact": USER_EXPORT_RESPONSE_BYTES,
+    "backup.overview": BACKUP_OVERVIEW_BYTES, "user_backup.overview": USER_BACKUP_OVERVIEW_BYTES, "user_backup.artifact": USER_EXPORT_RESPONSE_BYTES,
     "runtime.metrics": RUNTIME_METRICS_RESPONSE_BYTES, ...Object.fromEntries<number>(KNOWLEDGE_ATTACHMENT_LARGE_RESPONSES
     .map((name): [string, number] => [`knowledge.${name}`, knowledgeAttachmentResponseBytes(name)])) }) as Readonly<Record<string, number>>,
   responseBytes: 256 * 1024, deadlineMs: 10_000, maxInFlight: 32, json: Object.freeze({ maxDepth: 8, maxFields: 128 }) });
@@ -529,7 +533,7 @@ export function createOperationsHttp(options: {
       request.off("aborted", cancel); request.off("error", cancel);
       response.off("finish", finished); response.off("close", closed);
     };
-    let streaming = false;
+    let streaming = false, settling: { readonly id: string; readonly value: object } | undefined;
     /**
      * Captures a minted lease's members once. Its release is registered even
      * when the lease is unusable; it is synchronous, idempotent and never throws.
@@ -621,7 +625,7 @@ export function createOperationsHttp(options: {
       // Even a misconfigured registry cannot expose coordination-based work or
       // either human-only force operation to the worker listener.
       if (listener === "worker" && (parsed.operation === "project.wait" || isTestRunOperationId(parsed.operation) || isConfigurationOperationId(parsed.operation)
-        || isSystemOperationId(parsed.operation) || isVaultOperationId(parsed.operation) || isUserBackupOperationId(parsed.operation) || parsed.operation.startsWith("claim.") || parsed.operation.startsWith("runtime."))) {
+        || isSystemOperationId(parsed.operation) || isVaultOperationId(parsed.operation) || isUserBackupOperationId(parsed.operation) || isBackupOperationId(parsed.operation) || parsed.operation.startsWith("claim.") || parsed.operation.startsWith("runtime."))) {
         writeRefusal(failure("not_found", "operation_not_found")); return;
       }
       if (request.method !== "POST") {
@@ -747,6 +751,7 @@ export function createOperationsHttp(options: {
             eligible: () => !closing && runtime.eligible(), connected, deadline: deadline + extendDeadline(runtimeExtensionMs(operation.id, body)), signal: abort.signal, idempotencyKey,
             commit(value: object) {
               written = true;
+              settling = { id: operation.id, value };
               const serialized = JSON.stringify(value);
               // The operation's size proof keeps its DTO below the ceiling. An oversized one is a failed
               // delivery (the runner classifies it with this invocation's effect), never a misleading envelope.
@@ -765,7 +770,8 @@ export function createOperationsHttp(options: {
         // the timer and the runner's absolute deadline by the same normalized `timeoutMs`, or both by nothing
         // when the original deadline already elapsed (the request then expires now).
         const wait = operation.kind === "stream" && isOperationsWait(operation.id);
-        const releaseDeadline = wait ? deadline + extendDeadline(operationsWaitExtensionMs(operation.id, body)) : deadline;
+        const releaseDeadline = wait ? deadline + extendDeadline(operationsWaitExtensionMs(operation.id, body))
+          : operation.kind === "query" ? deadline + extendDeadline(runtimeExtensionMs(operation.id)) : deadline;
         const releaseOptions = {
           eligible: () => !closing && runtime.eligible(), connected, deadline: releaseDeadline, signal: abort.signal, idempotencyKey,
           commit(value: object) {
@@ -805,6 +811,7 @@ export function createOperationsHttp(options: {
       finally {
         await completed;
         // After the actual work and the response's finish or close, whatever the outcome.
+        if (runtime.supported && settling) runtime.settled?.(settling.id, settling.value);
         for (const release of leases.splice(0)) release();
         timer.stop();
         if (!streaming) detach();

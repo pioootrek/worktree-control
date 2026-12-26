@@ -1,4 +1,5 @@
 // test-tier: heavy (network listeners, durable SQLite stores)
+import { BACKUP_TOOLS } from "@/server/transports/backup-expectations-fixture";
 import { CAPACITY_TOOLS, DIAGNOSTIC_TOOLS, RUNTIME_LOGS_TOOLS, STORAGE_TOOLS } from "@/server/transports/system-expectations-fixture";
 import { TEST_RUN_TOOLS } from "@/server/transports/test-run-expectations-fixture";
 import { USER_BACKUP_TOOLS } from "@/server/transports/user-backup-expectations-fixture";
@@ -527,7 +528,7 @@ describe("knowledge.create_thread on MCP", () => {
     // attachment tools) from the independent fixture list, and the project reads beside the six project and registration mutations (D3-3b)
     // and the project wait after project_status (D3-3c), and the three claim and five runtime tools (D3-5; no forced release or stop on MCP).
     expect((await c.listTools()).tools.map(each => each.name)).toEqual(["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
-      ...CAPACITY_TOOLS, "claim_acquire", "claim_release", "claim_renew",
+      ...BACKUP_TOOLS, ...CAPACITY_TOOLS, "claim_acquire", "claim_release", "claim_renew",
       ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, ...EXPECTED_KNOWLEDGE_TOOLS, ...PROFILE_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait", "project_worktrees",
       "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke",
       "runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch", ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS, ...USER_BACKUP_TOOLS, ...VAULT_TOOLS]);
@@ -705,6 +706,11 @@ describe("knowledge.create_thread on MCP", () => {
       // D3-10: the schedule write and the cleanup of an export's files.
       "user_backup.save": { projectId: "project-a", scope: "knowledge-discussions", targetId: "local", enabled: true, intervalSeconds: 60, retainCount: 1, retainDays: 1 },
       "user_export.recovery_cleanup": { executionId: CLAIM_ID, confirmation: "0".repeat(64) },
+      // D3-11: the installation backups. The rebind is offline alone and never in the registry of a controller.
+      "backup.create": {},
+      "backup.restore": { backupId: `backup-${CLAIM_ID}`, confirmation: "replace-entire-installation" },
+      "backup.remote_reupload": { backupId: `backup-${CLAIM_ID}` },
+      "backup.remote_retry": { backupId: `backup-${CLAIM_ID}`, generation: 1 },
       // D3-10b: the project transfers, on the private socket and offline alone.
       "knowledge.project_export": { projectId: "project-a", directory: "/bundle" },
       "knowledge.project_import": { projectId: "project-a", directory: "/bundle" },
@@ -715,7 +721,7 @@ describe("knowledge.create_thread on MCP", () => {
     for (const id of ["claim.acquire", "claim.release", "claim.renew", "coordination.close", "coordination.open", "coordination.renew", "knowledge.create_thread",
       ...EXPECTED_KNOWLEDGE_CONTENT_WRITES, ...EXPECTED_KNOWLEDGE_ATTACHMENT_WRITES, "project.archive", "project.create", "project.restore", "registration.attach",
       "registration.detach", "registration.move", "runtime.restart", "runtime.start", "runtime.stop", "runtime.switch"]) expect(mutations, id).toContain(id);
-    expect(Object.keys(valid)).toHaveLength(70);
+    expect(Object.keys(valid)).toHaveLength(74);
     expect(Object.keys(valid).filter(id => !offMcp.includes(id)).sort()).toEqual(mutations);
     // The two forced mutations and the transfers are registered, mutations, and off MCP; their parse refuses the reserved name as well.
     for (const id of offMcp) {

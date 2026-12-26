@@ -38,7 +38,11 @@ describe("built SQLite safety CLI",()=>{
     const {dev, ino} = lstatSync(target.database);
     writeFileSync(`${target.database}.initializing`, JSON.stringify({format:1,device:dev,inode:ino}), {mode:0o600});
     writeFileSync(`${target.database}-journal`, Buffer.alloc(512), {mode:0o600});
-    expect((await run(target, ["backup", "restore", source.backup])).stdout).toContain("Backup restored.");
+    // Without the exact confirmation nothing is read or replaced.
+    await expect(run(target, ["backup", "restore", source.backup])).rejects.toMatchObject({ code: 1, stdout: "", stderr: expect.stringContaining("invalid_backup_input") });
+    expect(lstatSync(target.database)).toMatchObject({ dev, ino, size: 0 });
+    expect(JSON.parse((await run(target, ["backup", "restore", source.backup, "--confirm", "replace-entire-installation"])).stdout))
+      .toEqual({ operationId: expect.any(String), backupId: null, state: "verified", createdAt: expect.any(String) });
     for (const suffix of [".initializing", "-journal", ".owner.lock"]) expect(existsSync(`${target.database}${suffix}`)).toBe(false);
     // The restored store is fenced: nothing resumes it except the protected offline ceremony.
     await expect(run(target, ["auth", "status"])).rejects.toMatchObject({ stderr: expect.stringContaining("security_fence_recovery_required") });
@@ -169,7 +173,7 @@ describe("built SQLite safety CLI",()=>{
 });
 
 it("built offline restore retains durable proof and rejects a corrupt journal before auth startup", async () => {
-  const f = fixture(); await run(f, ["backup", "create", f.backup]); await run(f, ["backup", "restore", f.backup]);
+  const f = fixture(); await run(f, ["backup", "create", f.backup]); await run(f, ["backup", "restore", f.backup, "--confirm", "replace-entire-installation"]);
   const journal = join(`${f.database}.restore`, "journal.json"), receipt = JSON.parse(readFileSync(journal, "utf8"));
   expect(receipt.payload).toMatchObject({ state: "verified", completed: 8, actor: { backupId: "offline-cli" } });
   expect(existsSync(join(`${f.database}.restore`, "previous", "0"))).toBe(true);

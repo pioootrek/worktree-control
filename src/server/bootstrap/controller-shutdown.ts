@@ -2,6 +2,17 @@ import type { ControllerLock } from "../controller-lock";
 
 interface Closer { close(): void | Promise<void> }
 
+/**
+ * What a failed handoff may say. A failure of a file names a host path, so
+ * only a code leaves: a fixed one, or the name of the system error. The replaced installation being closed until its
+ * operator resumes it is how a completed restore ends, not a failure.
+ */
+function restoreReport(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (code === "security_fence_recovery_required") return "The controller stopped after the restore (security_fence_recovery_required). On this host, run auth fence inspect, then auth fence resume.";
+  return typeof code === "string" && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(code) ? `Restore handoff failed (${code}).` : "Restore handoff failed.";
+}
+
 /** Restore failures must join the original handoff before releasing its owner. */
 export function createControllerRestoreFailure(deps: {
   shutdown(handoff: boolean): Promise<void>;
@@ -12,7 +23,7 @@ export function createControllerRestoreFailure(deps: {
   retainOwnership(): void;
 }) {
   return async (error: unknown): Promise<void> => {
-    deps.report(error instanceof Error ? error.message : "Restore handoff failed.");
+    deps.report(restoreReport(error));
     try {
       await deps.shutdown(true);
       deps.controllerLock.release();

@@ -690,6 +690,32 @@ and the CLI take the same input:
 | Requests, approvals and grants of the Vault | The `secrets` role. Grants given earlier have no effect |
 | `WORKTREE_CONTROL_DEV_VAULT_OWNER_PUBLIC_KEY_FILE` | Remove it. Nothing is signed any more |
 
+### Copy and restore the installation (integration branch)
+
+The `backup.*` operations need installation `backups:manage`:
+
+| Mode | Who reaches them |
+| --- | --- |
+| `token` | The installation token on the API and `/mcp/operations`; the local operator on the CLI |
+| `open` | Anyone on the API and `/mcp/operations`; the local operator on the CLI |
+| `better-auth` | An `admin` account on the API; the local operator on the CLI |
+| `legacy` | Nobody through a running controller; only the CLI commands for a stopped one |
+
+Released versions accepted only the installation token over the network, so
+`open` mode could not reach installation backups. It can now read and preview
+them, and create or restore where the operator of the host allows it with
+`--backup-ui-actions`. The dashboard shows them only to a sign-in with the
+installation token.
+
+A copy and a restore run after their answer. The controller records who asked,
+never the credential or the session, and checks that principal's permission
+again before the work starts. A restore ends every session, password, token and
+grant, and leaves the controller stopped until `auth fence resume` on the host.
+Read the [restore procedure](../README.md#restore-an-installation) first. The
+[README](../README.md#optional-installation-backups) has the commands, the
+[refusals](../README.md#refusals) and the
+[table of replaced commands](../README.md#replace-the-released-backup-commands).
+
 ### Move a project between installations (integration branch)
 
 `transfer` writes one Knowledge project to a new directory on the controller's
@@ -1836,7 +1862,8 @@ credential, and scoped agent tokens keep their grants.
 1. Stop the controller and take a backup:
    `worktree-control service stop`, then
    `worktree-control backup create <directory>`, then
-   `worktree-control service start`.
+   `worktree-control service start`. On the integration branch the command
+   prints the request: check that `state` is `succeeded`.
 2. Generate the token and save it privately:
    `worktree-control auth token generate`. Token mode cannot be selected
    without it.
@@ -2700,7 +2727,8 @@ never arguments, environment variables, chat, Git or Knowledge.
 
 1. **Stop the controller and back it up.** `worktree-control service stop` (or
    stop the foreground process), then
-   `worktree-control backup create <new-private-directory>`.
+   `worktree-control backup create <new-private-directory>`. On the integration
+   branch check that the printed `state` is `succeeded`.
 2. **Check the fence.** `worktree-control auth fence inspect` must report
    `security_fence_current`. An upgraded `0.1.1` installation first needs the
    [upgrade procedure](package-trial.md#upgrade-from-011-to-020).
@@ -3074,7 +3102,9 @@ session cookie. Accounts can also use storage, logs, configuration, project
 management, the Godot Web preview and the
 [DEV vault](dev-environment-vault.md#use-the-dashboard) and the
 [Exports view](dashboard.md#exports), as far as their permissions allow.
-Installation backups are not offered to accounts.
+The dashboard does not offer installation backups to accounts. An `admin`
+account reaches them through the
+[backup operations](#copy-and-restore-the-installation-integration-branch).
 Account mode of the release candidate excludes runtime downloads, ENV and DEV vault administration, backups,
 schedules, project registration and settings, Godot Web preview, and the broad
 token-mode dashboard views. They are shown as unavailable or hidden, never
@@ -3342,7 +3372,9 @@ controller with the same database, state directory and witness. If it opens
 normally, leave the credentials and grants in place. If it refuses with
 `security_fence_recovery_required`, stop the controller and run
 `auth fence inspect` before deciding whether to resume. Inspection alone
-does not confirm a write. In the inspection result, `witness.phase` names
+does not confirm a write. After a full disk the controller may ignore the
+first SIGTERM and print `Controller shutdown did not complete cleanly.`; send
+a second one. In the inspection result, `witness.phase` names
 the last recorded stage and `witness.reason` identifies a mismatch without
 exposing credential values. Check `witness.recovery` before taking action.
 

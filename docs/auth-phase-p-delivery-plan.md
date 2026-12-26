@@ -581,6 +581,49 @@ of imported approvals separately. The step
 `project-transfer-between-two-installations` of the installed acceptance moves
 a project between two installations.
 
+## D3-11 installation backups, restore and rebind
+
+The base is `aed14743` (integration, schema 62). There is no schema step.
+[Section 3.10](authorization-operation-dispositions.md#310-backups-and-exports)
+and rows 9.1 to 9.10 apply. The work is two pull requests:
+
+| PR | Content |
+| --- | --- |
+| 11a | The [ten operations](authorization-contract.md#installation-backups-and-restore-d3-11), registry 131 to 141, handoff format 3, the CLI |
+| 11b | The dashboard view |
+
+| Retired with D3-11 | Replacement |
+| --- | --- |
+| `GET` and `POST /api/backups` | `backup.*` under `/api/operations` and on `/mcp/operations` |
+| Socket commands `backup`, `backup-remote` and `backup-monitor` | The same operations on the private socket |
+| CLI `backup now` and `backup list` | `backup create` and `backup overview` |
+| The credential check inside backup and restore work | The stored principal, decided on current grants |
+| The empty authorization of an offline restore | The local operator under the controller lock |
+
+Review the restore handoff separately from the transports.
+
+### Removing maintenance backups: design only
+
+`pre-migration-*`, `pre-establishment-*` and `pre-upgrade-*` copies are the way
+back from an upgrade. They are never retention candidates, and today the
+operator removes them by hand. No accepted disposition names an operation that
+deletes them, so D3-11 adds no code. The design, for the owner to decide:
+
+- `backup maintenance list DIRECTORY` and `backup maintenance remove ID
+  --directory DIRECTORY --confirm CONFIRMATION`, for the local operator only.
+  Neither is an HTTP or MCP operation, and no schedule or age rule deletes one.
+- Only a directory whose name matches the pattern, directly in `DIRECTORY`,
+  private, owned by the controller's user, and holding exactly the files its
+  manifest lists. A link, a foreign file or an unreadable manifest refuses.
+- The list shows ID, source schema, time, size and a confirmation computed from
+  the ID and the manifest. `remove` checks it again right before the change.
+- Refused while a restore or an upgrade is unfinished, when a restore record
+  names the copy, and for the last copy that can return to an older schema
+  unless a verified newer copy of the current schema exists.
+- One copy at a time: a durable intent, a rename inside the directory, then the
+  removal. A crash leaves either the whole copy or an intent that the next
+  `remove` finishes.
+
 ## Explicit deferrals and exclusions
 
 | Old path / unfinished obligation | Why it remains | Deleting or resolving step |
@@ -588,7 +631,6 @@ a project between two installations.
 | Legacy `/mcp` in `mcp-runtime.ts` | Principals still use remote verification there. An installation finds no tool or resource | D3-12 replaces the tools. E removes the empty router and F removes legacy mode |
 | Internal `IdentityService.describeIdentity` calls | `remote-verification-controller.ts` rechecks existing actors | D3-12 replaces this reader. D3-10a removed `UserSchedules.authorize`. D3-1a retired owner sessions and preserved historical author IDs |
 | Sensitive output field allowlists (D5) and source-reading residues (D8) | different application resources and awaited effects | each affected family, with exact DTO and await-site assertions |
-| Backup handoff adapter (deferred D3) | post-shutdown release differs from ordinary operations | D3-11 |
 
 D3-8b removed the last aggregate readers. Both dashboards compose
 `project.list`, `project.status`, `project.worktrees` with `insights`,

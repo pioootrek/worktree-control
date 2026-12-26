@@ -18,6 +18,8 @@ export interface RemoteBackupStatus {
   archives: Array<{ destinationId: string; receipts: number; pinned: number; lastConfirmed: RemoteBackupStatus["lastConfirmed"] }>;
   transfers: Array<Omit<Receipt, "manifestHash" | "manifestSha256" | "reconciliation"> & { reconciliation: { passes: number; classified: number; readReservedBytes: number } | null }>;
 }
+/** What a re-upload or a retry answers; the whole state is `status()`. */
+export interface RemoteTransfer { backupId: string; state: Receipt["state"]; retryGeneration: number }
 interface RemoteDependencies {
   directory: string | undefined; recordDirectory: string; catalog: BackupCatalog; now: () => number;
   enqueue: (execute: () => Promise<void>, interrupt: () => void, settled: () => void) => void;
@@ -73,44 +75,54 @@ export class RemoteBackups {
   /** Only server-recorded, successful copies in the configured catalog are eligible. */
   record(backupId: string, manifestHash: string, dataAt: string): void {
     if (!this.transport || this.ledger!.receipts.some(receipt => receipt.backupId === backupId)) return;
-    this.compact();
-    this.assertCapacity();
     const manifest = this.deps.catalog.manifest(backupId);
     if (recordHash(manifest) !== manifestHash) throw new BackupError("backup_invalid");
+    this.makeRoom();
     this.ledger!.receipts.push({ backupId, manifestHash, manifestSha256: hashFile(join(this.deps.catalog.path(backupId), "manifest.json")).sha256, dataAt, sizeBytes: manifest.database.size + manifest.attachments.reduce((sum, file) => sum + file.size, 0), state: "pending", attempts: 0, nextAt: this.deps.now(), confirmedAt: null, snapshotId: null, error: null, retryGeneration: 0 });
     this.save();
   }
-  /** Explicit singular admission; archived intent alone never schedules a new upload. */
-  reupload(backupId: string): RemoteBackupStatus {
+  /** The transfer of `backupId` to the current repository. */
+  private transfer(backupId: string): RemoteTransfer {
+    const receipt = this.ledger!.receipts.find(value => value.backupId === backupId)!;
+    return { backupId, state: receipt.state, retryGeneration: receipt.retryGeneration };
+  }
+  /**
+   * Explicit singular admission; archived intent alone never schedules a new
+   * upload. `commit` is called once, after every check and before the first
+   * change, and for a transfer that already exists.
+   */
+  reupload(backupId: string, commit: () => void = () => undefined): RemoteTransfer {
     backupIdSchema.parse(backupId);
     if (!this.transport || this.closed || this.persistenceFailed || this.deps.maintenance()) throw new BackupError("backup_busy", 503);
-    if (this.ledger!.receipts.some(receipt => receipt.backupId === backupId)) return this.status();
+    if (this.ledger!.receipts.some(receipt => receipt.backupId === backupId)) { commit(); return this.transfer(backupId); }
     // Keep the running pass's proof/envelope reservation stable while it awaits
     // external effects. Existing identity reads remain idempotent above.
     if (this.queued) throw new BackupError("backup_busy", 409);
     const archived = this.ledger!.archives.flatMap(archive => archive.receipts).filter(receipt => receipt.backupId === backupId);
     const original = archived[0];
-    if (!original || archived.some(receipt => receipt.manifestHash !== original.manifestHash || receipt.manifestSha256 !== original.manifestSha256 || receipt.dataAt !== original.dataAt)) throw new BackupError("backup_invalid");
+    if (!original) throw new BackupError("backup_missing", 404);
+    if (archived.some(receipt => receipt.manifestHash !== original.manifestHash || receipt.manifestSha256 !== original.manifestSha256 || receipt.dataAt !== original.dataAt)) throw new BackupError("backup_invalid");
     const manifest = this.deps.catalog.manifest(backupId);
     if (recordHash(manifest) !== original.manifestHash || hashFile(join(this.deps.catalog.path(backupId), "manifest.json")).sha256 !== original.manifestSha256) throw new BackupError("backup_invalid");
-    this.compact(); this.assertCapacity();
+    this.makeRoom(commit);
     this.ledger!.receipts.push({ ...original, state: "pending", attempts: 0, nextAt: this.deps.now(), confirmedAt: null, snapshotId: null, error: null, retryGeneration: 0, reconciliation: { passes: 0, readReservedBytes: 0, proofs: [] } });
-    this.save(); this.tick(); return this.status();
+    this.save(); this.tick(); return this.transfer(backupId);
   }
-  retry(backupId: string, generation: number): RemoteBackupStatus {
+  retry(backupId: string, generation: number, commit: () => void = () => undefined): RemoteTransfer {
     backupIdSchema.parse(backupId);
     if (!Number.isSafeInteger(generation) || generation < 1) throw new BackupError("backup_invalid");
     if (!this.transport || this.closed || this.persistenceFailed) throw new BackupError("backup_busy", 503);
     const receipt = this.ledger!.receipts.find(value => value.backupId === backupId);
-    if (!receipt) throw new BackupError("backup_invalid", 404);
+    if (!receipt) throw new BackupError("backup_missing", 404);
     // A monotonic generation fences all older retries without an unbounded key history.
-    if (generation <= receipt.retryGeneration || receipt.state === "confirmed") return this.status();
+    if (generation <= receipt.retryGeneration || receipt.state === "confirmed") { commit(); return this.transfer(backupId); }
     if (generation !== receipt.retryGeneration + 1) throw new BackupError("backup_invalid", 409);
     if (receipt.state === "running" || this.queued) throw new BackupError("backup_busy", 409);
+    commit();
     receipt.retryGeneration = generation; receipt.attempts = 0;
     if (receipt.reconciliation) { receipt.reconciliation.passes = 0; receipt.reconciliation.readReservedBytes = 0; delete receipt.reconciliation.inventoryHash; }
     receipt.state = "pending"; receipt.nextAt = this.deps.now(); this.save(); this.tick();
-    return this.status();
+    return this.transfer(backupId);
   }
   start(): void { if (this.transport && !this.closed) { this.tick(); this.arm(); } }
   tick(): void {
@@ -166,10 +178,18 @@ export class RemoteBackups {
     this.save();
   }
   private save(): void { if (!this.ledger) return; try { writeRemoteLedger(this.path, this.ledger); } catch { this.persistenceFailed = true; throw new BackupError("backup_failed", 503); } }
+  /** Room for one more transfer. A refusal, also by `commit`, keeps every receipt. */
+  private makeRoom(commit: () => void = () => undefined): void {
+    const receipts = this.ledger!.receipts;
+    this.compact();
+    try { this.assertCapacity(); commit(); }
+    catch (error) { this.ledger!.receipts = receipts; throw error; }
+  }
+  /** In memory; the save of the change that needed the room makes it durable. */
   private compact(): void {
     if (!this.transport || !this.ledger || !this.deps.directory) return;
     const retained = this.ledger.receipts.filter(receipt => receipt.state !== "confirmed" || !this.deps.retired(receipt.backupId) || existsSync(join(this.deps.directory!, receipt.backupId)));
-    if (retained.length !== this.ledger.receipts.length) { this.ledger.receipts = retained; this.save(); }
+    this.ledger.receipts = retained;
   }
   private arm(): void {
     if (this.closed || !this.transport) return;

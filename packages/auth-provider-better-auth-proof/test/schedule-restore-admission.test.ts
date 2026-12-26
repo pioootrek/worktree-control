@@ -19,7 +19,7 @@ describe("strict scheduled export and restore callbacks", () => {
       return { project, accountId };
     });
     let now = Date.now();
-    const backups = new BackupOperations(backupPolicySchema.parse({ directory: join(f.root, "copies") }), { source: f.store, databasePath: f.path, attachmentDirectory: join(f.root, "attachments"), applicationVersion: "test", estimateBytes: () => f.store.backupEstimateBytes(), authorize: () => true, maintenance: () => false, admission: f.store.admission });
+    const backups = new BackupOperations(backupPolicySchema.parse({ directory: join(f.root, "copies") }), { source: f.store, databasePath: f.path, attachmentDirectory: join(f.root, "attachments"), applicationVersion: "test", estimateBytes: () => f.store.backupEstimateBytes(), permitted: () => true, maintenance: () => false, admission: f.store.admission });
     const exported = vi.fn((id: string, bytes: number) => f.store.exportUserDiscussions(id, bytes));
     const schedules = await f.run(() => new UserSchedules(userBackupPolicySchema.parse({ enabled: true, scopes: ["knowledge-discussions"], projects: [project.id], targets: [{ id: "local", directory: join(f.root, "exports") }], minIntervalSeconds: 60 }), backups,
       { refusal: scheduleOwnerRefusal(f.store, () => "better-auth"), exportDiscussions: exported, clock: () => now }));
@@ -48,21 +48,29 @@ describe("strict scheduled export and restore callbacks", () => {
   it.each(["revoked", "cleanup_unconfirmed"] as const)("reauthorizes a response-completion restore launch and preserves ownership on %s", async mode => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults);
     const authentication = await f.run(() => new AuthenticationService(f.store));
-    const actor = await f.run(() => authentication.authenticateInstallation(authentication.generateToken("fixture").token)!);
-    const backups = new BackupOperations(backupPolicySchema.parse({ directory: join(f.root, "copies"), uiActions: ["create", "restore"] }), { source: f.store, databasePath: f.path, attachmentDirectory: join(f.root, "attachments"), applicationVersion: "test", estimateBytes: () => f.store.backupEstimateBytes(), authorize: actor => authentication.isCurrentInstallationActor(actor), maintenance: () => false, admission: f.store.admission });
-    const copy = await f.run(() => backups.create(actor, "fixture-copy")); await backups.drain();
-    const input = { action: "restore", backupId: copy.backupId, idempotencyKey: "restore-fixture", confirmation: "replace-entire-installation" };
-    const failure = vi.fn(), restart = vi.fn(async (execute: () => void) => { void execute; throw new Error("cleanup_unconfirmed"); });
-    const restores = new RestoreOperations(backups, f.path, join(f.root, "attachments"), { authentication: () => f.store.getAuthenticationPolicy(), executionMode: () => authentication.mode(), enterMaintenance: () => undefined, restart, failure });
-    await f.run(() => restores.admit(actor, input)); // Arrange the durable admission as the HTTP request would.
+    await f.run(() => authentication.generateToken("fixture"));
+    const owner = { kind: "installation" } as const;
+    // The decision reads the store, so it runs only inside core admission.
+    let withdrawn = false;
+    const permitted = vi.fn(() => { f.store.getAuthenticationPolicy(); return !withdrawn; });
+    const backups = new BackupOperations(backupPolicySchema.parse({ directory: join(f.root, "copies"), uiActions: ["create", "restore"] }), { source: f.store, databasePath: f.path, attachmentDirectory: join(f.root, "attachments"), applicationVersion: "test", estimateBytes: () => f.store.backupEstimateBytes(), permitted, maintenance: () => false, admission: f.store.admission });
+    const copy = await f.run(() => backups.create(owner, "fixture-copy")); await backups.drain();
+    const refused = vi.fn(), failure = vi.fn(), restart = vi.fn(async (execute: () => void) => { void execute; throw new Error("cleanup_unconfirmed"); });
+    const restores = new RestoreOperations(backups, f.path, join(f.root, "attachments"), { authentication: () => f.store.getAuthenticationPolicy(), executionMode: () => authentication.mode(), enterMaintenance: () => undefined, restart, refused, failure });
+    // Arrange the durable acceptance as the operation would.
+    const accepted = await restores.accept({ owner, backupId: copy.backupId, key: "restore-fixture" }, async () => undefined);
+    permitted.mockClear();
     const hold = pauseProvisioning(f, faults, "rollback");
     try {
       await hold.paused;
-      const revoke = mode === "revoked" ? f.run(() => authentication.rotateToken("fixture")) : Promise.resolve();
-      restores.launch(actor, input); // Actual response-completion entry, outside any core scope.
-      await sleep(20); expect(restart).not.toHaveBeenCalled(); expect(failure).not.toHaveBeenCalled();
+      const revoke = mode === "revoked" ? f.run(() => { withdrawn = true; }) : Promise.resolve();
+      restores.launch(); // Actual response-completion entry, outside any core scope.
+      await sleep(20); expect(permitted).not.toHaveBeenCalled(); expect(restart).not.toHaveBeenCalled(); expect(refused).not.toHaveBeenCalled(); expect(failure).not.toHaveBeenCalled();
       hold.resume(); await hold.pending; await revoke;
-      await vi.waitFor(() => expect(failure).toHaveBeenCalledOnce());
+      // A refused launch stopped nothing; only a failed shutdown is a failure of the controller.
+      await vi.waitFor(() => expect(mode === "revoked" ? refused : failure).toHaveBeenCalledOnce());
+      expect(mode === "revoked" ? failure : refused).not.toHaveBeenCalled();
+      if (mode === "revoked") expect(refused).toHaveBeenCalledWith(accepted.operationId, "backup_forbidden");
       expect(restart).toHaveBeenCalledTimes(mode === "revoked" ? 0 : 1);
       expect(existsSync(`${f.path}.owner.lock`)).toBe(true);
       const handoff = JSON.parse(readFileSync(join(backups.recordDirectory, "handoff.json"), "utf8")).payload;

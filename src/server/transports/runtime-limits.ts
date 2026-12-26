@@ -13,6 +13,10 @@ export const RUNTIME_EFFECT_EXTENSION_MS = 60_000;
 // A transfer moves up to 64 MiB of project data and a gigabyte of attachment
 // objects, each read, hashed, written and synced. This allows for about 2 MiB/s.
 export const PROJECT_TRANSFER_EXTENSION_MS = 600_000;
+// A preview and a restore check a whole copy of the installation first: every
+// file is read and hashed, and the database is opened. The operator's
+// `--backup-timeout-seconds`, at most an hour, is the bound; this is above it.
+export const BACKUP_VERIFICATION_EXTENSION_MS = 3_660_000;
 // A stop waits for the job owner's bounded cleanup. Invalid requests keep the
 // ordinary deadline and go through the runner's normal input refusal.
 export function runtimeExtensionMs(id: string, input?: unknown): number {
@@ -20,6 +24,7 @@ export function runtimeExtensionMs(id: string, input?: unknown): number {
     try { return parseTestRunInput(id, input).waitMs; } catch { return 0; }
   }
   if (isProjectTransferId(id)) return PROJECT_TRANSFER_EXTENSION_MS;
+  if (id === "backup.preview" || id === "backup.restore") return BACKUP_VERIFICATION_EXTENSION_MS;
   return id === "storage.cache_delete" || runtimeMutationIds.some(operation => operation === id) ? RUNTIME_EFFECT_EXTENSION_MS : 0;
 }
 

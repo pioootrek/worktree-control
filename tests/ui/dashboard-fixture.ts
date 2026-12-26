@@ -17,6 +17,7 @@ import { admitTestRun, decideTestRun, isKeyedTestRunWrite, isTestRunOperation, t
 import type { TestRunOperationId } from "../../src/shared/contracts/test-run-operations";
 import { answerSubscription, installEventStreams, isEventSubscription, quiet, type FixtureEventSubscriptions } from "./event-fixture";
 import { answerSystem, createSystem, disabledDiagnostics, isSystemOperation, type FixtureSystem, type SystemStore } from "./system-fixture";
+import { answerBackups, createBackups, isBackupOperation } from "./backup-fixture";
 import { answerUserBackups, createUserBackups, isUserBackupOperation } from "./user-backup-fixture";
 import { answerVault, createVault, isVaultOperation, type FixtureVault } from "./vault-fixture";
 import {
@@ -706,6 +707,7 @@ export async function mountDashboard(
   system.diagnostics = () => ({ ...disabledDiagnostics(), server: data.mcp, listen: data.listen });
   const vault = Object.assign(createVault(), options.vault);
   const userBackups = createUserBackups();
+  const backups = createBackups();
   const systemStore = (): SystemStore => ({
     capacity: data.capacity, installationPermissions: new Set(installationPermissions),
     registrations: data.projects.filter(({ project }) => !registry.unlisted?.includes(project.id)).map(snapshot => {
@@ -1029,6 +1031,13 @@ export async function mountDashboard(
           const answer = await answerUserBackups(userBackups, call, coordination.admit(request, operation, credential), store, retained, errors);
           return (answer === "abort" ? route.abort("connectionreset") : route.fulfill({ status: answer.status, json: answer.json })).catch(() => undefined);
         }
+        // Installation backups (D3-11), recorded apart as well.
+        if (isBackupOperation(operation)) {
+          const call = { ...callOf(request, operation, body), operation };
+          backups.calls.push(call);
+          const answer = await answerBackups(backups, call, coordination.admit(request, operation, credential), () => new Set(installationPermissions), retained, errors);
+          return (answer === "abort" ? route.abort("connectionreset") : route.fulfill({ status: answer.status, json: answer.json })).catch(() => undefined);
+        }
         (operation === "project.worktrees" ? scans : operations).push(callOf(request, operation, body));
         const refused = coordination.admit(request, operation, credential);
         if (isProjectMutation(operation)) return answerMutation(route, operation, operations.at(-1)!, refused);
@@ -1050,6 +1059,10 @@ export async function mountDashboard(
       }
       if (RETIRED_DASHBOARD_ROUTE.test(url.pathname)) {
         errors.push(`Retired dashboard route ${request.method()} ${url.pathname}`);
+        return route.fulfill({ status: 404, json: { error: "Not found" } });
+      }
+      if (url.pathname === "/api/backups") {
+        errors.push(`Retired backup route ${request.method()} ${url.pathname}`);
         return route.fulfill({ status: 404, json: { error: "Not found" } });
       }
       if (!openMode && !acceptedTokens.includes(request.headers()["x-worktree-control-token"] ?? "")) {
@@ -1083,7 +1096,7 @@ export async function mountDashboard(
   await page.goto(options.openWithToken === false ? `${origin}/` : `${origin}/#token=${accessToken}`);
   await quiet(page);
   return {
-    requests, errors, operations, scans, metricsCalls, coordination, mutations, configuration, tests, system, vault, userBackups, events,
+    requests, errors, operations, scans, metricsCalls, coordination, mutations, configuration, tests, system, vault, userBackups, backups, events,
     /** The installation runs in open mode from now on: a request with a credential is refused as such. */
     openInstallation: () => { openMode = true; },
   };

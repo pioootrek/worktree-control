@@ -16,5 +16,5 @@ export const backupPolicySchema = z.object({
 });
 export type BackupPolicy = z.infer<typeof backupPolicySchema>;
 export class BackupError extends Error {
-  constructor(readonly code: "backup_forbidden" | "backup_busy" | "backup_limit" | "backup_invalid" | "backup_failed", readonly status = 400, readonly limit?: BackupLimit) { super(code); }
+  constructor(readonly code: "backup_forbidden" | "backup_busy" | "backup_limit" | "backup_invalid" | "backup_failed" | "backup_missing" | "backup_destination", readonly status = 400, readonly limit?: BackupLimit) { super(code); }
 }
