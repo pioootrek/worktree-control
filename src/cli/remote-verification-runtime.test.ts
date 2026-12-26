@@ -34,16 +34,16 @@ const refused = (port: number) => new Promise<boolean>(done => {
 
 /** Composes the runtime with an exposed listener whose TLS files do not exist: ENOENT is the step after the exposure check. */
 function compose(mode: AuthenticationMode, listener: object = {}) {
-  const root = directory(), controller = vi.fn(), configurePathAdmission = vi.fn();
+  const root = directory(), controller = vi.fn(), configurePathAdmission = vi.fn(), recover = vi.fn();
   const config = remoteVerificationConfigSchema.parse({ version: 1, listener: { host: "0.0.0.0", port: 18_000, keyFile: join(root, "missing.key"), certFile: join(root, "missing.crt"), ...listener } });
-  const dependencies = { mode, logs: { controller }, jobs: { configurePathAdmission } } as unknown as Parameters<typeof createRemoteVerificationRuntime>[1];
+  const dependencies = { mode, logs: { controller }, jobs: { configurePathAdmission }, store: { markRemoteVerificationAttemptsUncertain: recover } } as unknown as Parameters<typeof createRemoteVerificationRuntime>[1];
   let error: unknown;
   try { createRemoteVerificationRuntime(config, dependencies); } catch (cause) { error = cause; }
-  return { error, events: controller.mock.calls };
+  return { error, events: controller.mock.calls, recovered: recover.mock.calls.length };
 }
 
 it("decides on the exposure by the active mode before it reads a key, and records only an acknowledged one, without the address", () => {
-  expect(compose("open")).toMatchObject({ error: { code: WORKER_LISTENER_EXPOSED }, events: [] });
+  expect(compose("open")).toMatchObject({ error: { code: WORKER_LISTENER_EXPOSED }, events: [], recovered: 0 });
   expect(compose("open", { acknowledgeOpenModeExposure: true })).toMatchObject({ error: { code: "ENOENT" }, events: [["remote_verification.open_mode_exposure_acknowledged"]] });
   expect(compose("open", { host: "127.0.0.1", acknowledgeOpenModeExposure: true })).toMatchObject({ error: { code: "ENOENT" }, events: [] });
   for (const mode of ["token", "better-auth"] as const) for (const acknowledgeOpenModeExposure of [false, true]) {
@@ -51,12 +51,19 @@ it("decides on the exposure by the active mode before it reads a key, and record
   }
 });
 
+it("marks attempts a stopped controller left open as uncertain at every start, with or without a configuration", () => {
+  const recover = vi.fn();
+  expect(createRemoteVerificationRuntime(null, { mode: "token", store: { markRemoteVerificationAttemptsUncertain: recover } } as unknown as Parameters<typeof createRemoteVerificationRuntime>[1])).toBeNull();
+  expect(recover).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/));
+  expect(compose("token").recovered).toBe(1);
+});
+
 it("reads the worker credential again for every request and refuses to start with an unusable file", async () => {
   const root = directory(), tokenFile = join(root, "credential"), authorizations: Array<string | null> = [];
   const compose = (extra: object) => createRemoteVerificationRuntime(remoteVerificationConfigSchema.parse({ version: 1, worker: {
     workerId: "worker", origin: "http://127.0.0.1:9", allowLoopbackHttpFixture: true, workspaceRoot: root, ...extra,
     mappings: [{ projectId: "project", localProjectId: "local", sourceCachePath: root, sourceRemote: "origin", presetIds: ["node:test"] }],
-  } }), { mode: "token", logs: { controller() {} }, jobs: { configurePathAdmission() {}, blockAdmission() {} }, store: { remoteConnection: { receipts: () => [] } }, recovery: {} } as unknown as Parameters<typeof createRemoteVerificationRuntime>[1])!;
+  } }), { mode: "token", logs: { controller() {} }, jobs: { configurePathAdmission() {}, blockAdmission() {} }, store: { remoteConnection: { receipts: () => [] }, markRemoteVerificationAttemptsUncertain() {} }, recovery: {} } as unknown as Parameters<typeof createRemoteVerificationRuntime>[1])!;
   expect(() => compose({ tokenFile })).toThrow("Worker token file could not be opened as a regular file.");
   writeFileSync(tokenFile, "first-credential-value\n", { mode: 0o600 });
   vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {

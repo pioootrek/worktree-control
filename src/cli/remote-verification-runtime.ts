@@ -17,9 +17,12 @@ import { assertWorkerListenerExposure } from "./worker-listener-exposure";
 export function createRemoteVerificationRuntime(config: RemoteVerificationConfig | null, dependencies: {
   store: SqliteStateStore; mode: AuthenticationMode; logs: Pick<LogWriter, "controller">; jobs: TestJobManager; lifecycle: ProjectLifecycle; git: GitWorktreeReader; admission: GitCommandAdmission; recovery: WorkerRecoveryService;
 }) {
-  if (!config) return null;
   const { store, mode, logs, jobs, lifecycle, git, admission, recovery } = dependencies;
-  if (config.listener && assertWorkerListenerExposure(config.listener, mode) === "acknowledged") logs.controller("remote_verification.open_mode_exposure_acknowledged");
+  if (config?.listener && assertWorkerListenerExposure(config.listener, mode) === "acknowledged") logs.controller("remote_verification.open_mode_exposure_acknowledged");
+  // Attempts a stopped controller left open stay uncertain until their worker reports again. They are
+  // readable without a configuration too, so this does not depend on one.
+  store.markRemoteVerificationAttemptsUncertain(new Date().toISOString());
+  if (!config) return null;
   jobs.configurePathAdmission(paths => recovery.assertPathsAvailable(paths));
   const listener = config.listener ? createRemoteVerificationServer({
     allowLoopbackHttpFixture: config.listener.allowLoopbackHttpFixture,
