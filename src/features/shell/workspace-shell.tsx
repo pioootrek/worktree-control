@@ -23,6 +23,7 @@ import { useI18n } from "@/i18n/provider";
 import { readStoredValue, writeStoredValue } from "@/lib/browser-storage";
 import { AppHeader } from "./app-header";
 import { AppSidebar } from "./app-sidebar";
+import { RestoreElsewhere } from "./backups-page";
 import { currentWorktree } from "./current-worktree";
 import { ProjectCombobox } from "./project-combobox";
 import { ShellCommands } from "./shell-commands";
@@ -216,6 +217,7 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
             </div>
           </main>
           <ShellNotice workspace={workspace} />
+          {restoring && view !== "backups" && <RestoreElsewhere session={session} account={account} workspace={workspace} onRestoring={setRestoring} />}
           {dialog}
           {unsavedDialog}
         </SidebarProvider>

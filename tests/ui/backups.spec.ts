@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { mountAccount } from "./account-fixture";
 import { backupCopy, backupId, backupJob, remoteOf, remoteTransfer, requestId, type FixtureBackups } from "./backup-fixture";
-import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard, openedStreams, quiet } from "./dashboard-fixture";
+import { dashboardFixture, endStreams, FIXTURE_INSTALLATION_TOKEN, mountDashboard, openedStreams, quiet } from "./dashboard-fixture";
 import { mainNavigation, openView, selectLanguage } from "./shell-actions";
 import { systemRefusal } from "./system-fixture";
 import { accessibilityFaults, keptByBrowser } from "./view-checks";
@@ -481,6 +481,33 @@ test.describe("a restore", () => {
     await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
     await notice.getByRole("button", { name: en("backups.restoring.open") }).click();
     await expect(page.locator('[data-way-step="inspect"]')).toBeVisible();
+    expect(errors).toEqual([]);
+  });
+
+  for (const state of ["failed", "verified"] as const) test(`another view learns that the restore ended ${state}, and shows failures again`, async ({ page }) => {
+    // The questions come ever slower.
+    test.setTimeout(75_000);
+    // Without a sign-in no session ends with the restore, so nothing else would take the notice away.
+    const { backups, events, errors } = await mountDashboard(page, undefined, { openMode: true });
+    await openBackups(page);
+    await restore(page);
+    await expect(progress(page)).toContainText(en("backups.going.title"));
+    await openView(page, "dashboard.navTests");
+    const notice = page.locator("[data-restoring]"), failure = page.locator('[data-refresh-failure="connectionLost"]');
+    await expect(notice).toBeVisible();
+    const asked = sent(backups, "backup.status").length;
+    events.refusal = systemRefusal("unavailable", 503, "database_unavailable", null, "retry") as { status: number; json: unknown };
+    await endStreams(page, true);
+    // While the restore goes on, the lost connection is no failure. The state is asked for from here.
+    await expect.poll(() => sent(backups, "backup.status").length, { timeout: 15_000 }).toBeGreaterThan(asked + 1);
+    await expect(notice).toBeVisible();
+    await expect(failure).toHaveCount(0);
+    backups.restores[0]!.state = state;
+    await expect(notice).toHaveCount(0, { timeout: 20_000 });
+    await expect(failure).toBeVisible();
+    // The backups still report how it ended.
+    await openView(page, "backups.title");
+    await expect(line(page, "restore")).toContainText(en(`backups.restore.${state}`, { date: day(backups.copies[0]!.createdAt!) }));
     expect(errors).toEqual([]);
   });
 

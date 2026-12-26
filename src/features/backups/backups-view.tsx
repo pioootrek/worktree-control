@@ -36,24 +36,19 @@ import { useTransferRequests } from "./use-transfer-requests";
 const COPY_AT_FAULT: ReadonlySet<string | null> = new Set(["backup_invalid", "backup_changed", "backup_not_found"]);
 const TABS = ["copies", "requests", "offHost", "rules"] as const satisfies readonly BackupTab[];
 
-/**
- * The copies of the whole installation: whether they keep the data safe, what goes on, what needs the user, and the
- * restore of one of them, which ends the work of this controller. A create or a restore stays known to the tab until
- * its end, whatever the user does meanwhile.
- */
-export function BackupsView({ credential, coordination, onSessionLost, notify, mode, accountId, onRestoring }: {
+interface SignedIn {
   credential: ProjectReadCredential;
   coordination: TabCoordination;
   onSessionLost: () => void;
-  notify: (message: string) => void;
   /** How people sign in to this installation, which decides how it is opened again after a restore. */
   mode: SessionMode;
   accountId: string | null;
   /** Tells the shell that the controller stops because a restore was accepted, or that this is over. */
   onRestoring: (restoring: boolean) => void;
-}) {
-  const { t, locale } = useI18n();
-  const now = useNow();
+}
+
+/** The restore this tab asked for, and what the shell is told of it. */
+function useRestoration({ credential, coordination, onSessionLost, mode, accountId, onRestoring }: SignedIn) {
   const session = useBackupsSession({ credential, tab: coordination, onSessionLost });
   const owner = mode === "better-auth" ? `account:${accountId ?? ""}` : "installation";
   const restoration = useTracked(session, "restore", owner);
@@ -61,6 +56,32 @@ export function BackupsView({ credential, coordination, onSessionLost, notify, m
   const underway = restore?.phase === "accepted" && !restoreEnded(restore.job) ? restore : null;
   /** Accepted and not at its end: the controller stops, and nothing is asked of it but the state of the restore. */
   const restoring = underway !== null && underway.contact !== "unclear";
+  /** Whether it was accepted is being asked, as after the change to another view: the shell keeps what it was told. */
+  const undecided = restore?.phase === "open" && restore.answer !== "absent" && restore.answer !== "unclear";
+  useEffect(() => { if (!undecided) onRestoring(restoring); }, [onRestoring, restoring, undecided]);
+  return { session, owner, restoration, underway, restoring };
+}
+
+/**
+ * Follows an accepted restore while another view is open, so that the shell learns of its end and shows failures again.
+ * It is part of this file because the controller that would serve another one is about to stop.
+ */
+export function RestoreWatch(signedIn: SignedIn) {
+  useRestoration(signedIn);
+  return null;
+}
+
+/**
+ * The copies of the whole installation: whether they keep the data safe, what goes on, what needs the user, and the
+ * restore of one of them, which ends the work of this controller. A create or a restore stays known to the tab until
+ * its end, whatever the user does meanwhile.
+ */
+export function BackupsView({ notify, ...signedIn }: SignedIn & { notify: (message: string) => void }) {
+  const { mode } = signedIn;
+  const { t, locale } = useI18n();
+  const now = useNow();
+  const { session, owner, restoration, underway, restoring } = useRestoration(signedIn);
+  const restore = restoration.tracked;
   /** Something answers, but not what became of the accepted restore: the controller may just as well go on. */
   const unclear = underway?.contact === "unclear";
   const { overview, remote, remoteAskedAt, receivedAt, failure, remoteFailure, loading, refresh } = useBackups(session, restoring);
@@ -75,9 +96,6 @@ export function BackupsView({ credential, coordination, onSessionLost, notify, m
   const [page, setPage] = useState<{ copy: BackupEntry; openedAt: number } | null>(null);
   const { keep, move } = useFocusPlace();
 
-  /** Whether the restore was accepted is being asked, as after a return to this view: the shell keeps what it was told. */
-  const undecided = restore?.phase === "open" && restore.answer !== "absent";
-  useEffect(() => { if (!undecided) onRestoring(restoring); }, [onRestoring, restoring, undecided]);
   // The commands for the way back are on this page, and the controller that serves it is gone: say so before it closes.
   useEffect(() => {
     if (!restoring) return;

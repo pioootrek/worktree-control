@@ -955,7 +955,7 @@ wait for `succeeded`. That copy is your way back.
    or `better-auth`, and you choose it now; the restore does not. A resume
    leaves the [explicit upgrade](docs/authentication.md#the-explicit-upgrade-unreleased-integration-build)
    pending, also for a copy that was up to date, so run it before you create any
-   credential. `auth token generate` is for `token` mode. In `better-auth`, mode
+   credential. `auth token generate` is for `token` mode. In `better-auth` mode,
    [appoint an administrator](docs/authentication.md#appoint-an-installation-administrator)
    and [restore sign-in](docs/authentication.md#enroll-or-recover-a-human-account-integration-branch)
    instead. If systemd refuses to start the service because it was started too
