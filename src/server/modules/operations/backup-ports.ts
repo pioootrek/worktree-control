@@ -25,14 +25,14 @@ export interface BackupOperationPorts {
   overview(): BackupResult<"backup.overview">;
   /** Synchronous. Accepts the copy; it is made later, when the owner is decided on again. */
   create(input: BackupInput<"backup.create">, request: BackupRequestIdentity, commit: () => void): BackupResult<"backup.create">;
-  /** Outside admission. Verifies the whole copy and stores nothing. */
-  preview(backupId: string): Promise<BackupResult<"backup.preview">>;
+  /** Outside admission. Verifies the whole copy and stores nothing; stops when `signal` aborts. */
+  preview(backupId: string, signal: AbortSignal): Promise<BackupResult<"backup.preview">>;
   /**
-   * Outside admission. Verifies the copy, then `commit`, then records the
+   * Outside admission. Verifies the copy until `signal` aborts, then `commit`, then records the
    * request. On a running controller the replacement starts after the answer
    * has settled (`backup.restore` in the runtime's `settled`).
    */
-  restore(input: BackupInput<"backup.restore">, request: BackupRequestIdentity, commit: () => Promise<void>): Promise<BackupResult<"backup.restore">>;
+  restore(input: BackupInput<"backup.restore">, request: BackupRequestIdentity, commit: () => Promise<void>, signal?: AbortSignal): Promise<BackupResult<"backup.restore">>;
   status(request: { operationId: string } | { owner: StoredPrincipal; key: string; request: "create" | "restore" }): BackupResult<"backup.status">;
   monitor(): BackupResult<"backup.monitor">;
   remoteStatus(): BackupResult<"backup.remote_status">;

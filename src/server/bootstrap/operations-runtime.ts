@@ -192,8 +192,8 @@ export interface OperationsRuntimeOptions {
   vault?: VaultOperationPorts;
   /** The online controller's export schedules, their files and the recovery of those files (D3-10). Partial compositions fail closed. */
   userBackups?: UserBackupOperationPorts;
-  /** The controller's backups of the whole installation (D3-11); `launchRestore` starts an accepted restore, and does nothing without one. Partial compositions fail closed. */
-  backups?: { ports: BackupOperationPorts; launchRestore(): void };
+  /** The controller's backups of the whole installation (D3-11); `launchRestore` starts the accepted restore, if it is the one named, and does nothing without one. Partial compositions fail closed. */
+  backups?: { ports: BackupOperationPorts; launchRestore(operationId?: string): void };
   /** The online controller's event hub (D3-8b). Absent: `events.subscribe` stays registered and refuses as `stream_closed`. */
   events?: EventSource;
 }
@@ -793,11 +793,16 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
     resolveSession,
     requestBudget: options.requestBudget,
     /**
-     * A transport calls it once a request of `operationId` and its response
-     * have settled, delivered or not. An accepted restore stops the
-     * controller, so it starts only after its answer.
+     * A transport calls it once a mutation and its response have settled,
+     * delivered or not. An accepted restore stops the controller, so it starts
+     * only after its own answer: a refusal without an effect, and the answer
+     * to another request, start nothing.
      */
-    settled(operationId: string): void { if (operationId === "backup.restore") options.backups?.launchRestore(); },
+    settled(operationId: string, answer: SettledAnswer): void {
+      if (operationId !== "backup.restore") return;
+      if ("value" in answer) options.backups?.launchRestore((answer.value as { operationId?: string }).operationId);
+      else if (answer.effect !== "not_started") options.backups?.launchRestore();
+    },
     /**
      * See `largeRequestCredentials` above: `listener` is `api` or `mcp` (any
      * other is refused), `presented` the request's raw credentials, and

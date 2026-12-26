@@ -73,7 +73,10 @@ export async function runOfflineBackup(request: OfflineBackupRequest, key: strin
     // Nothing else will make this copy: wait for it and answer with its end.
     const running: BackupOperations = backups;
     await running.drain();
-    return { ok: true, value: running.status({ operationId: accepted.value.operationId }) };
+    const made = running.status({ operationId: accepted.value.operationId });
+    // A script goes on after a success, so a copy that was not made is a failure of the command.
+    if (made.state !== "succeeded") throw new BackupError(made.error === "backup_limit" ? "backup_limit" : "backup_failed", 503, made.limit);
+    return { ok: true, value: made };
   } catch (error) {
     return { ok: false, error: publicError(backupFailure(error)) };
   } finally {

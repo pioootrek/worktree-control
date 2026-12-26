@@ -26,8 +26,8 @@ export interface BackupOperations {
   readonly "backup.remote_rebind": Mutation<"backup.remote_rebind">;
 }
 
-/** Hashing and opening a whole copy takes far longer than an ordinary query (`LONG_QUERIES`). */
-export const BACKUP_PREVIEW_MS = 600_000;
+/** Above the longest `--backup-timeout-seconds`, which bounds the check itself (`LONG_QUERIES`). */
+export const BACKUP_PREVIEW_MS = 3_660_000;
 
 /** Reads and transfers of the controller that runs; the offline CLI has none. */
 const runningOnly = Object.freeze(["worker", "offline"] as const);
@@ -94,8 +94,8 @@ export function createBackupOperations(configured: BackupOperationPorts | undefi
     ...base, id: "backup.preview", kind: "query", excludedListeners: runningOnly, parse: parse("backup.preview"), timeoutMs: BACKUP_PREVIEW_MS,
     publicKeys: ["backup", "scope", "applicationVersion", "schemaVersion", "attachments", "invalidatesCredentials", "stopsManagedProcessesAndTests", "needsOperatorOnHost"],
     plan: input => input,
-    async work({ backupId }) {
-      const value = checked("backup.preview", await ports().preview(backupId));
+    async work({ backupId }, signal) {
+      const value = checked("backup.preview", await ports().preview(backupId, signal));
       if (value.backup.id !== backupId) throw invalidResult();
       return value;
     },
@@ -108,7 +108,7 @@ export function createBackupOperations(configured: BackupOperationPorts | undefi
       mode: "idle", commitPoint: "declared",
       async run(input, scope: IdleCommitScope) {
         pathAllowed(input, scope.authority);
-        const value = checked("backup.restore", await ports().restore(input, identity(scope), scope.commit));
+        const value = checked("backup.restore", await ports().restore(input, identity(scope), scope.commit, scope.signal));
         if (value.backupId !== (input.backupId ?? null)) throw invalidResult();
         return value;
       },

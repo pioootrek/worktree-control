@@ -42,18 +42,18 @@ export class BackupCatalog {
   verify(id: string): ControllerBackupManifest {
     return this.verifyPath(this.path(id));
   }
-  async verifyAsync(id: string): Promise<ControllerBackupManifest> {
+  async verifyAsync(id: string, signal?: AbortSignal): Promise<ControllerBackupManifest> {
     if (this.verifyingIds.has(id)) throw new BackupError("backup_busy", 503);
     this.verifyingIds.add(id);
-    try { return await this.verifyPathAsync(this.path(id)); }
+    try { return await this.verifyPathAsync(this.path(id), signal); }
     catch (error) { throw error instanceof BackupError ? error : new BackupError("backup_invalid", 409); }
     finally { this.verifyingIds.delete(id); }
   }
-  async verifyPathAsync(source: string): Promise<ControllerBackupManifest> {
+  async verifyPathAsync(source: string, signal?: AbortSignal): Promise<ControllerBackupManifest> {
     privateDirectory(source);
     const manifest = parseManifest(readBoundedJson(join(source, "manifest.json"), BACKUP_LIMITS.manifestBytes, true));
     if (manifestBytes(manifest) > this.maxBytes) throw new BackupError("backup_limit", 400, { reason: "snapshot_bytes", current: 0, required: manifestBytes(manifest), maximum: this.maxBytes });
-    return this.verifier.verify(source);
+    return this.verifier.verify(source, signal);
   }
   async close(): Promise<void> { await this.verifier.close(); }
   /** Only server-recorded destinations or catalog paths may reach this method. */

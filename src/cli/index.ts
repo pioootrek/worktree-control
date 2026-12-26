@@ -549,7 +549,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
       changed: events.publish }),
     vault: vaultPorts(store, devVault, events.publish),
     userBackups: userSchedules && userBackupPorts(store, userSchedules),
-    backups: { ports: backupPorts(backups, restores), launchRestore: () => restores.launch() },
+    backups: { ports: backupPorts(backups, restores), launchRestore: operationId => restores.launch(operationId) },
     events,
     configuration: {
       vaultEntries: registrationId => devVault.configurationEntries(registrationId),

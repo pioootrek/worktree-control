@@ -3625,8 +3625,10 @@ is no longer eligible to answer:
    for the last time and the request and its handoff are written durably. The
    first of these writes is the commit point. The controller keeps serving, so
    the answer is delivered.
-2. *Launch.* The transport reports that the response has settled, delivered or
-   not. One admitted phase then decides on the stored principal, reads the
+2. *Launch.* The transport reports the answer to `backup.restore` once its
+   response has settled, delivered or not. Only the accepted request that was
+   answered starts, and once. An answer that has not settled after a minute no
+   longer holds it. One admitted phase then decides on the stored principal, reads the
    authentication policy, which checks the
    [security fence](authentication.md#after-an-unclean-stop-or-a-storage-failure),
    records `maintenance` and closes admission. A refusal ends the request as
@@ -3640,7 +3642,8 @@ is no longer eligible to answer:
 | --- | --- | --- |
 | Before the request is written | unchanged | Nothing to do |
 | After it, up to the end of the drain | unchanged | The request is `interrupted`; the same key asks again |
-| In `executing` | the old or the new installation, never a mix | Finishes the restore, then stops at the security fence |
+| In `executing`, nothing replaced yet and the copy no longer usable | unchanged | The request is `failed` and the controller starts |
+| In `executing` otherwise | the old or the new installation, never a mix | Finishes the restore, then stops at the security fence |
 
 After a restore the controller stays stopped until the operator of the host
 runs `auth fence inspect` and `auth fence resume`. Every credential is
@@ -3657,12 +3660,15 @@ principal under its present and former names; an account finds only its own.
 **Preview.** `backup.preview` checks every file of the copy in a bounded
 process and persists nothing. One check runs at a time; another one, or a
 restore, answers `busy` meanwhile. The check and a restore's acceptance may
-take ten minutes, and the deadlines of the listeners are extended for them.
+take as long as `--backup-timeout-seconds` allows, at most an hour, and the
+deadlines of the listeners are extended for them. The check ends when its
+caller does.
 
 **Offline.** The three offline operations use the same definitions and runner
 over no store: the database may be damaged, older or fenced, so its accounts
 decide nothing. Authority is the held controller lock, checked at each step up
-to the commit point, and the principal is `operator`. A running controller
+to the commit point, and the principal is `operator`. A copy that was not
+made is an error, never a receipt. A running controller
 refuses `remote_rebind` with `conflict` / `backup_offline_required`, and nothing
 falls back from the socket to offline.
 

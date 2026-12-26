@@ -58,18 +58,18 @@ export function backupPorts(backups: BackupOperations, restores: RestoreOperatio
       allowed("create", local);
       return backups.create(owner as BackupOwner, key, path, commit);
     }),
-    preview: backupId => settled(async () => {
-      const { backup, manifest } = await restores.preview(backupId);
+    preview: (backupId, signal) => settled(async () => {
+      const { backup, manifest } = await restores.preview(backupId, signal);
       return {
         backup: copyOf(backup), scope: "entire-installation", applicationVersion: manifest.applicationVersion, schemaVersion: manifest.database.schemaVersion, attachments: manifest.attachments.length,
         invalidatesCredentials: true, stopsManagedProcessesAndTests: true, needsOperatorOnHost: true,
       };
     }),
-    restore: ({ backupId }, { owner, key, local }, commit) => settled(async () => {
+    restore: ({ backupId }, { owner, key, local }, commit, signal) => settled(async () => {
       allowed("restore", local);
       // A copy outside the catalogue is restored with the controller stopped.
       if (backupId === undefined) throw offlineOnly();
-      return restoreDto(await restores.accept({ owner: owner as BackupOwner, backupId, key }, commit));
+      return restoreDto(await restores.accept({ owner: owner as BackupOwner, backupId, key }, commit, signal));
     }),
     status: request => answered(() => {
       if ("owner" in request) {

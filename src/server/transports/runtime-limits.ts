@@ -14,8 +14,9 @@ export const RUNTIME_EFFECT_EXTENSION_MS = 60_000;
 // objects, each read, hashed, written and synced. This allows for about 2 MiB/s.
 export const PROJECT_TRANSFER_EXTENSION_MS = 600_000;
 // A preview and a restore check a whole copy of the installation first: every
-// file is read and hashed, and the database is opened.
-export const BACKUP_VERIFICATION_EXTENSION_MS = 600_000;
+// file is read and hashed, and the database is opened. The operator's
+// `--backup-timeout-seconds`, at most an hour, is the bound; this is above it.
+export const BACKUP_VERIFICATION_EXTENSION_MS = 3_660_000;
 // A stop waits for the job owner's bounded cleanup. Invalid requests keep the
 // ordinary deadline and go through the runner's normal input refusal.
 export function runtimeExtensionMs(id: string, input?: unknown): number {

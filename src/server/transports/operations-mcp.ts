@@ -23,7 +23,7 @@ import { PROJECT_WAIT_CURSOR_MAX, PROJECT_WAIT_DEFAULT_MS, PROJECT_WAIT_MAX_MS, 
 import { BoundaryError, parseStrictJson, readBoundedBody } from "./authentication-http-boundary";
 import { COORDINATION_OPERATOR_HEADER, COORDINATION_SESSION_HEADER, fallbackFailure, OPERATIONS_HTTP_LIMITS, operationsFailure, operationsLargeRequestCredentials, operationsRequestFailure,
   isOperationsWait, operationsWaitExtensionMs, operationsResponseLimit, presentedCredentials, terminateOperationsResponse, validateOperationsSingletonHeaders, writeOperationsResponse,
-  type OperationsCoordinationPresentation, type OperationsHttpRuntime, type OperationsJsonCeiling, type OperationsMintResult } from "./operations-http";
+  type OperationsCoordinationPresentation, type OperationsHttpRuntime, type OperationsJsonCeiling, type OperationsMintResult, type SettledAnswer } from "./operations-http";
 import { KNOWLEDGE_ATTACHMENT_MCP_TOOLS } from "./knowledge-attachment-mcp-tools";
 import { KNOWLEDGE_CONTENT_MCP_TOOLS } from "./knowledge-content-mcp-tools";
 import { acquireLargeOperation, isLargeOperation } from "./operations-large-body";
@@ -414,9 +414,9 @@ const userBackupDescriptions: Record<UserBackupOperationId, string> = {
 const USER_BACKUP_TOOLS = userBackupOperationIds.map(id => lifecycleTool(id, userBackupDescriptions[id]));
 const backupDescriptions: Record<Exclude<BackupOperationId, "backup.remote_rebind">, string> = {
   "backup.overview": "List the copies of the whole installation with the recent requests, the schedule and the operator's limits. No host path. Requires installation backups:manage.",
-  "backup.create": "Request a copy of the whole installation in the configured destination. It is made later, if you still hold the permission then: read it with backup_status. Requires installation backups:manage.",
+  "backup.create": "Request a copy of the whole installation in the configured destination. It is made later, if you still hold the permission then. A repeated key answers as first accepted: read the outcome with backup_status. Requires installation backups:manage.",
   "backup.preview": "Check every file of one copy and say what restoring it would replace and invalidate. Changes nothing; may take minutes. Requires installation backups:manage.",
-  "backup.restore": "Replace the whole installation, every project, account and record, with one copy. Only on the explicit request of the person who runs it. The controller stops, tokens and sessions end, and it stays stopped until the operator resumes it on the host. backupId is required. Requires installation backups:manage.",
+  "backup.restore": "Replace the whole installation, every project, account and record, with one copy. Only on the explicit request of the person who runs it. The controller stops, tokens and sessions end, and it stays stopped until the operator resumes it on the host. A repeated key answers as first accepted: read the state with backup_status. backupId is required. Requires installation backups:manage.",
   "backup.status": "Read one copy or restore request by operationId, or by your own earlier idempotencyKey with request create or restore. Requires installation backups:manage.",
   "backup.monitor": "Read the age and last outcome of the local and the encrypted remote copies. Requires installation backups:manage.",
   "backup.remote_status": "Read the encrypted remote transfers of the copies. A confirmed transfer does not prove a recovery. Requires installation backups:manage.",
@@ -1016,8 +1016,8 @@ export function createOperationsMcp(options: {
     let qualified: HeldLease | undefined;
     // This request's own outstanding registration, removed only by this request after it fully settled.
     let registered: { readonly key: string; readonly entry: Outstanding } | undefined;
-    // The operation whose work this request ran, reported once everything settled.
-    let settling: string | undefined;
+    // What the runner answered to this request's mutation, reported once everything settled.
+    let settling: { readonly id: string; readonly answer: SettledAnswer } | undefined;
     try {
       const parsed = path(request);
       if (!parsed.claimed || parsed.surface !== "mcp" || request.url !== "/mcp/operations") {
@@ -1351,7 +1351,6 @@ export function createOperationsMcp(options: {
         await releaseWitnessed(snapshot, output);
         return;
       }
-      settling = target.id;
       // A project tool or resource. The SDK decides first: only its dispatch of this tool's call,
       // or of this resource request, with what it parsed, starts the release. Neither the describe
       // witness nor any project work precedes that, so a describe failure cannot refuse a targeted
@@ -1434,7 +1433,7 @@ export function createOperationsMcp(options: {
         const released = await runtime.runner.mutationRelease(target, minted.context, input, {
           ...releaseOptions, idempotencyKey: key as string | undefined,
           deadline: deadline + (options.limits?.deadlineMs === undefined ? extendDeadline(runtimeExtensionMs(target.id, input)) : 0),
-          stage: stageWithinCeiling,
+          async stage(value) { settling = { id: target.id, answer: { value } }; await stageWithinCeiling(value); },
           commit(value) {
             commitStaged();
             if (lease && (target.id === "claim.acquire" || target.id === "claim.release")) {
@@ -1442,6 +1441,7 @@ export function createOperationsMcp(options: {
             }
           },
         });
+        if (released.status !== "committed") settling ??= { id: target.id, answer: { effect: released.error.effect ?? "unknown" } };
         // The one delivery attempt failed: its outcome is unknown to the caller, and nothing more is written.
         if (released.status === "commit_failed") abandonDelivery();
         else if (released.status === "refused") refuse(released.error);
@@ -1535,7 +1535,7 @@ export function createOperationsMcp(options: {
           for (const give of leases.splice(0)) give();
           // The large slot last, once: the response and every piece of this request's work have settled.
           largeSlot?.(); largeSlot = undefined;
-          if (runtime.supported && settling) runtime.settled?.(settling);
+          if (runtime.supported && settling) runtime.settled?.(settling.id, settling.answer);
           timer.stop(); cancellations.delete(cancel);
           request.off("aborted", cancel); request.off("error", cancel);
           response.off("finish", finish); response.off("close", closed);

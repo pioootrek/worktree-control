@@ -66,21 +66,35 @@ function executionPolicy(record: RestoreHandoff, policy: BackupPolicy, catalog: 
   };
 }
 
-/** Called under the controller lock before opening ordinary SQLite. */
+/**
+ * Called under the controller lock before opening ordinary SQLite. It settles
+ * the records of a restore that was cut off, so it writes before the database
+ * itself is admitted, but only when there is one to settle.
+ */
 export function recoverBackupHandoff(database: string, attachments: string, policy: BackupPolicy): RestoreHandoff | null {
-  // Reads before creating anything: without a record, startup writes nothing before the admission.
   const record = readRecord(join(`${database}.backup-operations`, "handoff.json"), handoffSchema);
   if (!record) { interruptUnpreparedRestoreRequests(database); return null; }
-  const path = handoffPath(database);
   if (record.state === "executing") {
     const catalog = new BackupCatalog(policy.directory, privateDirectory(`${database}.backup-operations`));
-    executeControllerRestoreRequest(database, attachments, record.actor, executionPolicy(record, policy, catalog));
+    try { executeControllerRestoreRequest(database, attachments, record.actor, executionPolicy(record, policy, catalog)); }
+    catch (error) {
+      // With a journal the replacement has begun and only its completion is safe. Without one nothing was
+      // replaced: a copy that has gone or cannot be staged must not keep the intact installation from starting.
+      if (record.format !== 3 || getOwnedRestoreStatus(database, record.operationId)) throw error;
+      endHandoff(database, record, "failed");
+      return null;
+    }
     return record; // Security fence must finish before any listener is constructed.
   }
-  if (record.state === "requested" || record.state === "maintenance") { record.state = "interrupted"; writeRecord(path, record); }
-  if (record.state === "failed" || record.state === "interrupted") finishControllerRestoreRequest(database, record.actor, record.operationId, record.state);
+  if (record.state === "requested" || record.state === "maintenance") endHandoff(database, record, "interrupted");
+  else if (record.state === "failed" || record.state === "interrupted") finishControllerRestoreRequest(database, record.actor, record.operationId, record.state);
   interruptUnpreparedRestoreRequests(database);
   return null;
+}
+/** The handoff first: `recoverBackupHandoff` carries a finished one over to its request, never the reverse. */
+function endHandoff(database: string, record: RestoreHandoff, state: "failed" | "interrupted"): void {
+  record.state = state; writeRecord(handoffPath(database), record);
+  finishControllerRestoreRequest(database, record.actor, record.operationId, state);
 }
 /** Replay after crash is safe; completion comes after all credential invalidation. */
 export function finishBackupHandoff(database: string, record: RestoreHandoff, store: AuthenticationStore & Pick<IdentityStore, "listPrincipals" | "listPrincipalCredentials" | "revokeCredential">): void {
@@ -96,6 +110,8 @@ export function finishBackupHandoff(database: string, record: RestoreHandoff, st
 export interface RestoreRequest { owner: BackupOwner; backupId: string; key: string }
 /** The state of one restore. `backupId` is null for a copy the operator named by its path. */
 export interface RestoreStatus { operationId: string; backupId: string | null; state: RestoreHandoff["state"]; createdAt: string }
+/** An answer takes milliseconds. A connection whose end is never reported must not hold the accepted restore. */
+export const RESTORE_ANSWER_MS = 60_000;
 /** The catalogue name of a restore from a path; it has no entry. */
 const OFFLINE_COPY = "offline-cli";
 const restoreStatus = ({ operationId, backupId, state, createdAt }: { operationId: string; backupId: string; state: RestoreHandoff["state"]; createdAt: string }): RestoreStatus => ({ operationId, backupId: backupId === OFFLINE_COPY ? null : backupId, state, createdAt });
@@ -108,7 +124,7 @@ const restoreStatus = ({ operationId, backupId, state, createdAt }: { operationI
  * 1. `accept` verifies the copy, takes the caller's last decision (`commit`)
  *    and records the request and its handoff. The controller keeps serving, so
  *    the answer can be delivered.
- * 2. `launch`, called once that answer has settled, decides again on the
+ * 2. `launch`, called once that answer has settled or is overdue, decides again on the
  *    stored principal's current grants and on the security fence, in the same
  *    admitted phase that enters maintenance. A refusal ends the request and
  *    the controller keeps running.
@@ -119,6 +135,8 @@ export class RestoreOperations {
   private working = false;
   /** The accepted request that waits for its launch; from then on until the process or its owner ends. */
   private accepted: string | null = null;
+  private launched = false;
+  private overdue: ReturnType<typeof setTimeout> | null = null;
   constructor(private readonly backups: BackupOperations, private readonly database: string, private readonly attachments: string, private readonly deps: {
     /** Reads the current policy and, with it, the security checkpoint. */
     authentication: () => AuthenticationPolicy;
@@ -130,9 +148,9 @@ export class RestoreOperations {
     refused: (operationId: string, reason: string) => void;
     failure: (error: unknown) => void;
   }) {}
-  async preview(id: string): Promise<{ backup: BackupCopyDto; manifest: ControllerBackupManifest }> {
+  async preview(id: string, signal?: AbortSignal): Promise<{ backup: BackupCopyDto; manifest: ControllerBackupManifest }> {
     return this.exclusive(async () => {
-      const manifest = await this.backups.catalog.verifyAsync(id);
+      const manifest = await this.backups.catalog.verifyAsync(id, signal);
       if (recordHash(manifest) !== recordHash(this.backups.catalog.manifest(id))) throw new BackupError("backup_invalid");
       const backup = this.backups.catalog.list().find(copy => copy.id === id);
       if (!backup) throw new BackupError("backup_missing", 404);
@@ -140,7 +158,7 @@ export class RestoreOperations {
     });
   }
   /** `commit` is the caller's last decision, immediately before the first durable write. */
-  async accept({ owner, backupId, key }: RestoreRequest, commit: () => Promise<void>): Promise<RestoreStatus> {
+  async accept({ owner, backupId, key }: RestoreRequest, commit: () => Promise<void>, signal?: AbortSignal): Promise<RestoreStatus> {
     return this.exclusive(async () => {
       const executionMode = this.deps.executionMode();
       if (executionMode === "legacy") throw new BackupError("backup_forbidden", 403);
@@ -149,27 +167,33 @@ export class RestoreOperations {
       const actor: RestoreActor = { actorId: ownerKey(owner), backupId, idempotencyKey: key };
       const status = await requestControllerRestore(this.database, actor.actorId, { backupId, idempotencyKey: key, confirmation: RESTORE_CONFIRMATION }, {
         authorize: () => this.backups.assertAdmission(), resolveBackup: id => this.backups.catalog.path(id), commit,
-      }, () => this.backups.catalog.verifyAsync(backupId));
+      }, () => this.backups.catalog.verifyAsync(backupId, signal));
       if (status.state === "verified") return restoreStatus(status);
       try { writeRecord(handoffPath(this.database), { format: 3, principal: owner, actor, operationId: status.operationId, createdAt: status.createdAt, state: "requested", executionMode, authentication: null } satisfies RestoreHandoff); }
       catch (error) { finishControllerRestoreRequest(this.database, actor, status.operationId, "failed"); throw error; }
-      this.accepted = status.operationId;
+      this.accepted = status.operationId; this.launched = false;
+      this.overdue = setTimeout(() => this.launch(), RESTORE_ANSWER_MS); this.overdue.unref?.();
       return restoreStatus(status);
     });
   }
   /**
-   * Starts the accepted restore, if there is one. The caller's answer has
-   * settled, delivered or not: acceptance is durable. A controller that is
+   * Starts the accepted restore, once. Its caller's answer has settled,
+   * delivered or not: acceptance is durable. `operationId` names the request
+   * that was answered; another one starts nothing. A controller that is
    * already stopping leaves the request to the next start, which ends it.
    */
-  launch(): void {
-    if (!this.accepted) return;
+  launch(operationId?: string): void {
+    if (!this.accepted || this.launched || (operationId !== undefined && operationId !== this.accepted)) return;
+    this.launched = true;
+    if (this.overdue) clearTimeout(this.overdue);
+    this.overdue = null;
     void admitWithRetry(this.backups.admission, () => this.launchAdmitted(), { reserved: true }).catch(error => this.refuse(error));
   }
   private launchAdmitted(): void {
     if (!this.accepted || this.backups.stopping) return;
     const record = readRecord(handoffPath(this.database), handoffSchema);
-    if (record?.format !== 3 || record.state !== "requested" || record.operationId !== this.accepted) return;
+    // Only the owner of the lock writes this record, so another one is damage: end, and say so.
+    if (record?.format !== 3 || record.state !== "requested" || record.operationId !== this.accepted) throw new BackupError("backup_failed");
     if (!this.backups.permitted(record.principal)) throw new BackupError("backup_forbidden", 403);
     record.authentication = this.deps.authentication(); record.state = "maintenance";
     writeRecord(handoffPath(this.database), record);
@@ -183,7 +207,7 @@ export class RestoreOperations {
       });
     })().catch(error => {
       // `executing` stays replayable through S3b; do not erase recovery evidence.
-      if (record.state !== "executing") this.end(record);
+      if (record.state !== "executing") endHandoff(this.database, record, "failed");
       this.deps.failure(error);
     });
   }
@@ -194,13 +218,9 @@ export class RestoreOperations {
     if (!operationId || this.backups.stopping) return;
     try {
       const record = readRecord(handoffPath(this.database), handoffSchema);
-      if (record?.operationId === operationId && (record.state === "requested" || record.state === "maintenance")) this.end(record);
+      if (record?.operationId === operationId && (record.state === "requested" || record.state === "maintenance")) endHandoff(this.database, record, "failed");
     } catch { /* The next start ends what cannot be written now. */ }
     this.deps.refused(operationId, error instanceof BackupError ? error.code : "backup_failed");
-  }
-  private end(record: RestoreHandoff): void {
-    record.state = "failed"; writeRecord(handoffPath(this.database), record);
-    finishControllerRestoreRequest(this.database, record.actor, record.operationId, "failed");
   }
   /** One request by its ID, or the newest one its principal made under `key`. */
   status(request: { operationId: string } | { owner: BackupOwner; key: string }): RestoreStatus {
