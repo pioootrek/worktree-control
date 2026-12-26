@@ -136,7 +136,7 @@ describe("the acceptance of a restore", () => {
   });
   it("refuses a valid copy that took the place of the recorded one, and takes the recorded one back", async () => {
     const f = await fixture({ verifierProcess: true }), commit = vi.fn(noCommit), copy = join(f.policy.directory!, f.backupId), aside = `${copy}.aside`;
-    renameSync(copy, aside); cpSync(aside, copy, { recursive: true });
+    renameSync(copy, aside); cpSync(aside, copy, { recursive: true }); chmodSync(copy, 0o700);
     const file = join(copy, "manifest.json"), manifest = JSON.parse(readFileSync(file, "utf8")); manifest.createdAt = "2026-01-01T00:00:00.000Z"; writeFileSync(file, JSON.stringify(manifest));
     expect((await f.backups.catalog.verifyAsync(f.backupId)).createdAt).toBe("2026-01-01T00:00:00.000Z");
     expect(f.backups.overview().copies.find(({ id }) => id === f.backupId)).toMatchObject({ verification: "failed" });
@@ -208,7 +208,7 @@ describe("the acceptance of a restore", () => {
   });
   it("refuses under a used key a copy without a record that changed, which only the request can tell", async () => {
     const f = await fixture(), commit = vi.fn(noCommit), unrecorded = `pre-migration-v1-${randomUUID()}`, copy = join(f.policy.directory!, unrecorded), manifest = join(copy, "manifest.json");
-    cpSync(join(f.policy.directory!, f.backupId), copy, { recursive: true });
+    cpSync(join(f.policy.directory!, f.backupId), copy, { recursive: true }); chmodSync(copy, 0o700);
     f.policyRead.mockImplementationOnce(() => { throw new Error("no"); });
     const first = await f.restores.accept(f.request(undefined, "restore-one", unrecorded), noCommit); f.restores.launch(); await vi.waitFor(() => expect(f.refused).toHaveBeenCalledOnce());
     writeFileSync(manifest, readFileSync(manifest, "utf8").replace('"fixture"', '"changed"'));
