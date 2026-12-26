@@ -25,7 +25,7 @@ function fixture(options: { uiActions?: Array<"create" | "restore">; directory?:
   const store = new SqliteStateStore(databasePath); let maintenance = false;
   const policy = backupPolicySchema.parse({ ...(options.directory === false ? {} : { directory: join(root, "copies") }), uiActions: options.uiActions ?? (options.directory === false ? [] : ["create", "restore"]) });
   const backups = new BackupOperations(policy, { databasePath, attachmentDirectory, applicationVersion: "fixture", source: store, estimateBytes: () => store.backupEstimateBytes(), permitted: () => true, maintenance: () => maintenance });
-  const restores = new RestoreOperations(backups, databasePath, attachmentDirectory, { authentication: () => store.getAuthenticationPolicy(), executionMode: () => "token", enterMaintenance: () => { maintenance = true; }, restart: async () => {}, refused: vi.fn(), failure: vi.fn() });
+  const restores = new RestoreOperations(backups, databasePath, attachmentDirectory, { authentication: () => store.getAuthenticationPolicy(), executionMode: () => "better-auth", enterMaintenance: () => { maintenance = true; }, restart: async () => {}, refused: vi.fn(), failure: vi.fn() });
   cleanups.push(() => rmSync(root, { recursive: true, force: true }), () => store.close(), () => backups.close());
   return { root, store, backups, restores, ports: backupPorts(backups, restores) };
 }
