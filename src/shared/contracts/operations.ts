@@ -1,3 +1,4 @@
+import type { ProjectWorker } from "./remote-results";
 /**
  * Browser-safe vocabulary of the unified authorization contract (Knowledge
  * task 040062b4, contract v1). Unreleased: nothing in the product reads it yet.
@@ -288,6 +289,8 @@ export interface ProjectStatusResult {
   registrations: Array<RegistrationStatus | RegistrationSummary>;
   /** More registrations follow this page: ask again with the last one's ID as `afterRegistrationId`. */
   registrationsTruncated: boolean;
+  /** The workers that verify pushed commits of this project, by worker ID. Only with `tests:run`, and never in the compact form. */
+  workers?: ProjectWorker[];
 }
 
 /**
