@@ -152,6 +152,12 @@ describe("the acceptance of a restore", () => {
     await expect(f.restores.preview(f.backupId)).rejects.toThrow("backup_busy");
     expect(commit).not.toHaveBeenCalled(); nothingRecorded(f);
   });
+  it.each(["maintenance", "closed"])("records nothing when the controller begins to stop during the verification (%s)", async how => {
+    const f = await fixture(), commit = vi.fn(noCommit), verify = f.backups.catalog.verifyAsync.bind(f.backups.catalog);
+    vi.spyOn(f.backups.catalog, "verifyAsync").mockImplementationOnce(async id => { const manifest = await verify(id); if (how === "closed") await f.backups.close(); else f.state.maintenance = true; return manifest; });
+    await expect(f.restores.accept(f.request(), commit)).rejects.toThrow("backup_busy");
+    expect(commit).not.toHaveBeenCalled(); nothingRecorded(f); f.restores.launch(); expect(f.restart).not.toHaveBeenCalled();
+  });
   it("admits one verification or acceptance at a time, and none after an accepted restore", async () => {
     const f = await fixture(); let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; });
     const verify = f.backups.catalog.verifyAsync.bind(f.backups.catalog), validation = vi.spyOn(f.backups.catalog, "verifyAsync").mockImplementation(async id => { await gate; return verify(id); });

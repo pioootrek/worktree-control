@@ -117,7 +117,7 @@
     "test:e2e:godot-web": "node scripts/build-fingerprint.mjs --check && playwright test --config playwright.e2e.config.ts tests/e2e/godot-web-live-reload.spec.ts",
     "bench:resources": "node scripts/resource-benchmark.mjs",
     "test:resources": "node --test scripts/*.test.mjs",
-    "test:sqlite-recovery": "vitest run --maxWorkers 1 src/server/restore-recovery.test.ts src/server/infrastructure/sqlite/authentication-factor-migration.test.ts src/server/infrastructure/sqlite/authentication-provider-migration.test.ts src/server/infrastructure/sqlite/authentication-session-issuance-migration.test.ts src/server/infrastructure/sqlite/durable-migrations.test.ts",
+    "test:sqlite-recovery": "vitest run --maxWorkers 1 src/server/restore-recovery.test.ts src/server/controller-lock-held.test.ts src/server/infrastructure/sqlite/storage-safety.test.ts src/server/infrastructure/sqlite/schema-entry-points.test.ts src/server/infrastructure/sqlite/authentication-factor-migration.test.ts src/server/infrastructure/sqlite/authentication-provider-migration.test.ts src/server/infrastructure/sqlite/authentication-session-issuance-migration.test.ts src/server/infrastructure/sqlite/durable-migrations.test.ts",
     "test:sqlite-cost": "tsx scripts/sqlite-write-cost.ts",
     "test:security-fence-cost": "tsx scripts/security-fence-cost.ts",
     "test:backups": "vitest run src/server/modules/backups src/cli/backup-policy-options.test.ts src/server/bootstrap/backups.test.ts src/server/bootstrap/offline-backups.test.ts src/shared/contracts/backup-operations.test.ts src/shared/contracts/backup-results.test.ts src/server/control-service-storage.test.ts",
