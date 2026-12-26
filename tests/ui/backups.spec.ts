@@ -1,257 +1,574 @@
 import { expect, test, type Page } from "@playwright/test";
+import { mountAccount } from "./account-fixture";
+import { backupCopy, backupId, backupJob, remoteOf, remoteTransfer, requestId, type FixtureBackups } from "./backup-fixture";
 import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard, openedStreams } from "./dashboard-fixture";
 import { mainNavigation, openView, selectLanguage } from "./shell-actions";
-import { backupCopy, backupId, type FixtureBackups } from "./backup-fixture";
 import { systemRefusal } from "./system-fixture";
-import type { BackupCopyDto } from "../../src/shared/contracts/backup-results";
-import { translate, type Locale } from "../../src/i18n/messages";
-const token = `wsi_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}`;
+import { accessibilityFaults, keptByBrowser } from "./view-checks";
+import { formatBytes } from "../../src/features/telemetry/telemetry-model";
+import { translate, type Locale, type TranslationKey, type TranslationValues } from "../../src/i18n/messages";
+
+/**
+ * The installation backups: whether the data are safe, a new copy, the transfers, and the restore, whose controller goes
+ * away on purpose. The fixture's restore stays where a test puts it.
+ */
+
+const en = (key: TranslationKey, values?: TranslationValues) => translate("en", key, values);
+const HOUR = 3_600_000, GIB = 1024 ** 3;
+const ago = (hours: number) => new Date(Date.now() - hours * HOUR).toISOString();
 const id = backupId(2);
-const forbidden = systemRefusal("forbidden", 403, "permission_denied", null);
-/** One verified copy, both actions allowed; `backups.override` decides single requests otherwise. */
-async function mount(page: Page, copies: BackupCopyDto[] = [backupCopy(2)]) {
-  const fixture = await mountDashboard(page, undefined, { accessToken: token });
-  fixture.backups.copies = copies;
+const day = (at: string, locale: Locale = "en") => new Date(at).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" });
+
+type Mounted = { backups: FixtureBackups; errors: string[] };
+/** A schedule that works, and one good copy of three hours ago; `change` makes another state of it before the page asks. */
+async function mount(page: Page, change?: (backups: FixtureBackups) => void, options: Parameters<typeof mountDashboard>[2] = {}): Promise<Mounted> {
+  const fixture = await mountDashboard(page, undefined, options);
+  Object.assign(fixture.backups.policy, { intervalSeconds: 6 * 3_600 });
+  Object.assign(fixture.backups, { copies: [backupCopy(2, { createdAt: ago(3) })], schedule: { nextAt: ago(-3), lastOperation: null, error: null, retention: "succeeded" } });
+  change?.(fixture.backups);
   return fixture;
+}
+const view = (page: Page) => page.locator("[data-backups-view]");
+async function openBackups(page: Page, locale: Locale = "en") {
+  await openView(page, "backups.title", locale);
+  await expect(view(page)).toBeVisible();
+  return view(page);
 }
 /** The requests of one operation, in the order they arrived. */
 const sent = ({ calls }: FixtureBackups, operation: string) => calls.filter(call => call.operation === operation);
+type Outcome = Awaited<ReturnType<NonNullable<FixtureBackups["override"]>>>;
 /** Decides the next request of `operation` alone. */
-function once(backups: FixtureBackups, operation: string, outcome: Awaited<ReturnType<NonNullable<FixtureBackups["override"]>>>) {
+function once(backups: FixtureBackups, operation: string, outcome: Outcome | Promise<Outcome>) {
   backups.override = call => {
     if (call.operation !== operation) return null;
     backups.override = null;
     return outcome;
   };
 }
-/** The backups' own part of the System view. */
-const backupsPart = (page: Page, locale: Locale = "en") => page.getByRole("region", { name: translate(locale, "backups.title"), exact: true });
-async function openBackups(page: Page, locale: Locale = "en") {
-  await openView(page, "layout.system", locale);
-  const part = backupsPart(page, locale);
-  await expect(part).toBeVisible();
-  return part;
-}
-for (const locale of ["en", "pl"] as const) for (const failure of ["limit", "disconnect"] as const) test(`pre-admission ${failure} retains catalog and explicit retry after reopen and reload in ${locale}`, async ({ page }) => {
-  const f = await mount(page);
-  if (locale === "pl") await selectLanguage(page);
-  const part = await openBackups(page, locale);
-  const createName = locale === "pl" ? "Utwórz teraz" : "Create now";
-  const retryName = locale === "pl" ? "Ponów to samo zlecenie" : "Retry the same request";
-  once(f.backups, "backup.create", failure === "limit" ? systemRefusal("conflict", 409, "backup_limit_queue") : "abort");
-  await part.getByRole("button", { name: createName, exact: true }).click();
-  await expect(part.getByRole("alert")).toBeVisible();
-  const [original] = sent(f.backups, "backup.create");
-  for (const reload of [false, true]) {
-    if (reload) await page.reload();
-    else await openView(page, "dashboard.navWorktrees", locale);
-    await openBackups(page, locale);
-    await expect(part.getByText(id, { exact: true })).toBeVisible();
-    await expect(part.getByRole("button", { name: createName, exact: true })).toBeEnabled();
-    await expect(part.getByRole("button", { name: retryName, exact: true })).toBeEnabled();
-    await expect(part.getByRole("status")).toHaveCount(0);
-    await expect(part.getByRole("alert")).toBeVisible();
-    await part.getByRole("button", { name: locale === "pl" ? "Odśwież status" : "Refresh status", exact: true }).click();
-    await expect(part.getByText(id, { exact: true })).toBeVisible();
-    expect(sent(f.backups, "backup.create")).toHaveLength(1);
-  }
-  await part.getByRole("button", { name: retryName, exact: true }).click();
-  await expect(part.getByRole("status")).toBeVisible();
-  expect(sent(f.backups, "backup.create").map(call => call.idempotencyKey)).toEqual([original!.idempotencyKey, original!.idempotencyKey]);
-  // The page asked for the request by its key, never with a key of the read's own.
-  expect(sent(f.backups, "backup.status")[0]).toMatchObject({ body: { request: "create", idempotencyKey: original!.idempotencyKey }, idempotencyKey: null });
-  expect(f.errors).toEqual([]);
-});
-test("status authorization loss clears the catalog", async ({ page }) => {
-  const f = await mount(page); const part = await openBackups(page);
-  once(f.backups, "backup.create", systemRefusal("conflict", 409, "backup_limit_queue")); await part.getByRole("button", { name: "Create now", exact: true }).click();
-  await expect(part.getByRole("alert")).toBeVisible();
-  once(f.backups, "backup.status", forbidden); await part.getByRole("button", { name: "Refresh status", exact: true }).click();
-  await expect(part.getByRole("alert")).toContainText("operator authority");
-  await expect(part.getByText(id, { exact: true })).toHaveCount(0);
-  await expect(part.getByRole("button", { name: "Create now", exact: true })).toHaveCount(0);
-  await expect(part.getByRole("button", { name: "Retry the same request", exact: true })).toHaveCount(0);
-});
-for (const locale of ["en", "pl"] as const) {
-  test(`migration backup verification states are distinct in ${locale}`, async ({ page }) => {
-    const migration = backupCopy(3, { id: "pre-migration-v1-00000000-0000-4000-8000-000000000003", verification: "unverified" });
-    const failed = backupCopy(4, { verification: "failed" });
-    await mount(page, [migration, failed]);
-    if (locale === "pl") await selectLanguage(page);
-    const part = await openBackups(page, locale);
-    await expect(part.getByText(locale === "pl" ? /Brak zapisanego wyniku weryfikacji/ : /No stored verification result/)).toBeVisible();
-    await expect(part.getByText(locale === "pl" ? /Weryfikacja nieudana/ : /Verification failed/)).toBeVisible();
-    await expect(part.getByRole("button", { name: `${locale === "pl" ? "Odtwórz" : "Restore"} ${migration.id}`, exact: true })).toBeEnabled();
-  });
-  test(`operator backup policy, loss confirmation and keyboard in ${locale}`, async ({ page }) => {
-    const f = await mount(page);
-    if (locale === "pl") await selectLanguage(page);
-    const part = await openBackups(page, locale);
-    await expect(part.getByText(locale === "pl" ? "Wyłączony" : "Disabled", { exact: true })).toBeVisible();
-    expect(await part.locator("input:not([type=checkbox])").count()).toBe(0);
-    await part.getByRole("button", { name: `${locale === "pl" ? "Odtwórz" : "Restore"} ${id}`, exact: true }).click();
-    const confirm = part.getByRole("button", { name: locale === "pl" ? "Potwierdzam odtworzenie instalacji" : "Confirm installation restore" });
-    await expect(confirm).toBeDisabled();
-    await part.getByRole("checkbox").focus(); await page.keyboard.press("Space");
-    await expect(confirm).toBeEnabled(); await confirm.focus(); await page.keyboard.press("Enter");
-    await expect(part.getByRole("status")).toContainText(locale === "pl" ? "Przyjęta" : "Accepted");
-    const [restore] = sent(f.backups, "backup.restore");
-    expect(restore).toMatchObject({ body: { backupId: id, confirmation: "replace-entire-installation" }, idempotencyKey: expect.stringMatching(/^[a-f0-9]{48}$/) });
-    // The preview is gone; the focus returns to the button that opened it.
-    await expect(part.getByRole("button", { name: `${locale === "pl" ? "Odtwórz" : "Restore"} ${id}`, exact: true })).toBeFocused();
-    expect(f.errors).toEqual([]);
-  });
-}
-test("lost response and reload retain the same request key, refresh reauthorizes and clears forbidden data", async ({ page }) => {
-  const f = await mount(page); const part = await openBackups(page);
-  // The controller accepted the copy; only its answer was lost.
-  once(f.backups, "backup.create", { commit: true, deliver: "abort" }); await part.getByRole("button", { name: "Create now", exact: true }).click();
-  await expect(part.getByRole("alert")).toContainText("Connection lost");
-  await part.getByRole("button", { name: "Retry the same request", exact: true }).click();
-  await expect(part.getByRole("status")).toBeVisible();
-  const keys = sent(f.backups, "backup.create").map(call => call.idempotencyKey);
-  expect(keys).toHaveLength(2); expect(keys[0]).toBe(keys[1]);
-  expect(f.backups.jobs).toHaveLength(1);
-  Object.assign(f.backups.jobs[0]!, { state: "succeeded", finishedAt: "2026-10-01T00:01:00.000Z" });
-  await openView(page, "dashboard.navWorktrees"); await openBackups(page);
-  await expect(part.getByRole("status")).toContainText("Succeeded");
-  expect(sent(f.backups, "backup.status").at(-1)?.body).toEqual({ request: "create", idempotencyKey: keys[0] });
-  f.backups.override = () => forbidden; await part.getByRole("button", { name: "Refresh status", exact: true }).click();
-  await expect(part.getByRole("alert")).toContainText("operator authority");
-  await expect(page.getByText(id, { exact: true })).toHaveCount(0);
-});
-test("operator backup list fits mobile", async ({ page }) => {
-  await mount(page);
-  const part = await openBackups(page);
-  await page.setViewportSize({ width: 320, height: 640 });
-  await expect(part.getByText(id, { exact: true })).toBeVisible();
-  expect(await part.evaluate(element => element.scrollWidth > element.clientWidth)).toBe(false);
-  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
-});
-/** Another part of the view, which every installation session has. */
-const queuePart = (page: Page) => page.getByRole("region", { name: translate("en", "tests.queueTitle"), exact: true });
-test("an installation token session offers the installation backups in the System view", async ({ page }) => {
-  const { backups, errors } = await mountDashboard(page);
-  await expect(page.locator('[data-project-id="web"]')).toBeVisible();
-  expect(backups.calls).toEqual([]);
-  await openView(page, "layout.system");
-  await expect(queuePart(page)).toBeVisible();
-  await expect(backupsPart(page)).toHaveCount(1);
-  // The bearer alone authenticates the read.
-  await expect.poll(() => backups.calls.map(({ operation, body, authorization, productToken }) => ({ operation, body, authorization, productToken })))
-    .toEqual([{ operation: "backup.overview", body: {}, authorization: `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, productToken: null }]);
-  expect(errors).toEqual([]);
-});
-test("open session has no installation backups, even after a linked installation token was discarded", async ({ page }) => {
-  const data = dashboardFixture();
-  data.listen = "127.0.0.1:47831";
-  const { backups } = await mountDashboard(page, data, { openMode: true });
-  await expect(page.locator('[data-project-id="web"]')).toBeVisible();
-  await openView(page, "layout.system");
-  // The view is there with its other parts, so a missing backups part is an absence, not a closed view.
-  await expect(queuePart(page)).toBeVisible();
-  await expect(backupsPart(page)).toHaveCount(0);
-  expect(backups.calls).toEqual([]);
-});
-test("a legacy pairing credential is refused before it is sent: sign-in, and no installation backups, dialog or request", async ({ page }) => {
-  const legacy = "ui-fixture-token";
-  const requested: string[] = [];
-  const carried: string[] = [];
-  page.on("request", request => {
-    const { pathname, search } = new URL(request.url());
-    if (pathname.startsWith("/api/") && pathname !== "/api/auth/status") requested.push(pathname);
-    const transmitted = [pathname, search, request.postData() ?? "", ...Object.values(request.headers())];
-    if (transmitted.some(part => part.includes(legacy))) carried.push(pathname);
-  });
-  // The fixture would refuse it anyway; the page must not even try.
-  const { operations, errors } = await mountDashboard(page, undefined, { accessToken: legacy, acceptedTokens: [FIXTURE_INSTALLATION_TOKEN] });
-  await expect(page.getByRole("heading", { name: translate("en", "access.title"), exact: true })).toBeVisible();
-  await expect(page.getByText(translate("en", "access.invalid"), { exact: true })).toBeVisible();
-  await expect(page.getByLabel(translate("en", "access.token"), { exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: translate("en", "access.submit"), exact: true })).toBeVisible();
-  // Without a session there is no view to hold them.
-  await expect(mainNavigation(page)).toHaveCount(0);
-  await expect(backupsPart(page)).toHaveCount(0);
-  await expect(page.getByRole("dialog")).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Create now", exact: true })).toHaveCount(0);
-  expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBeNull();
-  expect(await openedStreams(page)).toBe(0);
-  expect(operations).toEqual([]);
-  expect(requested).toEqual([]);
-  expect(carried).toEqual([]);
-  expect(errors).toEqual([]);
-});
-test("the backups remain usable across widths, short screens and both themes", async ({ page }) => {
-  await mount(page);
-  const part = await openBackups(page);
-  for (const [width, height, theme] of [[1440, 1000, "dark"], [1366, 650, "light"], [390, 844, "dark"], [320, 320, "light"]] as const) {
-    await page.setViewportSize({ width, height });
-    await page.evaluate(theme => document.documentElement.classList.toggle("dark", theme === "dark"), theme);
-    expect(await part.evaluate(element => element.scrollWidth > element.clientWidth)).toBe(false);
-    const restore = part.getByRole("button", { name: `Restore ${id}`, exact: true });
-    await restore.click();
-    await expect(part.getByRole("region", { name: translate("en", "backups.preview"), exact: true })).toBeFocused();
-    await page.keyboard.press("Tab"); await expect(part.getByRole("checkbox")).toBeFocused();
-    await page.screenshot({ path: test.info().outputPath(`backups-${width}-${height}-${theme}.png`), animations: "disabled" });
-    await part.getByRole("button", { name: translate("en", "common.cancel"), exact: true }).click();
-    await expect(restore).toBeFocused();
-  }
-});
+const button = (page: Page, key: TranslationKey, values?: TranslationValues) => page.getByRole("button", { name: en(key, values), exact: true });
+const line = (page: Page, name: string) => page.locator(`[data-backup-line="${name}"]`);
 const row = (page: Page, copyId: string) => page.locator(`[data-backup-row="${copyId}"]`);
-test("the verdict names the age of the last good backup, never an unverified or damaged copy", async ({ page }) => {
-  const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
-  const good = backupCopy(2, { createdAt: hoursAgo(5) });
-  const unverified = { ...good, id: "pre-migration-v1-00000000-0000-4000-8000-000000000003", createdAt: hoursAgo(1), verification: "unverified" as const };
-  const damaged = { ...good, id: "backup-00000000-0000-4000-8000-000000000004", createdAt: hoursAgo(2), compatibility: "unsupported" as const };
-  await mount(page, [unverified, damaged, good]);
-  const part = await openBackups(page);
-  await expect(part.getByText(translate("en", "backups.verdict.good", { age: "5 hours ago" }))).toBeVisible();
-  // The unsupported copy says why it cannot be restored.
-  await expect(row(page, damaged.id)).toContainText(translate("en", "backups.compatibility.unsupported"));
-  await expect(row(page, damaged.id).getByRole("button", { name: `Restore ${damaged.id}`, exact: true })).toBeDisabled();
+const tab = (page: Page, name: string) => page.locator(`[data-backup-tab="${name}"]`);
+const heading = (page: Page) => page.locator("[data-restore-heading]");
+const confirmButton = (page: Page) => page.locator("[data-restore-confirm]");
+const progress = (page: Page) => page.locator("[data-restore-progress]");
+/** Opens the copy's page and confirms its restore. */
+async function restore(page: Page, copyId = id) {
+  await row(page, copyId).locator("[data-backup-open]").click();
+  for (const box of await page.locator("[data-restore-decision]").getByRole("checkbox").all()) await box.check();
+  await confirmButton(page).click();
+}
 
-  // The filter narrows the list and names itself; the verdict stays about all copies.
-  await part.getByRole("combobox", { name: translate("en", "backups.filter"), exact: true }).click();
-  await page.getByRole("option", { name: translate("en", "backups.filter.problem"), exact: true }).click();
-  await expect(part.locator("[data-backup-row]")).toHaveCount(2);
-  await expect(row(page, good.id)).toHaveCount(0);
-  await expect(part.getByText(translate("en", "backups.verdict.good", { age: "5 hours ago" }))).toBeVisible();
-});
-test("clearing a filter that shows nothing brings the copies back and puts the focus on the filter", async ({ page }) => {
-  await mount(page, [backupCopy(2), backupCopy(5)]);
-  const part = await openBackups(page);
-  const filter = part.getByRole("combobox", { name: translate("en", "backups.filter"), exact: true });
-  await filter.click();
-  await page.getByRole("option", { name: translate("en", "backups.filter.problem"), exact: true }).click();
-  await expect(part.getByText(translate("en", "backups.filter.none"))).toBeVisible();
-  await part.getByRole("button", { name: translate("en", "backups.filter.clear"), exact: true }).click();
-  await expect(part.locator("[data-backup-row]")).toHaveCount(2);
-  await expect(filter).toBeFocused();
-});
-test("without a verified copy the verdict is a problem, and an empty list says what a backup holds", async ({ page }) => {
-  await mount(page, []);
-  const part = await openBackups(page);
-  await expect(part.getByText(translate("en", "backups.verdict.none"))).toBeVisible();
-  await expect(part.getByText(translate("en", "backups.emptyHelp"))).toBeVisible();
-  await expect(part.getByRole("button", { name: "Create now", exact: true })).toBeEnabled();
-});
-test("a backup ID is copied whole, and Cancel in the preview returns the focus to its Restore button", async ({ page }) => {
-  await page.addInitScript(() => {
-    const record = window as unknown as { __clipboardWrites: string[] };
-    record.__clipboardWrites = [];
-    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: (text: string) => { record.__clipboardWrites.push(text); return Promise.resolve(); } } });
+test.describe("who has the view", () => {
+  test("a token session reads the copies and the transfers with its bearer alone, and only once the view opens", async ({ page }) => {
+    const { backups, errors } = await mount(page);
+    await expect(page.locator('[data-project-id="web"]')).toBeVisible();
+    expect(backups.calls).toEqual([]);
+    await openBackups(page);
+    // The two are asked at the same time.
+    await expect.poll(() => backups.calls.map(({ operation, body, authorization, productToken, idempotencyKey }) => ({ operation, body, authorization, productToken, idempotencyKey })).sort((a, b) => a.operation.localeCompare(b.operation))).toEqual(
+      ["backup.overview", "backup.remote_status"].map(operation => ({ operation, body: {}, authorization: `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, productToken: null, idempotencyKey: null })));
+    expect(errors).toEqual([]);
   });
-  const f = await mount(page);
-  const part = await openBackups(page);
-  await row(page, id).getByRole("button", { name: translate("en", "copy.id"), exact: true }).click();
-  await expect.poll(() => page.evaluate(() => (window as unknown as { __clipboardWrites: string[] }).__clipboardWrites)).toEqual([id]);
-  const restore = part.getByRole("button", { name: `Restore ${id}`, exact: true });
-  await restore.click();
-  const preview = part.getByRole("region", { name: translate("en", "backups.preview"), exact: true });
-  await expect(preview).toBeFocused();
-  for (const effect of ["replaces", "stops", "revokes", "keeps"] as const) await expect(preview).toContainText(translate("en", `backups.restoreEffect.${effect}.what`));
-  await preview.getByRole("button", { name: translate("en", "common.cancel"), exact: true }).click();
-  await expect(restore).toBeFocused();
-  expect(sent(f.backups, "backup.restore")).toEqual([]);
-  expect(f.errors).toEqual([]);
+
+  test("an open installation has it too, and is opened again without a token", async ({ page }) => {
+    const data = dashboardFixture();
+    data.listen = "127.0.0.1:47831";
+    const { backups, errors } = await mountDashboard(page, data, { openMode: true });
+    await openBackups(page);
+    await row(page, id).locator("[data-backup-open]").click();
+    await expect(page.locator('[data-way-step="resume"]')).toContainText("--mode open");
+    await expect(page.locator('[data-way-step="token"]')).toHaveCount(0);
+    expect(backups.calls.every(({ authorization }) => authorization === null)).toBe(true);
+    expect(errors).toEqual([]);
+  });
+
+  test("an account needs backups:manage: without it nothing is shown or sent, and with it its own way back names it", async ({ page }) => {
+    const fixture = await mountAccount(page, { preAuthenticated: true, installationPermissions: ["backups:manage"] });
+    await openBackups(page);
+    await row(page, id).locator("[data-backup-open]").click();
+    await expect(page.locator('[data-way-step="recover"]')).toContainText(`account recover ${fixture.session!.principal.id} --input-file FILE`);
+    await expect(page.locator('[data-way-step="admin"]')).toBeVisible();
+    expect(fixture.errors).toEqual([]);
+
+    fixture.installationPermissions = [];
+    fixture.backups.calls = [];
+    await page.reload();
+    await expect(page.getByText(en("shell.viewDenied", { view: en("backups.title"), permission: "backups:manage" }))).toBeVisible();
+    await expect(mainNavigation(page).getByRole("button", { name: en("backups.title"), exact: true })).toHaveCount(0);
+    expect(fixture.backups.calls).toEqual([]);
+  });
+
+  test("a legacy pairing credential is refused before it is sent: sign-in, and no view or request", async ({ page }) => {
+    const legacy = "ui-fixture-token";
+    const requested: string[] = [], carried: string[] = [];
+    page.on("request", request => {
+      const { pathname, search } = new URL(request.url());
+      if (pathname.startsWith("/api/") && pathname !== "/api/auth/status") requested.push(pathname);
+      if ([pathname, search, request.postData() ?? "", ...Object.values(request.headers())].some(part => part.includes(legacy))) carried.push(pathname);
+    });
+    const { operations, errors } = await mountDashboard(page, undefined, { accessToken: legacy, acceptedTokens: [FIXTURE_INSTALLATION_TOKEN] });
+    await expect(page.getByRole("heading", { name: en("access.title"), exact: true })).toBeVisible();
+    await expect(page.getByText(en("access.invalid"), { exact: true })).toBeVisible();
+    await expect(mainNavigation(page)).toHaveCount(0);
+    await expect(view(page)).toHaveCount(0);
+    expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBeNull();
+    expect(await openedStreams(page)).toBe(0);
+    expect([operations, requested, carried, errors]).toEqual([[], [], [], []]);
+  });
+});
+
+test.describe("the first look", () => {
+  test("says that the data are safe, from the schedule to the copy off this host", async ({ page }) => {
+    await mount(page, backups => { backups.remote = remoteOf([remoteTransfer(2, { dataAt: backups.copies[0]!.createdAt! })]); });
+    await openBackups(page);
+    await expect(page.getByText(en("backups.verdict.offHost", { age: "3 hours ago" }))).toBeVisible();
+    for (const layer of ["schedule", "local", "offHost"]) await expect(page.locator(`[data-backup-layer="${layer}"]`)).toHaveAttribute("data-tone", "good");
+    await expect(page.locator("[data-backup-needs]")).toHaveCount(0);
+    await expect(page.locator("[data-backup-days] li")).toHaveCount(14);
+    await expect(page.locator('[data-day="good"]')).toHaveCount(1);
+  });
+
+  test("names what needs the user with its numbers, and leads there", async ({ page }) => {
+    const { errors } = await mount(page, backups => {
+      const limit = { reason: "catalog_bytes", current: 9 * GIB, required: 2 * GIB, maximum: 10 * GIB } as const;
+      const failed = backupJob(7, { state: "failed", error: "backup_limit", limit, createdAt: ago(1), finishedAt: ago(1) });
+      Object.assign(backups, { jobs: [failed] });
+      Object.assign(backups.schedule, { lastOperation: failed, retention: "failed" });
+      backups.remote = remoteOf([remoteTransfer(2, { state: "failed", error: "remote_failed", attempts: 3 })]);
+    });
+    await openBackups(page);
+    await expect(page.getByText(en("backups.verdict.attention", { age: "3 hours ago" }))).toBeVisible();
+    await expect(page.locator("[data-backup-need]")).toHaveCount(3);
+    const text = en("backups.limit.catalogBytes", { current: formatBytes(9 * GIB)!, required: formatBytes(2 * GIB)!, maximum: formatBytes(10 * GIB)! });
+    await expect(page.locator('[data-backup-need="schedule"]')).toContainText(text);
+    await page.locator('[data-backup-need="schedule"]').getByRole("button").click();
+    await expect(tab(page, "requests")).toBeFocused();
+    await expect(page.locator(`[data-backup-job="${requestId(7)}"]`)).toContainText(text);
+    await page.locator('[data-backup-need="remoteFailed"]').getByRole("button").click();
+    await expect(tab(page, "offHost")).toHaveAttribute("data-state", "active");
+    expect(errors).toEqual([]);
+  });
+
+  test("counts only good copies as something to return to", async ({ page }) => {
+    const unverified = backupCopy(3, { id: "pre-migration-v1-00000000-0000-4000-8000-000000000003", createdAt: ago(1), verification: "unverified" });
+    const damaged = backupCopy(4, { createdAt: ago(2), compatibility: "unsupported" });
+    await mount(page, backups => { backups.copies = [unverified, damaged, backupCopy(2, { createdAt: ago(5) })]; });
+    await openBackups(page);
+    await expect(page.getByText(en("backups.verdict.local", { age: "5 hours ago" }))).toBeVisible();
+    await expect(row(page, unverified.id)).toContainText(en("backups.before.migration"));
+    await expect(row(page, unverified.id)).toContainText(en("backups.copy.unverified"));
+    await expect(row(page, damaged.id)).toContainText(en("backups.copy.unsupported"));
+    await expect(row(page, damaged.id).locator("[data-backup-open]")).toHaveCount(0);
+    const filter = page.getByRole("combobox", { name: en("backups.filter"), exact: true });
+    await filter.click();
+    await page.getByRole("option", { name: en("backups.filter.problem"), exact: true }).click();
+    await expect(page.locator("[data-backup-row]")).toHaveCount(2);
+    await expect(page.getByText(en("backups.verdict.local", { age: "5 hours ago" }))).toBeVisible();
+  });
+
+  test("an installation without copies says what one holds and offers the first", async ({ page }) => {
+    await mount(page, backups => { backups.copies = []; });
+    await openBackups(page);
+    await expect(page.getByText(en("backups.verdict.none"))).toBeVisible();
+    await expect(page.getByText(en("backups.emptyHint"))).toBeVisible();
+    await expect(button(page, "backups.create")).toHaveCount(1);
+  });
+
+  test("without a directory, or without the operator's leave, it says who changes that and how", async ({ page }) => {
+    const { backups } = await mount(page, state => { Object.assign(state.policy, { destinations: [], networkActions: [] }); state.copies = []; });
+    await openBackups(page);
+    await expect(page.locator("[data-backup-setup]")).toContainText("--backup-dir /DIRECTORY");
+    await expect(button(page, "backups.create")).toHaveCount(0);
+
+    Object.assign(backups.policy, { destinations: [{ id: "default" }] });
+    backups.copies = [backupCopy(2, { createdAt: ago(3) })];
+    await button(page, "backups.refresh").click();
+    await expect(page.locator("[data-backup-create-off]")).toHaveText(en("backups.create.notAllowed"));
+    await expect(button(page, "backups.create")).toHaveCount(0);
+    // The copy can still be checked, and the host's command is there.
+    await row(page, id).getByRole("button", { name: en("backups.check.of", { date: day(backups.copies[0]!.createdAt!) }), exact: true }).click();
+    await expect(page.locator("[data-restore-not-allowed]")).toContainText(`worktree-control backup restore ${id} --confirm replace-entire-installation`);
+    await expect(page.locator('[data-restore-check="passed"]')).toBeVisible();
+    await expect(confirmButton(page)).toHaveCount(0);
+  });
+
+  test("the rules are facts, and the command to change them carries the present values", async ({ page }) => {
+    await mount(page);
+    await openBackups(page);
+    await tab(page, "rules").click();
+    await expect(page.locator("[data-backup-rules]")).toContainText("worktree-control service install --refresh --backup-interval-seconds 21600 --backup-retain-count 30");
+    await expect(page.locator("[data-backup-rules]").getByRole("textbox")).toHaveCount(0);
+  });
+
+  test("a failed refresh keeps the copies as old ones, and a refused one takes them away", async ({ page }) => {
+    const { backups } = await mount(page);
+    await openBackups(page);
+    once(backups, "backup.overview", systemRefusal("unavailable", 503, "backups_unavailable", null));
+    await button(page, "backups.refresh").click();
+    await expect(page.getByText(en("viewState.stale"))).toBeVisible();
+    await expect(row(page, id)).toBeVisible();
+    backups.override = () => systemRefusal("forbidden", 403, "permission_denied", null);
+    await page.getByTitle(en("backups.refresh"), { exact: true }).click();
+    await expect(page.getByText(en("backups.reason.forbidden"))).toBeVisible();
+    await expect(row(page, id)).toHaveCount(0);
+  });
+});
+
+test.describe("a new copy", () => {
+  test("takes one click and is followed to its end; nothing is asked before and after", async ({ page }) => {
+    const { backups, errors } = await mount(page);
+    await openBackups(page);
+    await expect.poll(() => backups.calls.length).toBe(2);
+    await page.waitForTimeout(3_500);
+    expect(backups.calls).toHaveLength(2);
+
+    await button(page, "backups.create").click();
+    await expect(line(page, "job")).toContainText(en("backups.job.queued"));
+    await expect(button(page, "backups.create")).toHaveAttribute("aria-disabled", "true");
+    expect(sent(backups, "backup.create")).toMatchObject([{ body: {}, idempotencyKey: expect.stringMatching(/^[a-f0-9]{48}$/) }]);
+    backups.jobs[0]!.state = "running";
+    await expect(line(page, "job")).toContainText(en("backups.job.running"), { timeout: 10_000 });
+    const made = backups.jobs[0]!;
+    Object.assign(made, { state: "succeeded", finishedAt: new Date(Date.parse(made.createdAt) + 42_000).toISOString() });
+    backups.copies.unshift(backupCopy(9, { id: made.backupId, createdAt: made.createdAt }));
+    await expect(line(page, "create")).toContainText(en("backups.create.made"), { timeout: 15_000 });
+    await expect(line(page, "create")).toContainText(en("backups.create.madeIn", { time: "0:42" }));
+    await expect(row(page, made.backupId)).toBeVisible();
+    // Its end took it out of the tab, and the reads end with it.
+    expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-backup-create"))).toBeNull();
+    const calls = backups.calls.length;
+    await page.waitForTimeout(4_000);
+    expect(backups.calls.length).toBeLessThanOrEqual(calls + 2);
+    await line(page, "create").getByRole("button", { name: en("backups.dismiss") }).click();
+    await expect(line(page, "create")).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
+
+  test("a refusal says why and leaves nothing behind; a failed copy says what to do", async ({ page }) => {
+    const { backups } = await mount(page);
+    await openBackups(page);
+    once(backups, "backup.create", systemRefusal("conflict", 409, "backup_limit_queue"));
+    await button(page, "backups.create").click();
+    await expect(line(page, "create")).toContainText(en("backups.refused.queue"));
+    expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-backup-create"))).toBeNull();
+    await button(page, "backups.create").click();
+    await expect(line(page, "job")).toBeVisible();
+    Object.assign(backups.jobs[0]!, { state: "failed", error: "backup_failed", finishedAt: new Date().toISOString() });
+    await expect(line(page, "create")).toContainText(en("backups.error.failed"), { timeout: 10_000 });
+    const [first, second] = sent(backups, "backup.create");
+    expect(first!.idempotencyKey).not.toBe(second!.idempotencyKey);
+  });
+
+  test("a lost answer is settled by the request's key, also after a reload, and no second copy is made", async ({ page }) => {
+    const { backups, errors } = await mount(page);
+    await openBackups(page);
+    // It stays unknown until the reload.
+    backups.override = ({ operation }) => (operation === "backup.create" ? { commit: true, deliver: "abort" } : operation === "backup.status" ? "abort" : null);
+    await button(page, "backups.create").click();
+    await expect(line(page, "create")).toContainText(en("backups.create.open"));
+    await openView(page, "dashboard.navTests");
+    const question = page.getByRole("alertdialog", { name: en("backups.leave.title") });
+    await expect(question).toContainText(en("backups.leave.create"));
+    await question.getByRole("button", { name: en("common.cancel") }).click();
+
+    const [create] = sent(backups, "backup.create");
+    const kept = await keptByBrowser(page);
+    expect(kept).toContain(create!.idempotencyKey!);
+    expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-backup-create"))).not.toContain("wsi_");
+    backups.override = null;
+    page.on("dialog", dialog => void dialog.accept());
+    await page.reload();
+    await expect(line(page, "job")).toBeVisible();
+    expect(sent(backups, "backup.status").at(-1)).toMatchObject({ body: { request: "create", idempotencyKey: create!.idempotencyKey }, idempotencyKey: null });
+    expect(sent(backups, "backup.create")).toHaveLength(1);
+    expect(backups.jobs).toHaveLength(1);
+    expect(errors).toEqual([]);
+  });
+
+  test("a request that never arrived is told apart, and is sent again under the same key", async ({ page }) => {
+    const { backups } = await mount(page);
+    await openBackups(page);
+    once(backups, "backup.create", "abort");
+    await button(page, "backups.create").click();
+    await expect(line(page, "create")).toContainText(en("backups.create.absent"), { timeout: 10_000 });
+    await line(page, "create").getByRole("button", { name: en("backups.sendAgain") }).click();
+    await expect(line(page, "job")).toBeVisible();
+    const keys = sent(backups, "backup.create").map(({ idempotencyKey }) => idempotencyKey);
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).toBe(keys[1]);
+  });
+
+  test("a repeated key brings the first answer, and the panel shows what became of the request since", async ({ page }) => {
+    const { backups } = await mount(page);
+    await openBackups(page);
+    backups.override = ({ operation }) => (operation === "backup.create" ? { commit: true, deliver: "abort" } : operation === "backup.status" ? "abort" : null);
+    await button(page, "backups.create").click();
+    await expect(line(page, "create")).toContainText(en("backups.open.silent"), { timeout: 10_000 });
+    Object.assign(backups.jobs[0]!, { state: "failed", error: "backup_failed", finishedAt: new Date().toISOString() });
+    // The state cannot be read by the key yet: the request is repeated, and answered with "queued" once more.
+    backups.override = ({ operation }) => (operation === "backup.status" ? "abort" : null);
+    await line(page, "create").getByRole("button", { name: en("backups.sendAgain") }).click();
+    await expect(line(page, "create")).toContainText(en("backups.create.failed"));
+    await expect(line(page, "job")).toHaveCount(0);
+    await expect(button(page, "backups.sendAgain")).toHaveCount(0);
+    const keys = () => sent(backups, "backup.create").map(({ idempotencyKey }) => idempotencyKey);
+    expect(new Set(keys()).size).toBe(1);
+    const before = keys().length;
+    await button(page, "backups.create").click();
+    await expect(line(page, "job")).toBeVisible();
+    expect(keys()).toHaveLength(before + 1);
+    expect(new Set(keys()).size).toBe(2);
+  });
+});
+
+test.describe("a restore", () => {
+  test("shows before the decision what comes back, what is lost, what happens and the way back; it needs the check and both points", async ({ page }) => {
+    const { backups, errors } = await mount(page, state => { state.copies.unshift(backupCopy(3, { createdAt: ago(1) })); });
+    await openBackups(page);
+    const { createdAt } = backups.copies[1]!;
+    const date = day(createdAt!);
+    let answer!: () => void;
+    once(backups, "backup.preview", new Promise(resolve => { answer = () => resolve(null); }));
+    await row(page, id).getByRole("button", { name: en("backups.restore.of", { date }), exact: true }).click();
+    await expect(heading(page)).toBeFocused();
+    await expect(heading(page)).toHaveText(en("backups.restore.title", { date }));
+    const opened = page.locator("[data-restore-page]");
+    await expect(opened).toContainText(en("backups.loses", { date }));
+    await expect(opened).toContainText(en("backups.loses.newer", { count: 1 }));
+    for (const effect of ["replaces", "stops", "revokes", "waits"] as const) await expect(opened).toContainText(en(`backups.effect.${effect}.what`));
+    await expect(page.locator("[data-way-step]")).toHaveCount(7);
+    await expect(confirmButton(page)).toBeDisabled();
+
+    // The check goes on while the user is back in the list.
+    await page.locator("[data-restore-back]").click();
+    await expect(row(page, id).locator("[data-backup-open]")).toBeFocused();
+    await expect(line(page, "check")).toContainText(en("backups.check.running", { date }));
+    answer();
+    await expect(line(page, "check")).toContainText(en("backups.check.passed", { date }));
+    await line(page, "check").getByRole("button").click();
+    await expect(page.locator('[data-restore-check="passed"]')).toBeVisible();
+    expect(sent(backups, "backup.preview")).toHaveLength(1);
+    await expect(opened).toContainText("0.3.0");
+    await expect(confirmButton(page)).toBeDisabled();
+    const [loss, host] = await page.locator("[data-restore-decision]").getByRole("checkbox").all();
+    await loss!.focus();
+    await page.keyboard.press("Space");
+    await expect(confirmButton(page)).toBeDisabled();
+    await host!.focus();
+    await page.keyboard.press("Space");
+    await expect(confirmButton(page)).toBeEnabled();
+    expect(sent(backups, "backup.restore")).toEqual([]);
+    expect(await accessibilityFaults(view(page))).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+
+  test("offers a copy of the present state first and follows it in place", async ({ page }) => {
+    const { backups } = await mount(page);
+    await openBackups(page);
+    await row(page, id).locator("[data-backup-open]").click();
+    await page.locator("[data-current-first]").getByRole("button").click();
+    await expect(page.locator('[data-current-first="running"]')).toBeVisible();
+    Object.assign(backups.jobs[0]!, { state: "succeeded", finishedAt: new Date().toISOString() });
+    await expect(page.locator('[data-current-first="made"]')).toBeVisible({ timeout: 10_000 });
+  });
+
+  test("once accepted, the controller goes away as expected: no alarm, and the commands stay on screen", async ({ page }) => {
+    const { backups, errors } = await mount(page);
+    await openBackups(page);
+    await restore(page);
+    await expect(progress(page)).toContainText(en("backups.going.title"));
+    await expect(heading(page)).toBeFocused();
+    expect(sent(backups, "backup.restore")).toMatchObject([{ body: { backupId: id, confirmation: "replace-entire-installation" }, idempotencyKey: expect.stringMatching(/^[a-f0-9]{48}$/) }]);
+    await expect(page.locator('[data-restore-stage="stopping"]')).toBeVisible();
+    backups.gone = true;
+    await page.context().setOffline(true);
+    await expect(progress(page)).toContainText(en("backups.going.silent"), { timeout: 10_000 });
+    await expect(progress(page).getByRole("alert")).toHaveCount(0);
+    await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
+    await expect(page.locator('[data-way-step="inspect"]')).toBeVisible();
+    // Another view says so too, without an alarm, and leads back.
+    await openView(page, "dashboard.navTests");
+    const notice = page.locator("[data-restoring]");
+    await expect(notice).toContainText(en("backups.restoring.title"));
+    await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
+    await notice.getByRole("button", { name: en("backups.restoring.open") }).click();
+    await expect(page.locator('[data-way-step="inspect"]')).toBeVisible();
+    expect(errors).toEqual([]);
+  });
+
+  for (const state of ["failed", "interrupted"] as const) test(`a restore that ended ${state} is told apart from a controller that has stopped`, async ({ page }) => {
+    const { backups } = await mount(page);
+    await openBackups(page);
+    await restore(page);
+    await expect(progress(page)).toBeVisible();
+    backups.restores[0]!.state = state;
+    await expect(progress(page)).toContainText(en(`backups.restore.${state}Hint`), { timeout: 10_000 });
+    await expect(page.locator("[data-backup-way]")).toHaveCount(0);
+    await page.locator("[data-restore-close]").click();
+    await expect(row(page, id)).toBeVisible();
+    await expect(line(page, "restore")).toHaveCount(0);
+    expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-backup-restore"))).toBeNull();
+
+    // A new attempt is a new decision, with its check and a key of its own: the old one would only bring the first answer.
+    await restore(page);
+    await expect(progress(page)).toContainText(en("backups.going.title"));
+    const keys = sent(backups, "backup.restore").map(({ idempotencyKey }) => idempotencyKey);
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).not.toBe(keys[1]);
+    expect(sent(backups, "backup.preview")).toHaveLength(2);
+  });
+
+  test("a finished restore offers no repeat, and one whose key has expired is not brought up", async ({ page }) => {
+    const { backups } = await mount(page);
+    await openBackups(page);
+    await restore(page);
+    await expect(progress(page)).toContainText(en("backups.going.title"));
+    backups.restores[0]!.state = "verified";
+    await expect(progress(page)).toContainText(en("backups.restore.verifiedHint"), { timeout: 10_000 });
+    await expect(progress(page).getByRole("button", { name: en("backups.sendAgain") })).toHaveCount(0);
+    await expect(confirmButton(page)).toHaveCount(0);
+    expect(sent(backups, "backup.restore")).toHaveLength(1);
+
+    await page.evaluate(({ copy, sentAt }) => sessionStorage.setItem("worktree-control-backup-restore", JSON.stringify({ owner: "installation", key: "a".repeat(48), sentAt, copyId: copy, copyAt: null })), { copy: id, sentAt: Date.now() - 25 * HOUR });
+    page.on("dialog", dialog => void dialog.accept());
+    await page.reload();
+    const asked = () => sent(backups, "backup.status").filter(({ body }) => (body as { idempotencyKey?: string }).idempotencyKey === "a".repeat(48)).length;
+    await expect.poll(asked, { timeout: 10_000 }).toBe(2);
+    await expect(line(page, "restore")).toHaveCount(0);
+    await expect(row(page, id)).toBeVisible();
+    expect(sent(backups, "backup.restore")).toHaveLength(1);
+  });
+
+  test("a refusal stays beside the decision and changes nothing", async ({ page }) => {
+    const { backups } = await mount(page);
+    await openBackups(page);
+    once(backups, "backup.restore", systemRefusal("conflict", 409, "backup_changed"));
+    await restore(page);
+    await expect(page.locator("[data-restore-refused]")).toContainText(en("backups.reason.changed"));
+    await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
+  });
+
+  test("a lost answer of a controller that is gone keeps the way back; when it answers again the outcome is known", async ({ page }) => {
+    const { backups, errors } = await mount(page);
+    await openBackups(page);
+    backups.override = ({ operation }) => {
+      if (operation !== "backup.restore") return backups.restores.length > 0 ? "abort" : null;
+      return { commit: true, deliver: "abort" };
+    };
+    await restore(page);
+    await expect(progress(page)).toContainText(en("backups.restore.openSilent"), { timeout: 10_000 });
+    await expect(page.locator("[data-backup-way]")).toBeVisible();
+    backups.override = null;
+    backups.restores[0]!.state = "verified";
+    await expect(progress(page)).toContainText(en("backups.restore.verifiedHint"), { timeout: 20_000 });
+    expect(sent(backups, "backup.restore")).toHaveLength(1);
+    expect(errors).toEqual([]);
+  });
+
+  test("a restore confirmed before a reload is found again and reported once", async ({ page }) => {
+    const { backups } = await mount(page);
+    await openBackups(page);
+    await restore(page);
+    await expect(progress(page)).toBeVisible();
+    backups.restores[0]!.state = "verified";
+    page.on("dialog", dialog => void dialog.accept());
+    await page.reload();
+    await expect(line(page, "restore")).toContainText(en("backups.restore.verified", { date: day(backups.copies[0]!.createdAt!) }));
+    await line(page, "restore").getByRole("button", { name: en("backups.dismiss") }).click();
+    await page.reload();
+    await expect(row(page, id)).toBeVisible();
+    await expect(line(page, "restore")).toHaveCount(0);
+  });
+});
+
+test.describe("off this host", () => {
+  test("a failed transfer says why and is tried again under the next generation; a lost answer is settled by the next read", async ({ page }) => {
+    const { backups, errors } = await mount(page, state => { state.remote = remoteOf([remoteTransfer(2, { state: "failed", error: "remote_failed", attempts: 3, retryGeneration: 1 })]); });
+    await openBackups(page);
+    await tab(page, "offHost").click();
+    const transfer = page.locator(`[data-backup-transfer="${id}"]`);
+    await expect(transfer).toContainText(en("backups.transfer.error.failed"));
+    once(backups, "backup.remote_retry", { commit: true, deliver: "abort" });
+    await transfer.getByRole("button").click();
+    await expect(transfer).toContainText(en("backups.transfer.pending"));
+    await expect(transfer.getByRole("alert")).toHaveCount(0);
+    expect(sent(backups, "backup.remote_retry")).toMatchObject([{ body: { backupId: id, generation: 2 }, idempotencyKey: expect.any(String) }]);
+    expect(errors).toEqual([]);
+  });
+
+  test("a retry whose outcome is unknown is repeated under its key; the next failure gets a new one", async ({ page }) => {
+    const { backups } = await mount(page, state => { state.remote = remoteOf([remoteTransfer(2, { state: "failed", error: "remote_failed", attempts: 3 })]); });
+    await openBackups(page);
+    await tab(page, "offHost").click();
+    const transfer = page.locator(`[data-backup-transfer="${id}"]`);
+    once(backups, "backup.remote_retry", "abort");
+    await transfer.getByRole("button").click();
+    await expect(transfer.getByRole("alert")).toBeVisible();
+    await transfer.getByRole("button").click();
+    await expect(transfer).toContainText(en("backups.transfer.pending"));
+    Object.assign(backups.remote.transfers[0]!, { state: "failed", error: "remote_failed", attempts: 3, nextAt: null });
+    await button(page, "backups.refresh").click();
+    await expect(transfer).toContainText(en("backups.transfer.error.failed"));
+    await transfer.getByRole("button").click();
+    await expect.poll(() => sent(backups, "backup.remote_retry").map(({ body }) => (body as { generation: number }).generation)).toEqual([1, 1, 2]);
+    const keys = sent(backups, "backup.remote_retry").map(({ idempotencyKey }) => idempotencyKey);
+    expect(keys[0]).toBe(keys[1]);
+    expect(keys[2]).not.toBe(keys[1]);
+  });
+
+  test("after a change of repository an older copy can be sent to the new one", async ({ page }) => {
+    const { backups } = await mount(page, state => {
+      state.remote = remoteOf([], { rebindGeneration: 1, archives: [{ destinationId: "a".repeat(64), receipts: 1, pinned: 0, lastConfirmed: null }] });
+      state.archived = [id];
+      state.copies.push(backupCopy(3, { createdAt: ago(9) }));
+    });
+    await openBackups(page);
+    await tab(page, "offHost").click();
+    const part = page.locator("[data-backup-reupload]");
+    await part.getByRole("combobox").click();
+    await page.getByRole("option", { name: day(backups.copies[1]!.createdAt!), exact: true }).click();
+    await part.locator("[data-backup-reupload-send]").click();
+    await expect(part.getByRole("alert")).toHaveText(en("backups.reason.notInFormer"));
+    await part.getByRole("combobox").click();
+    await page.getByRole("option", { name: day(backups.copies[0]!.createdAt!), exact: true }).click();
+    await part.locator("[data-backup-reupload-send]").click();
+    await expect(page.locator(`[data-backup-transfer="${id}"]`)).toContainText(en("backups.transfer.pending"));
+  });
+
+  test("a transfer that is off, or could not be read, does not pass for a good state", async ({ page }) => {
+    const { backups } = await mount(page);
+    await openBackups(page);
+    await tab(page, "offHost").click();
+    await expect(page.locator("[data-backup-remote-off]")).toContainText("--backup-remote-enabled");
+    backups.override = ({ operation }) => (operation === "backup.remote_status" ? systemRefusal("unavailable", 503, "backups_unavailable", null) : null);
+    await page.reload();
+    await expect(page.locator('[data-backup-layer="offHost"]')).toContainText(en("backups.layer.unread"));
+  });
+});
+
+for (const locale of ["en", "pl"] as const) test(`every part fits any width in both themes, also with text of twice the size, in ${locale}`, async ({ page }) => {
+  const { errors } = await mount(page, backups => {
+    const failed = backupJob(7, { state: "failed", error: "backup_failed", createdAt: ago(1), finishedAt: ago(1) });
+    Object.assign(backups, { jobs: [failed, backupJob(6, { createdAt: ago(3), finishedAt: ago(2.9) })] });
+    Object.assign(backups.schedule, { lastOperation: failed });
+    backups.remote = remoteOf([remoteTransfer(2, { state: "failed", error: "remote_inventory_changed", attempts: 8 })], { archives: [{ destinationId: "a".repeat(64), receipts: 3, pinned: 0, lastConfirmed: null }] });
+  });
+  if (locale === "pl") await selectLanguage(page);
+  await openBackups(page, locale);
+  const fits = async (width: number, what: string) => {
+    expect(await page.evaluate(() => document.documentElement.scrollWidth), `${what} at ${width}`).toBeLessThanOrEqual(width);
+    expect(await accessibilityFaults(view(page)), what).toEqual([]);
+  };
+  for (const [width, height, theme, size] of [[1440, 1000, "dark", 100], [768, 1000, "light", 200], [390, 844, "dark", 100], [390, 844, "light", 200], [320, 480, "light", 100]] as const) {
+    await page.setViewportSize({ width, height });
+    await page.evaluate(({ dark, scale }) => { document.documentElement.classList.toggle("dark", dark); document.documentElement.style.fontSize = `${scale}%`; }, { dark: theme === "dark", scale: size });
+    for (const name of ["copies", "requests", "offHost", "rules"]) { await tab(page, name).click(); await fits(width, name); }
+    await tab(page, "copies").click();
+    await row(page, id).locator("[data-backup-open]").click();
+    await expect(page.locator('[data-restore-check="passed"]')).toBeVisible();
+    await fits(width, "restore");
+    await page.locator("[data-restore-back]").click();
+  }
+  expect(errors).toEqual([]);
 });

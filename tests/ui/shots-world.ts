@@ -9,7 +9,8 @@ import { accountOperationsFixture, publicError, SELF_ID, setProjectRoles } from 
 import { dashboardFixture, fixtureClaimId, fixtureRunId, mountDashboard, testRunFixture, type FixtureClaim, type FixtureSnapshot, type FixtureTestRun } from "./dashboard-fixture";
 import { createKnowledgeOperations } from "./knowledge-operations-fixture";
 import { mcpDiagnosticsFixture } from "./mcp-sessions-fixture";
-import { backupCopy, type FixtureBackups } from "./backup-fixture";
+import type { InstallationPermission } from "../../src/shared/contracts/operations";
+import { backupCopy, backupJob, remoteOf, remoteTransfer, type FixtureBackups } from "./backup-fixture";
 import { executionId, exportResult, exportSchedule, type FixtureUserBackups } from "./user-backup-fixture";
 import { vaultEntry, type FixtureVault } from "./vault-fixture";
 
@@ -240,15 +241,32 @@ function knowledge(name: string, input: Record<string, unknown>): unknown {
 
 // The two sessions -------------------------------------------------------------------------------
 
-export type SessionName = "installation" | "maintainer";
+/** `manager`: the maintainer who also holds `backups:manage`. */
+export type SessionName = "installation" | "maintainer" | "manager";
 const CAPACITY = { enabled: true, limit: 4, used: 2, available: 2, holders: [{ projectId: WEB, projectName: "storefront-web", phase: "running" as const }, { projectId: "storefront-api", projectName: "storefront-api", phase: "running" as const }] };
 
 /** A daily schedule and three copies, one of them never verified. */
-const backupsWorld = (): Partial<FixtureBackups> => ({
-  policy: { destinations: [{ id: "default" }], intervalSeconds: 86_400, retainCount: 14, retainDays: 30, maxBytes: 20 * GIB, timeoutSeconds: 300, queueLimit: 4, networkActions: ["create", "restore"] },
-  schedule: { nextAt: ago(-7 * HOUR), lastOperation: null, error: null, retention: "succeeded" },
-  copies: [1, 2, 3].map(day => backupCopy(day, { createdAt: ago(day * DAY), sizeBytes: (180 - day * 6) * MIB, verification: day === 3 ? "unverified" : "verified", protected: day === 1 })),
-});
+/** Two weeks of copies every six hours with a day missing, a manual one, one from before an upgrade, and transfers of which one failed. */
+export function backupsWorld(): Partial<FixtureBackups> {
+  const scheduled = Array.from({ length: 48 }, (_, index) => index).filter(index => index < 17 || index > 20)
+    .map(index => backupCopy(index + 1, { createdAt: ago((2 + index * 6) * HOUR), sizeBytes: (190 - index) * MIB, protected: index === 0 }));
+  const upgrade = backupCopy(70, { id: "pre-upgrade-v61-00000000-0000-4000-8000-000000000070", createdAt: ago(5 * DAY + 3 * HOUR), sizeBytes: 171 * MIB, verification: "unverified" });
+  const damaged = backupCopy(71, { createdAt: ago(3 * DAY + 5 * HOUR), sizeBytes: 12 * MIB, compatibility: "unsupported", verification: "failed" });
+  const copies = [...scheduled, upgrade, damaged].sort((a, b) => (a.createdAt! < b.createdAt! ? 1 : -1));
+  const jobs = scheduled.slice(0, 9).map((copy, index) => backupJob(index + 1, {
+    backupId: copy.id, createdAt: copy.createdAt!, finishedAt: new Date(Date.parse(copy.createdAt!) + (42 + index) * 1_000).toISOString(),
+    ...(index === 4 ? { state: "failed", error: "backup_limit", limit: { reason: "filesystem_space", current: 0, required: 184 * MIB, maximum: 96 * MIB } } as const : {}),
+  }));
+  const transfers = scheduled.slice(0, 6).map((copy, index) => remoteTransfer(index + 1, {
+    backupId: copy.id, dataAt: copy.createdAt!, sizeBytes: copy.sizeBytes!, confirmedAt: new Date(Date.parse(copy.createdAt!) + 4 * MINUTE).toISOString(),
+    ...(index === 2 ? { state: "failed", attempts: 3, error: "remote_failed", confirmedAt: null, snapshotId: null } as const : {}),
+  }));
+  return {
+    policy: { destinations: [{ id: "default" }], intervalSeconds: 21_600, retainCount: 60, retainDays: 30, maxBytes: 20 * GIB, timeoutSeconds: 300, queueLimit: 4, networkActions: ["create", "restore"] },
+    schedule: { nextAt: ago(-4 * HOUR), lastOperation: jobs[0]!, error: null, retention: "succeeded" },
+    copies, jobs, restores: [], remote: remoteOf(transfers, { archives: [{ destinationId: "a".repeat(64), receipts: 12, pinned: 0, lastConfirmed: null }] }),
+  };
+}
 
 function snapshotOf(place: Place): FixtureSnapshot {
   const live = place.phase === "running";
@@ -330,7 +348,7 @@ function exportsWorld(): Partial<FixtureUserBackups> {
 }
 
 /** What a picture may change afterwards, and what the fixture found wrong with the page's requests. */
-interface World { errors: string[]; vault: FixtureVault; userBackups: FixtureUserBackups }
+interface World { errors: string[]; vault: FixtureVault; userBackups: FixtureUserBackups; backups: FixtureBackups }
 
 async function mountInstallation(page: Page): Promise<World> {
   const all = places();
@@ -356,7 +374,7 @@ async function mountInstallation(page: Page): Promise<World> {
   return fixture;
 }
 
-async function mountMaintainer(page: Page): Promise<World> {
+async function mountMaintainer(page: Page, installationPermissions: InstallationPermission[] = []): Promise<World> {
   const all = places();
   const projects = PROJECTS.map(({ projectId, name }): FixtureProject => ({
     projectId, name, status: "active",
@@ -384,7 +402,7 @@ async function mountMaintainer(page: Page): Promise<World> {
   setProjectRoles(accountOperations, "agent-ci", STOREFRONT, ["operator", "executor"]);
   setProjectRoles(accountOperations, "user-02", STOREFRONT, ["reader", "secrets"]);
   const fixture = await mountAccount(page, {
-    preAuthenticated: true, projects, accountOperations,
+    preAuthenticated: true, projects, accountOperations, installationPermissions,
     knowledge: ({ operation, input }) => {
       const json = knowledge(operation, input);
       return json === undefined ? publicError("not_found", 404, "resource_not_found", "none", null) : { json };
@@ -399,4 +417,4 @@ async function mountMaintainer(page: Page): Promise<World> {
 }
 
 /** Mounts the invented installation for one session. */
-export const mountWorld = (page: Page, session: SessionName): Promise<World> => (session === "installation" ? mountInstallation(page) : mountMaintainer(page));
+export const mountWorld = (page: Page, session: SessionName): Promise<World> => (session === "installation" ? mountInstallation(page) : mountMaintainer(page, session === "manager" ? ["backups:manage"] : []));
