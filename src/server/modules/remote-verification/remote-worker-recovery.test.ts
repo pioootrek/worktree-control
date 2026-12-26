@@ -96,6 +96,8 @@ function localRun(projectId: string, path: string, overrides: Partial<TestRun> =
     ...overrides,
   };
 }
+/** What the queue holds of a run it was given and has not started. */
+const waitingRun = () => localRun("local-project", "/fixture", { phase: "queued", startedAt: null, finishedAt: null, telemetry: { ...emptyTelemetry("observed"), cleanup: "pending", finalizedAt: null } });
 
 it.each(["confirmed", "not_required", "unknown"] as const)("retains %s cleanup in an uncertain receipt after local history pruning and restart", async cleanup => {
   const f = fixture();
@@ -488,7 +490,7 @@ describe("at the limit of 1000 receipts", () => {
     const offered: RemoteAssignment[] = [], observe = vi.fn();
     const jobs = { enqueue: vi.fn(), cancel: vi.fn(), blockAdmission: vi.fn() }, execution = { resolve: vi.fn(async () => ({} as EnqueueTestInput)) };
     // Reports are not taken, so nothing becomes removable by itself.
-    const worker = new RemoteVerificationWorker("worker", f.store.remoteConnection, jobs, () => null, execution, {
+    const worker = new RemoteVerificationWorker("worker", f.store.remoteConnection, jobs, waitingRun, execution, {
       poll: async () => ({ version: 2, assignments: offered, cancellations: [] }), report: async () => { throw new Error("offline"); },
     }, undefined, undefined, undefined, observe);
     const memory = Reflect.get(worker, "receipts") as Map<string, unknown>;
@@ -552,8 +554,30 @@ it.each([
   try {
     await worker.tick();
     expect(f.broker.reports).toMatchObject([{ phase: "preparing" }, { phase: "failed", failureKind: "setup", errorCode }]);
-    expect(store.remoteConnection.receipt("attempt")).toMatchObject({ handedOver: false, acknowledgedSequence: 2 });
+    expect(store.remoteConnection.receipt("attempt")).toMatchObject({ mayHaveStarted: false, acknowledgedSequence: 2 });
     expect(enqueue).not.toHaveBeenCalled();
+  } finally { await worker.close(); store.close(); }
+});
+
+it.each([
+  ["interrupted", "workspace_cleanup_failed", "failed", "uncertain", true],
+  ["interrupted", "Error: open '/home/someone/private'", "failed", "uncertain", false],
+  ["cancelled", "preparation_cancelled", "confirmed", "cancelled", true],
+  ["failed", "preparation_timeout", "confirmed", "failed", false],
+] as const)("a run that ended as %s with %s and cleanup %s is reported as %s, with a failure only for a failed one", async (runPhase, error, cleaned, phase, named) => {
+  const f = fixture(), store = new SqliteStateStore(f.workerPath), reasonCodes = Array.from({ length: 14 }, (_, index) => `reason_${index}`);
+  const run = localRun("local-project", "/fixture", { phase: runPhase, startedAt: null, error, source: { ...legacySourceEvidence(), reasonCodes },
+    telemetry: { ...emptyTelemetry("observed"), cleanup: cleaned, finalizedAt: "2026-10-23T00:00:03.000Z" } });
+  store.remoteConnection.accept({ ...f.receipt, mayHaveStarted: true, cancellationRequested: runPhase === "cancelled", reports: [report(f.receipt.assignment, 1, "preparing")] });
+  const worker = new RemoteVerificationWorker("worker", store.remoteConnection, { enqueue: vi.fn(), cancel: vi.fn(), blockAdmission: vi.fn() }, () => run, { resolve: vi.fn() },
+    { poll: async () => ({ version: 2, assignments: [], cancellations: [] }), report: async () => undefined });
+  try {
+    await worker.tick();
+    const end = store.remoteConnection.receipt("attempt")!.reports.at(-1)!;
+    expect(end.phase).toBe(phase);
+    expect([end.failureKind, end.errorCode]).toEqual(phase === "failed" ? ["setup", error] : [undefined, undefined]);
+    // The reason comes first, so the limit of twelve codes cannot cut it.
+    expect(end.source!.reasonCodes).toEqual((named ? [error, ...reasonCodes] : reasonCodes).slice(0, 12));
   } finally { await worker.close(); store.close(); }
 });
 
@@ -561,7 +585,7 @@ it("merges an ACK with execution evidence appended while the upload was in fligh
   const f = fixture(), workerStore = new SqliteStateStore(f.workerPath);
   let running!: (evidence: Partial<RemoteWorkerReport>) => void;
   const enqueue = vi.fn();
-  const worker = new RemoteVerificationWorker("worker", workerStore.remoteConnection, { enqueue, cancel: vi.fn(), blockAdmission: vi.fn() }, () => null, {
+  const worker = new RemoteVerificationWorker("worker", workerStore.remoteConnection, { enqueue, cancel: vi.fn(), blockAdmission: vi.fn() }, waitingRun, {
     resolve: async (_assignment, _receipt, started) => { running = started; return {} as EnqueueTestInput; },
   }, {
     poll: f.transport.poll,
@@ -604,7 +628,7 @@ it("polls live cancellation after three stalled uploads without draining histori
   const upload = vi.fn<(input: RemoteWorkerReport) => Promise<void>>(() => new Promise<void>((_resolve, reject) => {
     setTimeout(() => reject(new Error("transport timeout")), 15_000);
   }));
-  const worker = new RemoteVerificationWorker("worker", workerStore.remoteConnection, jobs, () => null, execution, { poll, report: upload });
+  const worker = new RemoteVerificationWorker("worker", workerStore.remoteConnection, jobs, waitingRun, execution, { poll, report: upload });
   vi.useFakeTimers();
   try {
     const first = worker.tick();
@@ -689,7 +713,7 @@ it("keeps rotating past repeated rejection and ACK loss while new execution repo
     if (input.attemptId === "backlog-0") throw new Error("rejected");
     if (input.attemptId === "backlog-1") throw new Error("ACK lost");
   });
-  const worker = new RemoteVerificationWorker("worker", workerStore.remoteConnection, jobs, () => null, execution, {
+  const worker = new RemoteVerificationWorker("worker", workerStore.remoteConnection, jobs, waitingRun, execution, {
     poll: async () => ({ version: 2, assignments: [f.receipt.assignment], cancellations: [] }), report: upload,
   });
   try {

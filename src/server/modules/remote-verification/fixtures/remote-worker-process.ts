@@ -20,16 +20,18 @@ const jobs = new TestJobManager(store, nullLogWriter);
 // The process ends itself between two durable steps of one acceptance, with no handler and no close.
 const die = (edge: string) => { if (dieAt === edge) process.kill(process.pid, "SIGKILL"); };
 const accept = store.remoteConnection.accept.bind(store.remoteConnection), saveReceipt = store.remoteConnection.saveReceipt.bind(store.remoteConnection), enqueue = jobs.enqueue.bind(jobs);
+const recovery = new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(databasePath)), recordStart = recovery.recordStart.bind(recovery);
 store.remoteConnection.accept = receipt => { die("before-receipt"); const accepted = accept(receipt); die("after-receipt"); return accepted; };
-store.remoteConnection.saveReceipt = receipt => { saveReceipt(receipt); die(receipt.handedOver ? "after-flag" : "after-first-report"); };
-jobs.enqueue = (...input) => { const run = enqueue(...input); die("after-enqueue"); return run; };
+store.remoteConnection.saveReceipt = receipt => { saveReceipt(receipt); die("after-first-report"); };
+recovery.recordStart = (...input) => { die("before-marker"); recordStart(...input); die("after-marker"); };
+jobs.enqueue = (...input) => { die("before-enqueue"); const run = enqueue(...input); die("after-enqueue"); return run; };
 const admission = new GitCommandAdmission();
 const git = new SystemGitWorktreeReader(admission);
 const processes = new ProcessManager(() => undefined, nullLogWriter);
 const lifecycle = new ProjectLifecycle(store, processes);
 const runtime = createRemoteVerificationRuntime(remoteVerificationConfigSchema.parse(JSON.parse(readFileSync(configPath, "utf8"))), {
   store, mode: store.getAuthenticationPolicy().mode, logs: nullLogWriter, jobs, lifecycle, git, admission,
-  recovery: new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(databasePath)),
+  recovery,
 });
 await runtime!.start();
 process.send?.({ ready: true, admissionBlockReason: jobs.status().admissionBlockReason ?? null });

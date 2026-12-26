@@ -6,11 +6,12 @@ export interface WorkerReceipt {
   assignment: RemoteAssignment;
   localRunId: string;
   /**
-   * False until the local queue may have the run: it turns, durably, right
-   * before the enqueue, so false proves that nothing ran. Absent in a receipt
-   * of an older worker, which proves nothing.
+   * False until a process may have been started for the attempt: it turns with
+   * the recovery journal, in one write, before the first Git or setup command.
+   * So false proves that nothing ran, whatever the queue holds. Absent in a
+   * receipt of an older worker, which proves nothing.
    */
-  handedOver?: boolean;
+  mayHaveStarted?: boolean;
   cancellationRequested: boolean;
   /** Durable ordered outbox. An acknowledged report remains immutable for replay. */
   reports: RemoteWorkerReport[];
@@ -22,7 +23,7 @@ export interface WorkerReceiptSummary {
   recovery?: WorkerRecoveryJournal;
   assignment: RemoteAssignment;
   localRunId: string;
-  handedOver?: boolean;
+  mayHaveStarted?: boolean;
   cancellationRequested: boolean;
   acknowledgedSequence: number;
   reportCount: number;
@@ -33,7 +34,7 @@ export function summarizeReceipt(receipt: WorkerReceipt): WorkerReceiptSummary {
   const last = receipt.reports.at(-1);
   return {
     ...(receipt.recovery ? { recovery: receipt.recovery } : {}),
-    ...(receipt.handedOver === undefined ? {} : { handedOver: receipt.handedOver }),
+    ...(receipt.mayHaveStarted === undefined ? {} : { mayHaveStarted: receipt.mayHaveStarted }),
     assignment: receipt.assignment, localRunId: receipt.localRunId,
     cancellationRequested: receipt.cancellationRequested, acknowledgedSequence: receipt.acknowledgedSequence,
     reportCount: receipt.reports.length, lastPhase: last?.phase ?? null, cleanup: last?.execution?.cleanup ?? null,
@@ -63,6 +64,6 @@ export interface RemoteConnectionStore {
   /** Read one durable outbox on demand, including immutable acknowledged evidence. */
   receipt(attemptId: string): WorkerReceipt | null;
   saveReceipt(receipt: WorkerReceipt): void;
-  /** Monotonic local recovery journal; never alters report or acknowledgement bytes. */
+  /** Monotonic local recovery journal, and `mayHaveStarted` with it; never alters report or acknowledgement bytes. */
   saveRecovery(attemptId: string, journal: WorkerRecoveryJournal): void;
 }

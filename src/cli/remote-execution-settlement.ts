@@ -92,7 +92,10 @@ export async function readReconciledReceipts(
  * into the receipt, only the local run holds the evidence; a move or detach
  * that removed that run would leave the receipt unconfirmed for good, and
  * every later boot would block admission. So that interval refuses the owner
- * until the worker collected it.
+ * until the worker collected it. A receipt whose `mayHaveStarted` is false
+ * needs no such wait: without its run it still proves that nothing ran, and
+ * the worker ends it as not started. Its live run is refused by the check of
+ * the registration's queued and running runs, which every caller makes too.
  *
  * The local run only attributes a blocking receipt: to the registration of
  * its local run; one whose local run cannot be read, or names no
