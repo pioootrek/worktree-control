@@ -364,7 +364,8 @@ test.describe("a new copy", () => {
   test("a refused repeat does not settle the first attempt: its key stays until the state of the request is known", async ({ page }) => {
     const { backups, errors } = await mount(page);
     await openBackups(page);
-    backups.override = ({ operation }) => (operation === "backup.create" ? { commit: true, deliver: "abort" } : operation === "backup.status" ? "abort" : null);
+    // The first attempt is not recorded yet: a recorded one would answer its key instead of the refusal.
+    backups.override = ({ operation }) => (operation === "backup.create" || operation === "backup.status" ? "abort" : null);
     await button(page, "backups.create").click();
     await expect(line(page, "create")).toContainText(en("backups.open.silent"), { timeout: 10_000 });
     backups.override = ({ operation }) => (operation === "backup.create" ? systemRefusal("forbidden", 403, "backup_forbidden") : operation === "backup.status" ? "abort" : null);
@@ -374,8 +375,13 @@ test.describe("a new copy", () => {
     const [first, second] = sent(backups, "backup.create");
     expect(second!.idempotencyKey).toBe(first!.idempotencyKey);
     expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-backup-create"))).toContain(first!.idempotencyKey!);
+    // It was accepted after all.
+    const accepted = backupJob(100, { state: "queued", createdAt: new Date().toISOString() });
+    backups.jobs.unshift(accepted);
+    backups.keys.set(first!.idempotencyKey!, { request: "create", operationId: accepted.operationId });
     backups.override = null;
     await expect(line(page, "job")).toBeVisible({ timeout: 20_000 });
+    await expect(line(page, "create")).toHaveCount(0, { timeout: 20_000 });
     expect(sent(backups, "backup.create")).toHaveLength(2);
     expect(errors).toEqual([]);
   });
@@ -586,7 +592,7 @@ test.describe("a restore", () => {
     await expect.poll(() => sent(backups, "backup.status").length, { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
     await expect(progress(page)).toContainText(en("backups.restore.missing"));
     await expect(progress(page)).toContainText(en("backups.restore.missingHint"));
-    await expect(progress(page)).not.toContainText(en("backups.restore.absent"));
+    await expect(progress(page)).not.toContainText(en("backups.restore.absentHint"));
     await expect(button(page, "backups.restore.leaveIt")).toHaveCount(0);
     await expect(button(page, "backups.sendAgain")).toBeVisible();
     // Leaving still asks.
@@ -617,7 +623,7 @@ test.describe("a restore", () => {
     await page.clock.fastForward(10 * 60_000);
     lose();
     await expect(progress(page)).toContainText(en("backups.restore.missing"), { timeout: 10_000 });
-    await expect(progress(page)).not.toContainText(en("backups.restore.absent"));
+    await expect(progress(page)).not.toContainText(en("backups.restore.absentHint"));
     const kept = () => page.evaluate(() => (JSON.parse(sessionStorage.getItem("worktree-control-backup-restore")!) as { openedAt: number }).openedAt);
     const openedAt = await kept();
     await page.clock.fastForward(60_000);
