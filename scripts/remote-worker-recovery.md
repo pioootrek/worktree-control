@@ -6,14 +6,15 @@ Only the local Linux crash test applies to D3-1a. Use the managed build and
 `node:test:integration:remote-recovery` presets described below, with fresh
 synthetic broker and worker installations. The installation token provisions
 the worker. A scoped agent submits the request. The test checks broker replay,
-worker quarantine and refusal of both recovery commands. While the worker is
-stopped, the fixture holds the controller lock and reads the journal through
-the inspection connection to verify that the refusals leave it unchanged.
+worker quarantine and both recovery commands: inspection of the stopped worker,
+the refusal to reconcile in the same boot, and the refusal of both while its
+controller runs. The fixture also reads the journal through the inspection
+connection to verify that the commands leave it unchanged.
 
-The worker's private directory stays on disk with an uncertain receipt.
-**Do not use it for the reboot continuation.** That procedure requires an
-owner session. After [owner sessions are retired](../docs/authentication.md#retire-owner-sessions-integration-branch),
-both CLI inspection and reconciliation remain unavailable pending D3-12.
+The recovery commands need the lock of the stopped controller and no credential.
+[Owner sessions are retired](../docs/authentication.md#retire-owner-sessions-integration-branch).
+The reboot continuation below has not been repeated on this build; its recorded
+evidence is from 2026-10-26.
 
 ## Historical baseline and results
 
@@ -59,13 +60,13 @@ worker installation, so it is not part of every CI integration run.
 4. Save the queued run ID, worktree, tested source SHA, artifact fingerprint,
    result and duration in the existing Knowledge records. Record failed attempts
    too. Inspect any retained root locally before declaring acceptance complete.
-   Do not print private controller logs, owner tokens or worker credentials.
+   Do not print private controller logs, installation tokens or worker credentials.
 
 The fixture reserves five ephemeral loopback ports during setup, releasing only
 its reservations before CLI bind. A competing binder causes failure, never a
 port takeover. Startup requires a freshly published access record for the live
 child PID and a successful authenticated MCP handshake. Broker and worker have
-separate private data/state roots, fresh owner sessions, CLI-provisioned remote
+separate private data/state roots and installation tokens, CLI-provisioned remote
 grants, and projects with launch preset `none`.
 
 The broker case waits for the command and descendant to start at the requested
@@ -76,7 +77,7 @@ surviving worker's original success with exact-SHA attribution, fingerprints
 and confirmed cleanup. Replaying after completion must preserve the result.
 
 The worker case kills only its live worker CLI handle after observing the
-command and descendant. Both must survive. Offline owner inspection must
+command and descendant. Both must survive. Offline inspection must
 validate the original signed journal, assignment digest, boot and directory
 device/inode identities. Reconcile must refuse same-boot recovery without
 changing that inspection. A restart with remote configuration omitted must
@@ -143,31 +144,8 @@ delete receipts, or infer exit from a reused PID.
    Record native host identity and kernel boot ID privately. Do not rotate the
    recovery key, replace the database, recreate roots/caches, or repair journal
    evidence. Keep the controller stopped throughout offline recovery.
-3. Supply a current owner session privately on the worker, without putting it
-   in command arguments, chat or evidence. In an interactive shell, disable
-   tracing and use a hidden prompt:
-
-   ```bash
-   set +x
-   read -rs -p 'Owner session: ' WORKTREE_CONTROL_OWNER_TOKEN
-   export WORKTREE_CONTROL_OWNER_TOKEN
-   ```
-
-   Renew a still-valid owner session with `identity renew-owner`. If it has
-   expired, the local stopped installation supports `identity recover-owner`.
-   It prints a new owner token as JSON, so capture it privately without terminal
-   echo. Use the installation's normal data/state paths:
-
-   ```bash
-   set +x
-   (umask 077; node "$RECOVERY_CLI" identity recover-owner --label 'Reboot acceptance' \
-     --lifetime-seconds 3600 --data-dir "$RECOVERY_DATA" --state-dir "$RECOVERY_STATE" \
-     > "$PRIVATE_OWNER_JSON")
-   ```
-
-   Use a previously absent private output file and read its `token` field through
-   a private environment in the operator's driver. Never echo it or include it
-   in shared evidence. Other credential types cannot perform reconciliation.
+3. Run the recovery commands as the account that owns the worker installation.
+   The controller lock is their authority; they read no credential.
    Define `RECOVERY_CLI`, `RECOVERY_DATA`, `RECOVERY_STATE`, `ATTEMPT`, and
    `OPERATION` from the private run record. Use the same stable `OPERATION` for
    every retry of this reconciliation, including after a lost response.
@@ -178,22 +156,23 @@ delete receipts, or infer exit from a reused PID.
    node "$RECOVERY_CLI" remote-verification reconcile --attempt-id "$ATTEMPT" --operation-id "$OPERATION" --data-dir "$RECOVERY_DATA" --state-dir "$RECOVERY_STATE"
    ```
 
-   Capture output privately. Confirm the signed provenance and original path
-   identities, `blocked: true`, `recoverable: false`,
-   `recovery_same_boot_unconfirmed`, and no audit. Record the refusal exit code.
+   Capture output privately. Confirm the boot and the retained paths of the
+   provenance, `blocked: true`, `recoverable: false`, the code
+   `recovery_same_boot_unconfirmed`, and `recovery: null`. Provenance is shown
+   only when its signature, host and path identities are valid. Record the refusal exit code.
 5. After explicit consent, the operator performs one real reboot of that same
    Linux host. Do not include a reboot command in an automated crash test.
    Verify that the native kernel boot ID changed, the host identity stayed
    unchanged, and the original installation and root/cache identities survived.
-   Keep the worker controller stopped. Supply the current owner token privately
-   again and repeat `inspect` with the original paths. It must now show
-   `recovery_ready_after_reboot`, blocked and recoverable, with the original
-   signed provenance. A missing key, changed host/path, or invalid signature is
+   Keep the worker controller stopped. Repeat `inspect` with the original
+   paths. It must now show `recovery_ready_after_reboot`, blocked and
+   recoverable, with the original boot and retained paths. A missing key, changed host/path, or invalid signature is
    a failed gate; preserve state and stop.
 6. Run the same `reconcile` command with the stable operation ID. Require a
    signed audit for the exact attempt with `processExit` equal to
-   `same-host-different-boot`, `artifacts` equal to `retained-excluded`, current
-   owner/credential IDs and the newly observed boot. Inspection must retain
+   `same-host-different-boot`, `artifacts` equal to `retained-excluded`,
+   `principalId` `operator`, `authenticationMethod` `local_lock` and the newly
+   observed boot. Inspection must retain
    the original provenance and uncertain cleanup/outcome, while reporting the
    audit. Retry the identical operation after closing/reopening the CLI and
    require the exact same saved audit. Another operation ID for that attempt,
@@ -224,7 +203,6 @@ delete receipts, or infer exit from a reused PID.
    result and no new command marker. The recovery audit is local metadata; it
    does not turn an uncertain execution into a pass. Save all evidence under a
    new recovery phase without overwriting the crash or Angular histories.
-   Unset the private owner-token environment variable when finished.
 
 The T3 client gate is a separate execution: use an authenticated T3 MCP
 connection to submit/read a real request and verify its source/result evidence.

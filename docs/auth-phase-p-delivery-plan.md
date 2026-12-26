@@ -602,6 +602,25 @@ and rows 9.1 to 9.10 apply. The work is two pull requests:
 
 Review the restore handoff separately from the transports.
 
+## D3-12a worker recovery
+
+The base is `ae75bf32` (integration, schema 62). There is no schema step.
+Section [3.12](authorization-operation-dispositions.md#312-remote-verification-and-workers)
+and rows 12.9 and 12.10 apply. The remote submitters, the worker protocol and
+the registration of workers are separate pull requests of D3-12.
+
+`worker.recovery_inspect` and `worker.recovery_reconcile` take the registry from
+141 to 143. The [contract](authorization-contract.md#worker-recovery-d3-12)
+describes them.
+
+| Retired with D3-12a | Replacement |
+| --- | --- |
+| The owner session and the environment credential of `remote-verification inspect` and `reconcile` | The local operator under the controller lock |
+| The raw journal in the output of `inspect` | Allowlisted attempts and `truncated` |
+
+The commands keep their names and options. A real reboot was not repeated on
+this build: the tests simulate the boot of the journal.
+
 ### Removing maintenance backups: design only
 
 `pre-migration-*`, `pre-establishment-*` and `pre-upgrade-*` copies are the way

@@ -79,7 +79,7 @@ describe("CLI help and version", () => {
     // The identity command is gone with its last action; help names it only as removed.
     expect(CLI_HELP).not.toMatch(/^ {2}identity /m);
     expect(CLI_HELP).toContain("The identity command is removed with its last action, create-knowledge-project; use projects create.");
-    expect(CLI_HELP).toContain("worker recovery inspect/reconcile is unavailable without an owner session");
+    expect(CLI_HELP).toContain("recovery of a stopped worker as JSON, with the controller lock as authority and no credential");
     // Open mode resolves every offline caller to anonymous installation authority; only token mode needs the installation token.
     expect(CLI_HELP).not.toContain("with the installation token (token or open mode)");
     expect(CLI_HELP).toContain("Offline provisioning as installation authority: anonymous in open mode, the installation token in token mode,");

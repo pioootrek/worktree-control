@@ -144,6 +144,13 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     await runBackupCommand(args, sessionOutput);
     return;
   }
+  if (command === "remote-verification" && isWorkerRecoveryCommand(process.argv.slice(3))) {
+    // Routed before the generic path options and the pre-lock handoff check: the authority is the controller lock.
+    const args = process.argv.slice(3);
+    sessionOutput = workerRecoveryWrite(args) ? createThreadsCreateOutput() : createSessionDescribeOutput();
+    await runWorkerRecoveryCommand(args, sessionOutput);
+    return;
+  }
   if (command === "user-backup") {
     sessionOutput = userBackupWrite(process.argv[3]) ? createThreadsCreateOutput() : createSessionDescribeOutput();
     await runUserBackupCommand(process.argv.slice(3), sessionOutput);
@@ -419,7 +426,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     configurationEvent: () => logs.controller("authentication.provider_configuration_written", {}) });
   const identity = providerAdministration.identity;
   const devVault = createDevVault(store.devVault, paths);
-  const recovery = new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(paths.databasePath), identity);
+  const recovery = new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(paths.databasePath));
   tests.configurePathAdmission(paths => recovery.assertPathsAvailable(paths));
   // Remains enforced even if the worker configuration is omitted on restart. The trusted recovery policy reads the host,
   // so it assesses the audited receipts once here, under the lock and outside admission; the test admission block and

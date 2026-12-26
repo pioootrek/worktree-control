@@ -41,4 +41,4 @@ export { remoteDependencySetupSchema, remotePreparationTimeoutSchema, type Remot
 
 export { WorkerRecoveryService } from "./worker-recovery";
 export type { WorkerRecoveryHost, RecoveryAssessment } from "./worker-recovery";
-export type { WorkerRecoveryJournal, WorkerRecoveryProvenance, WorkerRecoveryAudit, RecoveryPathIdentity } from "./recovery-contracts";
+export type { WorkerRecoveryJournal, WorkerRecoveryProvenance, WorkerRecoveryAudit, OperatorRecoveryAudit, OwnerRecoveryAudit, RecoveryPathIdentity } from "./recovery-contracts";

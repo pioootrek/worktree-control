@@ -167,7 +167,6 @@ export class SqliteStateStore {
   getTestRun(id) { return fixture.runs.find(run => run.id === id); }
   close() {}
 }`,
-    'modules/identity/index.ts': 'export class IdentityService { authenticateBearer() { return {}; } }',
     'modules/remote-verification/index.ts': `${loadFixture}
 export class WorkerRecoveryService {
   inspectAll() {

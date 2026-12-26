@@ -480,10 +480,10 @@ interface Opening { file: string; kind: OpeningKind; context: string; args: stri
 const OPENINGS: ReadonlyArray<Opening & { class: OpeningClass; why: string }> = Object.freeze([
   { file: "src/cli/auth-management.ts", kind: "SqliteStateStore.open", context: "body of runAuthCommand", args: "paths.databasePath,lock", class: "ordinary", why: "auth status, token and mode" },
   { file: "src/cli/auth-management.ts", kind: "SqliteStateStore.open", context: "body of runProviderCommand", args: "paths.databasePath,lock", class: "ordinary", why: "auth provider administration" },
+  { file: "src/server/bootstrap/offline-worker-recovery.ts", kind: "SqliteStateStore.open", context: "body of runOfflineWorkerRecovery", args: "databasePath,lock", class: "ordinary", why: "remote reconcile" },
   { file: "src/server/bootstrap/offline-backups.ts", kind: "OwnedSqliteDatabase", context: "body of runOfflineBackup", args: "paths.databasePath", class: "maintenance", why: "offline whole-installation backup create" },
   { file: "src/cli/knowledge-management.ts", kind: "SqliteStateStore.open", context: "body of runHubImportExecuteCommand", args: "paths.databasePath,lock", class: "ordinary", why: "knowledge execute-import" },
   { file: "src/cli/mcp-config.ts", kind: "SqliteStateStore.open", context: "body of currentMode", args: "paths.databasePath,lock", class: "ordinary", why: "config mcp of a stopped controller" },
-  { file: "src/cli/remote-verification.ts", kind: "SqliteStateStore.open", context: "body of runRemoteVerificationCommand", args: "paths.databasePath,lock", class: "ordinary", why: "remote reconcile" },
   { file: "src/cli/remote-verification.ts", kind: "SqliteStateStore.open", context: "body of runRemoteVerificationCommand", args: "paths.databasePath,lock", class: "ordinary", why: "remote provision and revoke-token" },
   { file: "src/cli/sandbox.ts", kind: "SqliteStateStore.open", context: "body of prepareSandboxInstallation", args: "paths.databasePath,lock", class: "ordinary", why: "the sandbox's fresh store" },
   { file: "src/cli/session-describe.ts", kind: "SqliteStateStore.open", context: "body of withOfflineRuntime", args: "paths.databasePath,lock", class: "ordinary", why: "lock-first offline session description, project reads and doctor after restore-handoff admission" },

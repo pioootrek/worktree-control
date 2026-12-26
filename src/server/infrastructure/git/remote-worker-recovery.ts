@@ -2,8 +2,8 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
-import type { AuthenticatedPrincipal } from "@/server/modules/identity";
-import type { RecoveryAssessment, RecoveryPathIdentity, WorkerReceipt, WorkerReceiptSummary, WorkerRecoveryAudit, WorkerRecoveryHost, WorkerRecoveryProvenance } from "@/server/modules/remote-verification";
+import type { OperatorRecoveryAudit, RecoveryAssessment, RecoveryPathIdentity, WorkerReceipt, WorkerReceiptSummary, WorkerRecoveryHost, WorkerRecoveryProvenance } from "@/server/modules/remote-verification";
+import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
 import { remoteAssignmentSchema } from "@/shared/contracts/remote-verification";
 import { syncDirectory } from "@/server/private-storage";
 
@@ -13,9 +13,13 @@ const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/);
 const pathIdentity = z.object({ path: z.string().max(4096), device: z.string().regex(/^\d+$/), inode: z.string().regex(/^\d+$/), uid: z.number().int().nonnegative() }).strict();
 const provenanceSchema = z.object({ version: z.literal(1), attemptId: id, localRunId: id, assignmentDigest: digest, installation: digest,
   host: digest, boot: uuid, root: pathIdentity, cache: pathIdentity, retainedPaths: z.array(z.string().max(4096)).length(4), signature: digest }).strict();
-const auditSchema = z.object({ version: z.literal(1), operationId: id, attemptId: id, principalId: id, credentialId: id,
-  reconciledAt: z.string().datetime(), boot: uuid, provenanceSignature: digest,
-  processExit: z.literal("same-host-different-boot"), artifacts: z.literal("retained-excluded"), signature: digest }).strict();
+const auditEvidence = { reconciledAt: z.string().datetime(), boot: uuid, provenanceSignature: digest,
+  processExit: z.literal("same-host-different-boot"), artifacts: z.literal("retained-excluded"), signature: digest };
+// The signature covers the JSON text, so the order of the fields is part of each version.
+const auditSchema = z.discriminatedUnion("version", [
+  z.object({ version: z.literal(1), operationId: id, attemptId: id, principalId: id, credentialId: id, ...auditEvidence }).strict(),
+  z.object({ version: z.literal(2), operationId: id, attemptId: id, principalId: z.literal(OPERATOR_PRINCIPAL_ID), authenticationMethod: z.literal("local_lock"), ...auditEvidence }).strict(),
+]);
 const journalSchema = z.object({ provenance: provenanceSchema, audit: auditSchema.optional() }).strict();
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const fail = (code: string): never => { throw new Error(code); };
@@ -119,13 +123,12 @@ export class LinuxWorkerRecoveryHost implements WorkerRecoveryHost {
       return { code: rebooted ? "recovery_ready_after_reboot" : "recovery_same_boot_unconfirmed", provenance, audit: null, recoverable: rebooted, reconciled: false };
     } catch { return refused("recovery_evidence_unavailable_or_invalid"); }
   }
-  audit(provenance: WorkerRecoveryProvenance, operationId: string, actor: AuthenticatedPrincipal): WorkerRecoveryAudit {
-    if (actor.authenticationMethod === "provider_session") return fail("recovery_identity_changed");
+  audit(provenance: WorkerRecoveryProvenance, operationId: string): OperatorRecoveryAudit {
     const identity = this.identity(), binding = this.binding(false);
     // Re-read immediately before sealing. A failing probe never authorizes recovery.
     if (identity.host !== provenance.host || identity.boot === provenance.boot || binding.installation !== provenance.installation) fail("recovery_identity_changed");
-    const body: Omit<WorkerRecoveryAudit, "signature"> = { version: 1, operationId, attemptId: provenance.attemptId,
-      principalId: actor.principalId, credentialId: actor.credentialId, reconciledAt: new Date().toISOString(), boot: identity.boot,
+    const body: Omit<OperatorRecoveryAudit, "signature"> = { version: 2, operationId, attemptId: provenance.attemptId,
+      principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_lock", reconciledAt: new Date().toISOString(), boot: identity.boot,
       provenanceSignature: provenance.signature, processExit: "same-host-different-boot", artifacts: "retained-excluded" };
     return { ...body, signature: this.sign("audit", body, binding.key) };
   }
