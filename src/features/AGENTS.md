@@ -19,11 +19,11 @@ stays marked as unread until a view shows it.
 
 Worktree and preset discovery scan Git. Opening Worktrees scans what is not
 current; Tests and Resources do so for the selected registration
-(`SCANNING_VIEWS`). The user's refresh scans what it names, and a test form or a
-worker's form that opens reads the presets. An event or a reopened stream may scan only the
-selected registration while one of these views is open, once in 60 seconds.
-Focus, timers and log events never scan. Where no scan starts by itself,
-`projects/find-worktrees.tsx` offers it.
+(`SCANNING_VIEWS`). The user's refresh scans what it names, and a test form or
+a worker's form that opens reads the presets. An event or a reopened stream may
+scan only the selected registration while one of these views is open, once in
+60 seconds. Focus, timers and log events never scan. Where no scan starts by
+itself, `projects/find-worktrees.tsx` offers it.
 
 `dashboard/session-access.ts` answers what the session may do. A denied control
 is left out and a denied read is not sent; "unknown" offers the control, because

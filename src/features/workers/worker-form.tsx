@@ -70,6 +70,8 @@ export function WorkerForm({ registration, step, projectId, mode, workers, prese
   const current: WorkerDraft = only === null ? draft : { ...draft, accountId: only };
   const problems = draftProblems(current, mode, others);
   const problem = (...names: WorkerProblem[]) => { const found = checked ? names.find(name => problems.includes(name)) : undefined; return found === undefined ? null : problemText(found, t); };
+  // The page fills in the ID from the name, so without one the name is all that is missing.
+  const idProblem = draft.workerId === "" && draft.name.trim() === "" ? null : problem("id", "idTaken");
   const input = draftInput(current, projectId, mode);
   const unchanged = stored !== null && changesNothing(stored, input);
 
@@ -126,8 +128,8 @@ export function WorkerForm({ registration, step, projectId, mode, workers, prese
         </Field>
 
         {editing !== null ? <Value kind="id" value={editing} label={t("workers.id")} /> : (
-          <Field label={t("workers.id")} htmlFor={`${id}-id`} noteId={`${id}-id-note`} problem={problem("id", "idTaken")} hint={t("workers.idHint")}>
-            <Input id={`${id}-id`} value={draft.workerId} readOnly={locked} autoComplete="off" autoCapitalize="none" spellCheck={false} aria-invalid={problem("id", "idTaken") !== null || undefined} aria-describedby={`${id}-id-note`} className="max-w-md font-mono"
+          <Field label={t("workers.id")} htmlFor={`${id}-id`} noteId={`${id}-id-note`} problem={idProblem} hint={t("workers.idHint")}>
+            <Input id={`${id}-id`} value={draft.workerId} readOnly={locked} autoComplete="off" autoCapitalize="none" spellCheck={false} aria-invalid={idProblem !== null || undefined} aria-describedby={`${id}-id-note`} className="max-w-md font-mono"
               onChange={event => update({ workerId: event.target.value, ownId: event.target.value !== "" })} />
           </Field>
         )}

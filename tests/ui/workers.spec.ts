@@ -44,6 +44,8 @@ async function mountInstallation(page: Page, change?: (workers: FixtureWorkers) 
     registry: { projects: [{ projectId: OTHER, name: "Fixture API", registrationIds: ["api"] }, { projectId: PROJECT, name: "Fixture Web", registrationIds: ["web"], ...(status ? { status } : {}) }] }, ...options,
   });
   change?.(fixture.workers);
+  // The project list opens on its first entry, the other project.
+  await chooseRegistration(page, "Fixture Web");
   return fixture;
 }
 /** An administrator's dashboard. `agent-ci` is the one executor of the project unless `roles` says otherwise. */
@@ -310,6 +312,7 @@ test.describe("a new worker", () => {
     await expect(nameField(page)).toBeFocused();
     await page.keyboard.press("Enter");
     await expect(page.getByText(en("workers.problem.name"))).toBeVisible();
+    await expect(page.getByText(en("workers.problem.id"))).toHaveCount(0);
     await expect(nameField(page)).toBeFocused();
     // The suggestion goes around the project's other workers; an ID typed by hand stays.
     await page.keyboard.type("Office");
@@ -495,7 +498,7 @@ test.describe("a registration that does not go through", () => {
     await failure(page).getByRole("button", { name: en("accountAdmin.reauthenticate"), exact: true }).click();
     await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
     fixture.freshLogin = FRESH;
-    await page.getByLabel("Email", { exact: true }).fill("user@example.com");
+    await page.getByLabel("Email address").fill("user@example.com");
     await page.locator("#account-password").fill("fixture-password");
     await page.keyboard.press("Enter");
     await expect(mainNavigation(page)).toBeVisible();
