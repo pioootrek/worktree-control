@@ -423,7 +423,8 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
     const assignment = f.workerStore.remoteConnection.receipts()[0].assignment;
     const terminal = f.workerStore.remoteConnection.receipt(assignment.attemptId)!.reports.at(-1)!;
     const envelope = (report: RemoteWorkerReport) => JSON.stringify({ version: 2, workerId: "worker", report });
-    const originalTail = f.workerStore.listTestRuns()[0].logs.slice(-200).map(line => line.slice(0, 2000));
+    // Where the output's chunks split decides whether the cut of a line leaves half a character, which a report replaces.
+    const originalTail = f.workerStore.listTestRuns()[0].logs.slice(-200).map(line => Buffer.from(line.slice(0, 2000)).toString());
     expect(Buffer.byteLength(envelope({ ...terminal, logs: originalTail }))).toBeGreaterThan(REMOTE_REPORT_MAX_ENVELOPE_BYTES);
     if (character === "\0") expect(Buffer.byteLength(envelope({ ...terminal, logs: originalTail }))).toBeGreaterThan(2 * 1024 * 1024);
     expect(Buffer.byteLength(envelope(terminal))).toBeLessThanOrEqual(REMOTE_REPORT_MAX_ENVELOPE_BYTES);
