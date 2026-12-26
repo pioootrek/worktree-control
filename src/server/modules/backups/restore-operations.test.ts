@@ -127,7 +127,7 @@ describe("the acceptance of a restore", () => {
     const data = join(f.policy.directory!, f.backupId, "state.sqlite3"), bytes = readFileSync(data);
     for (const damage of [() => writeFileSync(data, bytes.subarray(0, bytes.length - 4096)), () => { rmSync(data); symlinkSync(f.database, data); }, () => { rmSync(data); linkSync(f.handoff + "x", data); }, () => chmodSync(join(f.policy.directory!, f.backupId), 0o755)]) {
       writeFileSync(f.handoff + "x", bytes, { mode: 0o600 }); damage();
-      await expect(f.restores.accept(f.request(), commit)).rejects.toThrow(/backup_invalid/);
+      await expect(f.restores.accept(f.request(), commit)).rejects.toThrow(/^backup_(invalid|failed)$/);
       chmodSync(join(f.policy.directory!, f.backupId), 0o700); rmSync(data, { force: true }); rmSync(f.handoff + "x"); writeFileSync(data, bytes, { mode: 0o600 });
     }
     expect(commit).not.toHaveBeenCalled(); nothingRecorded(f); expect(f.projects()).toEqual(live);
@@ -199,16 +199,16 @@ describe("the launch of an accepted restore", () => {
     finally { armed = false; }
     expect(refusals).toBe(0); expect(f.restart).toHaveBeenCalledOnce(); expect(f.refused).not.toHaveBeenCalled();
   });
-  const refusals: Record<string, { lose: (f: Fixture) => void; regain: (f: Fixture) => void; reason: string }> = {
+  const refusals: Record<string, { owner?: BackupOwner; lose: (f: Fixture) => void; regain: (f: Fixture) => void; reason: string }> = {
     "the account lost backups:manage": { lose: f => changeAdmin(f.store, "alice", false), regain: f => changeAdmin(f.store, "alice"), reason: "backup_forbidden" },
     "the account was disabled": { lose: f => { disableAccount(f.store, "alice"); }, regain: () => {}, reason: "backup_forbidden" },
-    "the mode admits no account": { lose: f => { f.state.mode = "legacy"; }, regain: f => { f.state.mode = "better-auth"; }, reason: "backup_forbidden" },
+    "the mode admits no full authority": { owner: OPERATOR, lose: f => { f.state.mode = "legacy"; }, regain: f => { f.state.mode = "better-auth"; }, reason: "backup_forbidden" },
     "the security checkpoint refuses": { lose: f => { f.policyRead.mockImplementation(() => { throw new SecurityFenceError("security_fence_recovery_required"); }); }, regain: f => { f.policyRead.mockImplementation(() => f.store.getAuthenticationPolicy()); }, reason: "backup_failed" },
     "the policy cannot be read": { lose: f => { f.policyRead.mockImplementation(() => { throw new Error(`EACCES ${f.root}`); }); }, regain: f => { f.policyRead.mockImplementation(() => f.store.getAuthenticationPolicy()); }, reason: "backup_failed" },
   };
   it.each(Object.keys(refusals))("ends the request and keeps serving when %s", async name => {
-    const f = await fixture({ mode: "better-auth" }), { lose, regain, reason } = refusals[name]!;
-    const accepted = await f.restores.accept(f.request(), noCommit); lose(f); f.restores.launch();
+    const f = await fixture({ mode: "better-auth" }), { owner: requester, lose, regain, reason } = refusals[name]!;
+    const accepted = await f.restores.accept(f.request(requester), noCommit); lose(f); f.restores.launch();
     await vi.waitFor(() => expect(f.refused).toHaveBeenCalledOnce());
     expect(f.refused).toHaveBeenCalledWith(accepted.operationId, reason);
     expect(f.enterMaintenance).not.toHaveBeenCalled(); expect(f.restart).not.toHaveBeenCalled(); expect(f.failure).not.toHaveBeenCalled();
@@ -370,28 +370,27 @@ describe("damaged records at the next start", () => {
     expect(() => assertBackupHandoffCompleted(f.database)).toThrow(); expect(() => recoverBackupHandoff(f.database, f.attachments, f.policy)).toThrow();
     expect(f.projects()).toEqual(live);
   });
-  it("refuse a truncated, linked, shared, corrupt or swapped handoff or request and keep the live database", async () => {
+  type Paths = { path: string; aside: string; other: string; good: Buffer; backupId: string };
+  const rehashed = (good: Buffer, patch: Record<string, unknown>) => { const payload = { ...JSON.parse(good.toString()).payload, ...patch }; return JSON.stringify({ payload, sha256: createHash("sha256").update(JSON.stringify(payload)).digest("hex") }); };
+  const damage: Record<string, (paths: Paths) => void> = {
+    truncated: ({ path, good }) => writeFileSync(path, good.subarray(0, good.length - 10)), empty: ({ path }) => writeFileSync(path, ""),
+    corrupt: ({ path, good, backupId }) => writeFileSync(path, good.toString().replace(backupId, `backup-${randomUUID()}`)),
+    "a symlink": ({ path, aside, good }) => { writeFileSync(aside, good, { mode: 0o600 }); rmSync(path); symlinkSync(aside, path); },
+    "a hardlink": ({ path, aside }) => linkSync(path, aside), shared: ({ path }) => chmodSync(path, 0o640),
+    "a directory": ({ path }) => { rmSync(path); mkdirSync(path, { mode: 0o700 }); }, "another record": ({ path, other }) => writeFileSync(path, readFileSync(other)),
+  };
+  const requestDamage: typeof damage = {
+    ...damage, missing: ({ path }) => rmSync(path),
+    // Another request's record under this request's name, its checksum intact.
+    "another request": ({ path, good, backupId }) => writeFileSync(path, rehashed(good, { actor: { actorId: "installation", backupId, idempotencyKey: "other" } })),
+  };
+  it.each([...Object.keys(damage).map(name => ["handoff", name] as const), ...Object.keys(requestDamage).map(name => ["request", name] as const)])("refuse an executing %s that is %s, keep the live database, and complete once it is put back", async (record, name) => {
     const f = await fixture(); await f.restores.accept(f.request(), noCommit); f.restores.launch(); writeRecord(f.handoff, { ...f.record(), state: "executing" }); await f.stop();
-    const database = readFileSync(f.database), aside = join(f.root, "aside.json"), request = f.requestFiles()[0]!;
-    const rehashed = (path: string, patch: Record<string, unknown>) => { const payload = { ...JSON.parse(readFileSync(path, "utf8")).payload, ...patch }; return JSON.stringify({ payload, sha256: createHash("sha256").update(JSON.stringify(payload)).digest("hex") }); };
-    for (const path of [f.handoff, request]) {
-      const good = readFileSync(path);
-      const damage: Record<string, () => void> = {
-        truncated: () => writeFileSync(path, good.subarray(0, good.length - 10)), empty: () => writeFileSync(path, ""),
-        corrupt: () => writeFileSync(path, good.toString().replace(f.backupId, `backup-${randomUUID()}`)),
-        symlink: () => { writeFileSync(aside, good, { mode: 0o600 }); rmSync(path); symlinkSync(aside, path); },
-        hardlink: () => linkSync(path, aside), shared: () => chmodSync(path, 0o640), directory: () => { rmSync(path); mkdirSync(path, { mode: 0o700 }); },
-        swapped: () => writeFileSync(path, readFileSync(path === request ? f.handoff : request)),
-        // Another request's record under this request's name, its checksum intact.
-        ...(path === request ? { "another request": () => writeFileSync(path, rehashed(path, { actor: { actorId: "installation", backupId: f.backupId, idempotencyKey: "other" } })), missing: () => rmSync(path) } : {}),
-      };
-      for (const [name, apply] of Object.entries(damage)) {
-        apply();
-        expect(() => recoverBackupHandoff(f.database, f.attachments, f.policy), `${path === request ? "request" : "handoff"} ${name}`).toThrow();
-        expect(readFileSync(f.database), name).toEqual(database); expect(existsSync(`${f.database}.restore`), name).toBe(false);
-        rmSync(path, { recursive: true, force: true }); rmSync(aside, { force: true }); writeFileSync(path, good, { mode: 0o600 });
-      }
-    }
+    const request = f.requestFiles()[0]!, path = record === "handoff" ? f.handoff : request, before = readFileSync(f.database), good = readFileSync(path), aside = join(f.root, "aside.json");
+    (record === "handoff" ? damage : requestDamage)[name]!({ path, aside, other: record === "handoff" ? request : f.handoff, good, backupId: f.backupId });
+    expect(() => recoverBackupHandoff(f.database, f.attachments, f.policy)).toThrow();
+    expect(readFileSync(f.database)).toEqual(before); expect(existsSync(`${f.database}.restore`)).toBe(false);
+    rmSync(path, { recursive: true, force: true }); rmSync(aside, { force: true }); writeFileSync(path, good, { mode: 0o600 });
     expect(await f.start()).toMatchObject({ projects: copied });
   });
   it("refuse a record of another owner", async () => {

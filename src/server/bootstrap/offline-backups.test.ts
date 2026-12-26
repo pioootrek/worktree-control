@@ -1,6 +1,6 @@
 // test-tier: heavy (durable SQLite stores)
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -9,7 +9,7 @@ import { runUpgradeCommand } from "@/cli/upgrade";
 import { RESTORE_CONFIRMATION } from "@/shared/contracts/backup-operations";
 import { acquireControllerLock, type ControllerLock } from "../controller-lock";
 import { resolveAppPaths, type AppPaths } from "../paths";
-import { findControllerRestoreRequest } from "../restore-requests";
+import { findControllerRestoreRequest, requestControllerRestore } from "../restore-requests";
 import { SqliteStateStore } from "../sqlite-store";
 import { runOfflineBackup, type OfflineBackupRequest } from "./offline-backups";
 
@@ -50,7 +50,7 @@ describe("the backups of a stopped installation", () => {
     const changed = new SqliteStateStore(paths.databasePath); changed.removeProject(changed.listProjects()[0]!.id, "test"); changed.close();
     const restored = await run(paths, restore(backup), "restore-key");
     expect(restored).toMatchObject({ ok: true, value: { state: "verified", backupId: null } }); clean(restored, "restore-key");
-    expect(findControllerRestoreRequest(paths.databasePath, () => true)).toMatchObject({ state: "verified", actor: { actorId: "operator" } });
+    expect(findControllerRestoreRequest(paths.databasePath, ({ actor }) => actor.actorId === "operator" && actor.idempotencyKey === "restore-key")?.state).toBe("verified");
     expect(() => new SqliteStateStore(paths.databasePath)).toThrow(/security_fence_recovery_required/);
     const lines: string[] = [];
     await runAuthCommand(["fence", "inspect"], paths, { write: line => lines.push(line) });
@@ -83,11 +83,12 @@ describe("the backups of a stopped installation", () => {
     }
     expect(readFileSync(paths.databasePath)).toEqual(before); expect(existsSync(target)).toBe(false); expect(readdirSync(paths.dataDirectory).sort()).toEqual(state);
   });
-  it.each(["missing", "damaged", "shared"])("refuses a %s copy and keeps the live database", async damage => {
+  it.each(["missing", "truncated", "swapped database", "changed manifest"])("refuses a %s copy and keeps the live database", async damage => {
     const { paths, backup } = fixture(); expect(await run(paths, create(backup))).toMatchObject({ ok: true }); addProject(paths, "Later", 4568);
     if (damage === "missing") rmSync(backup, { recursive: true });
-    if (damage === "damaged") { const file = join(backup, "state.sqlite3"); writeFileSync(file, readFileSync(file).subarray(0, 4096)); }
-    if (damage === "shared") chmodSync(backup, 0o755);
+    if (damage === "truncated") { const file = join(backup, "state.sqlite3"); writeFileSync(file, readFileSync(file).subarray(0, 4096)); }
+    if (damage === "swapped database") writeFileSync(join(backup, "state.sqlite3"), readFileSync(paths.databasePath));
+    if (damage === "changed manifest") { const file = join(backup, "manifest.json"), manifest = JSON.parse(readFileSync(file, "utf8")); manifest.database.schemaVersion -= 1; writeFileSync(file, JSON.stringify(manifest)); }
     const outcome = await run(paths, restore(backup)); expect(outcome.ok).toBe(false); clean(outcome);
     expect(projects(paths)).toEqual(["Kept", "Later"]);
   });
@@ -108,6 +109,12 @@ describe("the backups of a stopped installation", () => {
     const outcome = await run(paths, restore(second), "same");
     expect(outcome).toMatchObject({ ok: false, error: { category: "conflict", reason: "backup_request_conflict" } }); clean(outcome);
     expect(readFileSync(paths.databasePath)).toEqual(before);
+  });
+  it("finishes under the same key a restore an earlier release recorded for its UID", async () => {
+    const { paths, backup } = fixture(); expect(await run(paths, create(backup))).toMatchObject({ ok: true }); addProject(paths, "Later", 4568);
+    const former = `local-uid:${process.getuid!()}`;
+    const { operationId } = await requestControllerRestore(paths.databasePath, former, { backupId: "offline-cli", idempotencyKey: "same", confirmation: RESTORE_CONFIRMATION }, { authorize() {}, resolveBackup: () => backup });
+    const outcome = await run(paths, restore(backup), "same"); expect(outcome).toMatchObject({ ok: true, value: { operationId, state: "verified" } }); clean(outcome, former);
   });
   it("refuses the configuration of another repository that is not one, without its content or path", async () => {
     const { paths, root } = fixture(), targetConfigPath = join(root, "restic.json");

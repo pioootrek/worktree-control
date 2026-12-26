@@ -1,13 +1,13 @@
 import { SecurityFenceError, securityRecoveryBoundary } from "../../infrastructure/sqlite";
 import { admitWithRetry } from "@/server/database-admission";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { BackupOperations } from "./backup-operations";
 import { ownerKey, ownsRecord, type BackupOwner } from "./backup-owner";
 import { BackupError, type BackupPolicy } from "./policy";
 import { readRecord, recordHash, writeRecord } from "./records";
 import type { BackupCopyDto } from "@/shared/contracts/backup-results";
 import { RESTORE_CONFIRMATION } from "@/shared/contracts/backup-operations";
-import { acknowledgeVerifiedControllerRestoreRequest, executeControllerRestoreRequest, findControllerRestoreRequest, finishControllerRestoreRequest, interruptUnpreparedRestoreRequests, requestControllerRestore, type RestoreRequestPolicy } from "@/server/restore-requests";
+import { acknowledgeVerifiedControllerRestoreRequest, executeControllerRestoreRequest, findControllerRestoreRequest, finishControllerRestoreRequest, interruptUnpreparedRestoreRequests, requestControllerRestore, RestoreRequestError, type RestoreRequestPolicy } from "@/server/restore-requests";
 import { FINISHED_RESTORE_HANDOFF_STATES, getOwnedRestoreStatus, restoreHandoffSchema, type ControllerBackupManifest, type RestoreActor, type RestoreHandoff } from "@/server/infrastructure/sqlite";
 import { privateDirectory } from "@/server/private-storage";
 import type { AuthenticationMode, AuthenticationPolicy, AuthenticationStore } from "@/server/modules/authentication";
@@ -249,6 +249,10 @@ export async function restoreOffline(paths: { database: string; attachments: str
   const former = `local-uid:${process.getuid?.() ?? "unknown"}`;
   const resumed = findControllerRestoreRequest(paths.database, ({ actor }) => actor.actorId === former && actor.backupId === OFFLINE_COPY && actor.idempotencyKey === request.key);
   const actor: RestoreActor = { actorId: resumed ? former : ownerKey(request.owner), backupId: OFFLINE_COPY, idempotencyKey: request.key };
+  // Every path has the same catalogue name, so the request itself cannot tell two copies apart: a finished
+  // restore of one must not answer for another.
+  const other = findControllerRestoreRequest(paths.database, ({ actor: known, source }) => known.actorId === actor.actorId && known.backupId === OFFLINE_COPY && known.idempotencyKey === request.key && source !== resolve(request.path));
+  if (other?.state === "requested" || other?.state === "verified") throw new RestoreRequestError("conflict", "Restore idempotency key conflicts with a different request.");
   const policy: RestoreRequestPolicy = {
     authorize(actorId, backupId) { if (actorId !== actor.actorId || backupId !== actor.backupId) throw new BackupError("backup_forbidden", 403); },
     resolveBackup: () => request.path, commit,
