@@ -155,7 +155,7 @@ export function copyVerifiedFile(source: string, destination: string, expected: 
       const count = readSync(input, buffer, 0, buffer.length, offset); if (!count) break;
       offset += count; if (offset > expected.size) throw new Error("Backup file grew while staging.");
       digest.update(buffer.subarray(0, count)); let written = 0;
-      while (written < count) { const n = writeSync(output, buffer, written, count - written); if (!n) throw new Error("Backup write made no progress."); written += n; }
+      while (written < count) { const n = writeSync(output, buffer, written, count - written); if (!n) throw Object.assign(new Error("Backup write made no progress."), { code: "EIO" }); written += n; }
     }
     if (offset !== expected.size || digest.digest("hex") !== expected.sha256) throw new Error("Backup integrity check failed while staging.");
     fsyncSync(output);
@@ -188,14 +188,19 @@ export function ensureStagingCapacity(parent: string, manifest: ControllerBackup
   const space = statfsSync(parent);
   if (space.bavail * space.bsize < total + 16 * 1024 * 1024) throw Object.assign(new Error("Insufficient free space for restore staging and journal reserve."), { code: "ENOSPC" });
 }
+/** The tree of the copy is incomplete or not what it should be: a missing entry, a link, a file for a directory. */
+const COPY_TREE_FAULT = /^(ENOENT|ENOTDIR|ELOOP|EISDIR)$/;
 /**
  * Whether a check of a copy stopped at the host, not at the copy: no space, no
- * memory, a failing disk, a file it may not read. Such an end says nothing
- * about the copy; every other refusal does.
+ * memory, a failing or lost disk, a file it may not read. Such an end says
+ * nothing about the copy. A system error counts as the host's unless it tells
+ * of the copy's own tree; a refused check carries no system code.
  */
 export function backupCheckUnfinished(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;
-  return typeof code === "string" && /^(ENOSPC|EDQUOT|ENOMEM|EMFILE|ENFILE|EIO|EROFS|EACCES|EPERM|SQLITE_(FULL|IOERR|NOMEM|CANTOPEN|BUSY|LOCKED|READONLY)(_.*)?)$/.test(code);
+  if (typeof code !== "string") return false;
+  if (code.startsWith("SQLITE_")) return /^SQLITE_(FULL|IOERR|NOMEM|CANTOPEN|BUSY|LOCKED|READONLY)(_.*)?$/.test(code);
+  return /^E[A-Z0-9]+$/.test(code) && !COPY_TREE_FAULT.test(code);
 }
 
 /** Normalize only verified private bytes. Never open the external source in SQLite. */
