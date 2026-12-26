@@ -3759,10 +3759,17 @@ returns at most 100 cancellations. An assignment nobody has reported on stays
 assigned and is delivered again, under the same checks: after a lost answer or
 a controller restart.
 
-When the installation token rotates or the mode changes, the pending requests
-that `installation` submitted are cancelled, and an assigned one gets a
-cancellation request. Requests of accounts are decided at assignment, and those
-of the local operator are not touched.
+When the installation token rotates or another mode is selected, the pending
+requests that `installation` submitted are cancelled, and an assigned one gets a
+cancellation request. A request submitted between the selection and the restart
+stays and is decided under the new mode. Requests of accounts are decided at
+assignment. The local operator is a submitter of its own only in `better-auth`,
+where its requests stay; in `open` and `token` mode it is the installation.
+
+One installation serves a worker ID. The broker binds the ID to its executor, not
+to a receipt journal: two controllers that run at the same time with the same ID
+and credential can both start an assignment nobody has reported on. The broker
+takes the reports of one of them and refuses the other.
 
 #### The rules of a report
 

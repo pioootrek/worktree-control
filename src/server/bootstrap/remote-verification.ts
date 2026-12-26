@@ -104,7 +104,9 @@ export function remoteVerificationPorts({ storage, store, mode, now, id = random
     }),
     logs: requestId => answered(() => {
       const { attempt, report } = broker().status(requestId);
-      return { requestId, attemptId: attempt?.id ?? null, sequence: report?.sequence ?? null, logs: report?.logs ?? [] };
+      // A worker of an earlier release could cut a line inside a surrogate pair. Its stored report stays as it is.
+      const logs = (report?.logs ?? []).map(line => Buffer.from(line, "utf8").toString("utf8"));
+      return { requestId, attemptId: attempt?.id ?? null, sequence: report?.sequence ?? null, logs };
     }),
     cancel: (requestId, commit) => answered(() => ({ requestId, ...broker().cancel(requestId, commit) })),
     requireWorker: (workerId, executor) => answered(() => { broker().requireWorker(workerId, executor); }),

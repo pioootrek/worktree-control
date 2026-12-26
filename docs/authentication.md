@@ -1763,7 +1763,8 @@ the request. `auth fence` commands work only with the controller stopped; see
 not restart the service, rebind listeners, disconnect clients or change live
 access links. Selecting the same configured mode is a no-op. Changing modes
 never generates or rotates a token; select `token` only after explicitly
-generating one. `auth mode set better-auth` first loads the configured provider
+generating one. A change also cancels the waiting remote verification requests
+of the installation. `auth mode set better-auth` first loads the configured provider
 and checks account readiness; it refuses with `auth_provider_unavailable` when
 any requirement is missing.
 

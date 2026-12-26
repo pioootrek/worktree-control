@@ -325,7 +325,9 @@ worktree-control start --remote-verification-config /srv/wtc-broker/remote.json
 Register on the broker, with its controller running. Use the broker's project
 ID, which `worktree-control projects list` prints. The worker ID is your choice:
 1 to 128 ASCII letters, digits, periods, underscores, colons or hyphens, starting
-with a letter or digit. Name the presets this project may request.
+with a letter or digit. Give each worker installation an ID of its own: two that
+run with the same ID can both execute one request. Name the presets this project
+may request.
 
 ```bash
 worktree-control worker register BROKER_PROJECT_ID --worker build-worker --name "Build worker" --preset node:test
@@ -427,9 +429,10 @@ new key. MCP clients use `remote_verification_submit`,
 `remote_verification_cancel` on `/mcp/operations`.
 
 Submitting and reading need `tests:run` on the project. Only the submitter can
-cancel, and full authority is no exception. The CLI acts as the local operator,
-so it cancels what the CLI submitted, not a request made with a token or an
-account.
+cancel, and full authority is no exception. In `better-auth` the CLI acts as the
+local operator, so it cancels only what the CLI submitted. In `open` and `token`
+mode the CLI and the installation are one submitter: each cancels the requests of
+the other.
 
 A submission is refused with `worker_unavailable` when the worker is not
 registered for the project, with `preset_unavailable` when its registration
@@ -487,7 +490,8 @@ No operation deletes a worker. To stop its access, withdraw its projects and:
   `executor` role;
 - in `token` mode, [rotate the installation token](authentication.md#use-token-mode),
   which affects every client and cancels pending requests submitted with it;
-- in `open` mode, close the listener or change the mode.
+- in `open` mode, close the listener or change the mode. Selecting another mode
+  cancels the pending requests of the installation.
 
 A [fence recovery](authentication.md#external-security-fence-and-protected-resume-p3b)
 of the broker revokes every worker. Register each one again afterwards, once for
@@ -568,7 +572,8 @@ cancellation intent.
 A worker keeps at most 1,000 receipts. At that limit a new assignment replaces
 the oldest receipt whose final report the broker acknowledged and whose process
 cleanup is confirmed. A receipt with a recovery audit is never replaced. When no
-receipt can go, the worker accepts no new assignment and logs
+receipt can go, for example because the broker refuses the reports of a replaced
+registration, the worker accepts no new assignment and logs
 `remote_verification.worker_assignment_not_accepted`; reports are still
 delivered. Local run details remain protected from normal history pruning until
 a durable receipt outcome preserves their completion evidence. This can retain
