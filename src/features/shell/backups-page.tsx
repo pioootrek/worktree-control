@@ -13,7 +13,7 @@ export function BackupsPage({ session, account, workspace: { knowledge, notify }
   );
 }
 
-/** An accepted restore goes on while another view is open. */
+/** A restore goes on while the backups are not on screen. */
 export function RestoreElsewhere({ session, account, workspace: { knowledge }, onRestoring }: Pick<ViewProps, "session" | "account" | "workspace" | "onRestoring">) {
   if (!knowledge) return null;
   return (

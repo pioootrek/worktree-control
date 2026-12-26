@@ -43,8 +43,11 @@ interface SignedIn {
   /** How people sign in to this installation, which decides how it is opened again after a restore. */
   mode: SessionMode;
   accountId: string | null;
-  /** Tells the shell that the controller stops because a restore was accepted, or that this is over. */
-  onRestoring: (restoring: boolean) => void;
+  /**
+   * Tells the shell of the restore this tab asked for. `stopping`: the controller stops because it was accepted, null
+   * while that is being asked. `followed`: its end is not known yet, so it is asked about in every view.
+   */
+  onRestoring: (stopping: boolean | null, followed: boolean) => void;
 }
 
 /** The restore this tab asked for, and what the shell is told of it. */
@@ -56,14 +59,17 @@ function useRestoration({ credential, coordination, onSessionLost, mode, account
   const underway = restore?.phase === "accepted" && !restoreEnded(restore.job) ? restore : null;
   /** Accepted and not at its end: the controller stops, and nothing is asked of it but the state of the restore. */
   const restoring = underway !== null && underway.contact !== "unclear";
+  const open = restore?.phase === "open" && restore.answer !== "absent" ? restore.answer : null;
   /** Whether it was accepted is being asked, as after the change to another view: the shell keeps what it was told. */
-  const undecided = restore?.phase === "open" && restore.answer !== "absent" && restore.answer !== "unclear";
-  useEffect(() => { if (!undecided) onRestoring(restoring); }, [onRestoring, restoring, undecided]);
+  const stopping = open !== null && open !== "unclear" ? null : restoring;
+  const followed = restore?.phase === "sending" || open !== null || underway !== null;
+  useEffect(() => { onRestoring(stopping, followed); }, [followed, onRestoring, stopping]);
   return { session, owner, restoration, underway, restoring };
 }
 
 /**
- * Follows an accepted restore while another view is open, so that the shell learns of its end and shows failures again.
+ * Follows a restore while the backups are not on screen, so that the shell learns that the controller stops for it, and
+ * of its end.
  * It is part of this file because the controller that would serve another one is about to stop.
  */
 export function RestoreWatch(signedIn: SignedIn) {

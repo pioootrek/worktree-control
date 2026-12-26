@@ -511,6 +511,30 @@ test.describe("a restore", () => {
     expect(errors).toEqual([]);
   });
 
+  test("another view learns that a restore was accepted after the user left, and one unclear answer does not end that", async ({ page }) => {
+    // The questions come ever slower.
+    test.setTimeout(75_000);
+    const { backups, errors } = await mount(page);
+    await openBackups(page);
+    let answer!: (outcome: null) => void;
+    once(backups, "backup.restore", new Promise<null>(resolve => { answer = resolve; }));
+    await restore(page);
+    await expect.poll(() => sent(backups, "backup.restore").length).toBe(1);
+    await openView(page, "dashboard.navTests");
+    await page.getByRole("alertdialog", { name: en("backups.leave.title") }).getByRole("button", { name: en("backups.leave.confirm") }).click();
+    await expect(view(page)).toHaveCount(0);
+    const notice = page.locator("[data-restoring]");
+    await expect(notice).toHaveCount(0);
+    answer(null);
+    await expect(notice).toBeVisible();
+    backups.override = ({ operation }) => (operation === "backup.status" ? systemRefusal("forbidden", 403, "permission_denied", null) : null);
+    await expect(notice).toHaveCount(0, { timeout: 15_000 });
+    backups.override = null;
+    await expect(notice).toBeVisible({ timeout: 30_000 });
+    expect(sent(backups, "backup.restore")).toHaveLength(1);
+    expect(errors).toEqual([]);
+  });
+
   for (const state of ["failed", "interrupted"] as const) test(`a restore that ended ${state} is told apart from a controller that has stopped`, async ({ page }) => {
     const { backups } = await mount(page);
     await openBackups(page);

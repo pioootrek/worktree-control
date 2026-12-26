@@ -47,8 +47,11 @@ export interface ViewProps {
   takeSearchFocus: () => boolean;
   /** The project of the Roles view as typed in the address. */
   rolesProject: string | null;
-  /** Tells the shell that the controller stops because a restore was accepted, or that this is over. */
-  onRestoring: (restoring: boolean) => void;
+  /**
+   * Tells the shell of the restore this tab asked for. `stopping`: the controller stops because it was accepted, null
+   * while that is being asked. `followed`: its end is not known yet, so it is asked about in every view.
+   */
+  onRestoring: (stopping: boolean | null, followed: boolean) => void;
   /** Null while project management cannot be opened. */
   openProjectDialog: OpenProjectDialog | null;
 }

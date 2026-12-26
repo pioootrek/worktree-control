@@ -42,6 +42,8 @@ export function useBackups(session: BackupsSession, paused: boolean): BackupsRea
   const reader = useRef<((priority: LargeRequestPriority) => void) | null>(null);
   /** Reads in a row that no one asked for, while something is going on or the controller refuses. */
   const attempt = useRef(0);
+  /** Whether the row is one of failures; the next row starts at the first pace again. */
+  const failing = useRef(false);
   const held = useRef(paused);
   useEffect(() => { held.current = paused; }, [paused]);
 
@@ -93,6 +95,7 @@ export function useBackups(session: BackupsSession, paused: boolean): BackupsRea
     if (paused) return;
     const { overview, remote, failure, remoteFailure } = state;
     const passing = passes(failure) || (failure === null && passes(remoteFailure));
+    if (failing.current !== passing) { failing.current = passing; attempt.current = 0; }
     const wait = passing ? slowing(attempt.current) : failure === null && overview !== null ? nextReadIn(overview, remote, Date.now(), attempt.current) : null;
     if (wait === null) return;
     const timer = window.setTimeout(() => {

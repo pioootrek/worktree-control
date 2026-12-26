@@ -67,6 +67,12 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
   const [testForm, setTestForm] = useState<string | null>(null);
   /** An accepted restore stops the controller on purpose, so its silence is no failure. */
   const [restoring, setRestoring] = useState(false);
+  /** This tab asked for a restore whose end is not known. */
+  const [restoreFollowed, setRestoreFollowed] = useState(false);
+  const onRestoring = useCallback((stopping: boolean | null, followed: boolean) => {
+    if (stopping !== null) setRestoring(stopping);
+    setRestoreFollowed(followed);
+  }, []);
   const [resourceView, setResourceView] = useState("storage");
   const [sidebarOpen, setSidebarOpen] = useState(() => readStoredValue(window.localStorage, SIDEBAR_STORAGE) !== "collapsed");
   const changeSidebar = useCallback((open: boolean) => {
@@ -171,6 +177,8 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
   /** What an account that lists no registration still has here: values by the registration's ID, and the Vault's key. */
   const useful = account !== null && ((view === "configuration" || view === "vault") && (offered(access.any("secrets:read")) || offered(access.any("secrets:write")))
     || view === "vault" && offered(access.installation("vault:recover")));
+  /** Not while they are loading or no longer offered, as after the account lost its permission. */
+  const backupsShown = view === "backups" && !loading && views.includes(current);
   let content: ReactNode;
   if (loading) {
     content = <ViewLoading shape="table" label={t("dashboard.connecting")} />;
@@ -190,7 +198,7 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
     content = (
       <current.Page session={session} installation={installation} account={account} workspace={workspace} actions={actions} all={all} selected={selected} shown={shown}
         selectionKey={all ? ALL_PROJECTS : selected?.project.id} testForm={testForm} setTestForm={setTestForm} resources={{ view: resourceView, setView: setResourceView }}
-        openLogs={openLogs} openView={openView} takeSearchFocus={takeSearchFocus} rolesProject={address.rolesProject} onRestoring={setRestoring} openProjectDialog={manageable ? openProjectDialog : null} />
+        openLogs={openLogs} openView={openView} takeSearchFocus={takeSearchFocus} rolesProject={address.rolesProject} onRestoring={onRestoring} openProjectDialog={manageable ? openProjectDialog : null} />
     );
   }
 
@@ -217,7 +225,7 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
             </div>
           </main>
           <ShellNotice workspace={workspace} />
-          {restoring && view !== "backups" && <RestoreElsewhere session={session} account={account} workspace={workspace} onRestoring={setRestoring} />}
+          {restoreFollowed && !backupsShown && <RestoreElsewhere session={session} account={account} workspace={workspace} onRestoring={onRestoring} />}
           {dialog}
           {unsavedDialog}
         </SidebarProvider>
