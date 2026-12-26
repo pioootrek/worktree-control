@@ -33,7 +33,7 @@ const COMMANDS: Readonly<Record<string, Command>> = Object.freeze({
   "remote reupload": { operation: "backup.remote_reupload", values: 1, flags: ["--idempotency-key"], input: ([backupId]) => ({ backupId }) },
   "remote retry": { operation: "backup.remote_retry", values: 1, flags: ["--idempotency-key", "--generation"], input: ([backupId], flags) => ({ backupId, generation: number(flags.get("--generation")) }) },
   "remote rebind": { operation: "backup.remote_rebind", values: 0, flags: ["--from", "--target-config", "--generation"], input: (_values, flags) => ({
-    from: flags.get("--from"), targetConfigPath: resolve(flags.get("--target-config") ?? ""), generation: number(flags.get("--generation")),
+    from: flags.get("--from"), targetConfigPath: flags.has("--target-config") ? resolve(flags.get("--target-config")!) : undefined, generation: number(flags.get("--generation")),
   }) },
 });
 
