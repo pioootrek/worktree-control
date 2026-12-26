@@ -359,12 +359,12 @@ describe("installation backups on the mounted transports (D3-11)", () => {
   });
 
   it("better-auth: a role lost between the commit and the answer withholds the answer, and the accepted restore is refused when it is overdue", async () => {
-    let lose: (() => Promise<void>) | undefined;
+    const role: { lose?: () => Promise<void> } = {};
     const w = await world("better-auth", { ports: real => ({
-      async restore(...args) { const value = await real.restore(...args); await lose?.(); return value; },
+      async restore(...args) { const value = await real.restore(...args); await role.lose?.(); return value; },
     }) });
     const ada = await w.admin("ada"), backupId = await w.copy();
-    lose = () => w.f.revoke("ada");
+    role.lose = () => w.f.revoke("ada");
     expect(await w.call("api", "backup.restore", restoreInput(backupId), { ...ada, key: "restore-1" })).toEqual(refusal("forbidden", 403, "permission_denied", "committed"));
     // A refusal names no request, so it starts none and ends none.
     await w.quiet();
