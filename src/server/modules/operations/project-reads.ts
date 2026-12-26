@@ -5,12 +5,15 @@ import {
   type ProjectWorktreesResult, type RegistrationClaimActions, type RegistrationFailure, type RegistrationId, type RegistrationPhase, type RegistrationPlacementDetail,
   type RegistrationPlacementFacts, type RegistrationStatus, type RegistrationSummary, type RegistrationWorktrees, type WorktreeInsights,
 } from "@/shared/contracts/operations";
+import type { ProjectWorker } from "@/shared/contracts/remote-results";
 import { RUNTIME_LOGS_MAX_BYTES } from "@/shared/contracts/system-results";
 import { boundedLogs } from "../status";
 import { copySession, type CoordinationSessionRef } from "./coordination-binding";
 import { OperationError } from "./errors";
 import type { QueryOperation, ReadOperation } from "./operation";
+import type { PhaseScope } from "./operation";
 import { pick, type ReleaseContext } from "./release";
+import type { RemoteOperationPorts } from "./remote-ports";
 import { collection, onProject } from "./requirements";
 import { absorb, isThenable } from "./synchronous";
 
@@ -98,6 +101,8 @@ export interface ProjectReadPorts {
   catalog: ProjectCatalogReader & WorktreeLaunchReader;
   placement: RegistrationPlacementReader;
   discovery: WorktreeDiscoveryPort;
+  /** The project's workers (D3-12). Absent: `project.status` never names any. */
+  workers?: RemoteOperationPorts["workers"];
 }
 
 interface CatalogProject { id: ProjectId; name: string; status: "active" | "archived"; revision: number }
@@ -344,11 +349,14 @@ function listOperation(ports: ProjectReadPorts): ReadOperation<ListInput, ListIn
 // project.status ----------------------------------------------------------
 
 interface StatusInput { projectId: ProjectId; compact: boolean; afterRegistrationId: RegistrationId | null }
-interface StatusInternal { input: StatusInput; project: CatalogProject; registrations: Placed[]; truncated: boolean }
+interface StatusInternal { input: StatusInput; project: CatalogProject; registrations: Placed[]; truncated: boolean; workers: StatusWorker[] | null }
+type StatusWorker = ReturnType<RemoteOperationPorts["workers"]>[number] & { ready: boolean };
 
 const LAUNCH_KEYS = Object.freeze(["executable", "args"] as const);
+const WORKER_KEYS = Object.freeze(["workerId", "name", "presetIds", "lastContactAt", "connected", "ready"] as const);
+const WORKER_READY = Object.freeze({ require: onProject("worker:execute", "project") });
 const CLAIM_HOLDER_KEYS = Object.freeze(["kind", "accountId"] as const);
-const statusKeys = Object.freeze(["projectId", "name", "status", "revision", "writable", "compact", "registrations", "registrationsTruncated"] as const);
+const statusKeys = Object.freeze(["projectId", "name", "status", "revision", "writable", "compact", "registrations", "registrationsTruncated", "workers"] as const);
 
 function statusDetail(registration: Placed, projectId: ProjectId, release: ReleaseContext): RegistrationStatus {
   const compact = summary(registration, release);
@@ -362,6 +370,21 @@ function statusDetail(registration: Placed, projectId: ProjectId, release: Relea
     detail.claimHolder = pick({ kind: registration.claim.kind, accountId: registration.claim.accountId }, CLAIM_HOLDER_KEYS);
   }
   return detail;
+}
+
+/** The project's workers, each with whether its own executor may take work of the project now; `null` without `tests:run`. */
+function statusWorkers(ports: ProjectReadPorts, project: CatalogProject, scope: PhaseScope): StatusWorker[] | null {
+  if (!ports.workers || !scope.release.can("tests:run", project.id)) return null;
+  return port(() => ports.workers!(project.id), "worker_read_failed").map(worker => ({
+    ...worker,
+    ready: project.status === "active" && scope.authorizePrincipal(
+      worker.accountId === null ? { kind: "installation" } : { kind: "account", accountId: worker.accountId }, WORKER_READY).allowed,
+  }));
+}
+
+function releasedWorker({ accountId, ...worker }: StatusWorker, release: ReleaseContext): ProjectWorker {
+  const released = pick(worker, WORKER_KEYS);
+  return release.canInstallation("workers:manage") ? { ...released, accountId } : released;
 }
 
 function statusOperation(ports: ProjectReadPorts): ReadOperation<StatusInput, StatusInternal, ProjectStatusResult> {
@@ -385,15 +408,17 @@ function statusOperation(ports: ProjectReadPorts): ReadOperation<StatusInput, St
       // An exclusive keyset on the sorted IDs: the anchor need not exist, so a registration moved or detached between pages loses no other.
       const after = input.afterRegistrationId;
       const listed = bounded(registrations(ports.catalog, scope.now, project.id).filter(registration => after === null || registration.id > after));
-      return { input, project, registrations: listed.items.map(registration => placed(ports.placement, registration)), truncated: listed.truncated };
+      return { input, project, registrations: listed.items.map(registration => placed(ports.placement, registration)), truncated: listed.truncated,
+        workers: input.compact ? null : statusWorkers(ports, project, scope) };
     },
     publicKeys: statusKeys,
-    project({ input, project, registrations: items, truncated }, release) {
+    project({ input, project, registrations: items, truncated, workers }, release) {
       return pick({
         projectId: project.id, name: project.name, status: project.status, revision: project.revision,
         writable: release.can("knowledge:write", project.id), compact: input.compact,
         registrations: items.map(item => input.compact ? summary(item, release) : statusDetail(item, project.id, release)),
         registrationsTruncated: truncated,
+        ...(workers && release.can("tests:run", project.id) ? { workers: workers.map(worker => releasedWorker(worker, release)) } : {}),
       }, statusKeys);
     },
   };

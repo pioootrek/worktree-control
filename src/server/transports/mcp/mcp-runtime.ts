@@ -1,5 +1,4 @@
 import type { McpDiagnosticsSnapshot, McpSessionDiagnostics } from "@/shared/contracts/mcp-diagnostics";
-import { registerRemoteVerificationTools } from "./remote-verification-tools";
 import { McpDiagnostics, type McpSessionObservation, type McpCloseReason } from "../../mcp-diagnostics";
 import { randomUUID } from "node:crypto";
 import { admissionOf, databaseAdmissionFailure } from "../../database-admission";
@@ -632,13 +631,8 @@ export class McpRuntime {
         settle();
       }
     });
-    let tools = false;
-    if (session.authentication.kind !== "legacy") {
-      const actor = session.authentication.actor;
-      tools = registerRemoteVerificationTools(server, this.service, actor);
-      if (session.authentication.kind === "principal") return server;
-    }
-    if (!tools) answerWithoutTools(server);
+    if (session.authentication.kind === "principal") return server;
+    answerWithoutTools(server);
     answerWithoutResources(server);
     return server;
   }

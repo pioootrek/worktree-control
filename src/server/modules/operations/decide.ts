@@ -246,12 +246,10 @@ function predicateHolds(name: PredicateName, authority: CurrentAuthority, resour
     }
     case "worker_assignment": {
       if (relation?.kind !== "worker_attempt") return deny("forbidden", "relation_unavailable");
-      const assignee = relation.assignee;
-      if (!assignee || !heldBy(session, assignee.session)) return deny("forbidden", "not_assigned");
-      // The account must match too: an agent only its own account's assignment, full authority only an unowned one, a human never.
-      if (authority.actor.kind === "human") return deny("forbidden", "not_assigned");
-      if (authority.actor.kind === "agent" ? assignee.accountId !== authority.actor.accountId : assignee.accountId !== null) return deny("forbidden", "not_assigned");
-      return null;
+      const assignee = relation.assignee, actor = authority.actor;
+      // An agent only its own account's assignment, full authority only the installation's, a human never.
+      if (!assignee || actor.kind === "human") return deny("forbidden", "not_assigned");
+      return assignee.accountId === (actor.kind === "agent" ? actor.accountId : null) ? null : deny("forbidden", "not_assigned");
     }
   }
 }

@@ -85,13 +85,12 @@ export function copyRelation(value: unknown): ResourceRelation | null | undefine
       if (source.assignee === null) return Object.freeze({ kind: "worker_attempt", assignee: null });
       if (typeof source.assignee !== "object" || source.assignee === undefined) return undefined;
       const assignee = source.assignee as object;
-      // Exactly `{ accountId, session }`: the legacy `{ accountId, sessionId }` assignee, or one with both, is malformed.
+      // Exactly `{ accountId }`. A missing account is malformed, never the installation.
       const keys = Reflect.ownKeys(assignee);
-      if (keys.length !== 2 || !keys.includes("accountId") || !keys.includes("session")) return undefined;
+      if (keys.length !== 1 || keys[0] !== "accountId") return undefined;
       const accountId = own(assignee, "accountId");
-      const session = copySession(own(assignee, "session"));
-      if (!(accountId === null || isText(accountId)) || !session) return undefined;
-      return Object.freeze({ kind: "worker_attempt", assignee: Object.freeze({ accountId: accountId as AccountId | null, session }) });
+      if (!(accountId === null || isText(accountId))) return undefined;
+      return Object.freeze({ kind: "worker_attempt", assignee: Object.freeze({ accountId: accountId as AccountId | null }) });
     }
     case "schedule": {
       const owner = source.owner === null ? null : copyPrincipal(source.owner);
@@ -294,7 +293,7 @@ export function sameRelation(left: ResourceRelation | null, right: ResourceRelat
     case "test_run": return sameSession(left.origin, (right as RelationOf<"test_run">).origin);
     case "worker_attempt": {
       const a = left.assignee, b = (right as RelationOf<"worker_attempt">).assignee;
-      return !a || !b ? a === b : a.accountId === b.accountId && sameSession(a.session, b.session);
+      return !a || !b ? a === b : a.accountId === b.accountId;
     }
     case "schedule": {
       const other = (right as RelationOf<"schedule">).owner;
