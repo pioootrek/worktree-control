@@ -4,7 +4,8 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { ControlService } from "@/server/control-service";
 import type { AuthenticatedPrincipal } from "@/server/modules/identity";
 import { createMcpControllerServer } from "@/server/mcp-http-server";
-import { createRemoteVerificationServer, HttpRemoteWorkerTransport } from "./remote-verification-http";
+import { createRemoteVerificationServer } from "./remote-verification-http";
+import { HttpRemoteWorkerTransport } from "./remote-worker-http";
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const dispose of cleanup.splice(0).reverse()) await dispose(); });
