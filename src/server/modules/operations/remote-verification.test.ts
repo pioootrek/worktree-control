@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { remoteVerificationPorts } from "@/server/bootstrap/remote-verification";
 import { MemoryRemoteBroker } from "@/server/modules/remote-verification/fixtures/memory-broker";
 import type { AccountId, AuthenticationMode, PublicOperationError, Role } from "@/shared/contracts/operations";
@@ -363,6 +363,23 @@ describe("the two principals in account mode", () => {
     expect((await f.polled()).assignments).toEqual([]);
     f.grant(A("sam"), "operator");
     expect((await f.polled()).assignments[0]!.requestId).toBe(first.requestId);
+  });
+
+  it("decides on each submitter once in a poll, on however many it takes", async () => {
+    const reads = async (requests: number) => {
+      const f = fixture("better-auth"), last = f.agent("last", "api", "operator");
+      await f.register();
+      for (let index = 0; index < 40; index++) await f.submit({}, f.agent(`gone-${index}`, "api", "operator"));
+      for (let index = 0; index < requests; index++) await f.submit();
+      const { requestId } = await f.submit({}, last);
+      for (const id of ["sam", ...Array.from({ length: 40 }, (_, index) => `gone-${index}`)]) f.world.grants.revokeAll(A(id));
+      const grantsFor = vi.spyOn(f.world.grants, "grantsFor");
+      expect((await f.polled()).assignments).toMatchObject([{ requestId }]);
+      return grantsFor.mock.calls.filter(([id]) => id === "sam").length;
+    };
+    const once = await reads(1);
+    expect(once).toBeGreaterThan(0);
+    expect(await reads(5)).toBe(once);
   });
 
   it("decides on an unconfirmed assignment again before it delivers it again", async () => {

@@ -315,6 +315,19 @@ describe("the worker connection", () => {
     expect(contact("2026-12-20T09:00:00.000Z")).toEqual({ written: true, stored: "2026-12-20T09:00:00.000Z" });
   });
 
+  it("shows a worker each of its waiting requests once a round, however many wait", () => {
+    const { store, connection } = world();
+    store.saveRemoteWorkerRegistration(worker(), project(), "installation");
+    // Pairs share a time, so a page also ends between two requests of one instant.
+    const ids = Array.from({ length: 251 }, (_, index) => `waiting-${String(index).padStart(3, "0")}`);
+    ids.forEach((id, index) => { const at = new Date(Date.parse(T0) + Math.ceil(index / 2) * 1000).toISOString(); store.createRemoteVerificationRequest(request(id, { createdAt: at, updatedAt: at })); });
+    for (let round = 0; round < 2; round++) {
+      const pages = Array.from({ length: 3 }, () => connection.pendingRequests("worker-1"));
+      expect(pages.map(page => page.length)).toEqual([100, 100, 51]);
+      expect(pages.flat()).toEqual(ids);
+    }
+  });
+
   it("pages pending requests and cancellations in bounds, so another worker's history never hides a worker's work", () => {
     const { store, connection } = world();
     for (const id of ["worker-1", "worker-2"]) store.saveRemoteWorkerRegistration(worker({ id }), project({ workerId: id }), "installation");
