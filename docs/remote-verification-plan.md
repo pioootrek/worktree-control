@@ -718,8 +718,9 @@ jobs in the worker installation, even if the remote configuration is omitted.
 There is no automatic release. The recovery operation below can reconcile
 one attempt with sufficient evidence; all other unresolved attempts retain the
 block. Do not delete receipts or assume a PID/port proves process ownership.
-Work that the worker had not handed to its test queue yet does not block. It ends
-as `failed` with `worker_stopped_before_queue`; submit it again.
+Work for which the worker had not started a process yet does not block, even when
+it waited in the test queue. It ends as `failed` with `run_not_started`; submit it
+again.
 
 ### Offline recovery on Linux
 

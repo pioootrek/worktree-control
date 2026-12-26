@@ -200,15 +200,15 @@ async function unchanged(w: World, before: { principals: Row[]; usage: Row[] }) 
 }
 
 describe("account operations: routing and the MCP catalogue", () => {
-  it("declares one M† descriptor per account operation, in the registry's order; the only other M† tools are the provider account, token, role, approval and Vault key recovery tools", async () => {
+  it("declares one M† descriptor per account operation, in the registry's order; the only other M† tools are the provider account, token, role, approval, Vault key recovery and worker registration tools", async () => {
     const w = await world("open");
     checkKnowledgeExpectations();
     expectCatalogueIsRegistryWithoutProtocol(w.composed.registry.idsOn("mcp"));
     expect(OPERATIONS_MCP_TOOLS.filter(isFullAuthorityTool).map(tool => tool.operation))
       .toEqual(["account.create", "account.disable", "account.enroll", "account.get", "account.list", "account.recover",
-        "account.token_issue", "account.token_revoke", "admin_role.grant", "admin_role.revoke", "knowledge.approve_memory", "role.grant", "role.list", "role.revoke", "vault.recover_key"]);
-    expect(FULL_TOOLS).toHaveLength(131);
-    expect(OTHER_TOOLS).toHaveLength(116);
+        "account.token_issue", "account.token_revoke", "admin_role.grant", "admin_role.revoke", "knowledge.approve_memory", "role.grant", "role.list", "role.revoke", "vault.recover_key", "worker.register"]);
+    expect(FULL_TOOLS).toHaveLength(136);
+    expect(OTHER_TOOLS).toHaveLength(120);
     expect(FULL_TOOLS.filter(name => !OTHER_TOOLS.includes(name))).toEqual([...ACCOUNT_TOOLS.slice(0, 2), PROVIDER_TOOLS[0], ...ACCOUNT_TOOLS.slice(2), PROVIDER_TOOLS[1],
       ...TOKEN_TOOLS, ...ADMIN_ROLE_TOOLS, "knowledge_approve_memory", ...ROLE_TOOLS, "vault_recover_key", ...WORKER_TOOLS]);
     expect(ACCOUNT_OPERATION_IDS.map(toolOf)).toEqual(ACCOUNT_TOOLS);
