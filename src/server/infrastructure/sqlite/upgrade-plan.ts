@@ -1,3 +1,4 @@
+import { REMOTE_REGISTRATION_VERSION, remoteRegistrationChecksum, remoteRegistrationMigration } from "./remote-registration-migration";
 import { TEST_RUN_ORIGIN_VERSION, testRunOriginMigration, testRunOriginChecksum } from "./test-run-origin-migration";
 import { CLAIM_CUTOVER_VERSION, claimCutoverChecksum, claimCutoverMigration } from "./claim-cutover-migration";
 import { createHash } from "node:crypto";
@@ -77,6 +78,7 @@ const STRUCTURAL_STEPS: ReadonlyMap<number, Omit<UpgradeStep, "version">> = new 
   [CLAIM_SLOT_VERSION, { name: claimSlotMigration.name, checksum: claimSlotChecksum }],
   [CLAIM_CUTOVER_VERSION, { name: claimCutoverMigration.name, checksum: claimCutoverChecksum }],
   [TEST_RUN_ORIGIN_VERSION, { name: testRunOriginMigration.name, checksum: testRunOriginChecksum }],
+  [REMOTE_REGISTRATION_VERSION, { name: remoteRegistrationMigration.name, checksum: remoteRegistrationChecksum }],
 ]);
 /**
  * The steps from `source` (exclusive) to `target`, as this code would run them.

@@ -1,3 +1,4 @@
+import { REMOTE_REGISTRATION_SECURITY_TABLES, REMOTE_REGISTRATION_VERSION, remoteRegistrationFenceTriggers } from "./remote-registration-migration";
 import { TEST_RUN_ORIGIN_TABLES, TEST_RUN_ORIGIN_VERSION, testRunOriginFenceTriggers, testRunOriginTriggers } from "./test-run-origin-migration";
 import { CLAIM_CUTOVER_VERSION, CLAIM_CLOCK_TABLES, claimClockFenceTriggers, claimCutoverTriggers, switchGuard } from "./claim-cutover-migration";
 import { SECURITY_TABLES, securityTriggers } from "./security-fence-migration";
@@ -6,7 +7,7 @@ import { PROJECT_MAPPING_SECURITY_TABLES, projectMappingFenceTriggers, projectMa
 import { ACCOUNT_GRANTS_SECURITY_TABLES, accountGrantsFenceTriggers, accountGrantsTriggers } from "./account-grants-migration";
 import { FENCE_EPOCH_VERSION, fenceEpochTriggers } from "./fence-epoch-migration";
 import { IDEMPOTENCY_FENCE_TABLES, IDEMPOTENCY_FENCE_VERSION, idempotencyFenceTriggers } from "./idempotency-fence-migration";
-import { OPERATOR_PRINCIPAL_VERSION, operatorPrincipalTriggers } from "./operator-principal-migration";
+import { OPERATOR_PRINCIPAL_VERSION, OPERATOR_SUBMITTER_GUARDS, OPERATOR_SUBMITTER_VERSION, operatorPrincipalTriggers } from "./operator-principal-migration";
 import { OWNER_CONTINUITY_SECURITY_TABLES, OWNER_CONTINUITY_VERSION, ownerContinuityFenceTriggers, ownerContinuityTriggers } from "./owner-continuity-migration";
 import { ROLE_REVISION_SECURITY_TABLES, ROLE_REVISION_VERSION, roleRevisionFenceTriggers, roleRevisionTriggers } from "./role-revision-migration";
 import { COORDINATION_SESSION_SECURITY_TABLES, COORDINATION_SESSION_VERSION, coordinationSessionFenceTriggers, coordinationSessionTriggers } from "./coordination-session-migration";
@@ -36,6 +37,7 @@ export const SECURITY_COVERAGE: ReadonlyArray<{ version: number; tables: readonl
   { version: CLAIM_SLOT_VERSION, tables: CLAIM_SLOT_SECURITY_TABLES, triggers: claimSlotFenceTriggers },
   { version: CLAIM_CUTOVER_VERSION, tables: CLAIM_CLOCK_TABLES, triggers: claimClockFenceTriggers },
   { version: TEST_RUN_ORIGIN_VERSION, tables: TEST_RUN_ORIGIN_TABLES, triggers: testRunOriginFenceTriggers },
+  { version: REMOTE_REGISTRATION_VERSION, tables: REMOTE_REGISTRATION_SECURITY_TABLES, triggers: remoteRegistrationFenceTriggers },
 ];
 
 /**
@@ -110,9 +112,9 @@ export function securityTriggersAt(version: number): Trigger[] {
   return effectiveFenceTriggers(version).map(({ name, sql }) => ({ name, sql }));
 }
 
-/** Every trigger of a database at `version`, with the step whose definition it has: fence coverage first. */
+/** Every trigger of a database at `version`, with the step whose definition it has: fence coverage first. Step 63 retires two guards of step 56. */
 export function schemaTriggersAt(version: number): Array<Trigger & { step: number }> {
   return [...effectiveFenceTriggers(version), ...STEP_TRIGGERS.filter(step => step.version <= version)
-    .flatMap(step => step.triggers.map(trigger => version >= CLAIM_CUTOVER_VERSION && trigger.name === switchGuard.name
+    .flatMap(step => step.triggers.filter(trigger => version < OPERATOR_SUBMITTER_VERSION || !OPERATOR_SUBMITTER_GUARDS.includes(trigger.name)).map(trigger => version >= CLAIM_CUTOVER_VERSION && trigger.name === switchGuard.name
       ? { ...switchGuard, step: CLAIM_CUTOVER_VERSION } : { ...trigger, step: step.version }))];
 }

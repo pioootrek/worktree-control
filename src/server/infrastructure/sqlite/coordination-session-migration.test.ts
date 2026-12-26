@@ -83,10 +83,10 @@ const used = (path: CoordinationSessionPath = "agent_token", overrides: Row = {}
 const CHECK = /CHECK constraint failed/;
 
 describe("schema step 59: coordination sessions", () => {
-  it("is an explicit target below the supported 62, with its name, checksum, structural step and limits", () => {
+  it("is an explicit target below the supported 63, with its name, checksum, structural step and limits", () => {
     expect(COORDINATION_SESSION_VERSION).toBe(59);
-    // Step 62 is the supported version.
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(62);
+    // Step 63 is the supported version.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(63);
     expect(schemaTarget(59)).toBe(59);
     expect(upgradeTarget(59)).toBe(59);
     expect(() => schemaTarget(63)).toThrow("Unsupported schema target.");

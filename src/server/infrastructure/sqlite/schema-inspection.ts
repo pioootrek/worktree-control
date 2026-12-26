@@ -1,3 +1,4 @@
+import { REMOTE_REBUILT_TABLES, REMOTE_REGISTRATION_VERSION, remoteRegistrationChecksum, remoteRegistrationMigration } from "./remote-registration-migration";
 import { testRunOriginMigration, testRunOriginChecksum } from "./test-run-origin-migration";
 import { claimAuditIndex, claimCutoverChecksum, claimCutoverMigration } from "./claim-cutover-migration";
 import { securityFenceMigration, securityFenceChecksum } from "./security-fence-migration";
@@ -46,6 +47,7 @@ type ForeignKey = { table: string; from: string; to: string; on_delete: string; 
 // them only after their introducing migration, but validate any that are present.
 // A table introduced above the inspection ceiling is unknown at that ceiling.
 const tableVersions: Record<string, number> = {
+  remote_worker_projects: 63,
   test_run_origins: 62,
   registration_claim_observations: 61, registration_claim_floor: 60, registration_claim_slots: 60,
   coordination_sessions: 59,
@@ -141,7 +143,17 @@ const exactColumnSuffixes: Record<string, { version: number; suffix: string }> =
  * lineage was); below it, the released comparison applies and nothing the
  * step introduces may appear yet.
  */
-const exactRebuilds: Record<string, number> = Object.fromEntries(OPERATOR_REBUILT_TABLES.map(table => [table, OPERATOR_PRINCIPAL_VERSION]));
+const exactRebuilds: Record<string, number> = Object.fromEntries([
+  ...OPERATOR_REBUILT_TABLES.map(table => [table, OPERATOR_PRINCIPAL_VERSION]), ...REMOTE_REBUILT_TABLES.map(table => [table, REMOTE_REGISTRATION_VERSION]),
+]);
+/**
+ * Step 63 changes the columns of the tables it rebuilds. Below it they are
+ * compared with the schema right before it, whatever the ceiling, so nothing
+ * the step introduces is accepted early.
+ */
+const remoteRebuilt: ReadonlySet<string> = new Set(REMOTE_REBUILT_TABLES);
+const referenceCeiling = (table: string, version: number, ceiling: number) =>
+  remoteRebuilt.has(table) && version < REMOTE_REGISTRATION_VERSION ? Math.min(ceiling, REMOTE_REGISTRATION_VERSION - 1) : ceiling;
 /**
  * The step-56 constraints, normalised, as the released comparison sees them
  * below step 56: the operator checks of `remote_principals`, the pairing
@@ -250,6 +262,7 @@ export function inspectSchema(database: Database.Database, ceiling?: number): Sc
       : x.version === 42 ? x.name !== humanPrincipalMigration.name || x.checksum !== humanPrincipalChecksum
       : x.version === 43 ? x.name !== godotWebMigration.name || x.checksum !== godotWebChecksum
       : x.version === 44 ? x.name !== testRunRequesterMigration.name || x.checksum !== testRunRequesterChecksum
+      : x.version === 63 ? x.name !== remoteRegistrationMigration.name || x.checksum !== remoteRegistrationChecksum
       : x.version === 62 ? x.name !== testRunOriginMigration.name || x.checksum !== testRunOriginChecksum
       : x.version === 61 ? x.name !== claimCutoverMigration.name || x.checksum !== claimCutoverChecksum
       : x.version === 60 ? x.name !== claimSlotMigration.name || x.checksum !== claimSlotChecksum
@@ -276,7 +289,7 @@ export function inspectSchema(database: Database.Database, ceiling?: number): Sc
   for (const [table, introduced] of Object.entries(known)) {
     if (!tables.has(table)) { if (version >= introduced) refuse(); continue; }
     if (introduced >= STRICT_TABLES_FROM && version < introduced) refuse(`${table} precedes its migration`);
-    const expected = knownStructure(maximum).get(table)!;
+    const expected = knownStructure(referenceCeiling(table, version, maximum)).get(table)!;
     const tableSql = (database.prepare("SELECT sql FROM sqlite_master WHERE name=?").get(table) as {sql:string}).sql;
     if (introduced >= EXACT_FROM && tableSql !== expected.sql) refuse(`shape of ${table}`);
     const rebuiltAt = exactRebuilds[table];

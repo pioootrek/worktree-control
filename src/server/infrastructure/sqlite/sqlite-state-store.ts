@@ -25,16 +25,10 @@ import type { KnowledgeFilters, KnowledgeProjectSummary } from "@/shared/contrac
 import { ReservationError, type PendingTestRun, type ProjectGodotWebUpdate, type ProjectRegistration, type ReservationBinding, type ReservationRequest, type StateStore, type TestRunStatusRecord, type WorktreeStorageSample } from "@/server/state-store";
 import type { Project, Reservation, ServerCapacitySettings, TestQueueSettings, TestRun, TestRunPhase, WorktreeStorageSnapshot } from "@/shared/contracts";
 import type {
-  RemotePrincipal,
-  RemotePrincipalProjectGrant,
-  RemoteProjectIdentity,
   RemoteVerificationAttempt,
-  RemoteVerificationAttemptStore,
-  RemoteVerificationProvisioningStore,
   RemoteVerificationRequest,
   RemoteVerificationRequestPhase,
   RemoteVerificationStore,
-  RemoteWorkerProjectGrant,
   RemoteWorkerRegistration,
 } from "@/server/modules/remote-verification";
 import type {
@@ -86,7 +80,7 @@ import { RemoteVerificationQueries } from "./remote-verification-queries";
 import { StorageQueries } from "./storage-queries";
 import { TestRunQueries } from "./test-run-queries";
 
-export class SqliteStateStore implements StateStore, AuthenticationStore, IdentityStore, RuntimeAccessStore, KnowledgeStore, HubImportExecutionStore, RemoteVerificationStore, RemoteVerificationAttemptStore, RemoteVerificationProvisioningStore {
+export class SqliteStateStore implements StateStore, AuthenticationStore, IdentityStore, RuntimeAccessStore, KnowledgeStore, HubImportExecutionStore, RemoteVerificationStore {
   private readonly database: Database.Database;
   private readonly testRuns: TestRunQueries;
   private readonly storage: StorageQueries;
@@ -511,24 +505,26 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     if (!project) throw new Error("Nie znaleziono projektu.");
     this.database.transaction(() => {
       this.assertProjectRemovalAllowed(projectId, now);
-      const cancellationRequestedAttempts = this.database.prepare(`
+      // Work of an old release reaches the registration through a worker grant.
+      const bound = this.database.prepare("SELECT 1 FROM remote_worker_project_grants WHERE local_project_id = ? LIMIT 1").get(projectId);
+      const cancellationRequestedAttempts = !bound ? 0 : this.database.prepare(`
         UPDATE remote_verification_attempts
         SET phase = 'cancel_requested', version = version + 1, last_reported_at = ?
         WHERE phase IN ('assigned', 'preparing', 'running', 'uncertain') AND EXISTS (
           SELECT 1 FROM remote_worker_project_grants grant
           JOIN remote_verification_requests request ON request.id = remote_verification_attempts.request_id
           WHERE grant.worker_id = remote_verification_attempts.worker_id
-            AND grant.project_id = request.project_id
+            AND grant.project_id = request.identity_project_id
             AND grant.local_project_id = ?
         )
       `).run(now, projectId).changes;
-      const cancelledRemoteRequests = this.database.prepare(`
+      const cancelledRemoteRequests = !bound ? 0 : this.database.prepare(`
         UPDATE remote_verification_requests
         SET phase = 'cancelled', updated_at = ?
         WHERE phase = 'pending' AND EXISTS (
           SELECT 1 FROM remote_worker_project_grants grant
           WHERE grant.worker_id = remote_verification_requests.worker_id
-            AND grant.project_id = remote_verification_requests.project_id
+            AND grant.project_id = remote_verification_requests.identity_project_id
             AND grant.local_project_id = ?
         )
       `).run(now, projectId).changes;
@@ -738,11 +734,11 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     return this.testRuns.listTestRunAdministration(runId, limit);
   }
 
-  getRemotePrincipal(id: string): RemotePrincipal | null {
+  getRemotePrincipal(id: string): Principal | null {
     return this.identity.getPrincipal(id);
   }
 
-  saveRemotePrincipal(principal: RemotePrincipal, actor: string): void {
+  saveRemotePrincipal(principal: Principal, actor: string): void {
     this.identity.savePrincipal(principal, actor);
   }
 
@@ -1178,44 +1174,24 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     return this.knowledge.setKnowledgeProjectRuntimeLink(link, expectedRevision, context);
   }
 
-  getRemoteProjectIdentity(id: string): RemoteProjectIdentity | null {
-    return this.remoteVerification.getRemoteProjectIdentity(id);
-  }
-
-  saveRemoteProjectIdentity(project: RemoteProjectIdentity, actor: string): void {
-    this.remoteVerification.saveRemoteProjectIdentity(project, actor);
-  }
-
   getRemoteWorker(id: string): RemoteWorkerRegistration | null {
     return this.remoteVerification.getRemoteWorker(id);
   }
 
-  saveRemoteWorker(worker: RemoteWorkerRegistration, actor: string): void {
-    this.remoteVerification.saveRemoteWorker(worker, actor);
+  countRemoteWorkers(): number {
+    return this.remoteVerification.countRemoteWorkers();
   }
 
-  getRemotePrincipalProjectGrant(principalId: string, projectId: string): RemotePrincipalProjectGrant | null {
-    return this.remoteVerification.getRemotePrincipalProjectGrant(principalId, projectId);
+  listRemoteWorkerProjects(by: { workerId: string } | { projectId: string }): ReturnType<RemoteVerificationStore["listRemoteWorkerProjects"]> {
+    return this.remoteVerification.listRemoteWorkerProjects(by);
   }
 
-  saveRemotePrincipalProjectGrant(grant: RemotePrincipalProjectGrant, actor: string): void {
-    this.remoteVerification.saveRemotePrincipalProjectGrant(grant, actor);
+  saveRemoteWorkerRegistration(...input: Parameters<RemoteVerificationStore["saveRemoteWorkerRegistration"]>): void {
+    this.remoteVerification.saveRemoteWorkerRegistration(...input);
   }
 
-  getRemoteWorkerProjectGrant(workerId: string, projectId: string): RemoteWorkerProjectGrant | null {
-    return this.remoteVerification.getRemoteWorkerProjectGrant(workerId, projectId);
-  }
-
-  saveRemoteWorkerProjectGrant(grant: RemoteWorkerProjectGrant, actor: string): void {
-    this.remoteVerification.saveRemoteWorkerProjectGrant(grant, actor);
-  }
-
-  findRemoteVerificationRequestByIdempotency(principalId: string, idempotencyKey: string): RemoteVerificationRequest | null {
-    return this.remoteVerification.findRemoteVerificationRequestByIdempotency(principalId, idempotencyKey);
-  }
-
-  createOrReplayRemoteVerificationRequest(request: RemoteVerificationRequest): RemoteVerificationRequest {
-    return this.remoteVerification.createOrReplayRemoteVerificationRequest(request);
+  createRemoteVerificationRequest(request: RemoteVerificationRequest): void {
+    this.remoteVerification.createRemoteVerificationRequest(request);
   }
 
   getRemoteVerificationRequest(id: string): RemoteVerificationRequest | null {
@@ -1230,8 +1206,8 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     return this.remoteVerification.findRemoteVerificationAttemptForRequest(requestId);
   }
 
-  createOrReplayRemoteVerificationAttempt(attempt: RemoteVerificationAttempt): RemoteVerificationAttempt | null {
-    return this.remoteVerification.createOrReplayRemoteVerificationAttempt(attempt);
+  createRemoteVerificationAttempt(attempt: RemoteVerificationAttempt): boolean {
+    return this.remoteVerification.createRemoteVerificationAttempt(attempt);
   }
 
   updateRemoteVerificationAttempt(

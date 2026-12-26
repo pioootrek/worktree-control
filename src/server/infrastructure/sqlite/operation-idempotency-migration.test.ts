@@ -35,9 +35,9 @@ function insert(database: Database.Database, change: Row = {}) {
 }
 
 describe("schema step 53: operation idempotency records", () => {
-  it("is an explicit target below the supported 62, with its name, checksum and structural step", () => {
-    // Step 62 is the supported version.
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(62);
+  it("is an explicit target below the supported 63, with its name, checksum and structural step", () => {
+    // Step 63 is the supported version.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(63);
     expect(OPERATION_IDEMPOTENCY_VERSION).toBe(53);
     expect(schemaTarget(53)).toBe(53);
     expect(upgradeTarget(53)).toBe(53);
@@ -99,7 +99,7 @@ describe("schema step 53: operation idempotency records", () => {
     expect(inspectSchema(database)).toEqual({ version: 53, fresh: false });
   });
 
-  it("is rewound by the synthetic fixture to a database recognised at 52, from 53 and from the default 62", () => {
+  it("is rewound by the synthetic fixture to a database recognised at 52, from 53 and from the default 63", () => {
     const at53 = at(53);
     rewindOperationIdempotency(at53);
     expect(inspectSchema(at53, 52)).toEqual({ version: 52, fresh: false });

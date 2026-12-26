@@ -25,7 +25,7 @@ const SESSION = Object.freeze({ sessionId: SESSION_ID, secret: `wcs_${SESSION_ID
 const job = { operationId: REQUEST, backupId: COPY, state: "queued", createdAt: AT, finishedAt: null, error: null };
 const restore = { operationId: REQUEST, backupId: COPY, state: "requested", createdAt: AT };
 const copy = { id: COPY, createdAt: AT, sizeBytes: 10, compatibility: "supported", verification: "verified", protected: false };
-const preview = { backup: copy, scope: "entire-installation", applicationVersion: "0.2.0", schemaVersion: 62, attachments: 0, invalidatesCredentials: true, stopsManagedProcessesAndTests: true, needsOperatorOnHost: true };
+const preview = { backup: copy, scope: "entire-installation", applicationVersion: "0.2.0", schemaVersion: 63, attachments: 0, invalidatesCredentials: true, stopsManagedProcessesAndTests: true, needsOperatorOnHost: true };
 const overview = {
   policy: { destinations: [{ id: "default" }], intervalSeconds: null, retainCount: 1, retainDays: 1, maxBytes: 1, timeoutSeconds: 1, queueLimit: 1, networkActions: [] },
   schedule: { nextAt: null, lastOperation: null, error: null, retention: "idle" }, copies: [copy], operations: [],

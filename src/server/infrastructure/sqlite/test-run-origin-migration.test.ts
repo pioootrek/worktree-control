@@ -66,16 +66,16 @@ function origin(saved: TestRun, key: string): TestRunOrigin {
 }
 
 describe("schema step 62: test run origins", () => {
-  it("is the supported version with its name, checksum, structural step and fence coverage", () => {
-    expect([TEST_RUN_ORIGIN_VERSION, SUPPORTED_SCHEMA_VERSION]).toEqual([62, 62]);
+  it("is an explicit target below the supported 63, with its name, checksum, structural step and fence coverage", () => {
+    expect([TEST_RUN_ORIGIN_VERSION, SUPPORTED_SCHEMA_VERSION]).toEqual([62, 63]);
     expect(testRunOriginMigration.name).toBe("test-run-origins");
     expect(testRunOriginChecksum).toBe(createHash("sha256").update(`62\0test-run-origins\0${testRunOriginMigration.sql}`).digest("hex"));
     expect(structuralSteps(61, 62)).toEqual([{ version: 62, name: "test-run-origins", checksum: testRunOriginChecksum }]);
-    expect(SECURITY_COVERAGE.at(-1)).toMatchObject({ version: 62, tables: TEST_RUN_ORIGIN_TABLES });
+    expect(SECURITY_COVERAGE.find(step => step.version === 62)).toMatchObject({ version: 62, tables: TEST_RUN_ORIGIN_TABLES });
   });
 
   it("creates an empty origin table on a fresh database, recognised at 62 and refused at ceiling 61", () => {
-    const database = memory();
+    const database = memory(62);
     expect(inspectSchema(database)).toEqual({ version: 62, fresh: false });
     expect(database.prepare("SELECT count(*) FROM test_run_origins").pluck().get()).toBe(0);
     expect(database.prepare("SELECT name,checksum FROM schema_migrations WHERE version=62").get())
@@ -105,11 +105,11 @@ describe("schema step 62: test run origins", () => {
     const objects = () => database.prepare("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name").all() as { name: string }[];
     const before = contents(), structure = objects();
 
-    expect(() => initializeSchema(database, false, () => { throw new Error("interrupted 62"); })).toThrow("interrupted 62");
+    expect(() => initializeSchema(database, false, () => { throw new Error("interrupted 62"); }, { target: 62 })).toThrow("interrupted 62");
     expect([contents(), objects()]).toEqual([before, structure]);
     expect(inspectSchema(database).version).toBe(61);
 
-    initializeSchema(database, false, inspectSchema);
+    initializeSchema(database, false, inspectSchema, { target: 62 });
     expect(inspectSchema(database).version).toBe(62);
     const { schema_migrations: steps, ...rows } = contents(), { schema_migrations: oldSteps, ...oldRows } = before;
     expect(rows).toEqual(oldRows);
@@ -131,7 +131,7 @@ describe("schema step 62: test run origins", () => {
     ["an added column", "ALTER TABLE test_run_origins ADD COLUMN note TEXT"],
     ["no unique intent index", "DROP INDEX test_run_intent_key"],
   ])("refuses a schema-62 database with %s", (_label, sql) => {
-    const database = memory();
+    const database = memory(62);
     database.exec(sql);
     expect(() => inspectSchema(database)).toThrow(RECOGNITION);
   });
@@ -150,7 +150,7 @@ describe("schema step 62 on durable installations", () => {
 
     const store = new SqliteStateStore(path);
     try {
-      expect(store.schemaVersion()).toBe(62);
+      expect(store.schemaVersion()).toBe(63);
       expect(store.getTestRun(legacy.id)).toMatchObject({ phase: "passed", exitCode: 0 });
       expect(store.findTestRunByIdempotency("local-user", "legacy-key")?.id).toBe(legacy.id);
       expect(store.getTestRun(pending.id)?.phase).toBe("interrupted");
@@ -177,14 +177,14 @@ describe("schema step 62 on durable installations", () => {
     try {
       expect(store.findTestRunIntents("anonymous-installation", 0, "kept")).toEqual([{ ...value, runId: saved.id }]);
       const manifest = await createControllerBackup(store, backup, { applicationVersion: "test", attachmentDirectory: join(root, "attachments") });
-      expect(manifest.database.schemaVersion).toBe(62);
+      expect(manifest.database.schemaVersion).toBe(63);
     } finally { store.close(); }
 
     restoreControllerBackup(backup, target);
     await resumeFixtureSecurity(target);
     const restored = new SqliteStateStore(target);
     try {
-      expect(restored.schemaVersion()).toBe(62);
+      expect(restored.schemaVersion()).toBe(63);
       expect(restored.getTestRun(saved.id)?.phase).toBe("passed");
       expect(restored.findTestRunIntents("anonymous-installation", 0, "kept")).toEqual([{ ...value, runId: saved.id }]);
       const repeated = run(project.id, root);

@@ -46,9 +46,9 @@ const ROW = `INSERT INTO operation_idempotency(operation_id,principal,idempotenc
 const epoch = (database: Database.Database) => database.prepare("SELECT epoch FROM security_checkpoint WHERE singleton=1").pluck().get() as string;
 
 describe("schema step 55: fence coverage of the idempotency records", () => {
-  it("is an explicit target below the supported 62, with its name, checksum and structural step", () => {
-    // Step 62 is the supported version.
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(62);
+  it("is an explicit target below the supported 63, with its name, checksum and structural step", () => {
+    // Step 63 is the supported version.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(63);
     expect(IDEMPOTENCY_FENCE_VERSION).toBe(55);
     expect(schemaTarget(55)).toBe(55);
     expect(upgradeTarget(55)).toBe(55);

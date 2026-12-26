@@ -86,7 +86,7 @@ export const createBackups = (): FixtureBackups => ({
   schedule: { nextAt: null, lastOperation: null, error: null, retention: "idle" },
   copies: [backupCopy(2)], jobs: [], restores: [], keys: new Map(),
   remote: { ...remoteOf([]), enabled: false, destinationId: null }, archived: [],
-  holds: { applicationVersion: "0.3.0", schemaVersion: 62, attachments: 12 },
+  holds: { applicationVersion: "0.3.0", schemaVersion: 63, attachments: 12 },
   gone: false, now: () => Date.now(), override: null,
 });
 

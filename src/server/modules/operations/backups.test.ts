@@ -73,7 +73,7 @@ function fixture(options: { configured?: boolean; queryDeadlineMs?: number } = {
     async preview(backupId) {
       asked("preview", false);
       await hooks.verifying?.();
-      return answered({ backup: copy(backupId), scope: "entire-installation" as const, applicationVersion: "1.0.0", schemaVersion: 62, attachments: 0,
+      return answered({ backup: copy(backupId), scope: "entire-installation" as const, applicationVersion: "1.0.0", schemaVersion: 63, attachments: 0,
         invalidatesCredentials: true as const, stopsManagedProcessesAndTests: true as const, needsOperatorOnHost: true as const });
     },
     async restore({ backupId }, request, commit) {

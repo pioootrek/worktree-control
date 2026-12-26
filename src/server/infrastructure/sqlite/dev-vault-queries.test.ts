@@ -59,7 +59,7 @@ describe("vault SQLite atomicity and backup", () => {
     const { root, store, first, key, entry } = fixture();
     const backup = join(root, "backup"), restoredPath = join(root, "restored.sqlite3");
     const manifest = await createControllerBackup(store, backup, { applicationVersion: "test", attachmentDirectory: join(root, "attachments") });
-    expect(manifest.database.schemaVersion).toBe(62);
+    expect(manifest.database.schemaVersion).toBe(63);
     expect(readdirSync(backup).sort()).toEqual(["attachments", "manifest.json", "state.sqlite3"]);
     for (const file of ["state.sqlite3", "manifest.json"]) {
       const bytes = readFileSync(join(backup, file));

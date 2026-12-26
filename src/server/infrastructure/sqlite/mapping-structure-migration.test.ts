@@ -1,5 +1,5 @@
 // test-tier: heavy (durable SQLite migrations)
-import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { randomUUID } from "node:crypto";
 import { chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,7 +22,7 @@ import { SECURITY_COVERAGE, schemaTriggersAt, securityTriggersAt, STEP_TRIGGERS 
 import { rewindProjectMapping, rewindUpgradeMarker } from "./fixtures/schema-rewind";
 import { openStoreAt, openStoreAt49, RELEASED_SCHEMA_VERSION, schemaAt49 } from "./fixtures/released-schema";
 import { SqliteStateStore } from "./sqlite-state-store";
-import { RemoteVerificationQueries } from "./remote-verification-queries";
+import { legacyRemote } from "./fixtures/legacy-remote";
 import { maintainSqliteSecurityFence, quarantineAuthority } from "./security-maintenance";
 import { rebuildTable } from "./verification-project-migration";
 import { ProjectDirectoryQueries, type ProjectId, type RegistrationId, type RemoteIdentityId } from "./project-directory-queries";
@@ -83,9 +83,8 @@ function registrations(database: Database.Database): SqliteStateStore {
 }
 let ports = 4100;
 const registration = (store: SqliteStateStore, name = `app-${ports}`) => store.addProject({ name, repositoryPath: `/code/${name}-${ports}`, port: ports++, executable: "node", args: [] });
-/** The product's own provisioning path for remote identities. */
-const identities = (database: Database.Database) => new RemoteVerificationQueries(database);
-const identity = (database: Database.Database, id: string, name = id) => identities(database).saveRemoteProjectIdentity({ id, name, sourceRemote: "origin", status: "active" }, "local-cli");
+/** A remote identity as the retired provisioning wrote it: the same upsert. */
+const identity = (database: Database.Database, id: string, name = id, status: "active" | "revoked" = "active") => legacyRemote(database).identity(id, name, { status });
 const knowledgeProject = (database: Database.Database, id: string, status = "active") =>
   database.prepare("INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES(?,?,?,1,?,?)").run(id, id, status, AT, AT);
 /** A mapping change as a later act makes it: advance the clock, then set the parent with the new value. */
@@ -118,7 +117,7 @@ function installation() {
   const store = openStoreAt49(paths.databasePath);
   try {
     registration(store, "first"); registration(store, "second");
-    store.saveRemoteProjectIdentity({ id: "remote-a", name: "Remote A", sourceRemote: "origin", status: "active" }, "local-cli");
+    identity(ownedFixtureDatabase(store), "remote-a", "Remote A");
   } finally { store.close(); }
   return paths;
 }
@@ -160,8 +159,8 @@ const LOOSE_JOURNAL = "CREATE TABLE project_mapping_journal(sequence INTEGER PRI
 
 describe("schema step 51: project mapping structure", () => {
   it("pins step 51 and its coverage, and leaves steps 49 and 50 as they were", () => {
-    // Step 62 is the supported version.
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(62);
+    // Step 63 is the supported version.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(63);
     expect(projectMappingMigration).toMatchObject({ version: 51, name: "project-mapping-structure" });
     // Pinned: a change to the step's text is a visible edit here.
     expect(projectMappingChecksum).toBe("1c0afefd54f82635da94be7361bbe412ec76bbe49ff50a335ed8a248ea50bc85");
@@ -357,14 +356,14 @@ describe("step 51 stamping through the product's write paths (maintenance observ
     } finally { database.close(); }
   });
 
-  it("stamps a remote identity through its provisioning upsert and leaves the stamps on a repeated save", () => {
+  it("stamps a remote identity through the provisioning upsert of old releases and leaves the stamps on a repeated save", () => {
     const database = fresh51(observed());
     try {
       registration(registrations(database));
       identity(database, "remote-a");
       expect(stampOf(database, "remote_project_identities", "remote-a")).toEqual({ id: "remote-a", parent: null, incarnation: 2, version: 2 });
       // The upsert's update path (name and status) never touches the stamps.
-      identities(database).saveRemoteProjectIdentity({ id: "remote-a", name: "Renamed", sourceRemote: "origin", status: "revoked" }, "local-cli");
+      identity(database, "remote-a", "Renamed", "revoked");
       expect(database.prepare("SELECT name,status FROM remote_project_identities WHERE id='remote-a'").get()).toEqual({ name: "Renamed", status: "revoked" });
       expect(stampOf(database, "remote_project_identities", "remote-a")).toMatchObject({ incarnation: 2, version: 2 });
       expect(clock(database)).toBe(2);

@@ -98,10 +98,10 @@ function convert(database: Database.Database, plan = PLAN): string | null {
 }
 
 describe("schema step 57: owner accounts and the owner-continuity record", () => {
-  it("is an explicit target below the supported 62, with its name, checksum, structural step and the explicit upgrade target", () => {
+  it("is an explicit target below the supported 63, with its name, checksum, structural step and the explicit upgrade target", () => {
     expect(OWNER_CONTINUITY_VERSION).toBe(57);
-    // Step 62 is the supported version.
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(62);
+    // Step 63 is the supported version.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(63);
     expect(schemaTarget(57)).toBe(57);
     expect(upgradeTarget(57)).toBe(57);
     expect(() => schemaTarget(63)).toThrow("Unsupported schema target.");

@@ -19,6 +19,7 @@ import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
 import { hashFile } from "./backup-validation";
 import { SUPPORTED_SCHEMA_VERSION } from "./migration-registry";
+import { REMOTE_REGISTRATION_VERSION } from "./remote-registration-migration";
 import { MAPPING_CLOCK_MAX, projectMappingChecksum, projectMappingMigration } from "./mapping-structure-migration";
 import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup, type UpgradeBackupSource } from "./upgrade-maintenance";
 import {
@@ -30,6 +31,7 @@ import {
 } from "./mapping-upgrade-acts";
 import { parseKnowledgeProjectSnapshot } from "../../modules/knowledge/project-transfer-schema";
 import { exact, plain } from "./fixtures/exact-rows";
+import { legacyRemote } from "./fixtures/legacy-remote";
 import { openStoreAt49 } from "./fixtures/released-schema";
 import { legacyOwnerActor, legacyOwnerAuthority, seedLegacyOwner, seedLegacyOwnerKnowledge, TRUSTED_INSTALLATION } from "./fixtures/legacy-identity";
 
@@ -133,14 +135,14 @@ function installation(build?: (world: World) => void): AppPaths {
       register: name => store.addProject({ name, repositoryPath: `${SECRET_PATH}/${name}-${ports}`, port: ports++, executable: "node", args: [] }).id,
       project: name => seedLegacyOwnerKnowledge(store, owner.principalId, { name, permissions: ["knowledge:read", "knowledge:write"], at: PAST }).id,
       link: (project, registration) => { knowledge.setRuntimeLink(project, registration, store.getKnowledgeProject(project)!.revision, { idempotencyKey: randomUUID() }, owner); },
-      remote: (id, name = `Remote ${id}`) => { store.saveRemoteProjectIdentity({ id, name, sourceRemote: SECRET_REMOTE, status: "active" }, "local-cli"); return id; },
+      remote: (id, name = `Remote ${id}`) => { legacyRemote(ownedFixtureDatabase(store)).identity(id, name, { sourceRemote: SECRET_REMOTE }); return id; },
       worker: (id, status = "active") => {
         store.saveRemotePrincipal({ id: `${id}-principal`, kind: "worker", status }, "fixture");
-        store.saveRemoteWorker({ id, principalId: `${id}-principal`, name: `Worker ${id}`, status, lastContactAt: null }, "fixture");
+        legacyRemote(ownedFixtureDatabase(store)).worker(id, `${id}-principal`, `Worker ${id}`, status);
         return id;
       },
       bind: (worker, identity, registration, revoked = false) => {
-        store.saveRemoteWorkerProjectGrant({ workerId: worker, projectId: identity, localProjectId: registration, presetIds: ["node:test"], revokedAt: revoked ? PAST : null }, "fixture");
+        legacyRemote(ownedFixtureDatabase(store)).workerGrant(worker, identity, registration, ["node:test"], revoked ? PAST : null);
       },
       task: project => { knowledge.createTask(project, { title: "Fixture task", description: "Fixture body" }, { idempotencyKey: randomUUID() }, owner); },
     };
@@ -1183,22 +1185,32 @@ describe("project mapping: the operator's lines state only what is true", () => 
   });
 });
 
+/** The entries that apply at a schema version. */
+const storedAt = (version: number) => MAPPING_STORED_COLUMNS.filter(entry => version >= (entry.since ?? 0) && version < (entry.before ?? Infinity));
+
 describe("project mapping: storage classes of every value the pass reads", () => {
   it("lists every column it reads", () => {
+    // Step 63 changed two of the tables: their entries before and from it never apply together.
+    for (const version of [REMOTE_REGISTRATION_VERSION - 1, REMOTE_REGISTRATION_VERSION]) {
+      const applied = storedAt(version).flatMap(entry => entry.columns.map(([column]) => `${entry.table}.${column}`));
+      expect(new Set(applied).size).toBe(applied.length);
+    }
     const listed = MAPPING_STORED_COLUMNS.flatMap(entry => entry.columns.map(([column, rule]) => `${entry.table}.${column}:${rule}`));
-    expect(new Set(listed).size).toBe(listed.length);
+    expect(listed.filter((entry, index) => listed.indexOf(entry) !== index)).toEqual(["remote_workers.id:text", "remote_workers.name:text", "remote_workers.status:text", "remote_verification_requests.id:text"]);
+    expect(listed).toEqual(expect.arrayContaining(["remote_workers.principal_id:text", "remote_workers.principal_id:text_or_null",
+      "remote_verification_requests.project_id:text", "remote_verification_requests.identity_project_id:text_or_null"]));
     for (const required of ["knowledge_project_runtime_links.linked_at:text", "remote_worker_project_grants.revoked_at:text_or_null", "projects.incarnation:integer",
       "project_mapping_journal.recorded_at:text", "project_mapping_clock.value:integer", "remote_principals.kind:text", "principal_credentials.status:text"]) expect(listed).toContain(required);
   });
 
   /** Every listed column, one corrupted value at a time, in a table recreated without constraints (the pass itself, at 51). */
   const BAD: Readonly<Record<string, readonly string[]>> = { text: ["X'00ff'", "7", "1.5"], text_or_null: ["X'00ff'", "7"], integer: ["X'00ff'", "'1'", "1.0"] };
-  const CORRUPTIONS = MAPPING_STORED_COLUMNS.flatMap(entry => entry.columns.flatMap(([column, rule]) => BAD[rule].map(value => [entry.table, column, rule, value] as const)));
+  const CORRUPTIONS = storedAt(51).flatMap(entry => entry.columns.flatMap(([column, rule]) => BAD[rule].map(value => [entry.table, column, rule, value] as const)));
   it.each(CORRUPTIONS)("refuses %s.%s (%s) holding %s", (table, column, rule, value) => {
     const database = memory();
     try {
       const columns = (database.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>).map(entry => entry.name);
-      const rules = new Map(MAPPING_STORED_COLUMNS.filter(entry => entry.table === table).flatMap(entry => entry.columns.map(([name, kind]) => [name, kind] as const)));
+      const rules = new Map(storedAt(51).filter(entry => entry.table === table).flatMap(entry => entry.columns.map(([name, kind]) => [name, kind] as const)));
       database.exec(`DROP TABLE "${table}"`);
       database.exec(`CREATE TABLE "${table}"(${columns.map(name => `"${name}"`).join(",")})`);
       const good = (name: string) => rules.get(name) === "integer" ? (name === "singleton" ? "1" : "0") : rules.get(name) === "text" ? "'x'" : "NULL";
@@ -1219,7 +1231,7 @@ describe("project mapping: storage classes of every value the pass reads", () =>
     w.remote("remote-a"); w.worker("worker-a"); w.bind("worker-a", "remote-a", linked);
     return { linked, knowledge };
   });
-  const INSPECTED = MAPPING_STORED_COLUMNS.filter(entry => !entry.mapped && ["projects", "remote_project_identities", "knowledge_projects", "knowledge_project_runtime_links",
+  const INSPECTED = storedAt(49).filter(entry => !entry.mapped && ["projects", "remote_project_identities", "knowledge_projects", "knowledge_project_runtime_links",
     "remote_worker_project_grants", "remote_workers", "remote_principals", "dev_environment_vaults", "knowledge_history", "knowledge_project_grants", "principal_credentials", "knowledge_tasks"].includes(entry.table))
     .flatMap(entry => entry.columns.filter(([, , onlyMapped]) => !onlyMapped).map(([column]) => [entry.table, column] as const));
   it.each(INSPECTED)("refuses a BLOB in %s.%s through inspect, with no plan written and nothing changed", async (table, column) => {
