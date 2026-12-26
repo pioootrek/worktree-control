@@ -165,6 +165,14 @@ export class RestoreOperations {
       const previous = readRecord(handoffPath(this.database), handoffSchema);
       if (previous?.state === "failed" || previous?.state === "interrupted") finishControllerRestoreRequest(this.database, previous.actor, previous.operationId, previous.state);
       const actor: RestoreActor = { actorId: ownerKey(owner), backupId, idempotencyKey: key };
+      // The records are filed by name, and full authority had other names before an upgrade or a change of mode.
+      // What this caller already restored under the key is the answer; replacing the data again would lose what came since.
+      const done = findControllerRestoreRequest(this.database, value => value.state === "verified" && value.actor.idempotencyKey === key && value.actor.actorId !== actor.actorId && ownsRecord(owner, value.actor.actorId));
+      if (done) {
+        if (done.backupId !== backupId) throw new RestoreRequestError("conflict", "Restore idempotency key conflicts with a different request.");
+        await commit();
+        return restoreStatus(done);
+      }
       const status = await requestControllerRestore(this.database, actor.actorId, { backupId, idempotencyKey: key, confirmation: RESTORE_CONFIRMATION }, {
         authorize: () => this.backups.assertAdmission(), resolveBackup: id => this.backups.catalog.path(id), commit,
       }, () => this.backups.verifyCopy(backupId, signal));

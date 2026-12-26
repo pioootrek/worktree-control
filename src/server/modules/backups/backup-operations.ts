@@ -259,12 +259,13 @@ export class BackupOperations {
     this.active = this.admission.outside(() => this.execute(operation, requester)).finally(() => { this.active = null; this.requesters.delete(operation.operationId); this.pump(); });
   }
   private async execute(operation: Operation, requester: BackupRequester | undefined): Promise<void> {
+    // The request ended when it was accepted. Its principal must still hold the permission now.
+    const decide = () => { if (requester !== "scheduler" && (!requester || !this.deps.permitted(requester))) throw new BackupError("backup_forbidden", 403); };
     try {
       // Current authority and the size estimate are read in one admitted phase; contention waits, never retries a backup.
       const estimate = await admitWithRetry(this.admission, () => {
         if (!requester || this.deps.maintenance()) throw new BackupError("backup_busy");
-        // The request ended when it was accepted. Its principal must still hold the permission now.
-        if (requester !== "scheduler" && !this.deps.permitted(requester)) throw new BackupError("backup_forbidden", 403);
+        decide();
         return this.deps.estimateBytes();
       }, { reserved: true });
       operation.state = "running"; this.save();
@@ -276,8 +277,9 @@ export class BackupOperations {
       const available = disk.bavail * disk.bsize;
       if (available < estimate + 16 * 1024 ** 2) throw new BackupError("backup_limit", 400, { reason: "filesystem_space", current: 0, required: estimate + 16 * 1024 ** 2, maximum: available });
       // Only initiation needs admission; the gate holds providers off until the driver's copy settles.
+      // Other work ran since the estimate, so the admission that starts the copy decides again.
       const source = { backup: (destination: string, options?: { progress: () => number }) => admitWithRetry(this.admission,
-        () => ({ pending: this.deps.source.backup(destination, options) }), { reserved: true }).then(({ pending }) => pending) };
+        () => { decide(); return { pending: this.deps.source.backup(destination, options) }; }, { reserved: true }).then(({ pending }) => pending) };
       const manifest = await createControllerBackup(source, operation.destination, { applicationVersion: this.deps.applicationVersion, attachmentDirectory: this.deps.attachmentDirectory, maxBytes: this.policy.maxBytes - current, deadline, now: this.now });
       operation.manifestHash = recordHash(manifest); operation.state = "succeeded"; operation.error = null;
     } catch (error) {

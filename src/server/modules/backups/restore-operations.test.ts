@@ -435,6 +435,40 @@ describe("handoffs of released versions", () => {
   });
 });
 
+describe("a restore that full authority already made under an earlier name", () => {
+  /** The finished request, as the socket, a token over HTTP, the offline CLI or another mode recorded it. */
+  function finished(f: Fixture, actorId: string, state: string, key = "restore-one", backupId = f.backupId) {
+    mkdirSync(`${f.database}.restore-requests`, { mode: 0o700, recursive: true });
+    const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex"), operationId = randomUUID(), source = join(f.policy.directory!, backupId);
+    const payload = { formatVersion: 1, operationId, actor: { actorId, backupId, idempotencyKey: key }, createdAt: "2026-10-08T06:38:00.000Z", source, manifestHash: digest(readFileSync(join(source, "manifest.json"))), state };
+    writeFileSync(join(`${f.database}.restore-requests`, `${digest(JSON.stringify([actorId, key]))}.json`), JSON.stringify({ payload, sha256: digest(JSON.stringify(payload)) }), { mode: 0o600 });
+    return operationId;
+  }
+  it.each([["local-admin", INSTALLATION], ["local-admin", OPERATOR], ["installation:3b241101-e2bb-4255-8caf-4136c566a962", INSTALLATION], ["installation", OPERATOR], ["operator", INSTALLATION]] as const)("of %s answers for its key and starts nothing: %o", async (actorId, owner) => {
+    const f = await fixture(), operationId = finished(f, actorId, "verified"), files = f.requestFiles(), commit = vi.fn(noCommit);
+    expect(await f.restores.accept(f.request(owner), commit)).toEqual({ operationId, backupId: f.backupId, state: "verified", createdAt: "2026-10-08T06:38:00.000Z" });
+    expect(commit).toHaveBeenCalledOnce();
+    f.restores.launch(operationId); f.restores.launch(); await Promise.resolve();
+    expect(f.enterMaintenance).not.toHaveBeenCalled(); expect(existsSync(f.handoff)).toBe(false); expect(f.requestFiles()).toEqual(files); expect(f.projects()).toEqual(live);
+    // The caller's last decision still counts, and the controller goes on accepting.
+    await expect(f.restores.accept(f.request(owner), async () => { throw new Error("refused"); })).rejects.toThrow("refused");
+    expect((await f.restores.accept(f.request(owner, "another-key"), noCommit)).state).toBe("requested");
+  });
+  it("refuses the key for another copy", async () => {
+    const f = await fixture(), other = await f.make("other"); finished(f, "local-admin", "verified");
+    await expect(f.restores.accept(f.request(INSTALLATION, "restore-one", other), noCommit)).rejects.toMatchObject({ code: "conflict" });
+    expect(existsSync(f.handoff)).toBe(false); expect(f.requestFiles()).toHaveLength(1);
+  });
+  it("lets a new attempt follow one that ended without a restore, and tells an account nothing", async () => {
+    for (const state of ["failed", "interrupted"]) {
+      const f = await fixture(), former = finished(f, "local-admin", state), accepted = await f.restores.accept(f.request(), noCommit);
+      expect(accepted.state).toBe("requested"); expect(accepted.operationId).not.toBe(former);
+    }
+    const f = await fixture({ mode: "better-auth" }), former = finished(f, "local-admin", "verified"), accepted = await f.restores.accept(f.request(ALICE), noCommit);
+    expect(accepted.state).toBe("requested"); expect(accepted.operationId).not.toBe(former);
+  });
+});
+
 describe("request files of released versions", () => {
   // Byte for byte what 0.1.0, 0.1.1 and 0.2.0 published: the private socket, the installation token over HTTP and the offline CLI.
   it.each(["local-admin", "installation:3b241101-e2bb-4255-8caf-4136c566a962", "local-uid:1000"])("of %s are read in every state, by full authority alone", async actorId => {

@@ -364,6 +364,15 @@ describe("the stored principal of an accepted copy", () => {
     f.setMode("better-auth"); f.operations.create(account("bob"), "next"); await f.operations.drain();
     expect(f.operations.status({ requester: account("bob"), key: "next" }).state).toBe("succeeded");
   });
+  it.each(Object.keys(lost))("starts no copy when, after the estimate, %s", async name => {
+    const f = fixture(), { owner, from, lose } = lost[name]!; f.setMode(from);
+    createAdminAccount(f.store, "alice"); createAdminAccount(f.store, "bob");
+    const backup = vi.spyOn(f.store, "backup"), estimate = f.deps.estimateBytes;
+    vi.spyOn(f.deps, "estimateBytes").mockImplementationOnce(() => { const bytes = estimate(); queueMicrotask(() => lose(f)); return bytes; });
+    f.operations.create(owner, "copy"); await f.operations.drain();
+    expect(f.deps.estimateBytes).toHaveBeenCalledOnce(); expect(backup).not.toHaveBeenCalled(); expect(copiesIn(f)).toEqual([]);
+    expect(f.operations.status({ requester: owner, key: "copy" })).toMatchObject({ state: "failed", error: "backup_failed" });
+  });
   it("makes no copy for an account that never held the permission", async () => {
     const f = fixture(); f.setMode("better-auth"); createHumanAccount(f.store, "carol");
     for (const id of ["carol", "nobody"]) { f.operations.create(account(id), "copy"); await f.operations.drain(); expect(f.operations.status({ requester: account(id), key: "copy" }).state).toBe("failed"); }

@@ -280,4 +280,20 @@ describe("optional installation transfer", () => {
       await restarted.drain();
     } finally { await restarted.close(); }
   });
+  it("keeps the receipts of retired copies, in memory and on disk, when a re-upload is refused", async () => {
+    const f = fixture(); const copy = f.operations.create(INSTALLATION, "copy"); await f.operations.drain(); await f.operations.close();
+    const path = join(f.operations.recordDirectory, "remote.json"); rebind(path, "a".repeat(64), "c".repeat(64), 1);
+    // A confirmed copy of the new repository whose files and local record are gone: what a re-upload makes room from.
+    const ledger = readRecord(path, z.any()), retired = `backup-${crypto.randomUUID()}`;
+    ledger.receipts.push({ ...ledger.archives[0].receipts[0], backupId: retired }); writeRecord(path, ledger);
+    const restarted = new BackupOperations(backupPolicySchema.parse({ ...f.policy, intervalSeconds: null }), { ...f.deps, remoteTransport: { ...f.transport, destinationId: "c".repeat(64) } });
+    const known = () => restarted.remote.status().transfers.map(transfer => transfer.backupId);
+    try {
+      const before = readFileSync(path), status = restarted.remote.status(); expect(known()).toEqual([retired]);
+      expect(() => restarted.remote.reupload(copy.backupId, () => { throw new Error("refused"); })).toThrow("refused");
+      expect(restarted.remote.status()).toEqual(status); expect(readFileSync(path)).toEqual(before);
+      restarted.remote.reupload(copy.backupId); await restarted.drain();
+      expect(known()).toEqual([copy.backupId]);
+    } finally { await restarted.close(); }
+  });
 });

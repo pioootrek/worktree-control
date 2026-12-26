@@ -75,10 +75,9 @@ export class RemoteBackups {
   /** Only server-recorded, successful copies in the configured catalog are eligible. */
   record(backupId: string, manifestHash: string, dataAt: string): void {
     if (!this.transport || this.ledger!.receipts.some(receipt => receipt.backupId === backupId)) return;
-    this.compact();
-    this.assertCapacity();
     const manifest = this.deps.catalog.manifest(backupId);
     if (recordHash(manifest) !== manifestHash) throw new BackupError("backup_invalid");
+    this.makeRoom();
     this.ledger!.receipts.push({ backupId, manifestHash, manifestSha256: hashFile(join(this.deps.catalog.path(backupId), "manifest.json")).sha256, dataAt, sizeBytes: manifest.database.size + manifest.attachments.reduce((sum, file) => sum + file.size, 0), state: "pending", attempts: 0, nextAt: this.deps.now(), confirmedAt: null, snapshotId: null, error: null, retryGeneration: 0 });
     this.save();
   }
@@ -105,8 +104,7 @@ export class RemoteBackups {
     if (archived.some(receipt => receipt.manifestHash !== original.manifestHash || receipt.manifestSha256 !== original.manifestSha256 || receipt.dataAt !== original.dataAt)) throw new BackupError("backup_invalid");
     const manifest = this.deps.catalog.manifest(backupId);
     if (recordHash(manifest) !== original.manifestHash || hashFile(join(this.deps.catalog.path(backupId), "manifest.json")).sha256 !== original.manifestSha256) throw new BackupError("backup_invalid");
-    this.compact(); this.assertCapacity();
-    commit();
+    this.makeRoom(commit);
     this.ledger!.receipts.push({ ...original, state: "pending", attempts: 0, nextAt: this.deps.now(), confirmedAt: null, snapshotId: null, error: null, retryGeneration: 0, reconciliation: { passes: 0, readReservedBytes: 0, proofs: [] } });
     this.save(); this.tick(); return this.transfer(backupId);
   }
@@ -180,6 +178,13 @@ export class RemoteBackups {
     this.save();
   }
   private save(): void { if (!this.ledger) return; try { writeRemoteLedger(this.path, this.ledger); } catch { this.persistenceFailed = true; throw new BackupError("backup_failed", 503); } }
+  /** Room for one more transfer. A refusal, also by `commit`, keeps every receipt. */
+  private makeRoom(commit: () => void = () => undefined): void {
+    const receipts = this.ledger!.receipts;
+    this.compact();
+    try { this.assertCapacity(); commit(); }
+    catch (error) { this.ledger!.receipts = receipts; throw error; }
+  }
   /** In memory; the save of the change that needed the room makes it durable. */
   private compact(): void {
     if (!this.transport || !this.ledger || !this.deps.directory) return;

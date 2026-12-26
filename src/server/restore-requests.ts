@@ -161,11 +161,11 @@ function* requests(databasePath: string, repairAlias = true): Generator<{ path: 
 }
 
 /** The newest recorded request `matches` accepts; no database opens. The caller has authorized the read. */
-export function findControllerRestoreRequest(databasePath: string, matches: (request: { operationId: string; actor: RestoreActor; source: string }) => boolean): RestoreRequestStatus | null {
+export function findControllerRestoreRequest(databasePath: string, matches: (request: Pick<Record, "operationId" | "actor" | "source" | "state">) => boolean): RestoreRequestStatus | null {
   let found: Record | null = null;
   // A visible journal rename can precede a failed directory fsync. Only the
   // locked executor acknowledges completion and repairs a missing receipt.
-  for (const { record } of requests(databasePath)) if (matches({ operationId: record.operationId, actor: record.actor, source: record.source }) && (!found || record.createdAt > found.createdAt)) found = record;
+  for (const { record } of requests(databasePath)) if (matches(record) && (!found || record.createdAt > found.createdAt)) found = record;
   return found && status(found);
 }
 
