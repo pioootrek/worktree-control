@@ -13,7 +13,6 @@ import { tokenModeIdentity } from "@/server/infrastructure/sqlite/fixtures/token
 import { WorkerRecoveryService, type WorkerReceipt } from "@/server/modules/remote-verification";
 import { RECOVERY_STATE_MACHINE_ACTOR, recoveryStateMachinePort } from "@/server/modules/remote-verification/fixtures/recovery-authority";
 import { resolveAppPaths } from "@/server/paths";
-import { authenticateOfflineActor } from "./offline-actor";
 import { loadRemoteVerificationConfig, readRemoteWorkerToken, remoteVerificationConfigSchema, runRemoteVerificationCommand } from "./remote-verification";
 
 const roots: string[] = [];

@@ -1,9 +1,9 @@
 import { resolveAppPaths } from "../server/paths";
 import {
-  parseRemoteInput, REMOTE_INVALID_INPUT, remoteMutationIds, type RemoteInput, type RemoteMutationId, type RemoteOperationId,
+  parseRemoteInput, REMOTE_INVALID_INPUT, remoteMutationIds, type RemoteInput, type RemoteOperationId,
 } from "../shared/contracts/remote-operations";
 import { decodeRemoteResult, REMOTE_LOGS_BYTES, type RemoteResult } from "../shared/contracts/remote-results";
-import { knowledgeInputRefusal, runLifecycleMutation, runOnlineRead, type ThreadsCreateOutput } from "./session-describe";
+import { knowledgeInputRefusal, runLifecycleMutation, runOnlineRead, type RemoteMutationId, type ThreadsCreateOutput } from "./session-describe";
 
 export const REMOTE_VERIFICATION_USAGE = "Usage: remote-verification submit PROJECT_ID --worker ID --commit SHA --preset ID [--idempotency-key KEY]"
   + " | status REQUEST_ID | logs REQUEST_ID | cancel REQUEST_ID [--idempotency-key KEY]"

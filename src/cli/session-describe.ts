@@ -2,7 +2,7 @@ import type { TestRunMutationId } from "../shared/contracts/test-run-operations"
 import type { SystemMutationId } from "../shared/contracts/system-operations";
 import type { BackupMutationId } from "../shared/contracts/backup-operations";
 import type { UserBackupMutationId } from "../shared/contracts/user-backup-operations";
-import type { RemoteMutationId } from "../shared/contracts/remote-operations";
+import type { remoteMutationIds } from "../shared/contracts/remote-operations";
 import type { VaultMutationId } from "../shared/contracts/vault-operations";
 import type { ProjectTransferId } from "../shared/contracts/project-transfer";
 import type { ConfigurationMutationId } from "../shared/contracts/configuration-operations";
@@ -913,6 +913,8 @@ export async function runKnowledgeOperation(request: KnowledgeOperationRequest, 
     return runtime.runner.readRelease(registered, context, input, options);
   } }, paths, output.write);
 }
+
+export type RemoteMutationId = (typeof remoteMutationIds)[number];
 
 /** Trusted composition seams of the offline provider administration, as `auth provider` has them; never parsed from user input. */
 export type AccountProviderSeams = Pick<AuthenticationAdministrationOptions, "loadProvider" | "onInvalidation" | "drainTimeoutMs">;
