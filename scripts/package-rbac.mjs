@@ -2061,6 +2061,8 @@ const userBackupEvidence = { worker: [], offline: [], roles: null };
 /** D3-11: the nine installation backup tools, in operation-ID order. None is `M†`; the offline-only rebind has no tool. */
 const BACKUP_TOOLS = ["backup_create", "backup_monitor", "backup_overview", "backup_preview", "backup_remote_retry", "backup_remote_reupload", "backup_remote_status", "backup_restore", "backup_status"];
 const BACKUP_OFFLINE_ONLY = "backup.remote_rebind", BACKUP_OPERATIONS = [...BACKUP_TOOLS.map(name => name.replace("_", ".")), BACKUP_OFFLINE_ONLY];
+/** The request key of the public release's own copy. */
+const RELEASED_COPY_KEY = "released-0.1.1-copy";
 /** A syntactically valid copy ID that names no copy of the fixture. */
 const MISSING_COPY = "backup-00000000-0000-4000-8000-000000000000";
 /** D3-11 installed evidence: no ID and no path enters it. */
@@ -3244,8 +3246,9 @@ async function userBackupRoles({ admin, reader }, projectId) {
  * D3-11, the installation backups in better-auth: the permission alone decides who reads and who asks for a copy, and
  * the operator's `--backup-ui-actions` limits the network beside it. No answer names a path of this host. The restore
  * itself, with the way back through the fence, runs on an installation of its own in package-smoke.mjs.
+ * `releasedKey` is the key of the one copy the public release made here before the upgrade, or null without one.
  */
-async function backupRoles({ admin, reader }) {
+async function backupRoles({ admin, reader }, releasedKey) {
   const label = "backups/better-auth", target = join(root, "installed-backups"), confirmation = "replace-entire-installation";
   const call = jar => (operation, input, key) => jar.call(`/api/operations/${operation}`, input, key ? { "Idempotency-Key": key } : {});
   const human = call(reader.jar), administrator = call(admin), operator = (...args) => json(currentCli, ["backup", ...args]);
@@ -3253,7 +3256,13 @@ async function backupRoles({ admin, reader }) {
   await start(currentCli, currentRoot, undefined, ["--backup-dir", target, "--backup-ui-actions", "create"]);
   try {
     const empty = testRunValue(await administrator("backup.overview", {}), `${label}: the admin's overview`);
-    assert.deepEqual([empty.copies, empty.operations, empty.policy.destinations, empty.policy.networkActions], [[], [], [{ id: "default" }], ["create"]], `${label}: no copy yet`);
+    assert.deepEqual([empty.copies, empty.policy.destinations, empty.policy.networkActions], [[], [{ id: "default" }], ["create"]], `${label}: no copy yet`);
+    // The request history is a record beside the database, so the released one outlives the upgrade. Its name for the local operator still answers to the key.
+    assert.deepEqual(empty.operations.map(entry => entry.state), releasedKey ? ["succeeded"] : [], `${label}: only the released request is in the history`);
+    if (releasedKey) {
+      assert.deepEqual(await operator("status", "--idempotency-key", releasedKey, "--request", "create"), { kind: "create", ...empty.operations[0] }, `${label}: the operator finds the released request by its key`);
+      assert.deepEqual(await administrator("backup.status", { idempotencyKey: releasedKey, request: "create" }), { status: 404, body: operationRefusal("backup_not_found", "not_found", 404, "none") }, `${label}: an account does not own the released request`);
+    }
     for (const [operation, input] of [["backup.overview", {}], ["backup.monitor", {}], ["backup.remote_status", {}], ["backup.preview", { backupId: MISSING_COPY }], ["backup.status", { operationId: MISSING_TOKEN }]]) {
       assert.deepEqual(await human(operation, input), denied, `${label}: ${operation} without backups:manage`);
     }
@@ -3285,7 +3294,8 @@ async function backupRoles({ admin, reader }) {
     assert(!JSON.stringify([created, done, preview, seen]).includes(root), `${label}: no answer names a path of this host`);
   } finally { await stop(); }
   backupEvidence.roles = { callers: ["human without backups:manage (cookie)", "human admin (cookie)", "operator (CLI)"], copy: "created, previewed and read by its account", unpermitted: "every operation refused, no request recorded",
-    networkPolicy: "restore not allowed: backup_policy", hostPath: "refused from an account, in no answer", replayed: ["backup.create"] };
+    networkPolicy: "restore not allowed: backup_policy", hostPath: "refused from an account, in no answer", replayed: ["backup.create"],
+    releasedHistory: releasedKey ? "one request of the public release kept, found by the operator's key" : "none in this lane" };
 }
 /**
  * D3-8a, the roles in better-auth, with the clients of {@link testRunRoles}: without a role nothing is visible, a reader
@@ -4687,7 +4697,7 @@ try {
     oldBackup = join(root, "home", "worktree-control-backups", "0.1.1-before-0.2.0");
     await mkdir(join(root, "home")); await chmod(join(root, "home"), 0o750);
     await step("public-0.1.1-application-backup-under-private-parent", async () => {
-      const manifest = await json(oldCli, ["backup", "create", oldBackup]);
+      const manifest = await json(oldCli, ["backup", "create", oldBackup, "--idempotency-key", RELEASED_COPY_KEY]);
       assert.equal(manifest.database.schemaVersion, PUBLIC_BASELINE.schema);
     });
   }
@@ -5440,7 +5450,7 @@ try {
   });
   await step("vault-by-role-and-key-recovery-through-a-restart", () => vaultRoles(signedIn, { projectId: project.projectId, registrationId: project.id }));
   await step("export-schedule-by-role-and-its-suspension", () => userBackupRoles(signedIn, project.projectId));
-  await step("installation-backup-by-permission-and-network-policy", () => backupRoles(signedIn));
+  await step("installation-backup-by-permission-and-network-policy", () => backupRoles(signedIn, oldBackup ? RELEASED_COPY_KEY : null));
   await step("installed-public-integrated-totp-replay-and-durable-budget", async () => {
     await start(); const enrollment = cookieJar();
     assert.equal((await enrollment.call("/api/auth/sign-in/email", { email: HUMAN_EMAIL, password: humanPassword })).body.authenticated, true);
