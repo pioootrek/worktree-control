@@ -1,3 +1,5 @@
+import { verbFirst } from "./verb-first";
+
 /** One line per real top-level command; detailed options live in each command's usage and the docs. */
 export const CLI_HELP = [
   "Usage: worktree-control <command> [options]   (alias: wtc)",
@@ -190,7 +192,10 @@ export function removedCommandRefusal(args: readonly string[]): string | null {
   if (command === "project") return Object.prototype.hasOwnProperty.call(REMOVED_PROJECT_ACTIONS, action) ? REMOVED_PROJECT_ACTIONS[action]! : PROJECT_REMOVED;
   if (command === "backup" && action === "user-cleanup") return USER_CLEANUP_REMOVED;
   if (command === "backup" && Object.hasOwn(REMOVED_BACKUP_ACTIONS, action)) return REMOVED_BACKUP_ACTIONS[action]!;
-  if (command === "remote-verification" && Object.hasOwn(REMOVED_REMOTE_VERIFICATION_ACTIONS, action)) return REMOVED_REMOTE_VERIFICATION_ACTIONS[action]!;
+  if (command === "remote-verification") {
+    const [verb = ""] = verbFirst(args.slice(1));
+    return Object.hasOwn(REMOVED_REMOTE_VERIFICATION_ACTIONS, verb) ? REMOVED_REMOTE_VERIFICATION_ACTIONS[verb]! : null;
+  }
   if (command === "mcp" && action === "diagnostics") return MCP_DIAGNOSTICS_REMOVED;
   return null;
 }
