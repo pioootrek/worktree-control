@@ -8,6 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { waitFor } from "./controller-fixture";
+import type { RemoteResult } from "../../src/shared/contracts/remote-results";
 import type { WorkerRecoveryAudit, WorkerRecoveryProvenance } from "../../src/server/modules/remote-verification/recovery-contracts";
 
 export const recoveryRepository = resolve(import.meta.dirname, "../..");
@@ -26,18 +27,17 @@ export const RECOVERY_INSPECT_REFUSAL = "Nieprawidłowe lub nieaktywne poświadc
 export const RECOVERY_RECONCILE_REFUSAL = "owner_session_required";
 
 /**
- * Source modules for the credential-free journal read, the synthetic agent seed and its historical token.
+ * Source modules for the credential-free journal read.
  * They need the `@/` alias of the integration config; fail with a fixture code, never a skip.
  */
 async function sourceModules() {
   try {
-    const [paths, lock, inspection, host, worker, agents, tokens] = await Promise.all([
+    const [paths, lock, inspection, host, worker] = await Promise.all([
       import("../../src/server/paths"), import("../../src/server/controller-lock"),
       import("../../src/server/infrastructure/sqlite/remote-connection-inspection"), import("../../src/server/infrastructure/git/remote-worker-recovery"),
-      import("../../src/server/modules/remote-verification/remote-worker"), import("./synthetic-agents"), import("./legacy-agent-tokens")]);
+      import("../../src/server/modules/remote-verification/remote-worker")]);
     return { resolveAppPaths: paths.resolveAppPaths, acquireControllerLock: lock.acquireControllerLock, openRemoteRecoveryInspection: inspection.openRemoteRecoveryInspection,
-      LinuxWorkerRecoveryHost: host.LinuxWorkerRecoveryHost, hasUnconfirmedRemoteExecution: worker.hasUnconfirmedRemoteExecution, seedSyntheticAgents: agents.seedSyntheticAgents,
-      issueLegacyAgentTokens: tokens.issueLegacyAgentTokens };
+      LinuxWorkerRecoveryHost: host.LinuxWorkerRecoveryHost, hasUnconfirmedRemoteExecution: worker.hasUnconfirmedRemoteExecution };
   } catch { throw new Error("fixture_source_modules_unavailable_check_vitest_alias"); }
 }
 
@@ -104,12 +104,9 @@ export class RecoveryMcp {
 
 export class RecoveryInstallation {
   installationToken = "";
-  /** Broker only: the synthetic scoped agent that submits and reads; it holds no installation authority. */
-  agentPrincipalId = "";
-  private agentToken = "";
-  /** The local registration ID, which the remote mapping (`localProjectId`) and the legacy runtime tools address. */
+  /** The local registration ID, which the mapping of a worker (`localProjectId`) and the runtime tools address. */
   projectId = "";
-  /** The parent project `projects create` made with that registration (D3-3b); never the registration ID. */
+  /** The project `projects create` made with that registration; the broker's is what a submission and the worker's mapping name. */
   parentProjectId = "";
   private current?: OwnedChild;
   private generation = 0;
@@ -141,38 +138,17 @@ export class RecoveryInstallation {
     return { code: result.code, exact: result.stdout === "" && lines.at(-1) === expected };
   }
   /**
-   * Token mode with the installation token only (D3-1a). The installation provisions
-   * as the already supported installation authority. The broker also gets one
-   * synthetic agent, seeded into its fresh store before any other principal, to
-   * which provisioning grants only remote submit/read. Its one historical token
-   * is written in the same stopped pass, before any controller start, by the
-   * broker's current installation actor through the store writer
-   * (`legacy-agent-tokens.ts`): the token administration was removed (D3-1c).
-   * The worker imports the broker's worker principal without callers.
+   * A stopped installation in token mode with its own installation token and
+   * one project with a registration. The broker registers its worker once it
+   * runs (`registerWorker`).
    */
-  async provision(workerPrincipalId?: string) {
+  async provision() {
     await mkdir(this.root, { mode: 0o700 }); await mkdir(join(this.root, "home"), { mode: 0o700 });
     const generated = JSON.parse((await this.cli(["auth", "token", "generate"])).stdout) as { token?: unknown };
     if (typeof generated.token !== "string" || !generated.token.startsWith("wsi_")) throw new Error("fixture_installation_token_missing");
     this.installationToken = generated.token;
     const mode = JSON.parse((await this.cli(["auth", "mode", "set", "token"])).stdout) as { configuredMode?: unknown };
     if (mode.configuredMode !== "token") throw new Error("fixture_token_mode_required");
-    if (!workerPrincipalId) {
-      if (this.current) throw new Error("fixture_agent_setup_requires_stopped_controller");
-      const { seedSyntheticAgents, issueLegacyAgentTokens } = await sourceModules();
-      const directories = { data: join(this.root, "data"), state: join(this.root, "state") };
-      const [agentPrincipalId] = seedSyntheticAgents(directories.data, directories.state, 1);
-      if (!agentPrincipalId) throw new Error("fixture_agent_seed_failed");
-      this.agentPrincipalId = agentPrincipalId;
-      // The CLI token issue left in D3-1c and the whole identity command with its last action in D3-3b: it is
-      // refused before any path or lock, even for the installation itself.
-      const retired = await this.cli(["identity", "issue-agent-token", "--principal-id", this.agentPrincipalId, "--label", "CLI recovery submitter"], true);
-      if (retired.code === 0 || retired.stdout !== "" || !retired.stderr.includes("The identity command was removed.")) throw new Error("fixture_retired_token_issue_not_refused");
-      // Only this fixture's own fresh directories, under the controller lock, as the installation token generated above.
-      const [issued] = issueLegacyAgentTokens(directories, this.installationToken, [{ principalId: this.agentPrincipalId, label: "CLI recovery submitter" }], "remote-recovery");
-      if (!issued || issued.principalId !== this.agentPrincipalId || !issued.token.startsWith(`wts_${issued.credentialId}_`)) throw new Error("fixture_agent_token_mismatch");
-      this.agentToken = issued.token;
-    }
     // The operator's offline `projects create` (project.create with its first registration) under this controller's
     // lock; `project add` was removed without an alias (D3-3b). The `none` preset is never probed or started here.
     const created = JSON.parse((await this.cli(["projects", "create", "--name", "Recovery fixture", "--repository", this.fixture.human,
@@ -188,14 +164,12 @@ export class RecoveryInstallation {
       || registration?.registrationId !== made.registrationId || registration.name !== "Recovery fixture" || registration.port !== this.httpPort) throw new Error("fixture_registration_mismatch");
     this.projectId = made.registrationId;
     this.parentProjectId = created.project.projectId;
-    const input = { project: { id: "recovery-project", name: "Recovery fixture", sourceRemote: "origin" },
-      worker: { id: "recovery-worker", name: "Recovery worker", ...(workerPrincipalId ? { principalId: workerPrincipalId } : {}) }, localProjectId: this.projectId,
-      presetIds: ["node:test"], callerPrincipalIds: workerPrincipalId ? [] : [this.agentPrincipalId],
-      ...(!workerPrincipalId ? { workerTokenFile: join(this.root, "worker.token") } : {}) };
-    await this.fixture.save(join(this.root, "provision.json"), input);
-    const provisioned = JSON.parse((await this.cli(["remote-verification", "provision", "--file", join(this.root, "provision.json")])).stdout) as { workerPrincipalId: string; credentialId: string | null };
-    if (workerPrincipalId ? provisioned.workerPrincipalId !== workerPrincipalId || provisioned.credentialId !== null : !provisioned.credentialId) throw new Error("fixture_provision_mismatch");
-    return provisioned;
+  }
+  /** `worker register` through the running controller's private socket: the worker acts as this installation. */
+  async registerWorker() {
+    const registered = JSON.parse((await this.cli(["worker", "register", this.parentProjectId, "--worker", "recovery-worker", "--name", "Recovery worker",
+      "--preset", "node:test", "--idempotency-key", "register-recovery-worker"])).stdout) as RemoteResult<"worker.register">;
+    if (registered.workerId !== "recovery-worker" || registered.projectId !== this.parentProjectId || registered.accountId !== null || registered.generation !== 1) throw new Error("fixture_worker_registration_mismatch");
   }
   async start(remote = true) {
     if (this.fixture.closing) throw new Error("fixture_closing");
@@ -226,17 +200,15 @@ export class RecoveryInstallation {
       throw error;
     }
   }
-  /** The installation (its queue is served on the operations listener) or, on the broker, the scoped submitting agent. */
-  async mcp(as: "installation" | "agent" = "installation", path: "/mcp" | "/mcp/operations" = "/mcp") {
-    if (as === "agent" && !this.agentToken) throw new Error("fixture_agent_unavailable");
+  /** The operations endpoint as the installation, or the retired legacy endpoint. */
+  async mcp(path: "/mcp" | "/mcp/operations" = "/mcp/operations") {
     const client = new Client({ name: "full-cli-recovery-fixture", version: "1" });
     const mcp = new RecoveryMcp(client); this.clients.push(mcp);
     await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${this.mcpPort}${path}`), {
-      requestInit: { headers: { Authorization: `Bearer ${as === "agent" ? this.agentToken : this.installationToken}` } },
+      requestInit: { headers: { Authorization: `Bearer ${this.installationToken}` } },
     }), { timeout: 10_000 });
     const names = (await client.listTools(undefined, { timeout: 10_000 })).tools.map(tool => tool.name);
-    const required = path === "/mcp/operations" ? "test_preset_list" : as === "agent" ? "submit_remote_verification" : null;
-    if (required && !names.includes(required)) throw new Error("fixture_mcp_tools_missing");
+    if (path === "/mcp/operations" && !["test_preset_list", "remote_verification_submit"].every(name => names.includes(name))) throw new Error("fixture_mcp_tools_missing");
     return mcp;
   }
   /**
@@ -375,17 +347,18 @@ const timer = setInterval(() => {
     this.broker = new RecoveryInstallation(join(this.root, "broker"), await this.port(), await this.port(), this);
     this.worker = new RecoveryInstallation(join(this.root, "worker"), await this.port(), await this.port(), this);
     this.remotePort = await this.port();
-    const provisioned = await this.broker.provision(); await this.worker.provision(provisioned.workerPrincipalId);
-    await writeFile(join(this.worker.root, "worker.token"), await readFile(join(this.broker.root, "worker.token")), { mode: 0o600, flag: "wx" });
+    await this.broker.provision(); await this.worker.provision();
+    // In token mode the worker presents the broker's installation token.
+    await writeFile(join(this.worker.root, "worker.token"), `${this.broker.installationToken}\n`, { mode: 0o600, flag: "wx" });
     await this.save(join(this.broker.root, "runtime.json"), { version: 1, listener: { host: "127.0.0.1", port: this.remotePort, allowLoopbackHttpFixture: true } });
     await this.save(join(this.worker.root, "runtime.json"), { version: 1, worker: { workerId: "recovery-worker", origin: `http://127.0.0.1:${this.remotePort}`,
       tokenFile: join(this.worker.root, "worker.token"), workspaceRoot: this.workspaces, allowLoopbackHttpFixture: true,
-      mappings: [{ projectId: "recovery-project", localProjectId: this.worker.projectId, sourceCachePath: this.cache, sourceRemote: "origin", presetIds: ["node:test"], preparationTimeoutMs: 15_000 }] } });
+      mappings: [{ projectId: this.broker.parentProjectId, localProjectId: this.worker.projectId, sourceCachePath: this.cache, sourceRemote: "origin", presetIds: ["node:test"], preparationTimeoutMs: 15_000 }] } });
     await this.save(join(this.root, "source.json"), { fixtureOnly: true, cliEntry, cliSha256: createHash("sha256").update(await readFile(cliEntry)).digest("hex"),
       sourceFingerprint: (await readFile(join(recoveryRepository, "dist/build-source.sha256"), "utf8")).trim(),
       sourceHead: await git(["-C", recoveryRepository, "rev-parse", "HEAD"]), requestedSha: this.sha,
       boot: (await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim() });
-    await this.broker.start(); await this.worker.start();
+    await this.broker.start(); await this.broker.registerWorker(); await this.worker.start();
   }
   async events(): Promise<CommandEvent[]> {
     let text: string;
