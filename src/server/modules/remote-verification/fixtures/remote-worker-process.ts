@@ -5,7 +5,6 @@ import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { acquireControllerLock } from "@/server/controller-lock";
 import { SqliteStateStore } from "@/server/sqlite-store";
-import { IdentityService } from "@/server/modules/identity";
 import { ProjectLifecycle } from "@/server/modules/lifecycle";
 import { ProcessManager } from "@/server/process-manager";
 import { TestJobManager } from "@/server/test-job-manager";
@@ -23,7 +22,7 @@ const git = new SystemGitWorktreeReader(admission);
 const processes = new ProcessManager(() => undefined, nullLogWriter);
 const lifecycle = new ProjectLifecycle(store, processes);
 const runtime = createRemoteVerificationRuntime(remoteVerificationConfigSchema.parse(JSON.parse(readFileSync(configPath, "utf8"))), {
-  store, identity: new IdentityService(store), jobs, lifecycle, git, admission,
+  store, mode: store.getAuthenticationPolicy().mode, logs: nullLogWriter, jobs, lifecycle, git, admission,
   recovery: new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(databasePath)),
 });
 await runtime!.start();

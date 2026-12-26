@@ -26,11 +26,6 @@ function fixture() {
   const store = new SqliteStateStore(join(root, "worker.sqlite3"));
   cleanup.push(() => store.close());
   const local = store.addProject({ name: "A selected", repositoryPath: human, port: 3199, executable: "", args: [], launchPreset: "none" });
-  store.saveRemotePrincipal({ id: "worker-principal", kind: "worker", status: "active" }, "fixture");
-  store.saveRemoteProjectIdentity({ id: "remote-project", name: "Fixture", sourceRemote: "origin", status: "active" }, "fixture");
-  store.saveRemoteWorker({ id: "worker", principalId: "worker-principal", name: "Fixture", status: "active", lastContactAt: null }, "fixture");
-  store.saveRemoteWorkerProjectGrant({ workerId: "worker", projectId: "remote-project", localProjectId: local.id,
-    presetIds: ["node:test"], revokedAt: null }, "fixture");
   const lifecycle = new ProjectLifecycle(store, { snapshot: vi.fn() });
   const preparer = { prepare: vi.fn<RemoteVerificationWorkspacePreparer["prepare"]>().mockRejectedValue(new Error("preparer_reached")), cleanup: vi.fn() };
   const mapping = { projectId: "remote-project", localProjectId: local.id, sourceCachePath: cache, sourceRemote: "origin", presetIds: ["node:test"] };
@@ -47,7 +42,7 @@ function fixture() {
   };
   const register = (path: string) => store.addProject({ name: "Z unrelated", repositoryPath: path,
     port: 3198, executable: "", args: [], launchPreset: "none" });
-  return { root, human, cache, workspaces, local, store, lifecycle, preparer, mapping, assignment, prepare, register };
+  return { root, human, cache, workspaces, local, store, lifecycle, preparer, mapping, execution, receipt, assignment, prepare, register };
 }
 
 it("reaches preparation with a valid selected project and an unrelated absent registration", async () => {
@@ -64,6 +59,17 @@ it("reaches preparation with a valid selected project and an unrelated absent re
   const releaseCache = f.lifecycle.acquireMaintenance(f.local.id, f.cache);
   expect(releaseWorkspace).not.toBeNull(); expect(releaseCache).not.toBeNull();
   releaseWorkspace?.(); releaseCache?.();
+});
+
+it.each([
+  ["another worker", { workerId: "other-worker" }],
+  ["a project outside the mappings", { projectId: "other-project" }],
+  ["a preset outside the mapping", { presetId: "node:build" }],
+] as const)("lets only the local configuration decide: %s is refused before any path is read", async (_label, change) => {
+  const f = fixture(), paths = vi.spyOn(fsPromises, "realpath");
+  await expect(f.execution.resolve({ ...f.assignment, ...change }, f.receipt, vi.fn())).rejects.toThrow("local_mapping_forbidden");
+  expect(paths).not.toHaveBeenCalled();
+  expect(f.preparer.prepare).not.toHaveBeenCalled();
 });
 
 it.each(["real-checkout", "symlink-cache", "symlink-registration"] as const)("rejects %s containment even with an unrelated absent registration", async kind => {

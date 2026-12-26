@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { TestRun } from "@/shared/contracts";
-import { REMOTE_REPORT_MAX_ENVELOPE_BYTES, remoteAssignmentSchema, remoteReportSchema, type RemoteAssignment, type RemotePollResult, type RemoteWorkerReport } from "@/shared/contracts/remote-verification";
+import { REMOTE_REPORT_MAX_ENVELOPE_BYTES, REMOTE_VERIFICATION_PROTOCOL, remoteAssignmentSchema, remoteReportSchema, type RemoteAssignment, type RemotePollResult, type RemoteWorkerReport } from "@/shared/contracts/remote-verification";
 import type { EnqueueTestInput, VerificationJobs } from "@/server/modules/verification";
 import { admitWithRetry, directAdmission, type DatabaseAdmission } from "@/server/database-admission";
 import { summarizeReceipt, type RemoteConnectionStore, type WorkerReceipt, type WorkerReceiptSummary } from "./connection-contracts";
@@ -13,6 +13,23 @@ export interface RemoteWorkerExecution {
   /** Resolves local-only mapping and returns queue-owned, deferred preparation. */
   resolve(assignment: RemoteAssignment, receipt: WorkerReceipt, running: (evidence: Partial<RemoteWorkerReport>) => void): Promise<EnqueueTestInput>;
 }
+/** What the loop reads of a transport's error when the broker answered and refused. Anything else is a lost answer. */
+interface BrokerRefusal { status: number; retry: string | null; retryAfterSeconds: number | null }
+function refusalOf(error: unknown): BrokerRefusal | null {
+  if (!(error instanceof Error) || !("status" in error) || typeof error.status !== "number") return null;
+  const { retry, retryAfterSeconds } = error as Error & Partial<BrokerRefusal>;
+  return { status: error.status, retry: retry ?? null, retryAfterSeconds: retryAfterSeconds ?? null };
+}
+/**
+ * Repeating this report soon cannot succeed: not a missing or rotated
+ * credential (401), a rate limit (429) or a conflict that passes by itself.
+ */
+function definitive({ status, retry }: BrokerRefusal): boolean {
+  return status >= 400 && status < 500 && status !== 401 && status !== 429 && !(status === 409 && retry !== null && retry !== "none");
+}
+const REFUSAL_BACKOFF_MS = 5_000;
+const MAX_BACKOFF_MS = 5 * 60_000;
+
 const settled = new Set(["succeeded", "failed", "cancelled", "uncertain"]);
 // Each call retains the transport's timeout. Bound successes and failures alike
 // so the next single-flight tick can poll cancellation independently of backlog.
@@ -25,6 +42,10 @@ export class RemoteVerificationWorker {
   private timer: NodeJS.Timeout | null = null;
   private pending: Promise<void> | null = null;
   private uploadCursor: string | null = null;
+  /** Attempts whose report the broker refused, in memory: a restart asks again at once. */
+  private readonly refused = new Map<string, { count: number; until: number }>();
+  /** The broker asked for a pause of the whole exchange (`Retry-After` of a refused poll). */
+  private pausedUntil = 0;
   private stopped = false;
   constructor(
     private readonly workerId: string,
@@ -36,6 +57,7 @@ export class RemoteVerificationWorker {
     reconciled: (receipt: WorkerReceiptSummary) => boolean = () => false,
     /** Database phases are admitted one by one; polling, uploads and preparation hold no admission. */
     private readonly admission: DatabaseAdmission = directAdmission,
+    private readonly now: () => number = () => performance.now(),
   ) {
     const savedReceipts = connection.receipts();
     if (hasUnconfirmedRemoteExecution(savedReceipts, run, reconciled)) jobs.blockAdmission("remote_execution_cleanup_unconfirmed");
@@ -79,7 +101,12 @@ export class RemoteVerificationWorker {
         if (body) this.collect(body);
       }
     });
-    const poll = await this.transport.poll();
+    if (this.now() < this.pausedUntil) return;
+    const poll = await this.transport.poll().catch((error: unknown) => {
+      const seconds = refusalOf(error)?.retryAfterSeconds;
+      if (seconds) this.pausedUntil = this.now() + Math.min(seconds * 1000, MAX_BACKOFF_MS);
+      throw error;
+    });
     for (const attemptId of poll.cancellations) {
       const receipt = await this.admitted(() => {
         const current = this.receipts.has(attemptId) ? this.connection.receipt(attemptId) : null;
@@ -105,6 +132,7 @@ export class RemoteVerificationWorker {
     for (let offset = 0; offset < summaries.length && uploads < MAX_REPORT_UPLOADS_PER_TICK && !this.stopped; offset++) {
       const summary = summaries[(start + offset) % summaries.length];
       if (summary.acknowledgedSequence >= summary.reportCount) continue;
+      if (this.now() < (this.refused.get(summary.assignment.attemptId)?.until ?? 0)) continue;
       const receipt = await this.admitted(() => {
         const current = this.connection.receipt(summary.assignment.attemptId);
         if (current) this.collect(current);
@@ -122,9 +150,11 @@ export class RemoteVerificationWorker {
           await this.transport.report(report);
         } catch (error) {
           // Keep rejected evidence immutable and ordered, but retry other attempts too.
+          this.postpone(report.attemptId, error);
           failure ??= error;
           break;
         }
+        this.refused.delete(report.attemptId);
         // Execution callbacks can append while a report is in flight. Merge the ACK
         // into the current outbox instead of overwriting it with this snapshot.
         await this.admitted(() => {
@@ -136,6 +166,16 @@ export class RemoteVerificationWorker {
       }
     }
     if (failure) throw failure;
+  }
+
+  /** Delays the next upload of one attempt after a refusal. Its evidence stays in the outbox until the broker takes it. */
+  private postpone(attemptId: string, error: unknown): void {
+    const refusal = refusalOf(error);
+    if (!refusal) return;
+    const previous = this.refused.get(attemptId)?.count ?? 0, final = definitive(refusal), count = final ? previous + 1 : previous;
+    const backoff = final ? REFUSAL_BACKOFF_MS * 2 ** Math.min(previous, 10) : 0;
+    const delay = Math.min(Math.max(backoff, (refusal.retryAfterSeconds ?? 0) * 1000), MAX_BACKOFF_MS);
+    if (delay) this.refused.set(attemptId, { count, until: this.now() + delay });
   }
 
   private async accept(input: RemoteAssignment, cancelled: boolean): Promise<void> {
@@ -199,7 +239,7 @@ export class RemoteVerificationWorker {
     this.active.delete(receipt.assignment.attemptId);
   }
   private append(receipt: WorkerReceipt, evidence: Partial<RemoteWorkerReport> & Pick<RemoteWorkerReport, "phase">): void {
-    const report = boundReport(this.workerId, remoteReportSchema.parse({ ...evidence, attemptId: receipt.assignment.attemptId, localRunId: receipt.localRunId, sequence: receipt.reports.length + 1 }));
+    const report = boundReport(this.workerId, remoteReportSchema.parse({ ...wellFormed(evidence), attemptId: receipt.assignment.attemptId, localRunId: receipt.localRunId, sequence: receipt.reports.length + 1 }));
     this.save({ ...receipt, reports: [...receipt.reports, report] });
     receipt.reports.push(report);
   }
@@ -228,9 +268,20 @@ export function hasUnconfirmedRemoteExecution(receipts: WorkerReceiptSummary[], 
   });
 }
 
+/**
+ * The broker refuses a string with a lone surrogate, which test output and the
+ * cut of a long line can leave. UTF-8 replaces each with U+FFFD, one unit for one.
+ */
+function wellFormed<T>(value: T): T {
+  if (typeof value === "string") return Buffer.from(value, "utf8").toString("utf8") as T;
+  if (Array.isArray(value)) return value.map(wellFormed) as T;
+  if (typeof value !== "object" || value === null) return value;
+  return Object.fromEntries(Object.entries(value).map(([key, field]) => [key, wellFormed(field)])) as T;
+}
+
 /** Trim only before durable append. Retries always send the exact persisted report. */
 function boundReport(workerId: string, report: RemoteWorkerReport): RemoteWorkerReport {
-  const envelope = { version: 1, workerId, report: { ...report, logs: [] } };
+  const envelope = { version: REMOTE_VERIFICATION_PROTOCOL, workerId, report: { ...report, logs: [] } };
   let bytes = Buffer.byteLength(JSON.stringify(envelope));
   const logs: string[] = [];
   for (let index = report.logs.length - 1; index >= 0; index--) {
