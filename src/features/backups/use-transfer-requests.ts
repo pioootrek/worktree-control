@@ -5,6 +5,7 @@ import { useCallback, useMemo, useState } from "react";
 import { useI18n } from "@/i18n/provider";
 import { settles, type RemoteStatus } from "./backup-model";
 import { requestKey } from "./saved-request";
+import { SPENT_KEY } from "./use-tracked";
 import { BackupsFailure, type BackupsSession } from "./use-backups-session";
 
 /** A re-upload or a retry the user asked for. */
@@ -35,7 +36,8 @@ export function useTransferRequests(session: BackupsSession, remote: RemoteStatu
     } catch (cause) {
       if (!(cause instanceof BackupsFailure)) throw cause;
       const unknown = generation === null && cause.reason === "backup_not_found";
-      put({ key, backupId, generation, phase: cause.open ? "open" : "refused", message: unknown ? t("backups.reason.notInFormer") : cause.message });
+      // Repeating a transfer is harmless: its generation, and not its key, keeps it from starting twice.
+      put({ key: cause.reason === SPENT_KEY ? requestKey() : key, backupId, generation, phase: cause.open ? "open" : "refused", message: unknown ? t("backups.reason.notInFormer") : cause.message });
       return false;
     } finally {
       refresh();

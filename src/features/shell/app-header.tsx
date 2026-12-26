@@ -31,11 +31,12 @@ export function AppHeader({ title, titleRef, project, open, failure, restoring, 
         <h1 ref={titleRef} tabIndex={-1} className={cn("min-w-0 truncate text-sm font-semibold outline-none", project && "max-sm:sr-only")}>{title}</h1>
         {project}
       </div>
-      <div className="flex shrink-0 items-center gap-1.5">
+      <div className="flex max-w-full min-w-0 flex-wrap items-center justify-end gap-1.5">
         {open && <StateBadge icon={ShieldOff} text={t("shell.openMode")} />}
         {failure && <StateBadge icon={Unplug} text={t(failure === "connectionLost" ? "shell.disconnected" : "shell.outOfDate")} />}
         {restoring && <Badge variant="outline"><RotateCcw aria-hidden /><span className="max-md:sr-only">{t("backups.restoring.badge")}</span></Badge>}
-        <CommandPaletteButton />
+        {/* With large text the words of the button are cut before the page gets wider than the screen. */}
+        <div className="flex min-w-0 [&>button]:min-w-0 [&>button]:shrink [&>button]:justify-start [&>button]:overflow-hidden"><CommandPaletteButton /></div>
         {menu}
       </div>
       {project && <p className="w-full truncate px-1.5 pt-0.5 text-xs font-medium text-muted-foreground sm:hidden" aria-hidden>{title}</p>}

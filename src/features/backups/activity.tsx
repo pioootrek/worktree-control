@@ -36,7 +36,7 @@ export function Activity({ overview, remote, now, creation, restoration, check, 
   const usual = lastDuration(operations);
   const uploads = remote?.enabled ? remote.transfers.filter(transfer => sending(transfer, now)) : [];
   const restore = restoration?.tracked ?? null;
-  const again = <Button type="button" variant="outline" size="sm" onClick={creation.repeat}><RotateCcw aria-hidden />{t("backups.sendAgain")}</Button>;
+  const again = <Button type="button" variant="outline" size="sm" className="h-auto min-h-7 max-w-full shrink whitespace-normal" onClick={creation.repeat}><RotateCcw aria-hidden />{t("backups.sendAgain")}</Button>;
   const close = (tracking: Pick<Tracking<"create">, "dismiss">) => <Button type="button" variant="ghost" size="icon-sm" aria-label={t("backups.dismiss")} title={t("backups.dismiss")} onClick={tracking.dismiss}><X aria-hidden /></Button>;
   const show = <Button type="button" variant="outline" size="sm" onClick={onOpenRestore}>{t("backups.restore.show")}<ArrowRight aria-hidden /></Button>;
 
@@ -45,7 +45,7 @@ export function Activity({ overview, remote, now, creation, restoration, check, 
       {made?.phase === "sending" && <Line id="create" icon={LoaderCircle} spin title={t("backups.create.sending")} aside={<Elapsed since={made.request.sentAt} />} />}
       {made?.phase === "open" && (made.answer === "absent"
         ? <Line id="create" icon={CircleHelp} tone="attention" title={t("backups.create.absent")} detail={t("backups.create.absentHint")} aside={<>{again}{close(creation)}</>} />
-        : <Line id="create" icon={CircleHelp} tone="attention" title={t("backups.create.open")} detail={t(made.answer === "silent" ? "backups.open.silent" : "backups.open.asking")} aside={again} />)}
+        : <Line id="create" icon={CircleHelp} tone="attention" title={t("backups.create.open")} detail={t(made.answer === "silent" ? "backups.open.silent" : "backups.open.asking")} aside={made.spent ? undefined : again} />)}
       {made?.phase === "refused" && <Line id="create" icon={TriangleAlert} tone="problem" title={t("backups.create.refused")} detail={made.message} aside={close(creation)} />}
       {own && !working(own) && <Made job={own} aside={close(creation)} />}
 
@@ -99,7 +99,7 @@ export function Line({ id, icon: Icon, spin = false, tone = "idle", title, detai
         <p className="font-medium text-pretty">{title}</p>
         {detail && <p className="max-w-prose text-pretty text-muted-foreground">{detail}</p>}
       </div>
-      {aside && <div className="flex shrink-0 flex-wrap items-center gap-2">{aside}</div>}
+      {aside && <div className="flex max-w-full min-w-0 flex-wrap items-center gap-2">{aside}</div>}
     </div>
   );
 }

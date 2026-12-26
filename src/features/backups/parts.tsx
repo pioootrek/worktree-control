@@ -17,13 +17,13 @@ export function useMoment(): (at: string | null) => string {
   return at => (at === null ? t("backups.undated") : new Date(at).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" }));
 }
 
-/** The date of a copy with its age beside it. */
-export function CopyDate({ at, now, className }: { at: string | null; now: number; className?: string }) {
+/** The date of a copy with its age beside it; the hour alone where the day stands above it. */
+export function CopyDate({ at, now, hour = false, className }: { at: string | null; now: number; hour?: boolean; className?: string }) {
   const { locale } = useI18n();
   const moment = useMoment();
   return (
-    <span className={cn("inline-flex min-w-0 flex-wrap items-baseline gap-x-2", className)}>
-      <time dateTime={at ?? undefined} className="font-medium tabular-nums">{moment(at)}</time>
+    <span className={cn("inline-flex min-w-0 flex-wrap items-baseline gap-x-2 font-sans", className)}>
+      <time dateTime={at ?? undefined} className="font-medium tabular-nums">{hour && at !== null ? new Date(at).toLocaleTimeString(locale, { timeStyle: "short" }) : moment(at)}</time>
       {at !== null && <span className="text-sm font-normal text-muted-foreground">{formatAge(locale, Date.parse(at), now)}</span>}
     </span>
   );
@@ -74,6 +74,8 @@ export const PLACES = Object.freeze({
   create: "[data-backup-create]",
   heading: "[data-restore-heading]",
   tab: (id: string) => `[data-backup-tab="${id}"]`,
+  day: (start: number) => `[data-backup-day="${start}"]`,
+  dayClear: "[data-backup-day-clear]",
   copy: (id: string) => `[data-backup-row="${CSS.escape(id)}"] [data-backup-open]`,
   transfer: (id: string) => `[data-backup-transfer="${CSS.escape(id)}"] button:not(:disabled)`,
 });

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { BackupJobDto } from "@/shared/contracts/backup-results";
 import {
-  backupVerdict, filterCopies, formatElapsed, formatInterval, lastGoodCopy, needs, nextReadIn, policyOptions, recoveryDays, repeatable, takenBefore, wayBack, type BackupEntry, type BackupOverview, type RemoteStatus, type Transfer,
+  backupVerdict, byDay, dayOf, filterCopies, formatElapsed, formatInterval, lastGoodCopy, needs, nextReadIn, policyOptions, recoveryDays, repeatable, takenBefore, wayBack, type BackupEntry, type BackupOverview, type RemoteStatus, type Transfer,
 } from "./backup-model";
 
 const now = Date.parse("2026-12-24T12:00:00Z");
@@ -109,6 +109,13 @@ it("counts the good and the other copies of each day, today last", () => {
   expect(days.map(({ start, good, other }) => [new Date(start).getDate(), good, other])).toEqual([[22, 0, 1], [23, 0, 0], [24, 2, 0]]);
 });
 
+it("groups the copies by the day they were taken, in their order, and the undated ones apart", () => {
+  const at = (day: number, hour: number) => new Date(2026, 11, day, hour).toISOString();
+  const copies = [copy("a", { createdAt: at(24, 23) }), copy("b", { createdAt: at(24, 0) }), copy("c", { createdAt: at(22, 1) }), copy("d", { createdAt: null })];
+  expect(byDay(copies).map(({ day, copies: taken }) => [day === null ? null : new Date(day).getDate(), taken.map(({ id }) => id)])).toEqual([[24, ["a", "b"]], [22, ["c"]], [null, ["d"]]]);
+  expect(dayOf(at(24, 23))).toBe(recoveryDays(copies, new Date(2026, 11, 24, 12).getTime(), 3).at(-1)!.start);
+});
+
 it("reads again soon while something runs, after the next term otherwise, and never when nothing will run", () => {
   const nextAt = "2026-12-24T14:00:00Z";
   expect(nextReadIn(overview([], {}, {}, [job({ state: "running" })]), off, now, 0)).toBe(3_000);
@@ -124,7 +131,7 @@ it("ends the way back with an access of the session's own mode", () => {
   const common = ["stop", "inspect", "resume", "upgradeInspect", "upgrade"];
   expect(steps("token")).toEqual([...common, "token", "start"]);
   expect(steps("open")).toEqual([...common, "start"]);
-  expect(steps("better-auth")).toEqual([...common, "recover", "admin", "start"]);
+  expect(steps("better-auth")).toEqual([...common, "account", "admin", "recover", "start"]);
   expect(wayBack("better-auth", "acct-1").find(({ id }) => id === "resume")!.command).toBe("worktree-control auth fence resume --expect PREFLIGHT --mode better-auth");
 });
 

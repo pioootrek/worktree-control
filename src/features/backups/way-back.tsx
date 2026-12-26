@@ -11,13 +11,14 @@ import { Command } from "./parts";
 export function WayBack({ mode, accountId }: { mode: SessionMode; accountId: string | null }) {
   const { t } = useI18n();
   const steps = wayBack(mode, accountId);
-  const all = steps.map(({ id, command }) => `# ${t(`backups.way.${id}`)}\n${command}`).join("\n\n");
+  const all = [`# ${t("backups.way.dirs")}`, ...steps.map(({ id, command }) => `# ${t(`backups.way.${id}`)}\n${command}`)].join("\n\n");
   return (
     <section aria-labelledby="backup-way" className="grid min-w-0 gap-3" data-backup-way>
       <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
         <div className="grid min-w-0 grow basis-64 gap-1">
           <h3 id="backup-way" className="flex items-center gap-2 font-semibold"><Terminal aria-hidden className="size-4 text-muted-foreground" />{t("backups.way")}</h3>
           <p className="max-w-prose text-sm text-muted-foreground">{t("backups.way.what")}</p>
+          <p className="max-w-prose text-sm" data-way-directories>{t("backups.way.dirs")}</p>
         </div>
         <CopyButton value={all} label={t("backups.way.copyAll")} text={t("backups.way.copyAll")} />
       </div>

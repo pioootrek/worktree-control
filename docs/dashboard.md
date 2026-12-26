@@ -160,10 +160,11 @@ often they are made and what may be done from the browser, with the
 [start options](../README.md#optional-installation-backups). **Rules** shows
 these settings and the command that changes them.
 
-The first sentence says whether the data are safe. Below it are the schedule,
-the last good backup and the copy off this host, and for each of the last 14
-days whether there is a good backup to return to. **Needs attention** lists only
-what someone has to act on.
+The first sentence says how old the last good backup is and whether something
+needs attention. What someone has to act on is listed below it, with what to do.
+Then come the schedule, the last good backup and the copy off this host, and for
+each of the last 14 days whether there is a good backup to return to. Select a
+day to see its backups alone in the list.
 
 - **Back up now** makes a copy. You can leave the view meanwhile; the tab
   remembers the request until its outcome is known, also after a reload.
@@ -177,8 +178,10 @@ tests, and ends every session, token and password. The controller then stays
 stopped until someone runs a few commands on the host. The page lists them
 before you confirm: copy them first, because the page cannot be opened again
 until the controller runs. After you confirm, a controller that does not answer
-is expected. If the restore could not start, the page says that it failed or was
-interrupted; the data are then unchanged.
+is expected. If the controller refuses the backup itself, because it is damaged,
+changed or gone, check it again or choose another. If the restore could not
+start, the page says that it failed or was interrupted; the data are then
+unchanged.
 
 ## Copy and compare
 

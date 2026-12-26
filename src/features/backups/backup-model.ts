@@ -44,6 +44,24 @@ export function takenBefore(id: string): "migration" | "establishment" | "upgrad
   return id.startsWith("pre-migration") ? "migration" : id.startsWith("pre-establishment") ? "establishment" : "upgrade";
 }
 
+/** The start of the day a copy was taken, in the browser's time zone; null for an undated one. */
+export function dayOf(at: string | null): number | null {
+  if (at === null) return null;
+  const taken = new Date(at);
+  return new Date(taken.getFullYear(), taken.getMonth(), taken.getDate()).getTime();
+}
+
+/** The copies by the day they were taken, in the order they are listed. */
+export function byDay(copies: readonly BackupEntry[]): { day: number | null; copies: BackupEntry[] }[] {
+  const days = new Map<number | null, BackupEntry[]>();
+  for (const copy of copies) {
+    const day = dayOf(copy.createdAt);
+    const taken = days.get(day);
+    if (taken) taken.push(copy); else days.set(day, [copy]);
+  }
+  return [...days].map(([day, taken]) => ({ day, copies: taken }));
+}
+
 export const usedBytes = (copies: readonly BackupEntry[]): number => copies.reduce((sum, { sizeBytes }) => sum + (sizeBytes ?? 0), 0);
 
 /** One day of the recent past, in the browser's time zone. */
@@ -177,13 +195,13 @@ export function nextReadIn(overview: BackupOverview, remote: RemoteStatus | null
 
 // The operator's side ---------------------------------------------------------------------
 
-/** What each step of the way back is for. `upgrade` is needed only when `upgrade inspect` asks for it. */
-export type WayBackStep = { id: "stop" | "inspect" | "resume" | "upgradeInspect" | "upgrade" | "token" | "start" | "recover" | "admin"; command: string };
+export type WayBackStep = { id: "stop" | "inspect" | "resume" | "upgradeInspect" | "upgrade" | "token" | "account" | "admin" | "recover" | "start"; command: string };
 export type SessionMode = "token" | "open" | "better-auth";
 
 /**
- * The commands that bring the controller back after a restore, in order. What the operator reads from a command stands in
- * capitals. An account installation opens with its people locked out, so one of them is let in again first.
+ * The commands that bring the controller back after a restore, in the order of the README. What the operator reads from a
+ * command stands in capitals. Lifting the fence always leaves the upgrade pending, and it goes before any credential. An
+ * account installation opens with its people locked out and without roles, so one of them gets both back first.
  */
 export function wayBack(mode: SessionMode, accountId: string | null): WayBackStep[] {
   const account = accountId ?? "ACCOUNT_ID";
@@ -195,8 +213,9 @@ export function wayBack(mode: SessionMode, accountId: string | null): WayBackSte
     { id: "upgrade", command: "worktree-control upgrade apply --expect PLAN_HASH --backup-dir DIRECTORY" },
     ...(mode === "token" ? [{ id: "token" as const, command: "worktree-control auth token generate" }] : []),
     ...(mode === "better-auth" ? [
-      { id: "recover" as const, command: `worktree-control account recover ${account} --input-file FILE` },
+      { id: "account" as const, command: `worktree-control account get ${account}` },
       { id: "admin" as const, command: `worktree-control admin-role grant ${account} --expected-revision REVISION` },
+      { id: "recover" as const, command: `worktree-control account recover ${account} --input-file FILE` },
     ] : []),
     { id: "start", command: "worktree-control service start" },
   ];

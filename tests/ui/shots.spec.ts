@@ -255,6 +255,8 @@ for (const session of ["installation", "manager"] as const) for (const width of 
     let taken = 0;
     const shoot = async (name: string) => {
       taken += 1;
+      // The header sticks to the top of the window, wherever that is in the picture of the whole page.
+      await page.evaluate(() => window.scrollTo(0, 0));
       await page.screenshot({ path: resolve("test-results/shots", `${pass}-${String(taken).padStart(2, "0")}-${name}.png`), fullPage: true, animations: "disabled" });
       expect.soft(await page.evaluate(() => document.documentElement.scrollWidth), `${name} fits the width`).toBeLessThanOrEqual(width);
     };
@@ -269,10 +271,13 @@ for (const session of ["installation", "manager"] as const) for (const width of 
     const tab = (name: string) => page.locator(`[data-backup-tab="${name}"]`).click();
     const progress = page.locator("[data-restore-progress]");
     const later = { timeout: 30_000 };
-    const decide = async () => {
-      await page.locator("[data-backup-open]").nth(2).click();
+    const agree = async () => {
       await expect(page.locator('[data-restore-check="passed"]')).toBeVisible();
       for (const box of await page.locator("[data-restore-decision]").getByRole("checkbox").all()) await box.check();
+    };
+    const decide = async () => {
+      await page.locator("[data-backup-open]").nth(2).click();
+      await agree();
     };
     const failed = backups.remote.transfers[2]!;
     const healthy = { ...failed, state: "confirmed", error: null, confirmedAt: failed.dataAt, snapshotId: "c".repeat(64) } as const;
@@ -287,6 +292,10 @@ for (const session of ["installation", "manager"] as const) for (const width of 
     await shoot("rules");
     await visit(() => { backups.remote.transfers[2] = { ...healthy }; backups.remote.error = null; });
     await shoot("safe");
+    await page.locator("[data-backup-day]").first().click();
+    await expect(page.locator("[data-backup-day-clear]")).toBeVisible();
+    await shoot("one-day");
+    await page.locator("[data-backup-day-clear]").click();
     await page.locator("[data-backup-create]").click();
     await expect(page.locator('[data-backup-line="job"]')).toBeVisible();
     await shoot("creating");
@@ -302,13 +311,15 @@ for (const session of ["installation", "manager"] as const) for (const width of 
     await expect(page.locator('[data-restore-check="running"]')).toBeVisible();
     await shoot("restore-checking");
     answer();
-    await expect(page.locator('[data-restore-check="passed"]')).toBeVisible();
-    for (const box of await page.locator("[data-restore-decision]").getByRole("checkbox").all()) await box.check();
+    await agree();
     await shoot("restore-decision");
     backups.override = ({ operation }) => (operation === "backup.restore" ? systemRefusal("conflict", 409, "backup_changed") : null);
     await page.locator("[data-restore-confirm]").click();
     await expect(page.locator("[data-restore-refused]")).toBeVisible();
     await shoot("restore-refused");
+    // The refusal is about the copy: it is checked again, and both points are confirmed anew.
+    await page.locator("[data-restore-check] button").click();
+    await agree();
     held("backup.restore");
     await page.locator("[data-restore-confirm]").click();
     await expect(progress).toHaveAttribute("data-restore-progress", "sending");

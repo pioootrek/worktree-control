@@ -88,7 +88,8 @@ test.describe("who has the view", () => {
     await openBackups(page);
     await row(page, id).locator("[data-backup-open]").click();
     await expect(page.locator('[data-way-step="recover"]')).toContainText(`account recover ${fixture.session!.principal.id} --input-file FILE`);
-    await expect(page.locator('[data-way-step="admin"]')).toBeVisible();
+    expect(await page.locator("[data-way-step]").evaluateAll(steps => steps.map(step => step.getAttribute("data-way-step")))).toEqual(
+      ["stop", "inspect", "resume", "upgradeInspect", "upgrade", "account", "admin", "recover", "start"]);
     expect(fixture.errors).toEqual([]);
 
     fixture.installationPermissions = [];
@@ -140,6 +141,8 @@ test.describe("the first look", () => {
     await openBackups(page);
     await expect(page.getByText(en("backups.verdict.attention", { age: "3 hours ago" }))).toBeVisible();
     await expect(page.locator("[data-backup-need]")).toHaveCount(3);
+    // The layer says why it needs the user before it says anything good.
+    await expect(page.locator('[data-backup-layer="offHost"] [data-layer-reason]')).toHaveText(en("backups.layer.reason.remoteFailed", { count: 1 }));
     const text = en("backups.limit.catalogBytes", { current: formatBytes(9 * GIB)!, required: formatBytes(2 * GIB)!, maximum: formatBytes(10 * GIB)! });
     await expect(page.locator('[data-backup-need="schedule"]')).toContainText(text);
     await page.locator('[data-backup-need="schedule"]').getByRole("button").click();
@@ -165,6 +168,41 @@ test.describe("the first look", () => {
     await page.getByRole("option", { name: en("backups.filter.problem"), exact: true }).click();
     await expect(page.locator("[data-backup-row]")).toHaveCount(2);
     await expect(page.getByText(en("backups.verdict.local", { age: "5 hours ago" }))).toBeVisible();
+  });
+
+  test("a need that stands alone is named by the first sentence", async ({ page }) => {
+    await mount(page, backups => { backups.remote = remoteOf([remoteTransfer(2, { state: "failed", error: "remote_failed", attempts: 3 })]); });
+    await openBackups(page);
+    await expect(page.getByText(en("backups.verdict.one", { need: en("backups.need.remoteFailed.title"), age: "3 hours ago" }))).toBeVisible();
+    await expect(page.locator("[data-backup-need]")).toHaveCount(1);
+  });
+
+  test("a day of the strip shows its copies alone, by keyboard too, and the choice is taken back beside the list", async ({ page }) => {
+    const { backups, errors } = await mount(page, state => { state.copies = [backupCopy(2, { createdAt: ago(0) }), backupCopy(3, { createdAt: ago(72) }), backupCopy(4, { createdAt: ago(72.01) })]; });
+    await openBackups(page);
+    const days = page.locator("[data-backup-day]"), clear = page.locator("[data-backup-day-clear]");
+    await expect(days).not.toHaveCount(0);
+    await expect(page.locator("[data-backup-row]")).toHaveCount(3);
+    await expect(page.locator(`[data-backup-group]`).first().getByRole("heading")).toContainText(en("backups.days.today"));
+    await tab(page, "rules").click();
+    const start = await page.evaluate(at => { const taken = new Date(at); return new Date(taken.getFullYear(), taken.getMonth(), taken.getDate()).getTime(); }, backups.copies[0]!.createdAt!);
+    const today = page.locator(`[data-backup-day="${start}"]`);
+    await expect(today).toHaveAccessibleName(new RegExp(`: ${en("backups.days.good", { count: 1 })}$`));
+    await today.focus();
+    await page.keyboard.press("Enter");
+    await expect(clear).toBeFocused();
+    await expect(today).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator("[data-backup-row]")).toHaveCount(1);
+    await expect(row(page, id)).toBeVisible();
+    await page.keyboard.press("Enter");
+    await expect(clear).toHaveCount(0);
+    await expect(today).toBeFocused();
+    await expect(today).toHaveAttribute("aria-pressed", "false");
+    await expect(page.locator("[data-backup-row]")).toHaveCount(3);
+    await today.click();
+    await today.click();
+    await expect(clear).toHaveCount(0);
+    expect(errors).toEqual([]);
   });
 
   test("an installation without copies says what one holds and offers the first", async ({ page }) => {
@@ -299,6 +337,20 @@ test.describe("a new copy", () => {
     expect(keys[0]).toBe(keys[1]);
   });
 
+  test("a key the controller lost with its stop is asked about, then replaced by a new one", async ({ page }) => {
+    const { backups } = await mount(page);
+    await openBackups(page);
+    once(backups, "backup.create", systemRefusal("conflict", 409, "previous_attempt_outcome_unknown", null, "inspect_first"));
+    await button(page, "backups.create").click();
+    await expect(line(page, "create")).toContainText(en("backups.create.absent"), { timeout: 10_000 });
+    await line(page, "create").getByRole("button", { name: en("backups.sendAgain") }).click();
+    await expect(line(page, "job")).toBeVisible();
+    const keys = sent(backups, "backup.create").map(({ idempotencyKey }) => idempotencyKey);
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).not.toBe(keys[1]);
+    expect(sent(backups, "backup.status")[0]).toMatchObject({ body: { request: "create", idempotencyKey: keys[0] } });
+  });
+
   test("a repeated key brings the first answer, and the panel shows what became of the request since", async ({ page }) => {
     const { backups } = await mount(page);
     await openBackups(page);
@@ -370,7 +422,7 @@ test.describe("a restore", () => {
     await page.locator("[data-current-first]").getByRole("button").click();
     await expect(page.locator('[data-current-first="running"]')).toBeVisible();
     Object.assign(backups.jobs[0]!, { state: "succeeded", finishedAt: new Date().toISOString() });
-    await expect(page.locator('[data-current-first="made"]')).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('[data-current-first="made"]')).toHaveText(en("backups.currentFirst.made", { when: day(backups.jobs[0]!.createdAt) }), { timeout: 10_000 });
   });
 
   test("once accepted, the controller goes away as expected: no alarm, and the commands stay on screen", async ({ page }) => {
@@ -440,13 +492,42 @@ test.describe("a restore", () => {
     expect(sent(backups, "backup.restore")).toHaveLength(1);
   });
 
-  test("a refusal stays beside the decision and changes nothing", async ({ page }) => {
+  for (const [reason, status, text] of [["backup_changed", 409, "backups.reason.changed"], ["backup_invalid", 409, "backups.reason.invalid"], ["backup_not_found", 404, "backups.reason.notFound"]] as const) {
+    test(`a refusal of the copy (${reason}) stays beside the decision and asks for another check`, async ({ page }) => {
+      const { backups } = await mount(page);
+      await openBackups(page);
+      once(backups, "backup.restore", systemRefusal(status === 404 ? "not_found" : "conflict", status, reason));
+      await restore(page);
+      await expect(page.locator("[data-restore-refused]")).toContainText(en(text));
+      await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
+      const checks = page.locator("[data-restore-decision]").getByRole("checkbox");
+      for (const box of await checks.all()) { await expect(box).not.toBeChecked(); await box.check(); }
+      await expect(confirmButton(page)).toBeDisabled();
+      await button(page, "backups.checkAgain").click();
+      await expect(page.locator('[data-restore-check="passed"]')).toBeVisible();
+      await expect(page.locator("[data-restore-refused]")).toHaveCount(0);
+      expect(sent(backups, "backup.preview")).toHaveLength(2);
+      await confirmButton(page).click();
+      await expect(progress(page)).toContainText(en("backups.going.title"));
+      const keys = sent(backups, "backup.restore").map(({ idempotencyKey }) => idempotencyKey);
+      expect(keys).toHaveLength(2);
+      expect(keys[0]).not.toBe(keys[1]);
+    });
+  }
+
+  test("a refusal that is not about the copy keeps its check, and an unfinished check does not blame the copy", async ({ page }) => {
     const { backups } = await mount(page);
     await openBackups(page);
-    once(backups, "backup.restore", systemRefusal("conflict", 409, "backup_changed"));
-    await restore(page);
-    await expect(page.locator("[data-restore-refused]")).toContainText(en("backups.reason.changed"));
-    await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
+    once(backups, "backup.preview", systemRefusal("conflict", 409, "backup_failed", null));
+    await row(page, id).locator("[data-backup-open]").click();
+    await expect(page.locator('[data-restore-check="failed"]')).toContainText(en("backups.reason.failed"));
+    await button(page, "backups.checkAgain").click();
+    await expect(page.locator('[data-restore-check="passed"]')).toBeVisible();
+    once(backups, "backup.restore", systemRefusal("busy", 503, "backup_busy"));
+    for (const box of await page.locator("[data-restore-decision]").getByRole("checkbox").all()) await box.check();
+    await confirmButton(page).click();
+    await expect(page.locator("[data-restore-refused]")).toContainText(en("backups.reason.busy"));
+    await expect(page.locator('[data-restore-check="passed"]')).toBeVisible();
   });
 
   test("a lost answer of a controller that is gone keeps the way back; when it answers again the outcome is known", async ({ page }) => {
@@ -569,6 +650,13 @@ for (const locale of ["en", "pl"] as const) test(`every part fits any width in b
     await expect(page.locator('[data-restore-check="passed"]')).toBeVisible();
     await fits(width, "restore");
     await page.locator("[data-restore-back]").click();
+  }
+  await restore(page);
+  await expect(progress(page)).toHaveAttribute("data-restore-progress", "accepted");
+  for (const [width, size] of [[1440, 100], [768, 200], [390, 100], [390, 200], [320, 100]] as const) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.evaluate(scale => { document.documentElement.style.fontSize = `${scale}%`; }, size);
+    await fits(width, "restore on its way");
   }
   expect(errors).toEqual([]);
 });

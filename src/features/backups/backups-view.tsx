@@ -31,6 +31,8 @@ import { useCheck } from "./use-check";
 import { useTracked } from "./use-tracked";
 import { useTransferRequests } from "./use-transfer-requests";
 
+/** Refusals of a restore that say the copy is not the one the check has passed. */
+const COPY_AT_FAULT: ReadonlySet<string | null> = new Set(["backup_invalid", "backup_changed", "backup_not_found"]);
 const TABS = ["copies", "requests", "offHost", "rules"] as const satisfies readonly BackupTab[];
 
 /**
@@ -63,6 +65,8 @@ export function BackupsView({ credential, coordination, onSessionLost, notify, m
   const { check, start: startCheck, stop: stopCheck } = useCheck(session);
   const [tab, setTab] = useState<BackupTab>("copies");
   const [filter, setFilter] = useState<CopyFilter>("all");
+  /** The one day the list shows; null for all. */
+  const [day, setDay] = useState<number | null>(null);
   /** The copy whose page is open, as it was listed, and since when. */
   const [page, setPage] = useState<{ copy: BackupEntry; openedAt: number } | null>(null);
   const { keep, move } = useFocusPlace();
@@ -88,6 +92,9 @@ export function BackupsView({ credential, coordination, onSessionLost, notify, m
   // The end of the followed copy, and an accepted one, are news for the lists.
   const progress = made?.phase === "accepted" ? `${made.job.operationId} ${made.job.state}` : made?.phase === "refused" ? made.request.key : null;
   useEffect(() => { if (progress !== null) refresh(); }, [progress, refresh]);
+  /** The check no longer holds for the copy that was refused. */
+  const outdated = restore?.phase === "refused" && COPY_AT_FAULT.has(restore.reason) ? restore.request : null;
+  useEffect(() => { if (outdated !== null) refresh(); }, [outdated, refresh]);
 
   const create = useCallback(() => sendCreate({ key: requestKey(), sentAt: Date.now(), copy: null }), [sendCreate]);
   const open = useCallback((copy: BackupEntry) => {
@@ -114,6 +121,21 @@ export function BackupsView({ credential, coordination, onSessionLost, notify, m
     refresh();
     move(PLACES.tab("copies"));
   }, [dismissRestore, move, refresh, stopCheck]);
+  const checkAgain = useCallback((id: string) => {
+    if (restore?.phase === "refused") dismissRestore();
+    void startCheck(id);
+  }, [dismissRestore, restore, startCheck]);
+  /** One day alone, or all of them again: the focus goes to what undoes the choice. */
+  const showDay = useCallback((start: number) => {
+    if (start === day) { setDay(null); return; }
+    setDay(start);
+    setTab("copies");
+    move(PLACES.dayClear);
+  }, [day, move]);
+  const showAllDays = useCallback(() => {
+    setDay(null);
+    move(...(day === null ? [] : [PLACES.day(day)]), PLACES.tab("copies"));
+  }, [day, move]);
   const showTab = useCallback((next: BackupTab) => { setTab(next); move(PLACES.tab(next)); }, [move]);
   const sendTransfer = useCallback(async (backupId: string, generation: number | null) => {
     keep(PLACES.transfer(backupId), PLACES.tab("offHost"));
@@ -147,14 +169,15 @@ export function BackupsView({ credential, coordination, onSessionLost, notify, m
 
   if (page !== null) {
     const { copy, openedAt } = page;
-    const since = made?.phase === "accepted" && made.job.state === "succeeded" && Date.parse(made.job.createdAt) >= openedAt - 60_000;
+    const present = made?.phase === "accepted" && made.job.state === "succeeded" && Date.parse(made.job.createdAt) >= openedAt - 60_000 ? made.job : null;
+    const since = present && (overview.copies.find(({ id }) => id === present.backupId)?.createdAt ?? present.createdAt);
     return (
       <div className="grid min-w-0 gap-5" data-backups-view>
         {stale}
         <RestoreDecision key={copy.id} copy={copy} newer={goodCopies(overview.copies).filter(({ createdAt }) => copy.createdAt !== null && Date.parse(createdAt) > Date.parse(copy.createdAt)).length} now={now} mode={mode} accountId={accountId}
-          check={check?.backupId === copy.id ? check : null} allowed={overview.policy.networkActions.includes("restore")} refusal={restore?.phase === "refused" ? restore.message : null}
+          check={check?.backupId === copy.id && outdated?.copy?.id !== copy.id ? check : null} allowed={overview.policy.networkActions.includes("restore")} refusal={restore?.phase === "refused" ? restore.message : null}
           current={<>{creatable && <CurrentFirst running={making} made={since} onCreate={create} />}{made?.phase === "refused" && <p role="alert" className="text-sm text-destructive">{made.message}</p>}</>}
-          onCheck={() => void startCheck(copy.id)} onRestore={() => confirm(copy)} onBack={back} />
+          onCheck={() => checkAgain(copy.id)} onRestore={() => confirm(copy)} onBack={back} />
       </div>
     );
   }
@@ -163,16 +186,17 @@ export function BackupsView({ credential, coordination, onSessionLost, notify, m
   const last = lastGoodCopy(copies);
   const found = needs(overview, remote, now);
   const verdict = backupVerdict(overview, remote, now);
+  const age = last ? formatAge(locale, Date.parse(last.createdAt), now) : "";
   const checked = copies.find(({ id }) => id === check?.backupId) ?? null;
   const configured = policy.destinations.length > 0;
   const createButton = (primary: boolean) => creatable && (
-    <Button type="button" variant={primary ? "default" : "outline"} aria-disabled={blocked !== null || undefined} title={blocked ?? undefined} onClick={() => { if (blocked === null) create(); }} data-backup-create><Archive aria-hidden />{t("backups.create")}</Button>
+    <Button type="button" variant={primary ? "default" : "outline"} className="h-auto min-h-8 max-w-full shrink whitespace-normal" aria-disabled={blocked !== null || undefined} title={blocked ?? undefined} onClick={() => { if (blocked === null) create(); }} data-backup-create><Archive aria-hidden />{t("backups.create")}</Button>
   );
   return (
     <div className="grid min-w-0 gap-5" aria-busy={loading || undefined} data-backups-view>
       {stale}
       <div className="min-w-0">
-        <Verdict tone={!configured ? "problem" : verdict.tone} text={t(configured ? `backups.verdict.${verdict.text}` : "backups.verdict.off", { age: last ? formatAge(locale, Date.parse(last.createdAt), now) : "" })}
+        <Verdict tone={!configured ? "problem" : verdict.tone} text={!configured ? t("backups.verdict.off") : verdict.text === "attention" && found.length === 1 ? t("backups.verdict.one", { need: t(`backups.need.${found[0].id}.title`), age }) : t(`backups.verdict.${verdict.text}`, { age })}
           action={<div className="flex flex-wrap items-center gap-2">
             <Button type="button" variant="ghost" size="icon" aria-label={t("backups.refresh")} title={t("backups.refresh")} onClick={refresh}><RefreshCw aria-hidden className={loading ? "animate-spin motion-reduce:animate-none" : undefined} /></Button>
             {copies.length > 0 && createButton(true)}
@@ -182,7 +206,7 @@ export function BackupsView({ credential, coordination, onSessionLost, notify, m
       </div>
       {!configured && <Setup />}
       {configured && copies.length > 0 && <Needs found={found} onCreate={creatable && blocked === null ? create : null} onTab={showTab} />}
-      {configured && <Protection overview={overview} remote={remote} unread={remoteFailure !== null} found={found} now={now} />}
+      {configured && <Protection overview={overview} remote={remote} unread={remoteFailure !== null} found={found} now={now} day={day} onDay={showDay} />}
       {configured && !creatable && <p className="max-w-prose text-sm text-muted-foreground" data-backup-create-off>{t("backups.create.notAllowed")}</p>}
       {(configured || copies.length > 0 || operations.length > 0) && (
         <Tabs value={tab} onValueChange={value => setTab(value as BackupTab)} className="min-w-0 gap-4">
@@ -190,7 +214,7 @@ export function BackupsView({ credential, coordination, onSessionLost, notify, m
           <TabsContent value="copies" className="min-w-0">
             <h2 className="sr-only">{t("backups.copies")}</h2>
             {copies.length === 0 ? <ViewEmpty title={t("backups.empty")} description={t("backups.emptyHint")} action={createButton(true)} />
-              : <CopyList copies={copies} newest={last?.id ?? null} offHost={remote?.enabled ? offHostCopies(remote) : null} now={now} filter={filter} onFilter={setFilter} restorable={policy.networkActions.includes("restore")} onOpen={open} />}
+              : <CopyList copies={copies} newest={last?.id ?? null} offHost={remote?.enabled ? offHostCopies(remote) : null} now={now} filter={filter} onFilter={setFilter} day={day} onAnyDay={showAllDays} restorable={policy.networkActions.includes("restore")} onOpen={open} />}
           </TabsContent>
           <TabsContent value="requests" className="min-w-0"><h2 className="sr-only">{t("backups.tab.requests")}</h2><JobList jobs={operations} now={now} /></TabsContent>
           <TabsContent value="offHost" className="min-w-0"><h2 className="sr-only">{t("backups.tab.offHost")}</h2><RemotePanel overview={overview} remote={remote} failure={remoteFailure} now={now} requests={transfers.requests} onSend={(backupId, generation) => void sendTransfer(backupId, generation)} onRetry={refresh} /></TabsContent>

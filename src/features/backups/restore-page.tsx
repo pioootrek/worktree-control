@@ -30,6 +30,8 @@ function Heading({ title, onBack }: { title: string; onBack: (() => void) | null
   );
 }
 
+/** The one button that replaces everything: filled, and with a text of enough contrast in both themes. */
+const SOLID = "bg-destructive text-white hover:bg-[color-mix(in_oklch,var(--destructive),black_12%)] dark:bg-destructive dark:text-background dark:hover:bg-[color-mix(in_oklch,var(--destructive),black_12%)]";
 const EFFECTS = [["replaces", Database], ["stops", Power], ["revokes", KeyRound], ["waits", ServerOff]] as const;
 
 /** One copy before it is restored: what comes back, what is lost, what happens to the installation and how to get it going again. */
@@ -40,7 +42,7 @@ export function RestoreDecision({ copy, newer, now, mode, accountId, check, allo
   now: number;
   mode: SessionMode;
   accountId: string | null;
-  /** The check of this copy; null before it starts. */
+  /** The check of this copy; null before it starts, and once the controller refused the copy it had passed. */
   check: CopyCheck | null;
   /** Whether the operator allows a restore from here. */
   allowed: boolean;
@@ -61,9 +63,9 @@ export function RestoreDecision({ copy, newer, now, mode, accountId, check, allo
   const passed = check?.phase === "passed" ? check.result : null;
   const missing = passed === null ? "check" : !lossSeen || !hostReady ? "confirm" : null;
   return (
-    <div className="grid min-w-0 gap-6" data-restore-page={copy.id}>
+    <div className="@container grid min-w-0 gap-6" data-restore-page={copy.id}>
       <Heading title={t(allowed ? "backups.restore.title" : "backups.check.title", { date })} onBack={onBack} />
-      <div className="grid min-w-0 gap-6 xl:grid-cols-[minmax(0,1fr)_22rem] xl:items-start">
+      <div className="grid min-w-0 gap-6 @5xl:grid-cols-[minmax(0,1fr)_22rem] @5xl:items-start">
         <div className="grid min-w-0 gap-6">
           <section aria-labelledby={`${id}-holds`} className="grid min-w-0 gap-3">
             <h3 id={`${id}-holds`} className="font-semibold">{t("backups.holds")}</h3>
@@ -84,7 +86,7 @@ export function RestoreDecision({ copy, newer, now, mode, accountId, check, allo
 
           <section aria-labelledby={`${id}-effects`} className="grid min-w-0 gap-3">
             <h3 id={`${id}-effects`} className="font-semibold">{t("backups.effects")}</h3>
-            <ul className="grid min-w-0 gap-x-6 gap-y-4 sm:grid-cols-2">
+            <ul className="grid min-w-0 gap-x-6 gap-y-4 @xl:grid-cols-2">
               {EFFECTS.map(([effect, Icon]) => (
                 <li key={effect} className="flex min-w-0 gap-3 text-sm">
                   <span aria-hidden className="grid size-8 shrink-0 place-items-center rounded-full bg-muted text-muted-foreground"><Icon className="size-4" /></span>
@@ -96,7 +98,7 @@ export function RestoreDecision({ copy, newer, now, mode, accountId, check, allo
           <WayBack mode={mode} accountId={accountId} />
         </div>
 
-        <section aria-labelledby={`${id}-decide`} className="grid min-w-0 gap-4 rounded-xl border bg-card p-4 xl:sticky xl:top-18" data-restore-decision>
+        <section aria-labelledby={`${id}-decide`} className="grid min-w-0 gap-4 rounded-xl border bg-card p-4 @5xl:sticky @5xl:top-18" data-restore-decision>
           <h3 id={`${id}-decide`} className="font-semibold">{t(allowed ? "backups.decide" : "backups.check.result")}</h3>
           <CheckState check={check} onCheck={onCheck} />
           {allowed ? <>
@@ -104,7 +106,7 @@ export function RestoreDecision({ copy, newer, now, mode, accountId, check, allo
             <Confirmation id={`${id}-host`} checked={hostReady} onChange={setHostReady}>{t("backups.confirm.host")}</Confirmation>
             {refusal !== null && <Alert variant="destructive" data-restore-refused><CircleAlert aria-hidden /><AlertTitle>{t("backups.restore.refused")}</AlertTitle><AlertDescription>{refusal}</AlertDescription></Alert>}
             <div className="grid gap-1.5">
-              <Button type="button" variant="destructive" className="h-auto min-h-9 py-2 whitespace-normal" disabled={missing !== null} aria-describedby={missing === null ? undefined : `${id}-missing`} onClick={onRestore} data-restore-confirm><RotateCcw aria-hidden />{t("backups.restore.confirm", { date })}</Button>
+              <Button type="button" variant="destructive" className={cn(SOLID, "h-auto min-h-10 max-w-full py-2 whitespace-normal")} disabled={missing !== null} aria-describedby={missing === null ? undefined : `${id}-missing`} onClick={onRestore} data-restore-confirm><RotateCcw aria-hidden /><span className="min-w-0">{t("backups.restore.confirm")}</span></Button>
               {missing !== null && <p id={`${id}-missing`} className="text-xs text-muted-foreground">{t(`backups.missing.${missing}`)}</p>}
             </div>
           </> : (
@@ -171,14 +173,14 @@ export function RestoreProgress({ tracked, mode, accountId, onSendAgain, onDismi
   const ended = tracked.phase === "accepted" && restoreEnded(tracked.job) ? tracked.job.state : null;
   const absent = tracked.phase === "open" && tracked.answer === "absent";
   return (
-    <div className="grid min-w-0 gap-6" data-restore-progress={tracked.phase}>
+    <div className="@container grid min-w-0 gap-6" data-restore-progress={tracked.phase}>
       <Heading title={t(ended === "verified" ? "backups.restore.verified" : ended === "failed" ? "backups.restore.failed" : ended === "interrupted" ? "backups.restore.interrupted" : "backups.restore.going", { date })} onBack={onBack} />
       <div role="status" className="grid min-w-0 gap-4">
         {tracked.phase === "sending" && (
           <Notice icon={LoaderCircle} spin title={t("backups.sending.title")} aside={<Elapsed since={tracked.request.sentAt} />}>{t("backups.sending.what")}</Notice>
         )}
         {tracked.phase === "open" && (absent
-          ? <Notice icon={CircleHelp} tone="attention" title={t("backups.restore.absent")} aside={<><Button type="button" variant="destructive" size="sm" onClick={onSendAgain}><RotateCcw aria-hidden />{t("backups.sendAgain")}</Button><Button type="button" variant="outline" size="sm" onClick={onDismiss}>{t("backups.restore.leaveIt")}</Button></>}>{t("backups.restore.absentHint")}</Notice>
+          ? <Notice icon={CircleHelp} tone="attention" title={t("backups.restore.absent")} aside={<><Button type="button" variant="destructive" size="sm" className="h-auto min-h-7 max-w-full shrink whitespace-normal" onClick={onSendAgain}><RotateCcw aria-hidden />{t("backups.sendAgain")}</Button><Button type="button" variant="outline" size="sm" onClick={onDismiss}>{t("backups.restore.leaveIt")}</Button></>}>{t("backups.restore.absentHint")}</Notice>
           : <Notice icon={tracked.answer === "silent" ? Unplug : CircleHelp} tone="attention" title={t("backups.restore.open")}>{t(tracked.answer === "silent" ? "backups.restore.openSilent" : "backups.open.asking")}</Notice>)}
         {tracked.phase === "accepted" && ended === null && <>
           <Notice icon={tracked.silent ? Unplug : LoaderCircle} spin={!tracked.silent} tone={tracked.silent ? "good" : "idle"} title={t(tracked.silent ? "backups.going.silent" : "backups.going.title")}>{t(tracked.silent ? "backups.going.silentWhat" : "backups.going.what")}</Notice>
@@ -212,7 +214,7 @@ function Notice({ icon: Icon, spin = false, tone = "idle", title, aside, childre
 function Stages({ at, seen }: { at: number; seen: boolean }) {
   const { t } = useI18n();
   return (
-    <ol className="grid min-w-0 gap-3 sm:grid-cols-4" data-restore-stage={STAGES[at]}>
+    <ol className="grid min-w-0 gap-3 @2xl:grid-cols-4" data-restore-stage={STAGES[at]}>
       {STAGES.map((stage: Stage, index) => {
         const state = index < at ? "done" : index === at ? "now" : "next";
         return (
@@ -227,13 +229,14 @@ function Stages({ at, seen }: { at: number; seen: boolean }) {
 }
 
 /** Offers a copy of the present state before it is replaced, and follows it in place. */
-export function CurrentFirst({ running, made, onCreate }: { running: boolean; /** A copy was made since this page was opened. */ made: boolean; onCreate: () => void }) {
+export function CurrentFirst({ running, made, onCreate }: { running: boolean; /** The moment of the copy made since this page was opened. */ made: string | null; onCreate: () => void }) {
   const { t } = useI18n();
-  if (made) return <p className="flex items-start gap-2 text-sm" data-current-first="made"><CircleCheck aria-hidden className="mt-0.5 size-4 shrink-0 text-success-foreground" />{t("backups.currentFirst.made")}</p>;
+  const moment = useMoment();
+  if (made !== null) return <p className="flex items-start gap-2 text-sm" data-current-first="made"><CircleCheck aria-hidden className="mt-0.5 size-4 shrink-0 text-success-foreground" /><span className="min-w-0 text-pretty">{t("backups.currentFirst.made", { when: moment(made) })}</span></p>;
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 text-sm" data-current-first={running ? "running" : "offer"}>
       <p className="min-w-0 grow basis-56 text-pretty">{t(running ? "backups.currentFirst.running" : "backups.currentFirst")}</p>
-      <Button type="button" variant="outline" size="sm" aria-disabled={running || undefined} onClick={() => { if (!running) onCreate(); }}>{running ? <Busy /> : <Archive aria-hidden />}{t("backups.currentFirst.create")}</Button>
+      <Button type="button" variant="outline" size="sm" className="h-auto min-h-7 max-w-full shrink whitespace-normal" aria-disabled={running || undefined} onClick={() => { if (!running) onCreate(); }}>{running ? <Busy /> : <Archive aria-hidden />}{t("backups.currentFirst.create")}</Button>
     </div>
   );
 }
