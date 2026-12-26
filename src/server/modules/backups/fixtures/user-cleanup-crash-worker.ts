@@ -7,7 +7,7 @@ import { readRecord, writeRecord } from "../records";
 
 const root = process.argv[2]!, boundary = process.argv[3]!;
 let now = Date.now();
-const backups = new BackupOperations(backupPolicySchema.parse({}), { databasePath: join(root, "state.sqlite3"), attachmentDirectory: join(root, "attachments"), applicationVersion: "test", source: { backup: async () => {} }, estimateBytes: () => 1, authorize: () => true, maintenance: () => false, clock: () => now });
+const backups = new BackupOperations(backupPolicySchema.parse({}), { databasePath: join(root, "state.sqlite3"), attachmentDirectory: join(root, "attachments"), applicationVersion: "test", source: { backup: async () => {} }, estimateBytes: () => 1, permitted: () => true, maintenance: () => false, clock: () => now });
 const policy = userBackupPolicySchema.parse({ enabled: true, scopes: ["knowledge-discussions"], projects: ["project"], targets: [{ id: "local", directory: join(root, "exports") }], minIntervalSeconds: 60, maxBytes: 1024 ** 2 });
 const deps = { refusal: () => null, exportDiscussions: () => ({ body: "x".repeat(700_000) }), clock: () => now };
 let schedules = new UserSchedules(policy, backups, deps);

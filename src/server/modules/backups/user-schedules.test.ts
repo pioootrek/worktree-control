@@ -32,7 +32,7 @@ function fixture(userOptions: Record<string, unknown> = {}, serviceOptions: Reco
   const knowledge = new LegacyKnowledgeContentService(store, identity);
   knowledge.createThread(project.id, { title: "Visible topic", body: "Visible content" }, { idempotencyKey: "thread" }, installation);
   let now = Date.now(), maintenance = false, mode = "better-auth";
-  const backups = new BackupOperations(backupPolicySchema.parse({ directory: join(root, "service"), ...serviceOptions }), { source: store, databasePath: join(root, "state.sqlite3"), attachmentDirectory: join(root, "attachments"), applicationVersion: "test", estimateBytes: () => store.backupEstimateBytes(), authorize: () => true, maintenance: () => maintenance, clock: () => now });
+  const backups = new BackupOperations(backupPolicySchema.parse({ directory: join(root, "service"), ...serviceOptions }), { source: store, databasePath: join(root, "state.sqlite3"), attachmentDirectory: join(root, "attachments"), applicationVersion: "test", estimateBytes: () => store.backupEstimateBytes(), permitted: () => true, maintenance: () => maintenance, clock: () => now });
   const policy = userBackupPolicySchema.parse({ enabled: true, scopes: ["knowledge-discussions"], projects: [project.id], targets: [{ id: "local", directory: join(root, "exports") }, { id: "other", directory: join(root, "other-exports") }], minIntervalSeconds: 60, ...userOptions });
   const deps: UserScheduleDependencies = { refusal: scheduleOwnerRefusal(store, () => mode), exportDiscussions: (id, budget) => store.exportUserDiscussions(id, budget), clock: () => now };
   let schedules = new UserSchedules(policy, backups, deps);
@@ -65,15 +65,15 @@ describe("export schedules and their policy", () => {
     expect(() => f.create()).toThrow("policy");
     f.advance(); f.schedules.tick(); await f.backups.drain();
     expect(f.schedules.executions()).toEqual([]);
-    expect(f.backups.overview("local-admin").schedule.nextAt).toBeNull();
+    expect(f.backups.overview().schedule.nextAt).toBeNull();
   });
   it("runs user exports with the service schedule disabled, and switching one off leaves service deadlines alone", async () => {
-    const f = fixture({}, { intervalSeconds: 60 }), before = f.backups.overview("local-admin").schedule.nextAt;
+    const f = fixture({}, { intervalSeconds: 60 }), before = f.backups.overview().schedule.nextAt;
     const { id } = f.create(); f.update(id, { enabled: false });
-    expect(f.backups.overview("local-admin").schedule.nextAt).toBe(before);
+    expect(f.backups.overview().schedule.nextAt).toBe(before);
     const g = fixture(); g.create();
     expect(await g.run()).toMatchObject({ state: "succeeded", reason: null });
-    expect(g.backups.overview("local-admin").schedule.lastOperation).toBeNull();
+    expect(g.backups.overview().schedule.lastOperation).toBeNull();
   });
   it("issues the ID, keeps the owner of an existing schedule and refuses settings outside the policy", () => {
     const f = fixture(), saved = f.create();
@@ -216,7 +216,7 @@ describe("runs", () => {
   });
   it("chooses a queued service backup before user work, preserves active work and enforces per-owner capacity", async () => {
     const f = fixture({ queueLimit: 1 }, { intervalSeconds: 60, queueLimit: 5 }), order: string[] = [], original = f.deps.exportDiscussions;
-    f.deps.exportDiscussions = (...args) => { order.push("user"); expect(f.backups.overview("local-admin").schedule.lastOperation?.state).toBe("succeeded"); return original(...args); };
+    f.deps.exportDiscussions = (...args) => { order.push("user"); expect(f.backups.overview().schedule.lastOperation?.state).toBe("succeeded"); return original(...args); };
     f.create(); f.create(); f.create({}, f.bob);
     const release = await f.block();
     f.advance(); f.schedules.tick(); f.backups.tick();

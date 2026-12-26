@@ -81,6 +81,21 @@ export function changeRole(store: SqliteStateStore, accountId: string, projectId
   roles.change({ accountId, projectId, role, grant, protectLastAdmin: true, at: new Date().toISOString(), author: OPERATOR, expectedRevision: roles.facts(accountId, projectId, role).revision });
 }
 
+/**
+ * Grants or revokes the installation role `admin`, the only one that holds `backups:manage`. The last-admin protection
+ * belongs to the role operation and is not asked here, so a test can take the permission from its only administrator.
+ */
+export function changeAdmin(store: SqliteStateStore, accountId: string, grant = true): void {
+  const roles = store.roleAdministration();
+  roles.change({ accountId, projectId: null, role: "admin", grant, protectLastAdmin: false, at: new Date().toISOString(), author: OPERATOR, expectedRevision: roles.facts(accountId, null, "admin").revision });
+}
+
+/** A new active human account that holds `admin`. */
+export function createAdminAccount(store: SqliteStateStore, id: string): string {
+  createHumanAccount(store, id); changeAdmin(store, id);
+  return id;
+}
+
 export interface IssuedAgent { token: string; actor: CredentialAuthenticatedPrincipal }
 
 /**

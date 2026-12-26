@@ -12,4 +12,4 @@ fs.renameSync = (from, to) => {
   if (relevant && point === "after") hold();
 };
 syncBuiltinESMExports();
-await rebindRemoteBackup(JSON.parse(fs.readFileSync(join(root, "input.json"), "utf8")), async () => {});
+await rebindRemoteBackup(JSON.parse(fs.readFileSync(join(root, "input.json"), "utf8")), async () => {}, async () => {});
