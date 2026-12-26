@@ -86,7 +86,8 @@ export class RemoteVerificationQueries implements RemoteVerificationStore {
   }
 
   countRemoteWorkers(): number {
-    return this.database.prepare("SELECT count(*) FROM remote_workers").pluck().get() as number;
+    return this.database.prepare(`SELECT count(*) FROM remote_workers w WHERE status = 'active' AND generation > 0
+      AND EXISTS (SELECT 1 FROM remote_worker_projects p WHERE p.worker_id = w.id)`).pluck().get() as number;
   }
 
   listRemoteWorkerProjects(by: { workerId: string } | { projectId: string }): RemoteWorkerProject[] {
@@ -112,6 +113,8 @@ export class RemoteVerificationQueries implements RemoteVerificationStore {
           principal_id = NULL, name = excluded.name, status = excluded.status, last_contact_at = excluded.last_contact_at,
           account_id = excluded.account_id, generation = excluded.generation, registered_at = excluded.registered_at, registered_by = excluded.registered_by
       `).run(worker);
+      // A returning worker serves the project named now, never one it served before it was revoked.
+      if (existing?.status === "revoked") this.database.prepare("DELETE FROM remote_worker_projects WHERE worker_id = ? AND project_id <> ?").run(worker.id, project.projectId);
       if (project.presetIds.length === 0) {
         this.database.prepare("DELETE FROM remote_worker_projects WHERE worker_id = ? AND project_id = ?").run(worker.id, project.projectId);
       } else {
