@@ -1,15 +1,14 @@
 import { describe, expect, it } from "vitest";
 
-import type { BackupEntry, BackupOverview } from "@/shared/contracts/backups";
-import { backupVerdict, filterCopies, formatInterval, lastGoodCopy } from "./backup-model";
+import { backupVerdict, filterCopies, formatInterval, lastGoodCopy, type BackupEntry, type BackupOverview } from "./backup-model";
 
 const now = Date.parse("2026-12-24T12:00:00Z");
 const copy = (id: string, patch: Partial<BackupEntry> = {}): BackupEntry => ({
   id, createdAt: "2026-12-24T09:00:00Z", sizeBytes: 1_000, compatibility: "supported", verification: "verified", protected: false, ...patch,
 });
 const overview = (copies: BackupEntry[], schedule: Partial<BackupOverview["schedule"]> = {}, intervalSeconds: number | null = 6 * 3_600): BackupOverview => ({
-  policy: { destinationConfigured: true, intervalSeconds, retainCount: 30, retainDays: 30, maxBytes: 1, timeoutSeconds: 300, queueLimit: 4, uiActions: [] },
-  schedule: { nextAt: null, lastOperation: null, error: null, retention: "idle", ...schedule }, maintenance: false, copies, operations: [],
+  policy: { destinations: [{ id: "default" }], intervalSeconds, retainCount: 30, retainDays: 30, maxBytes: 1, timeoutSeconds: 300, queueLimit: 4, networkActions: [] },
+  schedule: { nextAt: null, lastOperation: null, error: null, retention: "idle", ...schedule }, copies, operations: [],
 });
 
 describe("the last good backup", () => {

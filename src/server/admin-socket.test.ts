@@ -146,7 +146,7 @@ describe("admin socket", () => {
     expect(seen).toEqual([{ command: "status" }]);
   });
 
-  it("refuses the removed test-run-admin (D3-7), mcp-diagnostics (D3-8a) and project (D3-8b) commands before any handler", async () => {
+  it("refuses the removed test-run-admin (D3-7), mcp-diagnostics (D3-8a), project (D3-8b) and backup (D3-11) commands before any handler", async () => {
     const path = join(directory(), "state", "admin.sock");
     const execute = vi.fn(() => ({ ok: true }));
     const admin = await listenAdminSocket(path, execute);
@@ -159,6 +159,11 @@ describe("admin socket", () => {
       { command: "mcp-diagnostics" },
       { command: "project", action: "dashboard" },
       { command: "project", action: "start", projectId: "project-1" },
+      { command: "backup", action: "create", idempotencyKey: "nightly" },
+      { command: "backup", action: "restore", backupId: "backup-11111111-1111-4111-8111-111111111111", idempotencyKey: "restore", confirmation: "replace-entire-installation" },
+      { command: "backup" },
+      { command: "backup-remote", action: "status" },
+      { command: "backup-monitor" },
     ]) {
       await expect(requestAdminSocket(path, body)).rejects.toEqual(new AdminRequestError(undefined, "Unknown admin operation."));
     }
@@ -171,11 +176,11 @@ describe("admin socket", () => {
     const seen: unknown[] = [];
     const admin = await listenAdminSocket(path, (body) => { seen.push((body as { command: string }).command); return { ok: true }; });
     cleanups.push(() => admin.close());
-    expect(await requestAdminSocket(path, { command: "backup", padding: "x".repeat(15 * 1024) })).toEqual({ ok: true });
-    for (const command of ["status", "backup"]) {
+    expect(await requestAdminSocket(path, { command: "diagnostics", padding: "x".repeat(15 * 1024) })).toEqual({ ok: true });
+    for (const command of ["status", "diagnostics"]) {
       await expect(requestAdminSocket(path, { command, padding: "x".repeat(17 * 1024) }), command).rejects.toMatchObject({ code: "invalid_input" });
     }
-    expect(seen).toEqual(["backup"]);
+    expect(seen).toEqual(["diagnostics"]);
   });
 
   it("opens one unpooled connection per request, closed after a large reply, even across sequential calls and an immediate teardown", async () => {
@@ -195,7 +200,7 @@ describe("admin socket", () => {
     // Near the body limit.
     const padding = "x".repeat(15 * 1024);
     for (let call = 0; call < 3; call += 1) {
-      const result = await requestAdminSocket(path, { command: "backup", padding }) as { blob: string };
+      const result = await requestAdminSocket(path, { command: "diagnostics", padding }) as { blob: string };
       expect(result.blob.length).toBe(blob.length);
     }
     // The owner goes right after the last reply.

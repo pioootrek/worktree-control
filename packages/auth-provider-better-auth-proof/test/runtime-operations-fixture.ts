@@ -211,7 +211,7 @@ export async function runtimeFixture(options: { tests?: boolean; vault?: boolean
       if (options.exports) {
         const clock = () => Date.now() + elapsed;
         const backups = new BackupOperations(backupPolicySchema.parse({ directory: join(root, "copies") }), { source: owned, databasePath: paths.databasePath, attachmentDirectory: paths.knowledgeAttachmentDirectory,
-          applicationVersion: "test", estimateBytes: () => owned.backupEstimateBytes(), authorize: () => false, maintenance: () => false, manageSchedule: false, clock, admission: owned.admission });
+          applicationVersion: "test", estimateBytes: () => owned.backupEstimateBytes(), permitted: () => false, maintenance: () => false, manageSchedule: false, clock, admission: owned.admission });
         undo.push(() => backups.close());
         const policy = userBackupPolicySchema.parse({ enabled: true, scopes: ["knowledge-discussions"], projects: [projectId], targets: [{ id: "local", directory: join(root, "exports") }], minIntervalSeconds: 60 });
         const schedules = await owned.admission.run(() => new UserSchedules(policy, backups, { refusal: scheduleOwnerRefusal(owned, () => authentication.mode()), exportDiscussions: (id, bytes) => owned.exportUserDiscussions(id, bytes), clock }));
