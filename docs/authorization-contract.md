@@ -3732,9 +3732,11 @@ account.
   requests.
 - No operation revokes a worker. Removing its executor's role, disabling the
   account or revoking its token stops it through the decisions below. A fence
-  quarantine revokes every worker and advances its generation.
+  quarantine revokes every worker and advances its generation. Registering a
+  revoked worker keeps only the project it names; a replaced executor keeps all.
 - A worker serves at most 16 projects with 16 presets each, a project has at
-  most 16 workers and an installation at most 64. A registration writes the
+  most 16 workers and an installation at most 64 registered workers with a
+  project; revoked and withdrawn ones do not count. A registration writes the
   audit event `remote.worker_registered`.
 
 #### An assignment takes two decisions
@@ -3757,10 +3759,17 @@ returns at most 100 cancellations. An assignment nobody has reported on stays
 assigned and is delivered again, under the same checks: after a lost answer or
 a controller restart.
 
-When the installation token rotates or the mode changes, the pending requests
-that `installation` submitted are cancelled, and an assigned one gets a
-cancellation request. Requests of accounts are decided at assignment, and those
-of the local operator are not touched.
+When the installation token rotates or another mode is selected, the pending
+requests that `installation` submitted are cancelled, and an assigned one gets a
+cancellation request. A request submitted between the selection and the restart
+stays and is decided under the new mode. Requests of accounts are decided at
+assignment. The local operator is a submitter of its own only in `better-auth`,
+where its requests stay; in `open` and `token` mode it is the installation.
+
+One installation serves a worker ID. The broker binds the ID to its executor, not
+to a receipt journal: two controllers that run at the same time with the same ID
+and credential can both start an assignment nobody has reported on. The broker
+takes the reports of one of them and refuses the other.
 
 #### The rules of a report
 
@@ -3803,7 +3812,9 @@ describes use and evidence.
 - **No resource.** The attempt is in the worker's own journal, which the
   resolver does not know, so the input names it.
 - **Opening.** Inspection opens the database read-only: no migration, repair
-  or write. Reconciling uses the ordinary opening. Both stop at the
+  or write. SQLite may leave an empty `-wal` and a `-shm` file beside it, which
+  the next ordinary opening removes when it closes. Reconciling uses the
+  ordinary opening. Both stop at the
   [security fence](authentication.md#after-an-unclean-stop-or-a-storage-failure),
   at an unfinished restore and at a schema that needs `upgrade`.
 - **Audit.** Version 2 names `operator` / `local_lock`. Version 1, signed by an

@@ -149,10 +149,10 @@ async function exactNegative(assertion: string, observed: unknown, expected: unk
 describe("request-scoped MCP adapter", () => {
   it.each(["open", "token", "better-auth"])("%s: real SDK sequential initialize, notification, list and call, with no usage writer", async mode => {
     const f = await fixture(mode), client = await f.client(f.credential);
-    // M†: the account, provider account, token, role, approval and Vault key recovery tools are listed for full authority (open and token) and never for an agent (better-auth).
+    // M†: the account, provider account, token, role, approval, Vault key recovery and worker registration tools are listed for full authority (open and token) and never for an agent (better-auth).
     const full = mode !== "better-auth";
     checkKnowledgeExpectations();
-    expect(FULL_MCP_TOOLS).toHaveLength(131); expect(AGENT_MCP_TOOLS).toHaveLength(116);
+    expect(FULL_MCP_TOOLS).toHaveLength(136); expect(AGENT_MCP_TOOLS).toHaveLength(120);
     for (const id of EXPECTED_KNOWLEDGE_ATTACHMENT_IDS) expect(AGENT_MCP_TOOLS, id).toContain(`knowledge_${id.slice("knowledge.".length)}`);
     expect((await client.listTools()).tools.map(t => t.name)).toEqual(full ? FULL_MCP_TOOLS : AGENT_MCP_TOOLS);
     const result = await client.callTool({ name: "session_describe", arguments: {} });

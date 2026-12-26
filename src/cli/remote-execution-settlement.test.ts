@@ -193,6 +193,16 @@ describe("remote execution settlement of a registration (D3-3b)", () => {
     expect(remoteExecutionSettled("reg-b", [receipt("a-1", "r-1", { cleanup: "unknown", lastPhase: "uncertain" })], runs({}), none)).toBe(false);
   });
 
+  it("an attempt that provably never started settles, also when its run ended uncollected or is gone; a contradiction does not", () => {
+    const unstarted = receipt("a-1", "r-1", { mayHaveStarted: false, cleanup: null, lastPhase: "preparing" });
+    for (const read of [runs({ "r-1": finalized("reg-a", "not_required") }), runs({ "r-1": terminal("reg-a") }), runs({})]) {
+      expect(remoteExecutionSettled("reg-a", [unstarted], read, none)).toBe(true);
+    }
+    for (const change of [{ mayHaveStarted: true }, { mayHaveStarted: undefined }, { lastPhase: "running" }, { cleanup: "unknown" }, { recovery: { provenance: {} } }]) {
+      expect(remoteExecutionSettled("reg-a", [{ ...unstarted, ...change } as unknown as WorkerReceiptSummary], runs({ "r-1": terminal("reg-a") }), none), JSON.stringify(change)).toBe(false);
+    }
+  });
+
   it("an uncollected execution whose local run is missing or names no registration refuses every registration", () => {
     for (const read of [runs({}), runs({ "r-1": { ...finalized("reg-a", "confirmed"), projectId: "" } as TestRun })]) {
       for (const id of ["reg-a", "reg-b"]) expect(remoteExecutionSettled(id, [uncollected("a-1", "r-1")], read, none)).toBe(false);

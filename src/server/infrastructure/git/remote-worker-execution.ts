@@ -110,8 +110,9 @@ export class SystemRemoteWorkerExecution implements RemoteWorkerExecution {
             }
             await mkdir(this.workspaceRoot, { recursive: true, mode: 0o700 });
             if (!(await lstat(this.workspaceRoot)).isDirectory() || (await lstat(this.workspaceRoot)).isSymbolicLink()) throw new PreparationError("workspace_root_invalid");
-            // Commit boot/installation/path provenance before any Git/setup command
-            // or execution can spawn, including the launcher-death crash window.
+            // Commit boot/installation/path provenance, and that a process may have
+            // started, before any Git/setup command or execution can spawn, including
+            // the launcher-death crash window. Until here a crash left nothing running.
             this.recovery.recordStart(receipt, this.workspaceRoot, cache);
             await mkdir(home, { mode: 0o700 });
             ownsHome = true;

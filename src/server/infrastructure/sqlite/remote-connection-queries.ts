@@ -128,25 +128,25 @@ export class RemoteConnectionQueries implements RemoteConnectionStore {
       substr(json_extract(payload_json, '$.recovery'),1,32769) recovery_json,
       substr(json_extract(payload_json, '$.assignment'),1,4097) assignment_json,
       json_extract(payload_json, '$.localRunId') localRunId,
-      json_type(payload_json, '$.handedOver') handedOver,
+      json_type(payload_json, '$.mayHaveStarted') mayHaveStarted,
       json_extract(payload_json, '$.cancellationRequested') cancellationRequested,
       json_extract(payload_json, '$.acknowledgedSequence') acknowledgedSequence,
       json_array_length(payload_json, '$.reports') reportCount,
       json_extract(payload_json, '$.reports[#-1].phase') lastPhase,
       json_extract(payload_json, '$.reports[#-1].execution.cleanup') cleanup
-      FROM remote_worker_receipts LIMIT ${MAX_RECEIPTS + 1}`).all() as Array<Omit<WorkerReceiptSummary, "assignment" | "cancellationRequested" | "handedOver"> & { assignment_json: string; recovery_json: string | null; handedOver: string | null; cancellationRequested: number }>;
+      FROM remote_worker_receipts LIMIT ${MAX_RECEIPTS + 1}`).all() as Array<Omit<WorkerReceiptSummary, "assignment" | "cancellationRequested" | "mayHaveStarted"> & { assignment_json: string; recovery_json: string | null; mayHaveStarted: string | null; cancellationRequested: number }>;
     if (rows.length > MAX_RECEIPTS) throw new Error("worker_receipt_capacity_exhausted");
     try {
-      return rows.map(({ assignment_json, recovery_json, handedOver, cancellationRequested, ...row }) => {
+      return rows.map(({ assignment_json, recovery_json, mayHaveStarted, cancellationRequested, ...row }) => {
         if (assignment_json?.length > 4096 || recovery_json && recovery_json.length > 32768
           || typeof row.localRunId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(row.localRunId)
           || !Number.isInteger(row.reportCount) || row.reportCount < 0 || row.reportCount > 8
           || !Number.isInteger(row.acknowledgedSequence) || row.acknowledgedSequence < 0 || row.acknowledgedSequence > row.reportCount
-          || ![0, 1].includes(cancellationRequested) || ![null, "true", "false"].includes(handedOver)
+          || ![0, 1].includes(cancellationRequested) || ![null, "true", "false"].includes(mayHaveStarted)
           || row.lastPhase !== null && !["preparing", "running", "succeeded", "failed", "cancelled", "uncertain"].includes(row.lastPhase)
           || row.reportCount === 0 && row.lastPhase !== null || row.reportCount > 0 && row.lastPhase === null
           || row.cleanup !== null && (typeof row.cleanup !== "string" || row.cleanup.length > 64)) throw new Error("metadata_invalid");
-        return { ...row, ...(recovery_json ? { recovery: JSON.parse(recovery_json) } : {}), ...(handedOver === null ? {} : { handedOver: handedOver === "true" }),
+        return { ...row, ...(recovery_json ? { recovery: JSON.parse(recovery_json) } : {}), ...(mayHaveStarted === null ? {} : { mayHaveStarted: mayHaveStarted === "true" }),
           assignment: remoteAssignmentSchema.parse(JSON.parse(assignment_json)), cancellationRequested: cancellationRequested === 1 };
       });
     } catch { throw new Error("worker_receipt_metadata_invalid"); }
@@ -157,15 +157,16 @@ export class RemoteConnectionQueries implements RemoteConnectionStore {
       if (!receipt) throw new Error("worker_receipt_missing");
       if (receipt.recovery && (JSON.stringify(receipt.recovery.provenance) !== JSON.stringify(journal.provenance)
         || receipt.recovery.audit && JSON.stringify(receipt.recovery.audit) !== JSON.stringify(journal.audit))) throw new Error("recovery_journal_conflict");
-      this.database.prepare("UPDATE remote_worker_receipts SET payload_json=json_set(payload_json, '$.recovery', json(?)) WHERE attempt_id=?")
+      // One statement: a journal and the marker that a process may have started are never apart.
+      this.database.prepare("UPDATE remote_worker_receipts SET payload_json=json_set(payload_json, '$.recovery', json(?), '$.mayHaveStarted', json('true')) WHERE attempt_id=?")
         .run(JSON.stringify(journal), attemptId);
     });
   }
   saveReceipt(receipt: WorkerReceipt): void {
-    // A callback holding an older receipt must not erase independent recovery evidence.
+    // A callback holding an older receipt must erase neither the recovery journal nor the marker written with it.
     this.database.prepare(`UPDATE remote_worker_receipts SET payload_json=CASE
       WHEN json_type(payload_json, '$.recovery') IS NOT NULL
-      THEN json_set(?, '$.recovery', json_extract(payload_json, '$.recovery')) ELSE ? END
+      THEN json_set(?, '$.recovery', json_extract(payload_json, '$.recovery'), '$.mayHaveStarted', json('true')) ELSE ? END
       WHERE attempt_id=?`).run(JSON.stringify(receipt), JSON.stringify(receipt), receipt.assignment.attemptId);
   }
 }

@@ -325,7 +325,9 @@ worktree-control start --remote-verification-config /srv/wtc-broker/remote.json
 Register on the broker, with its controller running. Use the broker's project
 ID, which `worktree-control projects list` prints. The worker ID is your choice:
 1 to 128 ASCII letters, digits, periods, underscores, colons or hyphens, starting
-with a letter or digit. Name the presets this project may request.
+with a letter or digit. Give each worker installation an ID of its own: two that
+run with the same ID can both execute one request. Name the presets this project
+may request.
 
 ```bash
 worktree-control worker register BROKER_PROJECT_ID --worker build-worker --name "Build worker" --preset node:test
@@ -353,7 +355,7 @@ uncertain.
 | `worker_account_unavailable` | Name an active agent account. |
 | `worker_executor_differs` | The worker is registered for another account or mode. Check which, then add `--replace-executor`. |
 | `project_archived` | Restore the project first. |
-| `worker_project_limit`, `project_worker_limit`, `installation_worker_limit` | A worker serves at most 16 projects, a project has at most 16 workers, an installation at most 64. |
+| `worker_project_limit`, `project_worker_limit`, `installation_worker_limit` | A worker serves at most 16 projects, a project has at most 16 workers, an installation at most 64 registered workers with a project. Revoked workers and workers without a project do not count. |
 
 ### Configure the worker
 
@@ -394,7 +396,7 @@ install -m 600 /dev/null /srv/wtc-worker/credential
   private certificate authority set `NODE_EXTRA_CA_CERTS` for the worker's
   controller.
 - A worker takes 1 to 16 mappings of 1 to 16 presets. A request outside them
-  fails as a setup failure, `admission_failed`.
+  fails as a setup failure, `local_mapping_forbidden`.
 - [`dependencySetup` and `preparationTimeoutMs`](#worker-local-dependency-preparation)
   are optional per mapping.
 
@@ -427,9 +429,10 @@ new key. MCP clients use `remote_verification_submit`,
 `remote_verification_cancel` on `/mcp/operations`.
 
 Submitting and reading need `tests:run` on the project. Only the submitter can
-cancel, and full authority is no exception. The CLI acts as the local operator,
-so it cancels what the CLI submitted, not a request made with a token or an
-account.
+cancel, and full authority is no exception. In `better-auth` the CLI acts as the
+local operator, so it cancels only what the CLI submitted. In `open` and `token`
+mode the CLI and the installation are one submitter: each cancels the requests of
+the other.
 
 A submission is refused with `worker_unavailable` when the worker is not
 registered for the project, with `preset_unavailable` when its registration
@@ -448,6 +451,7 @@ The codes carry no token, address or path.
 | `remote_verification.worker_credential_unusable` | The credential file cannot be read or used. | Fix its type, owner, mode or content. |
 | `remote_verification.worker_exchange_restored` | The broker answers again. | Nothing. |
 | `remote_verification.worker_report_refused` | The broker refused a report. The line names the attempt and the reason, once per attempt and process. | See below. |
+| `remote_verification.worker_assignment_not_accepted` | The worker did not store an assignment. The line names the attempt and the reason. | `worker_receipt_capacity_exhausted`: 1,000 receipts and none can be replaced; [recover](#offline-recovery-on-linux) the uncertain attempts. Other reasons: check the worker ID and the worker's database. |
 
 | Reason of a refused poll | What to do |
 | --- | --- |
@@ -486,10 +490,13 @@ No operation deletes a worker. To stop its access, withdraw its projects and:
   `executor` role;
 - in `token` mode, [rotate the installation token](authentication.md#use-token-mode),
   which affects every client and cancels pending requests submitted with it;
-- in `open` mode, close the listener or change the mode.
+- in `open` mode, close the listener or change the mode. Selecting another mode
+  cancels the pending requests of the installation.
 
 A [fence recovery](authentication.md#external-security-fence-and-protected-resume-p3b)
-of the broker revokes every worker. Register each one again afterwards.
+of the broker revokes every worker. Register each one again afterwards, once for
+each of its projects: the first registration of a revoked worker keeps only the
+project it names.
 
 ### After a crash or restart
 
@@ -562,11 +569,15 @@ their own time; this is not an end-to-end cancellation deadline. Cancellation
 pages also rotate, and each delivered assignment includes its own durable
 cancellation intent.
 
-Worker receipt retention currently stops new acceptance at 1,000 records;
-existing report delivery continues when that limit is reached. Local run details
-remain protected from normal history pruning until a durable receipt outcome
-preserves their completion evidence. This can retain up to 1,000 additional run
-details while collection is delayed. Routine retention maintenance remains open.
+A worker keeps at most 1,000 receipts. At that limit a new assignment replaces
+the oldest receipt whose final report the broker acknowledged and whose process
+cleanup is confirmed. A receipt with a recovery audit is never replaced. When no
+receipt can go, for example because the broker refuses the reports of a replaced
+registration, the worker accepts no new assignment and logs
+`remote_verification.worker_assignment_not_accepted`; reports are still
+delivered. Local run details remain protected from normal history pruning until
+a durable receipt outcome preserves their completion evidence. This can retain
+up to 1,000 additional run details while collection is delayed.
 
 ### Worker-local dependency preparation
 
@@ -707,6 +718,9 @@ jobs in the worker installation, even if the remote configuration is omitted.
 There is no automatic release. The recovery operation below can reconcile
 one attempt with sufficient evidence; all other unresolved attempts retain the
 block. Do not delete receipts or assume a PID/port proves process ownership.
+Work for which the worker had not started a process yet does not block, even when
+it waited in the test queue. It ends as `failed` with `run_not_started`; submit it
+again.
 
 ### Offline recovery on Linux
 
@@ -735,7 +749,9 @@ attempt/run identity, the original cleanup/outcome, a `code`, the boot and
 retained paths of validated provenance, and any saved audit. Its `blocked` field
 conservatively describes receipt evidence without using retained local run
 details to infer cleanup. It opens SQLite read-only, performs no migrations and
-creates no recovery key or journal.
+creates no recovery key or journal. SQLite may leave an empty `-wal` and a
+`-shm` file beside the database; the next ordinary opening removes them when it
+closes.
 
 `reconcile` answers the audit. Both commands acquire the existing controller
 and database singleton locks. A live controller refuses them with
@@ -787,7 +803,7 @@ aliases are refused. To run further remote checks, configure a new independent
 worker-owned source clone at a different path; the original source cache may
 contain interrupted Git state. New attempt slots can use the original workspace
 root when they do not overlap retained paths. Do not repurpose the retained
-paths. Removing artifacts, reclaiming receipt history and releasing these
+paths. Removing artifacts, reclaiming audited receipts and releasing these
 exclusions require a later maintenance design. These checks do not sandbox
 trusted repository code or constrain unrelated programs running as the account.
 

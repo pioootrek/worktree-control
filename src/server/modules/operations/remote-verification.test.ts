@@ -539,6 +539,15 @@ describe("a request of an old release", () => {
     expect((await f.polled()).assignments).toEqual([]);
   });
 
+  it("keeps its output readable when its worker cut a line inside a surrogate pair", async () => {
+    const f = fixture("open");
+    await f.register();
+    const { requestId, attemptId } = await f.assigned(), cut = "x\ud83d";
+    f.broker.state.reports.push({ attemptId, localRunId: "run", sequence: 1, phase: "preparing", logs: [cut, "whole \u{1f600}"] });
+    expect(await f.ok("remote_verification.get_logs", f.submitter, { requestId })).toMatchObject({ logs: ["x\ufffd", "whole \u{1f600}"] });
+    expect(f.broker.state.reports[0]!.logs[0]).toBe(cut);
+  });
+
   it("does not make its worker one that may work, before it is registered again under the same ID", async () => {
     const f = fixture("better-auth");
     f.broker.state.workers.worker = { id: "worker", name: "Old", status: "active", accountId: null, generation: 0, registeredAt: null, registeredBy: null, lastContactAt: null };

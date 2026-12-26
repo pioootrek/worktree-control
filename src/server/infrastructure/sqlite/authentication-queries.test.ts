@@ -136,19 +136,25 @@ describe("authentication policy SQLite persistence", () => {
 });
 
 
-it("rolls back next-start configuration and its audit when the atomic audit write fails", () => {
+/** The tables a saved policy touches, in mode open without a token. */
+function policyDatabase() {
   const db = unmanagedFixtureDatabase(":memory:");
+  // A pre-59 ledger: this minimal database has no `coordination_sessions`, so its
+  // migration ledger stops before AUTHENTICATION_COORDINATION_STEP.
+  db.exec(`CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+    CREATE TABLE controller_settings(key TEXT PRIMARY KEY, value_json TEXT, updated_at TEXT);
+    CREATE TABLE controller_audit_events(event_type TEXT, actor TEXT, details_json TEXT, created_at TEXT);
+    CREATE TABLE remote_verification_requests(id TEXT PRIMARY KEY, requested_by TEXT, phase TEXT, updated_at TEXT);
+    CREATE TABLE remote_verification_attempts(id TEXT PRIMARY KEY, request_id TEXT, phase TEXT);
+    CREATE TABLE remote_verification_cancellations(request_id TEXT PRIMARY KEY, requested_at TEXT);`);
+  db.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(AUTHENTICATION_COORDINATION_STEP - 1, NOW);
+  db.prepare("INSERT INTO controller_settings VALUES ('authentication', ?, ?)").run(JSON.stringify({ mode: "open", token: null, generation: 0 }), NOW);
+  return db;
+}
+
+it("rolls back next-start configuration and its audit when the atomic audit write fails", () => {
+  const db = policyDatabase();
   try {
-    // A pre-59 ledger: this minimal database has no `coordination_sessions`, so its
-    // migration ledger stops before AUTHENTICATION_COORDINATION_STEP.
-    db.exec(`CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
-      CREATE TABLE controller_settings(key TEXT PRIMARY KEY, value_json TEXT, updated_at TEXT);
-      CREATE TABLE controller_audit_events(event_type TEXT, actor TEXT, details_json TEXT, created_at TEXT);
-      CREATE TABLE remote_verification_requests(id TEXT PRIMARY KEY, requested_by TEXT, phase TEXT, updated_at TEXT);
-      CREATE TABLE remote_verification_attempts(id TEXT PRIMARY KEY, request_id TEXT, phase TEXT);
-      CREATE TABLE remote_verification_cancellations(request_id TEXT PRIMARY KEY, requested_at TEXT);`);
-    db.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(AUTHENTICATION_COORDINATION_STEP - 1, NOW);
-    db.prepare("INSERT INTO controller_settings VALUES ('authentication', ?, ?)").run(JSON.stringify({ mode: "open", token: null, generation: 0 }), NOW);
     const queries = new AuthenticationQueries(db), auth = new AuthenticationService(queries);
     auth.generateToken("fixture");
     const before = queries.getAuthenticationPolicy();
@@ -158,5 +164,26 @@ it("rolls back next-start configuration and its audit when the atomic audit writ
     expect(queries.getAuthenticationPolicy()).toEqual(before);
     expect(db.prepare("SELECT count(*) n FROM controller_audit_events").get()).toEqual({ n: 1 });
     expect(auth.status()).toMatchObject({ activeMode: "open", configuredMode: "open", restartRequired: false });
+  } finally { db.close(); }
+});
+
+it.each([
+  ["the choice of another mode", (auth: AuthenticationService) => auth.setMode("token", "fixture"), true],
+  ["a rotated token", (auth: AuthenticationService) => auth.rotateToken("fixture"), true],
+  ["the choice of the same mode", (auth: AuthenticationService) => auth.setMode("open", "fixture"), false],
+] as const)("%s decides whether the installation's unstarted remote work is cancelled", (_label, change, cancels) => {
+  const db = policyDatabase();
+  try {
+    const auth = new AuthenticationService(new AuthenticationQueries(db));
+    auth.generateToken("fixture");
+    const request = db.prepare("INSERT INTO remote_verification_requests VALUES (?, ?, ?, ?)"), attempt = db.prepare("INSERT INTO remote_verification_attempts VALUES (?, ?, ?)");
+    for (const by of ["installation", "operator", "account-1"]) {
+      request.run(`${by}-waiting`, by, "pending", NOW);
+      for (const phase of ["assigned", "running"]) { request.run(`${by}-${phase}`, by, "assigned", NOW); attempt.run(`${by}-${phase}`, `${by}-${phase}`, phase); }
+    }
+    change(auth);
+    // Work that began goes on, and so does the work of an account or of the operator in better-auth mode.
+    expect(db.prepare("SELECT id FROM remote_verification_requests WHERE phase = 'cancelled'").pluck().all()).toEqual(cancels ? ["installation-waiting"] : []);
+    expect(db.prepare("SELECT request_id FROM remote_verification_cancellations ORDER BY request_id").pluck().all()).toEqual(cancels ? ["installation-assigned", "installation-waiting"] : []);
   } finally { db.close(); }
 });

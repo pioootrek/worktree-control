@@ -56,32 +56,25 @@ for (const run of identityRuns) {
   assert.equal(run.stdout, "");
   assert.match(run.stderr, /^The identity command was removed\. Use projects create --name NAME for a project/);
 }
-// The offline installation-authority credential probe is `remote-verification revoke-token` of a credential ID that
-// names no worker token: it authenticates under the persisted mode, then refuses inside IdentityService and writes
-// nothing. The three outcomes are distinct: a missing credential, an invalid credential, and an authenticated
-// installation refused only because no such worker token exists.
-const credentialProbe = ["remote-verification", "revoke-token", "--credential-id", "00000000-0000-4000-8000-000000000000"];
-const refused = cli(credentialProbe);
-assert.equal(refused.status, 1);
-assert.match(refused.stderr, /requires a credential/);
-const wrongCredential = cli(credentialProbe, wrongToken);
-assert.equal(wrongCredential.status, 1);
-assert.match(wrongCredential.stderr, /Nieprawidłowe lub nieaktywne poświadczenie/); // IdentityError invalid_credential
-const accepted = cli(credentialProbe, installationToken);
-assert.equal(accepted.status, 1);
-assert.match(accepted.stderr, /Nie znaleziono tokenu workera/); // IdentityError invalid_request, after authentication and the installation check
-assert.doesNotMatch(accepted.stderr, /requires a credential|Nieprawidłowe lub nieaktywne poświadczenie|wymaga uprawnień instalacji|Usage: remote-verification/);
-assert.equal(accepted.stdout, "");
-for (const run of [...identityRuns, refused, wrongCredential, accepted]) assert.ok(!`${run.stdout}${run.stderr}`.includes(installationToken));
-const checks: string[] = ["CLI initializes token mode; the removed identity command is refused for every credential; offline remote-verification rejects missing and wrong credentials and authenticates the installation token without a write"];
+// D3-12 removed `remote-verification revoke-token` with the worker tokens, the last offline command that took an
+// installation credential. It is refused in the same way.
+const removedRevocation = ["remote-verification", "revoke-token", "--credential-id", "00000000-0000-4000-8000-000000000000"];
+const revocationRuns = [cli(removedRevocation), cli(removedRevocation, wrongToken), cli(removedRevocation, installationToken)];
+for (const run of revocationRuns) {
+  assert.equal(run.status, 1);
+  assert.equal(run.stdout, "");
+  assert.match(run.stderr, /^remote-verification revoke-token was removed: workers have no tokens of their own/);
+}
+for (const run of [...identityRuns, ...revocationRuns]) assert.ok(!`${run.stdout}${run.stderr}`.includes(installationToken));
+const checks: string[] = ["CLI initializes token mode; the removed identity and remote-verification revoke-token commands are refused for every credential"];
 // The Hub import runs as the CLI's `knowledge execute-import` does (row 7.41): as the reserved operator with
-// `local_lock`, under this real held controller lock, with no credential, identity service or grant. The installation
-// token is used only by the credential probe above; the logical transfer below names the installation as its author.
+// `local_lock`, under this real held controller lock, with no credential, identity service or grant. The logical
+// transfer below names the installation as its author.
 const lock = acquireControllerLock(join(root, "state/controller.lock"));
 let store = new SqliteStateStore(database);
 try {
   assert.equal(new AuthenticationService(store).status().mode, "token");
-  assert.deepEqual(store.listKnowledgeProjects(null, 10, 0).items, []); // The credential probe created no project.
+  assert.deepEqual(store.listKnowledgeProjects(null, 10, 0).items, []); // The refused commands created no project.
   await store.backup(join(root, "identity-baseline.sqlite3"));
   // A fresh installation holds the reserved operator row from step 56 on, never exposed as an ordinary principal.
   // Its kind and active status are what publication itself requires below; a published batch shows both held.

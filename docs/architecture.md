@@ -2083,7 +2083,8 @@ The guards that kept the reserved `operator` author out of
 `remote_verification_requests.requested_by` are dropped. The grant tables of
 earlier releases stay as data and nothing reads them. A fence quarantine revokes
 every worker and advances the generation of each registered one, so no restored
-registration or assignment works. The migration is in
+registration or assignment works. Registering a revoked worker again drops its
+other projects. The migration is in
 `remote-registration-migration.ts`.
 
 At every controller start, an attempt in phase `preparing` or `running`, or one

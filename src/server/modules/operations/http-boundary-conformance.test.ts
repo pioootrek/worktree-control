@@ -1677,7 +1677,8 @@ describe("worker HTTPS boundary conformance", () => {
 
   it("without listener configuration no server or namespace is mounted", async () => {
     const f = await fixture();
-    expect(createRemoteVerificationRuntime(null, {} as never)).toBeNull();
+    const dependencies = { store: f.store } as unknown as Parameters<typeof createRemoteVerificationRuntime>[1];
+    expect(await f.store.admission.run(() => createRemoteVerificationRuntime(null, dependencies))).toBeNull();
     // No operations option means no mount even when the listener exists.
     const protocolOnly = createRemoteVerificationServer({ allowLoopbackHttpFixture: true });
     await new Promise<void>(r => protocolOnly.server.listen(0, "127.0.0.1", r)); cleanups.push(protocolOnly.close);
