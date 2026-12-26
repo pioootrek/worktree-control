@@ -1,6 +1,6 @@
 // test-tier: heavy (child processes)
 import { execFile } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -235,10 +235,11 @@ describe("backup with a stopped controller", () => {
 });
 
 it("reports a copy that was not made as a failure of the command (D3-11)", async () => {
-  const f = fixture(false), directory = join(f.root, "missing", "copy");
+  const f = fixture(false), file = join(f.root, "file"), directory = join(file, "copy");
   mkdirSync(f.paths.dataDirectory, { recursive: true, mode: 0o700 });
   new SqliteStateStore(f.paths.databasePath).close();
-  // The destination has no parent, so nothing can be written there.
+  // No directory can be made inside a file.
+  writeFileSync(file, "FAKE_FILE");
   expect(await refusal(f.run(["create", directory]))).toMatchObject({ category: "unavailable", reason: "backup_failed" });
   expect(f.lines).toEqual([]); expect(existsSync(directory)).toBe(false);
 });

@@ -182,7 +182,7 @@ describe("who may manage the installation backups", () => {
       for (const id of ["backup.create", "backup.restore", "backup.remote_reupload", "backup.remote_retry"] as const) await f.ok(id, context, inputs[id], `${name.replace(" ", "-")}-1`);
       expect(f.requests.map(request => [request.kind, request.owner, request.key]), name).toEqual([["create", owner, `${name.replace(" ", "-")}-1`], ["restore", owner, `${name.replace(" ", "-")}-1`]]);
       expect(f.locals, name).toEqual([["create", local], ["restore", local], ["reupload", local], ["retry", local]]);
-      expect(JSON.stringify(f.requests), name).not.toMatch(/wsi-|token-|provider-|session-/);
+      expect(JSON.stringify(f.requests.map(request => request.owner)), name).not.toMatch(/wsi|token|provider|session|credential/);
     }
     // Without a key each request gets one of its own, so nothing is ever taken for a repetition.
     f.requests.length = 0;
@@ -216,7 +216,13 @@ describe("where the operations are served", () => {
     expect(f.locals).toEqual([["create", true], ["restore", true]]);
     expect(f.requests.map(({ owner }) => owner)).toEqual([{ kind: "operator" }, { kind: "operator" }]);
     f.calls.length = 0;
-    for (const id of OFFLINE) expect(await f.call(id, f.offline("better-auth", () => false), inputs[id]), id).toMatchObject({ ok: false, error: { effect: "not_started" } });
+    expect(() => f.offline("better-auth", () => false)).toThrow("offline_lock_not_held");
+    for (const id of OFFLINE) {
+      let held = true;
+      const context = f.offline("better-auth", () => held); held = false;
+      expect(await f.call(id, context, inputs[id]), id).toMatchObject({ ok: false, error: { effect: "not_started" } });
+    }
+    expect(f.calls).toEqual([]);
     // Lost while the copy is checked: the decision at the commit point refuses it.
     for (const id of ["backup.restore", REBIND] as const) {
       let held = true;
@@ -371,7 +377,7 @@ describe("the preview", () => {
     expect(await f.call("backup.preview", context, inputs["backup.preview"], "key-1")).toMatchObject(refusal("invalid_request", "idempotency_not_supported", null));
   });
 
-  it("is bounded by its own ten minutes, not by the runtime's deadline of an ordinary query", async () => {
+  it("is bounded by its own hour, not by the runtime's deadline of an ordinary query", async () => {
     const f = fixture({ queryDeadlineMs: 10 }), { context } = f.admin();
     f.hooks.verifying = () => new Promise(resolve => setTimeout(resolve, 60));
     expect(f.definitions["backup.preview"].timeoutMs).toBe(BACKUP_PREVIEW_MS); expect(BACKUP_PREVIEW_MS).toBe(BACKUP_VERIFICATION_EXTENSION_MS);
