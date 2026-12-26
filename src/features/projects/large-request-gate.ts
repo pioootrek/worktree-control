@@ -3,7 +3,7 @@
  * once across all its listeners (`OPERATIONS_LARGE_REQUESTS`, D3-2c) and refuses a third as busy. A page that sent
  * more of its own would refuse itself: structure reads of many registrations would push out its metrics poll. So
  * every large request this page sends (`config.read` and the other large configuration reads, value writes, and each
- * `runtime.metrics` page) first takes one of `PAGE_LARGE_REQUESTS` slots here and gives it back when it settles.
+ * `runtime.metrics` page, the export overview and the content of an export) first takes one of `PAGE_LARGE_REQUESTS` slots here and gives it back when it settles.
  *
  * Waiting requests are served in order, `high` before `low`: a dashboard's bulk structure refresh is `low`, so a
  * metrics page or a dialog's own read waits for at most one structure read already running. A request whose signal

@@ -64,8 +64,10 @@ describe("sessionAccess", () => {
     expect([access.project("web", "tests:run"), access.project("api", "tests:run"), access.project("solo", "tests:run")]).toEqual(["denied", "unknown", "denied"]);
     expect([access.any("tests:run"), access.any("tests:read")]).toEqual(["unknown", "allowed"]);
     expect(access.configuration("api")).toBe(UNKNOWN_ACCESS);
+    // The same for a project named without a registration, which needs every permission asked for.
+    expect([access.onProject("p-web", "tests:read", "logs:read"), access.onProject("p-web", "tests:read", "tests:run"), access.onProject("p-api", "tests:read")]).toEqual(["allowed", "denied", "unknown"]);
     const complete = sessionAccess(described({ "p-web": READER }), PARENTS);
-    expect([complete.project("gone", "tests:read"), complete.configuration("gone")]).toEqual(["unknown", UNKNOWN_ACCESS]);
+    expect([complete.project("gone", "tests:read"), complete.configuration("gone"), complete.onProject("p-api", "tests:read")]).toEqual(["unknown", UNKNOWN_ACCESS, "denied"]);
   });
 });
 

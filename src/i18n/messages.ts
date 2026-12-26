@@ -4,6 +4,7 @@ import { backups } from "./messages/backups";
 import { cli } from "./messages/cli";
 import { common } from "./messages/common";
 import { configuration } from "./messages/configuration";
+import { userExports } from "./messages/exports";
 import { knowledge } from "./messages/knowledge";
 import { projects } from "./messages/projects";
 import { resources } from "./messages/resources";
@@ -24,6 +25,7 @@ const pl = {
   ...cli.pl,
   ...common.pl,
   ...configuration.pl,
+  ...userExports.pl,
   ...knowledge.pl,
   ...projects.pl,
   ...resources.pl,
@@ -41,6 +43,7 @@ const en: Record<keyof typeof pl, string> = {
   ...cli.en,
   ...common.en,
   ...configuration.en,
+  ...userExports.en,
   ...knowledge.en,
   ...projects.en,
   ...resources.en,

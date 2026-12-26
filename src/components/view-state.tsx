@@ -52,7 +52,7 @@ export function ViewLoading({ shape, label }: { shape: "table" | "text" | "figur
 }
 
 /** The read failed and there is nothing older to show. */
-export function ViewFailed({ title, detail, onRetry }: { title: string; detail?: ReactNode; onRetry: () => void }) {
+export function ViewFailed({ title, detail, onRetry }: { title: string; detail?: ReactNode; /** Left out when another try cannot succeed. */ onRetry?: () => void }) {
   const { t } = useI18n();
   return (
     <div role="alert" className="flex flex-wrap items-start gap-x-3 gap-y-2 rounded-lg border px-3 py-2.5 text-sm">
@@ -61,7 +61,7 @@ export function ViewFailed({ title, detail, onRetry }: { title: string; detail?:
         <p className="font-medium">{title}</p>
         {detail && <p className="max-w-prose break-words text-muted-foreground">{detail}</p>}
       </div>
-      <Button type="button" variant="outline" size="sm" onClick={onRetry}><RefreshCw aria-hidden />{t("viewState.retry")}</Button>
+      {onRetry && <Button type="button" variant="outline" size="sm" onClick={onRetry}><RefreshCw aria-hidden />{t("viewState.retry")}</Button>}
     </div>
   );
 }

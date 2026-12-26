@@ -33,7 +33,6 @@ export function SystemPage({ installation, workspace, actions }: ViewProps) {
           {offered(access.installation("settings:write")) ? <TestQueueDialog queue={data.testQueue} session={actions.testRunSession} /> : <QueueUsage queue={data.testQueue} />}
         </Part>}
         {installation?.token.startsWith("wsi_") && <Part title={t("backups.title")} description={t("backups.description")}><BackupsSection token={installation.token} /></Part>}
-        {installation && <Part title={t("userBackups.title")} description={t("userBackups.description")}><p className="text-sm">{t("userBackups.notInDashboard")}</p></Part>}
       </>}
     />
   );

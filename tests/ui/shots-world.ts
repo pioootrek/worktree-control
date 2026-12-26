@@ -10,6 +10,7 @@ import { accountOperationsFixture, publicError, SELF_ID, setProjectRoles } from 
 import { dashboardFixture, fixtureClaimId, fixtureRunId, mountDashboard, testRunFixture, type FixtureClaim, type FixtureSnapshot, type FixtureTestRun } from "./dashboard-fixture";
 import { createKnowledgeOperations } from "./knowledge-operations-fixture";
 import { mcpDiagnosticsFixture } from "./mcp-sessions-fixture";
+import { executionId, exportResult, exportSchedule, type FixtureUserBackups } from "./user-backup-fixture";
 import { vaultEntry, type FixtureVault } from "./vault-fixture";
 
 /**
@@ -289,8 +290,46 @@ const vaultWorld = (): Pick<FixtureVault, "entries" | "events"> => ({
   ] },
 });
 
+/** Export schedules in every state, with a history and one export worth reading. */
+function exportsWorld(): Partial<FixtureUserBackups> {
+  const self = { kind: "account", accountId: SELF_ID } as const;
+  const daily = exportSchedule(1, { projectId: STOREFRONT, owner: self, version: 3, nextAt: ago(-5 * HOUR) });
+  const weekly = exportSchedule(2, { projectId: PLATFORM, owner: { kind: "account", accountId: "agent-ci" }, targetId: "archive", intervalSeconds: 604_800, retainCount: 8, retainDays: 90, nextAt: ago(-3 * DAY) });
+  const suspended = exportSchedule(3, { projectId: MOBILE, owner: self, version: 2, nextAt: null, suspended: "upgraded", reason: "upgraded" });
+  const off = exportSchedule(4, { projectId: NOTES, owner: { kind: "installation" }, enabled: false, intervalSeconds: 21_600, nextAt: null });
+  const results = [
+    ...Array.from({ length: 9 }, (_, index) => exportResult(index + 1, daily, { dueAt: ago(19 * HOUR + index * DAY), ...(index === 2 ? { state: "failed", reason: "limit" } as const : {}), ...(index > 6 ? { available: false } : {}) })),
+    exportResult(20, weekly, { dueAt: ago(4 * DAY), state: "failed", reason: "failed" }), exportResult(21, weekly, { dueAt: ago(11 * DAY) }),
+    exportResult(30, suspended, { dueAt: ago(6 * DAY), state: "denied", reason: "upgraded" }),
+  ].sort((a, b) => (a.dueAt < b.dueAt ? 1 : -1));
+  daily.lastResult = results.find(({ executionId: id }) => id === executionId(1))!;
+  weekly.lastResult = results.find(({ executionId: id }) => id === executionId(20))!;
+  suspended.lastResult = results.find(({ executionId: id }) => id === executionId(30))!;
+  const said = (id: string, body: string, hours: number) => ({ id, body, revision: 1, createdAt: ago(hours * HOUR), updatedAt: ago(hours * HOUR) });
+  return {
+    projects: PROJECTS.map(({ projectId, name }) => ({ projectId, name })), targets: ["local", "archive"], schedules: [daily, weekly, suspended, off], results,
+    contents: { [executionId(1)]: {
+      project: { id: STOREFRONT, name: PROJECTS.find(({ projectId }) => projectId === STOREFRONT)!.name },
+      threads: [
+        { ...said("t1", "The payment provider retires the old checkout in March. We move the storefront first, because it takes the most orders, and keep the old path behind a switch for two weeks.\n\nOpen: who watches the first evening?", 50), title: "Move the checkout to the new payment provider" },
+        { ...said("t2", "Search answers in 900 ms at noon. Most of it is one query without an index.", 90), title: "Search is slow at noon" },
+        { ...said("t3", "", 200), title: "Names of the seasonal collections" },
+      ],
+      replies: [
+        { ...said("r1", "The sandbox accepts our cards. The webhook still needs a retry.", 46), threadId: "t1" }, { ...said("r2", "I take the first evening. Rolling back the checkout is one switch.", 44), threadId: "t1" },
+        { ...said("r3", "With the index it answers in 60 ms.", 80), threadId: "t2" },
+      ],
+    } },
+    files: [
+      { executionId: executionId(40), state: "interrupted", recoveryState: "publication", dueAt: ago(33 * DAY), finishedAt: null, bytes: null, staging: true },
+      { executionId: executionId(41), state: "succeeded", recoveryState: "pending", dueAt: ago(21 * DAY), finishedAt: ago(21 * DAY), bytes: 1_843_200 },
+      { executionId: executionId(1), state: "succeeded", recoveryState: "pending", dueAt: ago(19 * HOUR), finishedAt: ago(19 * HOUR), bytes: 412_880 },
+    ],
+  };
+}
+
 /** What a picture may change afterwards, and what the fixture found wrong with the page's requests. */
-interface World { errors: string[]; vault: FixtureVault }
+interface World { errors: string[]; vault: FixtureVault; userBackups: FixtureUserBackups }
 
 async function mountInstallation(page: Page): Promise<World> {
   const all = places();
@@ -311,6 +350,7 @@ async function mountInstallation(page: Page): Promise<World> {
   });
   fixture.system.diagnostics = mcpDiagnosticsFixture;
   Object.assign(fixture.vault, vaultWorld());
+  Object.assign(fixture.userBackups, exportsWorld());
   operations.report(fixture.errors);
   return fixture;
 }
@@ -352,6 +392,7 @@ async function mountMaintainer(page: Page): Promise<World> {
   fixture.serverCapacity = CAPACITY;
   fixture.system.diagnostics = mcpDiagnosticsFixture;
   Object.assign(fixture.vault, vaultWorld());
+  Object.assign(fixture.userBackups, exportsWorld());
   return fixture;
 }
 

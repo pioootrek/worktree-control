@@ -72,7 +72,8 @@ another path is given.
 - **Unsaved changes.** An editor that holds a draft calls `useUnsavedChanges`
   from `src/features/navigation`. A control that would close it goes through
   `useLeave`. The shell then asks once before another view, project, Back or
-  sign-out loses the draft.
+  sign-out loses the draft. While the outcome of a save is open, pass a question
+  of your own: it says that the change may already exist.
 - **Worktree actions.** Rows, the current worktree strip and the palette act
   through the one host, `src/features/projects/worktree-action-host.tsx`. It
   owns the confirmations. Do not send such an action from anywhere else.

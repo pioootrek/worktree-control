@@ -9,6 +9,7 @@ import { dashboardFixture, emitChange, mountDashboard, quiet } from "./dashboard
 import { mainNavigation, openView, shellNotice } from "./shell-actions";
 import { systemRefusal } from "./system-fixture";
 import { vaultEntry, type FixtureVault, type FixtureVaultEntry } from "./vault-fixture";
+import { accessibilityFaults, keptByBrowser } from "./view-checks";
 
 /**
  * The DEV Vault (D3-9) in the built dashboard. Every value is synthetic. What a value may never reach is checked by
@@ -75,20 +76,6 @@ async function paste(field: Locator, text: string) {
   }, text);
 }
 
-/** Everything the browser keeps beyond the page: storages, databases, caches, cookies, the address and the history state. */
-const kept = (page: Page): Promise<string> => page.evaluate(async () => {
-  const done = <T,>(request: IDBRequest<T>) => new Promise<T>((resolve, reject) => { request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
-  const stored: unknown[] = [];
-  for (const { name } of await indexedDB.databases()) {
-    const database = await done(indexedDB.open(name!));
-    for (const store of database.objectStoreNames) stored.push(name, store, await done(database.transaction(store).objectStore(store).getAll()), await done(database.transaction(store).objectStore(store).getAllKeys()));
-    database.close();
-  }
-  for (const cache of await caches.keys()) for (const request of await (await caches.open(cache)).keys()) stored.push(request.url, await (await caches.match(request))?.text());
-  const entries = [localStorage, sessionStorage].map(store => Object.keys(store).map(key => [key, store.getItem(key)]));
-  return JSON.stringify([entries, stored, location.href, history.state, document.title, document.cookie, window.name]);
-});
-
 /** The values found in what the browser keeps, or in the page with its fields and attributes. */
 async function exposed(page: Page, secrets: readonly string[] = SECRETS): Promise<string[]> {
   const shown = await page.evaluate(() => {
@@ -96,7 +83,7 @@ async function exposed(page: Page, secrets: readonly string[] = SECRETS): Promis
     const attributes = [...document.querySelectorAll("*")].flatMap(element => [...element.attributes].map(({ value }) => value));
     return [document.documentElement.textContent ?? "", ...fields, ...attributes].join("\n");
   });
-  const persisted = await kept(page);
+  const persisted = await keptByBrowser(page);
   return secrets.filter(secret => shown.includes(secret) || persisted.includes(JSON.stringify(secret).slice(1, -1)));
 }
 
@@ -188,7 +175,7 @@ test("shows one value or all of them, and hides them by button, entry, project t
   await expect(shownValue(page, "DATABASE_URL")).toHaveText(LOCAL.DATABASE_URL);
   await expect(variable(page, "EMPTY")).toContainText(en("vault.value.empty"));
   await expect(button(page, en("vault.hideAll"))).toHaveAttribute("aria-pressed", "true");
-  expect(await kept(page)).not.toContain("FAKE");
+  expect(await keptByBrowser(page)).not.toContain("FAKE");
   await page.keyboard.press("x");
   await expect(page.locator("[data-secret-value]")).toHaveCount(0);
 
@@ -961,24 +948,7 @@ for (const locale of ["en", "pl"] as const) {
     const view = page.locator("[data-vault-view]");
     const sound = async () => {
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
-      // No axe in this repository: the same rules for names, labels, references and IDs, on this view.
-      expect(await view.evaluate(root => {
-        const wrong: string[] = [];
-        const ids = [...document.querySelectorAll("[id]")].map(({ id }) => id);
-        for (const id of ids) if (ids.indexOf(id) !== ids.lastIndexOf(id)) wrong.push(`duplicate id ${id}`);
-        const controls = "button, input:not([type=file]), textarea, [role=checkbox], [role=combobox], [role=menuitem], [role=tab]";
-        const places = [root, ...document.querySelectorAll("[role=menu], [role=dialog], [role=alertdialog]")];
-        for (const element of places.flatMap(place => [...place.querySelectorAll<HTMLElement>(`${controls}, [aria-labelledby]`)])) {
-          const labels = (element as HTMLInputElement).labels;
-          const labelled = element.getAttribute("aria-labelledby")?.split(/\s+/).map(id => { const target = document.getElementById(id); return target?.getAttribute("aria-label") ?? target?.textContent ?? ""; }).join(" ");
-          const name = labelled ?? element.getAttribute("aria-label") ?? (labels?.length ? labels[0]!.textContent : element.textContent);
-          if (!name?.trim()) wrong.push(`unnamed ${element.outerHTML.slice(0, 120)}`);
-          for (const attribute of ["aria-describedby", "aria-labelledby"]) {
-            for (const id of (element.getAttribute(attribute) ?? "").split(/\s+/).filter(Boolean)) if (!document.getElementById(id)) wrong.push(`${attribute} without target on ${element.outerHTML.slice(0, 120)}`);
-          }
-        }
-        return wrong;
-      })).toEqual([]);
+      expect(await accessibilityFaults(view)).toEqual([]);
     };
     await sound();
     await openEntry(page);

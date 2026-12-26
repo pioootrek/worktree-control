@@ -46,11 +46,13 @@ interface ComboboxProps {
   actions?: readonly ComboboxAction[];
   disabled?: boolean;
   triggerRef?: Ref<HTMLButtonElement>;
+  /** The ID of the text that explains the choice or its problem. */
+  describedBy?: string;
   className?: string;
 }
 
 /** A searchable choice of one item. */
-export function Combobox({ label, items, groups = [], value, onValueChange, reportsSame = false, placeholder, actions = [], disabled, triggerRef, className }: ComboboxProps) {
+export function Combobox({ label, items, groups = [], value, onValueChange, reportsSame = false, placeholder, actions = [], disabled, triggerRef, describedBy, className }: ComboboxProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -79,6 +81,7 @@ export function Combobox({ label, items, groups = [], value, onValueChange, repo
           role="combobox"
           data-slot="combobox-trigger"
           aria-labelledby={`${labelId} ${valueId}`}
+          aria-describedby={describedBy}
           disabled={disabled}
           className={cn("w-full min-w-0 justify-start gap-2 text-left sm:w-auto sm:max-w-96", className)}
         >

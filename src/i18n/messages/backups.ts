@@ -67,10 +67,6 @@ const pl = {
   "backups.restoreEffect.revokes.what": "Przywrócone sesje i poświadczenia zakresowe.",
   "backups.restoreEffect.keeps": "Zachowa",
   "backups.restoreEffect.keeps.what": "Bieżący token instalacji i parametry uruchomienia.",
-
-  "userBackups.title": "Moje harmonogramy eksportu",
-  "userBackups.description": "Eksport treści dyskusji projektu. Bez historii, tożsamości i załączników. Kopie lokalne nie chronią przed utratą hosta.",
-  "userBackups.notInDashboard": "Harmonogramy eksportu nie mają jeszcze widoku w panelu. Użyj polecenia user-backup albo narzędzi MCP user_backup_*.",
 } as const;
 
 const en: Record<keyof typeof pl, string> = {
@@ -142,10 +138,6 @@ const en: Record<keyof typeof pl, string> = {
   "backups.restoreEffect.revokes.what": "Restored sessions and scoped credentials.",
   "backups.restoreEffect.keeps": "Keeps",
   "backups.restoreEffect.keeps.what": "The current installation token and startup parameters.",
-
-  "userBackups.title": "My export schedules",
-  "userBackups.description": "Project discussion content export. Excludes history, identities and attachments. Local copies do not protect against host loss.",
-  "userBackups.notInDashboard": "Export schedules have no view in the dashboard yet. Use the user-backup command or the user_backup_* MCP tools.",
 };
 
 export const backups = { pl, en };

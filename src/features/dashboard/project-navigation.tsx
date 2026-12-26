@@ -1,5 +1,5 @@
 /** What a view shows of the projects, which decides what is read for it (`refresh-plan.ts`). */
-export type ProjectSection = "worktrees" | "tests" | "analysis" | "resources" | "logs" | "configuration" | "knowledge" | "vault" | "system" | "accounts" | "roles" | "security";
+export type ProjectSection = "worktrees" | "tests" | "analysis" | "resources" | "logs" | "configuration" | "knowledge" | "vault" | "exports" | "system" | "accounts" | "roles" | "security";
 
 /** The choice of every registration in place of one; no registration can have this ID. */
 export const ALL_PROJECTS = "__all_projects__";

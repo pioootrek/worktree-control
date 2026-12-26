@@ -155,6 +155,7 @@ const VIEW_READS: Record<ProjectSection, ReadonlyArray<"configuration" | "storag
   configuration: ["configuration", "godotWeb"],
   knowledge: [],
   vault: [],
+  exports: [],
   system: [],
   accounts: [],
   roles: [],

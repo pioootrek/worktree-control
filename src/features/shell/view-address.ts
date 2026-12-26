@@ -2,7 +2,7 @@ import { ALL_PROJECTS } from "@/features/dashboard/project-navigation";
 
 /** Every view of the workspace, by the name its address carries. */
 export const VIEW_IDS = [
-  "worktrees", "tests", "analysis", "resources", "logs", "configuration", "knowledge", "vault", "system", "accounts", "roles", "security",
+  "worktrees", "tests", "analysis", "resources", "logs", "configuration", "knowledge", "vault", "exports", "system", "accounts", "roles", "security",
 ] as const;
 export type ViewId = (typeof VIEW_IDS)[number];
 

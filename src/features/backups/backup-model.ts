@@ -37,8 +37,8 @@ export function filterCopies(copies: readonly BackupEntry[], filter: CopyFilter)
 
 const UNITS = [["day", 86_400], ["hour", 3_600], ["minute", 60], ["second", 1]] as const;
 
-/** An interval in the largest unit that keeps it whole, for example "6 hr" or "90 min". */
-export function formatInterval(locale: Locale, seconds: number): string {
+/** An interval in the largest unit that keeps it whole, for example "6 hr" or "90 min", or in full words. */
+export function formatInterval(locale: Locale, seconds: number, unitDisplay: "short" | "long" = "short"): string {
   const [unit, size] = UNITS.find(([, length]) => seconds >= length && seconds % length === 0) ?? UNITS[3];
-  return new Intl.NumberFormat(locale, { style: "unit", unit, unitDisplay: "short" }).format(seconds / size);
+  return new Intl.NumberFormat(locale, { style: "unit", unit, unitDisplay }).format(seconds / size);
 }

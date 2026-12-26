@@ -1,5 +1,5 @@
 import {
-  BookOpen, ChartNoAxesGantt, FlaskConical, Gauge, GitBranch, HardDrive, KeyRound, ScrollText, ShieldCheck, SlidersHorizontal, UserCog, Users, type LucideIcon,
+  BookOpen, CalendarClock, ChartNoAxesGantt, FlaskConical, Gauge, GitBranch, HardDrive, KeyRound, ScrollText, ShieldCheck, SlidersHorizontal, UserCog, Users, type LucideIcon,
 } from "lucide-react";
 import type { ComponentType } from "react";
 
@@ -9,6 +9,7 @@ import type { TranslationKey } from "@/i18n/messages";
 import type { Permission } from "@/shared/contracts/operations";
 import { AccountsPage, RolesPage, SecurityPage } from "./accounts-page";
 import { ConfigurationPage } from "./configuration-page";
+import { ExportsPage } from "./exports-page";
 import { SystemPage } from "./system-page";
 import { VaultPage } from "./vault-page";
 import type { ViewId } from "./view-address";
@@ -38,7 +39,7 @@ export interface ViewDef {
 }
 
 const always = () => true;
-const inAnyProject = (permission: Parameters<SessionAccess["any"]>[0]) => (access: SessionAccess) => access.any(permission) !== "denied";
+const inAnyProject = (...permissions: Parameters<SessionAccess["any"]>) => (access: SessionAccess) => access.any(...permissions) !== "denied";
 const inInstallation = (permission: Parameters<SessionAccess["installation"]>[0]) => (access: SessionAccess) => access.installation(permission) !== "denied";
 const either = (...rules: readonly ViewDef["offered"][]) => (access: SessionAccess) => rules.some(rule => rule(access));
 
@@ -56,6 +57,11 @@ export const VIEWS: readonly ViewDef[] = [
     id: "vault", icon: KeyRound, label: "dashboard.navVault", key: "v", ofProjects: true, permission: "secrets:read",
     offered: either(inAnyProject("secrets:read"), inAnyProject("secrets:write"), inAnyProject("roles:manage"), inInstallation("vault:recover")),
     Page: VaultPage,
+  },
+  {
+    id: "exports", icon: CalendarClock, label: "dashboard.navExports", key: "e", ofProjects: false, permission: "knowledge:export",
+    offered: either(inAnyProject("knowledge:export", "attachments:read"), inInstallation("backups:manage")),
+    Page: ExportsPage,
   },
   {
     id: "system", icon: Gauge, label: "layout.system", key: "s", ofProjects: false, permission: "project:read",

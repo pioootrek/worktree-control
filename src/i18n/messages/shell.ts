@@ -19,6 +19,7 @@ const pl = {
   "dashboard.incomplete.description": "{projects}: kontroler podał tylko część rejestracji. To, co widać, jest aktualne. Odśwież stronę, aby sprawdzić ponownie.",
   "dashboard.navAnalysis": "Analiza testów",
   "dashboard.navVault": "Sejf DEV",
+  "dashboard.navExports": "Eksporty",
 
   "access.title": "Zaloguj się do Worktree Control",
   "access.help": "Wklej token instalacji wyświetlony przy pierwszym uruchomieniu albo przez worktree-control auth token generate, albo otwórz pełny link wyświetlony przez kontroler.",
@@ -126,6 +127,7 @@ const en: Record<keyof typeof pl, string> = {
   "dashboard.incomplete.description": "{projects}: the controller listed only part of the registrations. What you see is current. Reload the page to check again.",
   "dashboard.navAnalysis": "Test analysis",
   "dashboard.navVault": "DEV vault",
+  "dashboard.navExports": "Exports",
 
   "access.title": "Sign in to Worktree Control",
   "access.help": "Paste the installation token printed on the first start or by worktree-control auth token generate, or open the full URL printed by the controller.",

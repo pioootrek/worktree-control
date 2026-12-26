@@ -1068,9 +1068,9 @@ When the installation session ends, the dashboard closes its dialogs and
 discards unsent form edits. A submitted backup request can outlive the
 session. The tab keeps its retry information so you can check the outcome
 and retry with the same request key after reconnecting with the same
-credential. Close the tab to discard its session storage. The dashboard has no
-export schedule view and no separate schedule credential. It removes the one an
-earlier version stored.
+credential. Close the tab to discard its session storage. The
+[Exports view](dashboard.md#exports) uses the same session and no credential of
+its own. The dashboard removes the one an earlier version stored.
 
 An account sees the same [dashboard](dashboard.md) as the installation. The
 project list contains the projects where your role grants `project:read`. A
@@ -3072,10 +3072,9 @@ The release candidate has no live updates in account mode. On the integration
 branch the dashboard follows changes with `events.subscribe` on the same
 session cookie. Accounts can also use storage, logs, configuration, project
 management, the Godot Web preview and the
-[DEV vault](dev-environment-vault.md#use-the-dashboard), as far as their
-permissions allow. Installation backups are not offered to accounts. The
-dashboard has no export schedule view yet; see
-[export schedules](../README.md#optional-user-export-schedules).
+[DEV vault](dev-environment-vault.md#use-the-dashboard) and the
+[Exports view](dashboard.md#exports), as far as their permissions allow.
+Installation backups are not offered to accounts.
 Account mode of the release candidate excludes runtime downloads, ENV and DEV vault administration, backups,
 schedules, project registration and settings, Godot Web preview, and the broad
 token-mode dashboard views. They are shown as unavailable or hidden, never

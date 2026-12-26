@@ -25,6 +25,7 @@ The sidebar lists the views your session may use.
 | **Configuration** | Change environment profiles, HTTPS, Godot Web and test presets of one registration | `g` `c` |
 | **Knowledge** | Read and write tasks, discussions and memory | `g` `k` |
 | **DEV vault** | Keep development credentials of one registration: read, copy, change and compare its entries. See the [Vault guide](dev-environment-vault.md#use-the-dashboard) | `g` `v` |
+| **Exports** | Set up regular exports of project discussions, read and download their files. See [Exports](#exports) | `g` `e` |
 | **System** | Check the server limit, MCP sessions, the test queue and backups | `g` `s` |
 | **Accounts** | See accounts. A signed-in administrator can also change them | `g` `u` |
 | **Roles** | Grant and revoke project roles. Accounts only | `g` `o` |
@@ -44,7 +45,7 @@ where a permission would help, names it.
 
 The list at the top selects one registration or **All projects**. Type to
 search by name or path. **Refresh list** and **Manage projects** are at the
-end of the list. Knowledge, System, Accounts, Roles and Security do not use
+end of the list. Knowledge, Exports, System, Accounts, Roles and Security do not use
 this choice.
 
 An address that names a registration opens it. If your session cannot see that
@@ -128,6 +129,26 @@ not apply to the current code.
 has no recorded result is left out, and the sentence says how many. The list
 of runs comes next; select two and then **Compare**. Results, phase times,
 memory and CPU are under **Performance details**.
+
+## Exports
+
+**Exports** appears when your roles let you export at least one project
+(`knowledge:export` and `attachments:read`) or manage backups
+(`backups:manage`). An account sees its own schedules. The installation token
+and `open` mode see every schedule with its owner. The operator allows the
+projects and places for files first, with the
+[start options](../README.md#optional-user-export-schedules); until then the
+view shows those options.
+
+- **New schedule** (`n`) asks for the project, the place, how often to export and how
+  long to keep the files. A schedule can be switched off, not deleted.
+- A suspended schedule says why and what helps. When you may act, **Resume**
+  saves it again.
+- **Results** lists the exports. Open one to read and search its discussions,
+  or select **Download**.
+- **Clean up export files** needs `backups:manage`. It lists files without
+  their owner, project or path, and deletes one after a confirmation. This
+  cannot be undone.
 
 ## Copy and compare
 
