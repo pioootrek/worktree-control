@@ -8,11 +8,10 @@ import { SystemView } from "@/features/system/system-view";
 import type { TestQueueView } from "@/features/verification/test-activity";
 import { TestQueueDialog } from "@/features/verification/test-queue-dialog";
 import { useI18n } from "@/i18n/provider";
-import { BackupsSection } from "./lazy-parts";
 import { REFRESH_FAILURE_TEXT } from "./refresh-failure";
 import type { ViewProps } from "./view-props";
 
-export function SystemPage({ installation, workspace, actions }: ViewProps) {
+export function SystemPage({ workspace, actions }: ViewProps) {
   const { t } = useI18n();
   const { access, data, observedAt, refreshFailure, mcpDiagnostics, refreshMcpDiagnostics, refreshSystem } = workspace;
   // What was read stays on the page, and only a failure that may have left it behind is told.
@@ -27,13 +26,10 @@ export function SystemPage({ installation, workspace, actions }: ViewProps) {
         refresh: () => refreshSystem("capacity.set", null), writable: offered(access.installation("capacity:write")),
       } : null}
       diagnostics={offered(access.installation("diagnostics:read")) ? { read: mcpDiagnostics, refresh: refreshMcpDiagnostics } : null}
-      backups={<>
-        {/* The counts need a project the session reads; the limit is a setting of the installation. */}
-        {(readsProjects || offered(access.installation("settings:write"))) && <Part title={t("tests.queueTitle")} description={t("tests.queueDescription")}>
-          {offered(access.installation("settings:write")) ? <TestQueueDialog queue={data.testQueue} session={actions.testRunSession} /> : <QueueUsage queue={data.testQueue} />}
-        </Part>}
-        {installation?.token.startsWith("wsi_") && <Part title={t("backups.title")} description={t("backups.description")}><BackupsSection token={installation.token} /></Part>}
-      </>}
+      // The counts need a project the session reads; the limit is a setting of the installation.
+      testQueue={(readsProjects || offered(access.installation("settings:write"))) && <Part title={t("tests.queueTitle")} description={t("tests.queueDescription")}>
+        {offered(access.installation("settings:write")) ? <TestQueueDialog queue={data.testQueue} session={actions.testRunSession} /> : <QueueUsage queue={data.testQueue} />}
+      </Part>}
     />
   );
 }

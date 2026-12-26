@@ -156,6 +156,7 @@ const VIEW_READS: Record<ProjectSection, ReadonlyArray<"configuration" | "storag
   knowledge: [],
   vault: [],
   exports: [],
+  backups: [],
   system: [],
   accounts: [],
   roles: [],

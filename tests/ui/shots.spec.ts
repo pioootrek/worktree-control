@@ -3,6 +3,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { translate, type Locale, type TranslationKey } from "../../src/i18n/messages";
 import { storageKey } from "../../src/lib/browser-storage";
 import { quiet } from "./event-fixture";
+import { systemRefusal } from "./system-fixture";
 import { executionId, scheduleId } from "./user-backup-fixture";
 import { FAILED_RUN, MEMORY, mountWorld, STOREFRONT, TASK, WEB, type SessionName } from "./shots-world";
 
@@ -33,6 +34,7 @@ const VIEWS: readonly { name: string; search: string; title: TranslationKey; onl
   { name: "memory", search: `?view=knowledge&knowledgeProject=${STOREFRONT}&knowledgeTab=memory`, title: "knowledge.title" },
   { name: "vault", search: `?view=vault&project=${WEB}`, title: "dashboard.navVault" },
   { name: "exports", search: "?view=exports", title: "dashboard.navExports" },
+  { name: "backups", search: "?view=backups", title: "backups.title", only: "installation" },
   { name: "system", search: "?view=system", title: "layout.system" },
   { name: "roles", search: `?view=roles&rolesProject=${STOREFRONT}`, title: "account.tab.roles", only: "maintainer" },
   { name: "security", search: "?view=security", title: "account.tab.security", only: "maintainer" },
@@ -241,6 +243,152 @@ for (const session of SESSIONS) for (const { width, theme, locale, view } of PAS
     await open(page, "?view=tests&project=*", t("dashboard.navTests"));
     await shoot("all-tests", true);
 
+    expect.soft(errors, "requests the fixture refused").toEqual([]);
+  });
+}
+
+/** The installation backups with every state of a restore, for both kinds of session that have them. */
+for (const session of ["installation", "manager"] as const) for (const width of [1440, 390]) for (const theme of ["light", "dark"] as const) for (const locale of ["en", "pl"] as const) {
+  const pass = `backups-${session}-${width}-${theme}-${locale}`;
+  test(`shows ${pass}`, { tag: "@shots" }, async ({ page }) => {
+    const t = (key: TranslationKey) => translate(locale, key);
+    let taken = 0;
+    const shoot = async (name: string) => {
+      taken += 1;
+      // The header sticks to the top of the window, wherever that is in the picture of the whole page.
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.screenshot({ path: resolve("test-results/shots", `${pass}-${String(taken).padStart(2, "0")}-${name}.png`), fullPage: true, animations: "disabled" });
+      expect.soft(await page.evaluate(() => document.documentElement.scrollWidth), `${name} fits the width`).toBeLessThanOrEqual(width);
+    };
+    await page.setViewportSize({ width, height: width > 700 ? 1000 : 844 });
+    await dress(page, theme, locale);
+    const { backups, errors } = await mountWorld(page, session);
+    const visit = async (change: () => void = () => {}) => {
+      await open(page, `?view=logs&project=${WEB}`, t("project.logs"));
+      change();
+      await open(page, "?view=backups", t("backups.title"));
+    };
+    const tab = (name: string) => page.locator(`[data-backup-tab="${name}"]`).click();
+    const progress = page.locator("[data-restore-progress]");
+    const later = { timeout: 30_000 };
+    const agree = async () => {
+      await expect(page.locator('[data-restore-check="passed"]')).toBeVisible();
+      for (const box of await page.locator("[data-restore-decision]").getByRole("checkbox").all()) await box.check();
+    };
+    const decide = async () => {
+      await page.locator("[data-backup-open]").nth(2).click();
+      await agree();
+    };
+    const failed = backups.remote.transfers[2]!;
+    const healthy = { ...failed, state: "confirmed", error: null, confirmedAt: failed.dataAt, snapshotId: "c".repeat(64) } as const;
+
+    await open(page, "?view=backups", t("backups.title"));
+    await shoot("attention");
+    await tab("requests");
+    await shoot("requests");
+    await tab("offHost");
+    await shoot("off-host");
+    await tab("rules");
+    await shoot("rules");
+    await visit(() => { backups.remote.transfers[2] = { ...healthy }; backups.remote.error = null; });
+    await shoot("safe");
+    await page.locator("[data-backup-day]").first().click();
+    await expect(page.locator("[data-backup-day-clear]")).toBeVisible();
+    await shoot("one-day");
+    await page.locator("[data-backup-day-clear]").click();
+    await page.locator("[data-backup-create]").click();
+    await expect(page.locator('[data-backup-line="job"]')).toBeVisible();
+    await shoot("creating");
+    Object.assign(backups.jobs[0]!, { state: "succeeded", finishedAt: new Date(Date.parse(backups.jobs[0]!.createdAt) + 44_000).toISOString() });
+    await expect(page.locator('[data-backup-line="create"]')).toBeVisible(later);
+    await shoot("created");
+
+    // A restore: the check, the decision, on its way, accepted, the controller gone, and an end with the controller still running.
+    let answer: () => void = () => {};
+    const held = (operation: string) => { backups.override = call => (call.operation === operation ? new Promise(resolve => { answer = () => { backups.override = null; resolve(null); }; }) : null); };
+    held("backup.preview");
+    await page.locator("[data-backup-open]").nth(2).click();
+    await expect(page.locator('[data-restore-check="running"]')).toBeVisible();
+    await shoot("restore-checking");
+    answer();
+    await agree();
+    await shoot("restore-decision");
+    backups.override = ({ operation }) => (operation === "backup.restore" ? systemRefusal("conflict", 409, "backup_changed") : null);
+    await page.locator("[data-restore-confirm]").click();
+    await expect(page.locator("[data-restore-refused]")).toBeVisible();
+    await shoot("restore-refused");
+    // The refusal is about the copy: it is checked again, and both points are confirmed anew.
+    await page.locator("[data-restore-check] button").click();
+    await agree();
+    held("backup.restore");
+    await page.locator("[data-restore-confirm]").click();
+    await expect(progress).toHaveAttribute("data-restore-progress", "sending");
+    await shoot("restore-sending");
+    answer();
+    await expect(progress).toHaveAttribute("data-restore-progress", "accepted");
+    await shoot("restore-accepted");
+    backups.gone = true;
+    await expect(progress).toContainText(t("backups.going.silent"), later);
+    await shoot("restore-controller-gone");
+    await open(page, `?project=${WEB}`, t("dashboard.navWorktrees"));
+    await expect(page.locator("[data-restoring]")).toBeVisible();
+    await shoot("restore-other-view");
+    backups.gone = false;
+    backups.restores[0]!.state = "failed";
+    await open(page, "?view=backups", t("backups.title"));
+    await expect(page.locator('[data-backup-line="restore"]')).toBeVisible(later);
+    await shoot("restore-failed-in-list");
+    await page.locator('[data-backup-line="restore"]').getByRole("button", { name: t("backups.dismiss") }).click();
+
+    await decide();
+    await page.locator("[data-restore-confirm]").click();
+    await expect(progress).toHaveAttribute("data-restore-progress", "accepted");
+    backups.restores[0]!.state = "failed";
+    await expect(progress).toContainText(t("backups.restore.failedHint"), later);
+    await shoot("restore-failed");
+    await page.locator("[data-restore-close]").click();
+
+    // The answer is lost and the controller gone; when it comes back it says how the restore ended.
+    await decide();
+    backups.override = ({ operation }) => { if (operation === "backup.restore") { backups.override = () => "abort"; return { commit: true, deliver: "abort" }; } return null; };
+    await page.locator("[data-restore-confirm]").click();
+    await expect(progress).toContainText(t("backups.restore.openSilent"), later);
+    await shoot("restore-unknown");
+    backups.override = null;
+    backups.restores[0]!.state = "interrupted";
+    await expect(progress).toContainText(t("backups.restore.interruptedHint"), later);
+    await shoot("restore-interrupted");
+    await page.locator("[data-restore-close]").click();
+    // The request is lost, so the controller has no record of it; sent again it is accepted, and then the question about it is denied.
+    await decide();
+    backups.override = ({ operation }) => (operation === "backup.restore" ? "abort" : null);
+    await page.locator("[data-restore-confirm]").click();
+    await expect(progress).toContainText(t("backups.restore.missing"), later);
+    await shoot("restore-no-record");
+    backups.override = ({ operation }) => (operation === "backup.status" ? systemRefusal("forbidden", 403, "permission_denied", null) : null);
+    await progress.getByRole("button", { name: t("backups.sendAgain") }).click();
+    await expect(progress).toContainText(t("backups.going.unclear"), later);
+    await shoot("restore-unclear");
+    backups.override = ({ operation }) => (operation === "backup.status" ? { status: 502, json: {} } : null);
+    await expect(progress).toContainText(t("backups.going.gateway"), later);
+    await shoot("restore-behind-proxy");
+    backups.override = null;
+    backups.restores[0]!.state = "verified";
+    await expect(progress).toContainText(t("backups.restore.verifiedHint"), later);
+    await shoot("restore-verified");
+    await page.locator("[data-restore-close]").click();
+
+    const { policy, copies, remote } = backups;
+    await visit(() => { Object.assign(backups, { policy: { ...policy, networkActions: [], intervalSeconds: null }, remote: { ...remote, enabled: false } }); });
+    await shoot("not-allowed");
+    await page.locator("[data-backup-open]").first().click();
+    await expect(page.locator('[data-restore-check="passed"]')).toBeVisible();
+    await shoot("check-only");
+    await visit(() => { Object.assign(backups, { policy, copies: [], jobs: [] }); });
+    await shoot("empty");
+    await visit(() => { Object.assign(backups, { policy: { ...policy, destinations: [] }, copies: [], jobs: [] }); });
+    await shoot("setup");
+    Object.assign(backups, { policy, copies });
     expect.soft(errors, "requests the fixture refused").toEqual([]);
   });
 }

@@ -9,7 +9,8 @@ export const keptByBrowser = (page: Page): Promise<string> => page.evaluate(asyn
     for (const store of database.objectStoreNames) stored.push(name, store, await done(database.transaction(store).objectStore(store).getAll()), await done(database.transaction(store).objectStore(store).getAllKeys()));
     database.close();
   }
-  for (const cache of await caches.keys()) for (const request of await (await caches.open(cache)).keys()) stored.push(request.url, await (await caches.match(request))?.text());
+  // A page over plain HTTP has no Cache Storage.
+  if ("caches" in window) for (const cache of await caches.keys()) for (const request of await (await caches.open(cache)).keys()) stored.push(request.url, await (await caches.match(request))?.text());
   const entries = [localStorage, sessionStorage].map(store => Object.keys(store).map(key => [key, store.getItem(key)]));
   return JSON.stringify([entries, stored, location.href, history.state, document.title, document.cookie, window.name]);
 });

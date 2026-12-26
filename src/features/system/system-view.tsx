@@ -28,14 +28,14 @@ export interface SystemDiagnostics {
 }
 
 /**
- * The state of this controller: its server limit, its MCP server and its backups. It reads nothing itself. `capacity`
+ * The state of this controller: its server limit, its MCP server and its test queue. It reads nothing itself. `capacity`
  * and `diagnostics` are null when the session may not read them, and the view says so in one line.
  */
-export function SystemView({ session, capacity, diagnostics, backups }: {
+export function SystemView({ session, capacity, diagnostics, testQueue }: {
   session: SystemSession | null;
   capacity: SystemCapacity | null;
   diagnostics: SystemDiagnostics | null;
-  backups?: ReactNode;
+  testQueue?: ReactNode;
 }) {
   const { t, locale } = useI18n();
   const state = systemState(capacity, diagnostics?.read ?? null);
@@ -80,7 +80,7 @@ export function SystemView({ session, capacity, diagnostics, backups }: {
         </section>
       )}
 
-      {backups}
+      {testQueue}
     </div>
   );
 }
