@@ -319,7 +319,7 @@ describe("remote verification requests and attempts", () => {
 });
 
 describe("a changed authentication generation", () => {
-  const policy = (generation: number, mode: AuthenticationPolicy["mode"] = "token"): AuthenticationPolicy => ({ mode, token: null, generation });
+  const policy = (generation: number): AuthenticationPolicy => ({ mode: "token", token: null, generation });
   function submitted() {
     const w = world();
     w.authentication.saveAuthenticationPolicy(policy(1), "authentication.fixture", "fixture");
@@ -337,7 +337,8 @@ describe("a changed authentication generation", () => {
 
   it("cancels what the installation submitted and no worker confirmed, and leaves accounts, the local operator and running work", () => {
     const { database, store, connection, authentication } = submitted(), before = phases(database);
-    authentication.saveAuthenticationPolicy(policy(1, "open"), "authentication.fixture", "fixture");
+    // The same mode and generation once more take nothing back; the choice of another mode does (`authentication-queries.test.ts`).
+    authentication.saveAuthenticationPolicy(policy(1), "authentication.fixture", "fixture");
     expect([phases(database), cancellations(database)]).toEqual([before, []]);
     authentication.saveAuthenticationPolicy(policy(2), "authentication.fixture", "fixture");
     expect(phases(database)).toEqual({ ...before, "installation-pending": "cancelled" });
