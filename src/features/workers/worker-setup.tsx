@@ -39,7 +39,7 @@ export function WorkerSetup({ worker, reason, current, project, mode, agents, pl
   const back = <Button type="button" variant="ghost" size="sm" className={cn(WRAPS_SMALL, "-ml-2 w-fit")} onClick={onClose} data-worker-back><ArrowLeft aria-hidden />{t("workers.backToList")}</Button>;
   if (worker === null) {
     return (
-      <section className="grid min-w-0 max-w-3xl content-start gap-3" data-worker-gone={current || undefined}>
+      <section className="grid min-w-0 grid-cols-1 max-w-3xl content-start gap-3" data-worker-gone={current || undefined}>
         {back}
         <h2 tabIndex={-1} className="text-lg font-semibold outline-none" data-worker-heading>{t(current ? "workers.setup.gone" : "workers.setup.reading")}</h2>
         {current && <p className="max-w-prose text-sm text-muted-foreground">{t("workers.setup.goneHint")}</p>}
@@ -55,7 +55,7 @@ export function WorkerSetup({ worker, reason, current, project, mode, agents, pl
   const blanks = BLANKS.filter(blank => configuration.includes(blank));
 
   return (
-    <section aria-labelledby={`${id}-heading`} className="grid min-w-0 max-w-3xl content-start gap-5" data-worker-guide={workerId}>
+    <section aria-labelledby={`${id}-heading`} className="grid min-w-0 grid-cols-1 max-w-3xl content-start gap-5" data-worker-guide={workerId}>
       <div className="grid gap-1">
         {back}
         {heading}
@@ -63,7 +63,7 @@ export function WorkerSetup({ worker, reason, current, project, mode, agents, pl
       </div>
       <Contact worker={worker} joined={joined} mode={mode} places={places} />
 
-      <ol className="grid min-w-0 gap-6">
+      <ol className="grid min-w-0 grid-cols-1 gap-6">
         <Stage number={1} title={t("workers.setup.prepare")}>
           <p className="max-w-prose text-sm">{t(joined ? "workers.setup.prepareJoined" : "workers.setup.prepareHint")}</p>
         </Stage>
@@ -89,10 +89,10 @@ export function WorkerSetup({ worker, reason, current, project, mode, agents, pl
               {withBlanks(configuration).map(({ text, blank }, index) => (blank === null ? text : <mark key={index} className="rounded-sm bg-warning px-0.5 font-semibold text-warning-foreground">{text}</mark>))}
             </pre>
           </div>
-          <dl className="grid min-w-0 gap-x-4 gap-y-2 text-sm @lg:grid-cols-[auto_minmax(0,1fr)]" data-worker-blanks>
+          <dl className="grid min-w-0 grid-cols-1 gap-x-4 gap-y-0.5 text-sm @lg:gap-y-2 @lg:grid-cols-[auto_minmax(0,1fr)]" data-worker-blanks>
             {blanks.map(blank => (
               <div key={blank} className="contents">
-                <dt className="font-mono text-xs leading-5 font-semibold wrap-anywhere text-warning-foreground @max-lg:mt-1">{blank}</dt>
+                <dt className="font-mono text-xs leading-5 font-semibold wrap-anywhere text-warning-foreground @max-lg:mt-2">{blank}</dt>
                 <dd className="max-w-prose min-w-0 text-muted-foreground">{t(`workers.blank.${blank}`)}</dd>
               </div>
             ))}
@@ -125,7 +125,7 @@ function Contact({ worker, joined, mode, places }: { worker: ProjectWorker; join
     <div role="status" data-worker-contact={standing}
       className={cn("flex min-w-0 items-start gap-3 rounded-lg border px-4 py-3 text-sm", good ? "border-success-foreground/30 bg-success text-success-foreground" : !waiting && "border-warning-foreground/25 bg-warning text-warning-foreground")}>
       <Icon aria-hidden className={cn("mt-0.5 size-5 shrink-0", waiting && "animate-spin motion-reduce:animate-none")} />
-      <div className="grid min-w-0 justify-items-start gap-1">
+      <div className="grid min-w-0 grid-cols-1 justify-items-start gap-1">
         <p className="font-medium">{t(good ? joined ? "workers.contact.joined" : "workers.contact.working" : waiting ? "workers.contact.waiting" : standing === "silent" ? "workers.contact.silent" : "workers.contact.stopped", { age: worker.lastContactAt === null ? "" : formatAge(locale, Date.parse(worker.lastContactAt), now) })}</p>
         <p className="max-w-prose wrap-anywhere">{why ?? t(good ? joined ? "workers.contact.joinedHint" : "workers.contact.workingHint" : waiting ? "workers.contact.waitingHint" : "workers.why.silent")}</p>
         {standing === "role" && places.roles && <Button type="button" variant="outline" size="sm" className={cn(WRAPS_SMALL, "mt-1 text-foreground")} onClick={places.roles}><UserCog aria-hidden />{t("workers.openRoles")}</Button>}
@@ -138,7 +138,7 @@ function Stage({ number, title, name, children }: { number: number; title: strin
   return (
     <li className="grid min-w-0 grid-cols-[1.75rem_minmax(0,1fr)] gap-x-3" data-worker-stage={name}>
       <span aria-hidden className="grid size-7 place-content-center rounded-full border text-xs font-semibold tabular-nums">{number}</span>
-      <div className="@container grid min-w-0 content-start gap-2.5 pt-0.5"><h3 className="font-medium">{title}</h3>{children}</div>
+      <div className="@container grid min-w-0 grid-cols-1 content-start gap-2.5 pt-0.5"><h3 className="font-medium">{title}</h3>{children}</div>
     </li>
   );
 }

@@ -115,13 +115,13 @@ export function WorkerForm({ registration, step, projectId, mode, workers, prese
   const question = useKept(replacing);
 
   return (
-    <form aria-labelledby={`${id}-heading`} className="grid min-w-0 max-w-3xl content-start gap-6" onSubmit={submit} noValidate data-worker-form={editing ?? "new"}>
+    <form aria-labelledby={`${id}-heading`} className="grid min-w-0 grid-cols-1 max-w-3xl content-start gap-6" onSubmit={submit} noValidate data-worker-form={editing ?? "new"}>
       <div className="grid gap-1">
         <h2 id={`${id}-heading`} tabIndex={-1} className="text-lg font-semibold wrap-anywhere outline-none" data-worker-heading>{editing === null ? t("workers.new") : t("workers.editing", { name: stored?.name ?? editing })}</h2>
         <p className="max-w-prose text-sm text-muted-foreground">{t(editing === null ? "workers.newHint" : "workers.editHint")}</p>
       </div>
 
-      <div className="grid min-w-0 gap-6 rounded-lg border p-4 sm:p-5">
+      <div className="grid min-w-0 grid-cols-1 gap-6 rounded-lg border p-4 sm:p-5">
         <Field label={t("workers.name")} htmlFor={`${id}-name`} noteId={`${id}-name-note`} problem={problem("name", "nameLong", "nameControl")} hint={t("workers.nameHint")}>
           <Input id={`${id}-name`} value={draft.name} readOnly={locked} autoComplete="off" placeholder={t("workers.namePlaceholder")} aria-invalid={problem("name", "nameLong", "nameControl") !== null || undefined} aria-describedby={`${id}-name-note`} className="max-w-md"
             onChange={event => update({ name: event.target.value, ...(draft.ownId ? {} : { workerId: suggestedId(event.target.value, others) }) })} />
@@ -134,7 +134,7 @@ export function WorkerForm({ registration, step, projectId, mode, workers, prese
           </Field>
         )}
 
-        <fieldset className="@container grid min-w-0 gap-2" aria-describedby={`${id}-presets-note`} data-worker-presets>
+        <fieldset className="@container grid min-w-0 grid-cols-1 gap-2" aria-describedby={`${id}-presets-note`} data-worker-presets>
           <legend className="mb-1.5 text-sm font-medium">{t("workers.presets")}</legend>
           {offers.length >= FILTER_FROM && <Input value={filter} onChange={event => setFilter(event.target.value)} placeholder={t("workers.presetsFilter")} aria-label={t("workers.presetsFilter")} autoComplete="off" className="max-w-md" />}
           {offers.length > 0 && (
@@ -153,11 +153,11 @@ export function WorkerForm({ registration, step, projectId, mode, workers, prese
           {presets.loading && <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Busy />{t("workers.presetsLoading")}</p>}
           {!presets.loading && presets.failed && <p className="max-w-prose text-sm text-muted-foreground">{t("workers.presetsFailed")}</p>}
           {!presets.loading && !presets.failed && offers.length === 0 && <p className="max-w-prose text-sm text-muted-foreground">{t("workers.presetsNone")}</p>}
-          <div className="flex max-w-md min-w-0 items-center gap-2">
-            <Input value={typed} readOnly={locked} autoComplete="off" autoCapitalize="none" spellCheck={false} placeholder="node:test" aria-label={t("workers.presetOther")} aria-invalid={typedWrong || undefined} aria-describedby={typedWrong ? `${id}-typed-note` : undefined} className="min-w-0 flex-1 font-mono"
+          <div className="flex max-w-md min-w-0 flex-wrap items-center gap-2">
+            <Input value={typed} readOnly={locked} autoComplete="off" autoCapitalize="none" spellCheck={false} placeholder="node:test" aria-label={t("workers.presetOther")} aria-invalid={typedWrong || undefined} aria-describedby={typedWrong ? `${id}-typed-note` : undefined} className="min-w-0 flex-1 basis-40 font-mono"
               onChange={event => { setTyped(event.target.value); setTypedWrong(false); }}
               onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); if (typed.trim() !== "") add(); } }} data-worker-preset-other />
-            <Button type="button" variant="outline" disabled={locked || typed.trim() === ""} onClick={add}><Plus aria-hidden />{t("workers.presetAdd")}</Button>
+            <Button type="button" variant="outline" className={WRAPS} disabled={locked || typed.trim() === ""} onClick={add}><Plus aria-hidden />{t("workers.presetAdd")}</Button>
           </div>
           {typedWrong && <p id={`${id}-typed-note`} role="alert" className="max-w-prose text-xs text-destructive">{t("workers.problem.preset")}</p>}
           <Note id={`${id}-presets-note`} problem={presetsProblem}>{t("workers.presetsHint", { count: draft.presetIds.length, most: WORKER_MAX_PRESETS })}</Note>
@@ -208,12 +208,12 @@ function AccountField({ id, agents, accountId, chosen, locked, problem, places, 
   const none = state === "read" && !more && items.length === 0;
   const unknown = accountId !== null && agent === null && state === "read" && !more;
   return (
-    <div className="grid min-w-0 gap-2" data-worker-account>
+    <div className="grid min-w-0 grid-cols-1 gap-2" data-worker-account>
       <Field label={t("workers.account")} {...(unlisted ? { htmlFor: `${id}-account` } : {})} noteId={`${id}-account-note`} problem={problem} hint={t(!chosen && accountId !== null ? "workers.accountOnly" : "workers.accountHint")}>
         {state === "loading" ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Busy />{t("workers.accountsLoading")}</p> : (
           <>
             {items.length > 0 && (
-              <Combobox label={t("workers.accountShort")} value={accountId} placeholder={accountId ?? t("workers.accountChoose")} disabled={locked} triggerRef={triggerRef} describedBy={`${id}-account-note`} className="sm:max-w-full"
+              <Combobox label={t("workers.accountShort")} value={accountId} placeholder={accountId ?? t("workers.accountChoose")} disabled={locked} triggerRef={triggerRef} describedBy={`${id}-account-note`} className="max-w-md sm:max-w-md"
                 items={items.map(({ accountId: value, executor }) => ({ value, label: value, ...(executor === null ? {} : { state: <Badge variant={executor ? "secondary" : "outline"}>{t(executor ? "workers.accountFits" : "workers.accountLacks")}</Badge> }) }))} onValueChange={onChoose} />
             )}
             {unlisted && <Input id={`${id}-account`} value={accountId ?? ""} readOnly={locked} autoComplete="off" autoCapitalize="none" spellCheck={false} placeholder={t("workers.accountId")} aria-label={t("workers.accountId")} aria-describedby={`${id}-account-note`} className="max-w-md font-mono" onChange={event => onChoose(event.target.value.trim() || null)} />}
@@ -242,7 +242,7 @@ function Note({ id, problem, children }: { id: string; problem: string | null; c
 
 function Field({ label, htmlFor, problem, noteId, hint, children }: { label: string; htmlFor?: string; problem: string | null; noteId: string; hint: string; children: ReactNode }) {
   return (
-    <div className="grid min-w-0 gap-1.5">
+    <div className="grid min-w-0 grid-cols-1 gap-1.5">
       {htmlFor === undefined ? <p className="text-sm font-medium">{label}</p> : <Label htmlFor={htmlFor}>{label}</Label>}
       {children}
       <Note id={noteId} problem={problem}>{hint}</Note>

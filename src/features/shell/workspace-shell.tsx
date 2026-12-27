@@ -20,6 +20,7 @@ import { viewOf } from "@/features/projects/registry-claims";
 import { WorktreeActionProvider, type WorktreeTarget } from "@/features/projects/worktree-action-host";
 import { dashboardSummary } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";
+import { cn } from "@/lib/utils";
 import { readStoredValue, writeStoredValue } from "@/lib/browser-storage";
 import { AppHeader } from "./app-header";
 import { AppSidebar } from "./app-sidebar";
@@ -210,7 +211,8 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
             current={paletteWorktree} openProjectDialog={manageable ? openProjectDialog : null} mayCreateProject={creatable} theme={theme} onSignOut={signOut} />
           <AppSidebar views={sidebarViews} view={view} onOpen={openView}
             scope={!current.ofProjects ? t(current.label) : all ? t("projectSwitcher.all") : selected?.project.name ?? t("projectSwitcher.none")} />
-          <main className="min-w-0 flex-1">
+          {/* The notice lies over the end of the page: the last control has to come out from under it. */}
+          <main className={cn("min-w-0 flex-1", workspace.notice && !workspace.error && "pb-28")}>
             <AppHeader title={t(current.label)} titleRef={heading} open={session.kind === "open"} failure={restoring ? null : refreshFailure} restoring={restoring}
               project={current.ofProjects && projects.length > 0 && (
                 <ProjectCombobox projects={projects} groups={registryProjects} views={registryViews} value={all ? ALL_PROJECTS : selected?.project.id ?? null} triggerRef={projectTrigger}

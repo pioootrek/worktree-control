@@ -113,7 +113,7 @@ export function WorkersView({ credential, coordination, onSessionLost, owner, mo
     content = (
       <>
         <Verdict tone={verdict.tone} text={t(`workers.verdict.${verdict.text}`, { working: verdict.working, count: value.length, name: value[0]!.name })}
-          action={<div className="flex flex-wrap items-center gap-2"><Button type="button" variant="ghost" size="icon" aria-label={t("workers.refresh")} title={t("workers.refresh")} onClick={refresh}><RefreshCw aria-hidden /></Button>{register}</div>} />
+          action={<div className="flex min-w-0 flex-wrap items-center gap-2"><Button type="button" variant="ghost" size="icon" aria-label={t("workers.refresh")} title={t("workers.refresh")} onClick={refresh}><RefreshCw aria-hidden /></Button>{register}</div>} />
         {blocked !== null && editable && <p id="workers-full" className="max-w-prose text-sm text-muted-foreground">{blocked}</p>}
         {manage && project.archived && <p className="max-w-prose text-sm text-muted-foreground">{t("workers.archived")}</p>}
         <WorkerList session={session} workers={value} projectId={projectId} mode={mode} manage={manage} editable={editable} places={places} onWithdrawn={withdrawn} onChanged={refresh} onEdit={change} onSetup={setup} />
@@ -122,7 +122,7 @@ export function WorkersView({ credential, coordination, onSessionLost, owner, mo
     );
   }
   return (
-    <div className="grid min-w-0 gap-5" data-workers-view>
+    <div className="grid min-w-0 grid-cols-1 gap-5 wrap-break-word" data-workers-view>
       {failure && <div className="grid gap-1"><ViewStale at={receivedAt} onRefresh={refresh} /><p className="text-xs text-muted-foreground">{failure.message}</p></div>}
       {content}
     </div>

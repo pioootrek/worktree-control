@@ -616,6 +616,26 @@ test.describe("a registration that does not go through", () => {
   });
 });
 
+test("on a phone the notice of the last change does not keep the end of a form out of reach", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { errors } = await mountAdministrator(page);
+  await openWorkers(page);
+  await fill(page);
+  await save(page).click();
+  await expect(guide(page)).toBeVisible();
+  await page.locator("[data-worker-done]").click();
+  await page.locator("[data-worker-register]").click();
+  await nameField(page).fill("Second computer");
+  await preset(page, "node:test").check();
+  await expect(shellNotice(page)).toContainText(en("workers.saved.new", { name: "Office computer" }));
+  await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+  const [button, notice] = [await save(page).boundingBox(), await shellNotice(page).boundingBox()];
+  expect(button!.y + button!.height).toBeLessThanOrEqual(notice!.y);
+  await save(page).click();
+  await expect(guide(page)).toHaveAttribute("data-worker-guide", "second-computer");
+  expect(errors).toEqual([]);
+});
+
 for (const locale of ["en", "pl"] as const) test(`every part fits any width in both themes, also with text of twice the size, in ${locale}`, async ({ page }) => {
   test.setTimeout(90_000);
   const { errors } = await mountAdministrator(page, workers => {

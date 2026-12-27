@@ -82,7 +82,7 @@ export function WorkerList({ session, workers, projectId, mode, manage, editable
   const failure = failed !== null && workers.some(({ workerId }) => workerId === failed.worker.workerId) ? failed : null;
 
   return (
-    <div className="grid min-w-0 gap-3">
+    <div className="grid min-w-0 grid-cols-1 gap-3">
       {failure && (
         <div className="grid justify-items-start gap-2" data-worker-withdraw-failure>
           <p className="text-sm font-medium wrap-anywhere">{t("workers.withdraw.failed", { name: failure.worker.name })}</p>
@@ -100,9 +100,9 @@ export function WorkerList({ session, workers, projectId, mode, manage, editable
           const why = hindranceText(standing, worker.accountId, mode, t);
           const { workerId, name } = worker;
           return (
-            <li key={workerId} className="@container grid min-w-0 gap-3 px-3 py-3 sm:px-4" data-worker={workerId} data-standing={standing}>
-              <div className="grid min-w-0 gap-x-6 gap-y-3 @3xl:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)_auto] @3xl:items-start">
-                <div className="grid min-w-0 gap-1">
+            <li key={workerId} className="@container grid min-w-0 grid-cols-1 gap-3 px-3 py-3 sm:px-4" data-worker={workerId} data-standing={standing}>
+              <div className={cn("grid min-w-0 grid-cols-1 gap-x-6 gap-y-3 @3xl:items-start", manage ? "@3xl:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)_20rem]" : "@3xl:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)]")}>
+                <div className="grid min-w-0 grid-cols-1 gap-1">
                   <h2 className="font-medium wrap-anywhere">{name}</h2>
                   <WorkerStanding worker={worker} mode={mode} now={now} />
                   <Value kind="id" value={workerId} label={t("workers.id")} hideLabel className="text-muted-foreground" />
@@ -111,10 +111,10 @@ export function WorkerList({ session, workers, projectId, mode, manage, editable
                 <Presets ids={worker.presetIds} />
                 {manage && (
                   <div className="flex flex-wrap items-center gap-2 @3xl:justify-end">
-                    {editable && <Button type="button" variant="outline" size="sm" aria-label={t("workers.setupOf", { name })} onClick={() => onSetup(worker)} data-worker-setup><Wrench aria-hidden />{t("workers.setup")}</Button>}
-                    {editable && <Button type="button" variant="outline" size="sm" aria-label={t("workers.editOf", { name })} onClick={() => onEdit(worker)} data-worker-edit><Pencil aria-hidden />{t("workers.edit")}</Button>}
+                    {editable && <Button type="button" variant="outline" size="sm" className={WRAPS_SMALL} aria-label={t("workers.setupOf", { name })} onClick={() => onSetup(worker)} data-worker-setup><Wrench aria-hidden />{t("workers.setup")}</Button>}
+                    {editable && <Button type="button" variant="outline" size="sm" className={WRAPS_SMALL} aria-label={t("workers.editOf", { name })} onClick={() => onEdit(worker)} data-worker-edit><Pencil aria-hidden />{t("workers.edit")}</Button>}
                     {withdrawable(worker, mode) && (
-                      <Button type="button" variant="ghost" size="sm" aria-label={t("workers.withdrawOf", { name })} disabled={pending !== null} onClick={event => { opener.current = event.currentTarget; setAsked(worker); }} data-worker-withdraw>
+                      <Button type="button" variant="ghost" size="sm" className={WRAPS_SMALL} aria-label={t("workers.withdrawOf", { name })} disabled={pending !== null} onClick={event => { opener.current = event.currentTarget; setAsked(worker); }} data-worker-withdraw>
                         {pending === workerId ? <Busy /> : <Trash2 aria-hidden />}{t("workers.withdraw")}
                       </Button>
                     )}
@@ -144,7 +144,7 @@ export function WorkerList({ session, workers, projectId, mode, manage, editable
 export function Presets({ ids }: { ids: readonly string[] }) {
   const { t } = useI18n();
   return (
-    <div className="grid min-w-0 content-start gap-1">
+    <div className="grid min-w-0 grid-cols-1 content-start gap-1">
       <p className="text-xs text-muted-foreground">{t("workers.runs")}</p>
       <ul className="flex min-w-0 flex-wrap gap-1.5">
         {ids.map(id => <li key={id} className="min-w-0"><Badge variant="secondary" className="h-auto max-w-full font-mono whitespace-normal wrap-anywhere">{id}</Badge></li>)}
