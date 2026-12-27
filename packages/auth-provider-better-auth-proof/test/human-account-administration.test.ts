@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createControllerServer } from "@/server/http-server";
 import { createMcpControllerServer } from "@/server/mcp-http-server";
-import type { ControlService } from "@/server/control-service";
 import { ProviderAdminError } from "@/server/modules/authentication";
 import type { ProviderSessionActor } from "@/server/modules/identity";
 import * as knowledgeModule from "@/server/modules/knowledge";
@@ -416,16 +415,14 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
     } finally { await f.close(); }
   });
 
-  it("denies a human cookie at the actual separate MCP listener even in open boot", async () => {
+  it("gives a human cookie no session at the removed address of the separate MCP listener, even in open boot", async () => {
     const f = await setup({ mode: "open" });
-    const mcp = createMcpControllerServer({ service: { admission: f.store.admission } as unknown as ControlService,
-      identity: f.identity, authentication: f.authentication, accessToken: "fixture", port: 0 });
+    const mcp = createMcpControllerServer({ port: 0 });
     try {
       const socket = join(f.root, "human-mcp.sock");
       await new Promise<void>(resolve => mcp.server.listen(socket, resolve));
       const client = new BrowserClient(socket); client.cookie = f.a.cookie;
-      expect((await client.call("/mcp", { omitOrigin: true, body: { jsonrpc: "2.0", id: 1, method: "initialize", params: {} } })).status).toBe(401);
-      expect((await mcp.diagnosticsSnapshot()).sessions).toEqual([]);
+      expect((await client.call("/mcp", { omitOrigin: true, body: { jsonrpc: "2.0", id: 1, method: "initialize", params: {} } })).status).toBe(410);
     } finally { await mcp.close(); await f.close(); }
   });
 

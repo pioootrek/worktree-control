@@ -45,7 +45,7 @@ async function fixture(options = {}) {
   const controller = createControllerServer({ identity: f.identity, admission: f.store.admission,
     maintenance: () => maintenance,
     webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture" });
-  const mcp = createMcpControllerServer({ service, identity: f.identity, accessToken: "fixture", port: 0 });
+  const mcp = createMcpControllerServer({ port: 0 });
   const remote = createRemoteVerificationServer({ allowLoopbackHttpFixture: true });
   const adminProject = await f.run(() => f.store.addProject({ name: "Admin audit", repositoryPath: f.root, port: 3902, executable: "", args: [], launchPreset: "none" }));
   const adminEffect = vi.fn(() => f.store.recordProjectEvent(adminProject.id, "fixture.admin-completion", "test", {}));

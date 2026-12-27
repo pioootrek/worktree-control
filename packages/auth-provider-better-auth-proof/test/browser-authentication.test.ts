@@ -1,7 +1,6 @@
 import { join } from "node:path";
 import { createControllerServer } from "@/server/http-server";
 import { createMcpControllerServer } from "@/server/mcp-http-server";
-import type { ControlService } from "@/server/control-service";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as authenticationModule from "@/server/modules/authentication";
 import * as knowledgeModule from "@/server/modules/knowledge";
@@ -103,16 +102,14 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
     } finally { await prod.close(); await f.close(); }
   });
 
-  it("denies a provider cookie on the actual separate MCP HTTP listener even in open mode", async () => {
+  it("gives a provider cookie no session at the removed address of the separate MCP HTTP listener, even in open mode", async () => {
     const f = await browserFixture(), client = await f.client().authenticated();
-    const mcp = createMcpControllerServer({ service: { admission: f.store.admission } as unknown as ControlService,
-      identity: f.identity, authentication: f.authentication, accessToken: "fixture", port: 0 });
+    const mcp = createMcpControllerServer({ port: 0 });
     try {
       const socketPath = join(f.root, "mcp-browser.sock");
       await new Promise<void>(resolve => mcp.server.listen(socketPath, resolve));
       const machine = new BrowserClient(socketPath); machine.cookie = client.cookie;
-      expect((await machine.call("/mcp", { omitOrigin: true, body: { jsonrpc: "2.0", id: 1, method: "initialize", params: {} } })).status).toBe(401);
-      expect((await mcp.diagnosticsSnapshot()).sessions).toEqual([]);
+      expect((await machine.call("/mcp", { omitOrigin: true, body: { jsonrpc: "2.0", id: 1, method: "initialize", params: {} } })).status).toBe(410);
     } finally { await mcp.close(); await f.close(); }
   });
 

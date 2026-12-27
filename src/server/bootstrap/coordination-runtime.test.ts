@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AuthenticationRequestBudget } from "@/server/bootstrap/authentication-request-budget";
 import { activateCoordinationSessions } from "@/server/bootstrap/coordination-activation";
-import { CoordinationBudget, type CoordinationLegacyDecision } from "@/server/bootstrap/coordination-budget";
+import { CoordinationBudget } from "@/server/bootstrap/coordination-budget";
 import {
   COORDINATION_RETRY_AFTER_LIMIT, createCoordinationRevocation, initializeRefusal, operatorBindingOf, presentationKind, retryAfterSeconds,
 } from "@/server/bootstrap/coordination-runtime";
@@ -21,7 +21,7 @@ import type { PublicOperationError } from "@/shared/contracts/operations";
 /**
  * D1c-2 runtime coordination (`buildOperationsRuntime`): the presented mint,
  * its lease (ticket, pin, activity, release), the unix operator binding, the
- * MCP initialize decision and the revocation callbacks of the shared budget,
+ * MCP initialize decision and the revocation callback of the shared budget,
  * over one real SQLite store under strict admission, the real budget and the
  * real coordination operations on one manual clock. No transport is mounted.
  * The D1c-3 diagnostics read is observed on the same store, including after
@@ -290,20 +290,10 @@ describe("revocation callbacks", () => {
     expect(providerless.revoked(providerRow())).toBe(false);
   });
 
-  it("checks a legacy machine credential of an account and never reads for the installation", () => {
-    const w = world(() => record({ kind: "owner_session", status: "revoked" }));
-    expect(w.revocation.legacyRevoked(ACCOUNT, CREDENTIAL)).toBe(true);
-    expect(w.current).not.toHaveBeenCalled();
-    expect(world(() => record({ kind: "worker_token" })).revocation.legacyRevoked(ACCOUNT, CREDENTIAL)).toBe(false);
-    expect(world(() => null).revocation.legacyRevoked(ACCOUNT, CREDENTIAL)).toBe(true);
+  it("never reads a credential ID outside the reader's grammar, whose null answer proves nothing", () => {
     const quiet = world(() => null);
-    expect([quiet.revocation.legacyRevoked(null, "installation-token-id"), quiet.revocation.legacyRevoked(null, CREDENTIAL),
-      quiet.revocation.legacyRevoked("", CREDENTIAL), quiet.revocation.legacyRevoked(ACCOUNT, "")]).toEqual([false, false, false, false]);
-    // The reader answers null for an ID outside its grammar without a lookup; that null proves nothing.
-    expect([quiet.revocation.legacyRevoked(ACCOUNT, "legacy-installation-secret"), quiet.revocation.legacyRevoked(ACCOUNT, CREDENTIAL.toUpperCase()),
-      quiet.revocation.revoked(agentRow({ credentialId: "installation-credential" }))]).toEqual([false, false, false]);
+    for (const credentialId of ["installation-credential", CREDENTIAL.toUpperCase()]) expect(quiet.revocation.revoked(agentRow({ credentialId }))).toBe(false);
     expect(quiet.credential).not.toHaveBeenCalled();
-    expect(world(() => { throw new Error("busy"); }).revocation.legacyRevoked(ACCOUNT, CREDENTIAL)).toBe(false);
   });
 });
 
@@ -616,102 +606,6 @@ describe("revocation in the shared budget", () => {
   });
 });
 
-const noop = () => undefined;
-
-describe("legacy MCP sessions in the shared budget under real admission", () => {
-  const capacity = { allowed: false, scope: "credential", retryAfterSeconds: 60 };
-  type Decision = CoordinationLegacyDecision;
-  /** The store's machine reader as the revocation callbacks take it on first use, recording every ID and failing on demand. */
-  function observeReads(store: SqliteStateStore) {
-    const readable = store.machineCredentialReader();
-    const reads: string[] = [];
-    const failing = { on: false };
-    vi.spyOn(store, "machineCredentialReader").mockReturnValue({ credential: (id: string) => {
-      reads.push(id);
-      if (failing.on) throw new Error("SQLITE_BUSY");
-      return readable.credential(id);
-    } } as ReturnType<SqliteStateStore["machineCredentialReader"]>);
-    return { reads, failing };
-  }
-  /** One legacy admission inside core admission, ten seconds after the previous one so the initialize limiter never refuses. */
-  function legacyOf(f: Awaited<ReturnType<typeof fixture>>) {
-    return (accountId: string | null, credentialId: string, onRevoked: () => void, principalId?: string | null): Promise<Decision> => {
-      f.clock.now += 10_000;
-      return f.store.admission.run(() => f.built.legacyCoordination(accountId, credentialId, onRevoked, principalId));
-    };
-  }
-  const releaseOf = (decision: Decision): (() => void) => {
-    if (!decision.allowed) throw new Error(`legacy lease refused: ${decision.scope}`);
-    return decision.release;
-  };
-
-  it("drains a revoked token-scoped credential that counts against the installation, holds its slot until release, and never looks up installation or open identities", async () => {
-    const f = await fixture();
-    const observed = observeReads(f.store);
-    const scoped = await f.agent("agent-scoped");
-    // A real machine credential whose ID an installation lease carries: it must still never be looked up.
-    const lost = await f.agent("agent-lost");
-    const legacy = legacyOf(f);
-    const signals = new Map<string, number>();
-    const signal = (name: string) => () => { signals.set(name, (signals.get(name) ?? 0) + 1); };
-    // Token mode, scoped credential: the installation's allowance, its own verified machine principal.
-    const scopedRelease = releaseOf(await legacy(null, scoped.credentialId, signal("scoped"), "agent-scoped"));
-    // An installation token, the open mode's anonymous identity and the pre-mode secret: no machine principal.
-    const quiet = [lost.credentialId, "installation-credential", "anonymous-credential", "legacy-installation-secret"];
-    for (const credentialId of quiet) releaseOf(await legacy(null, credentialId, signal(credentialId), null));
-    for (let index = 0; index < 32 - 1 - quiet.length; index += 1) releaseOf(await legacy(null, "installation-credential", signal("filler")));
-    expect(await legacy(null, "installation-credential", signal("probe"))).toEqual(capacity);
-    await f.store.admission.run(() => {
-      f.store.revokeCredential(scoped.credentialId, iso(f.clock.now), "fixture");
-      f.store.revokeCredential(lost.credentialId, iso(f.clock.now), "fixture");
-    });
-    // A transient read failure frees nothing and signals nothing.
-    observed.failing.on = true;
-    expect(await legacy(null, "installation-credential", signal("probe"))).toEqual(capacity);
-    expect(signals.size).toBe(0);
-    observed.failing.on = false;
-    // Proven revocation: signalled once, its slot held until its own release.
-    expect(await legacy(null, "installation-credential", signal("probe"))).toEqual(capacity);
-    expect(await legacy(null, "installation-credential", signal("probe"))).toEqual(capacity);
-    expect([...signals]).toEqual([["scoped", 1]]);
-    expect(new Set(observed.reads)).toEqual(new Set([scoped.credentialId]));
-    scopedRelease();
-    releaseOf(await legacy(null, "installation-credential", signal("successor")));
-    expect(await legacy(null, "installation-credential", signal("probe"))).toEqual(capacity);
-    expect([...signals]).toEqual([["scoped", 1]]);
-  });
-
-  it("drains a better-auth account's revoked credential and disabled principal, gives the replacement a slot only after release, and leaves a control account alone", async () => {
-    const f = await fixture();
-    const observed = observeReads(f.store);
-    const a = await f.agent("agent-a"), c = await f.agent("agent-c"), d = await f.agent("agent-d");
-    const legacy = legacyOf(f);
-    let signalsA = 0, signalsC = 0, signalsD = 0;
-    const old: Array<() => void> = [];
-    for (let index = 0; index < 32; index += 1) old.push(releaseOf(await legacy("agent-a", a.credentialId, () => { signalsA += 1; })));
-    const control = releaseOf(await legacy("agent-c", c.credentialId, () => { signalsC += 1; }));
-    const disabled = releaseOf(await legacy("agent-d", d.credentialId, () => { signalsD += 1; }, "agent-d"));
-    await f.store.admission.run(() => {
-      f.store.revokeCredential(a.credentialId, iso(f.clock.now), "fixture");
-      f.store.savePrincipal({ id: "agent-d", kind: "agent", status: "revoked" }, "fixture");
-    });
-    const replacement = await f.agent("agent-a");
-    // Every old lease is signalled once and still counted while it drains.
-    expect(await legacy("agent-a", replacement.credentialId, noop)).toEqual(capacity);
-    expect([signalsA, signalsD, signalsC]).toEqual([32, 1, 0]);
-    expect(await legacy("agent-a", replacement.credentialId, noop)).toEqual(capacity);
-    old.pop()!();
-    const successor = releaseOf(await legacy("agent-a", replacement.credentialId, noop));
-    expect(await legacy("agent-a", replacement.credentialId, noop)).toEqual(capacity);
-    expect([signalsA, signalsD, signalsC]).toEqual([32, 1, 0]);
-    // The control account keeps its lease and its room; its credential was read and found current.
-    expect(observed.reads).toContain(c.credentialId);
-    releaseOf(await legacy("agent-c", c.credentialId, noop));
-    expect(signalsC).toBe(0);
-    for (const release of [...old, successor, control, disabled]) release();
-  });
-});
-
 describe("provider sessions", () => {
   it("stages a provider session only for a presentation the boundary will parse", async () => {
     const f = await fixture();
@@ -734,7 +628,7 @@ describe("provider sessions", () => {
 });
 
 describe("coordination diagnostics (D1c-3)", () => {
-  const empty = { slots: 0, live: 0, unused: 0, pending: 0, legacy: 0, draining: 0, largestOwnerSlots: 0, oldestUnusedSeconds: null };
+  const empty = { slots: 0, live: 0, unused: 0, pending: 0, draining: 0, largestOwnerSlots: 0, oldestUnusedSeconds: null };
   const bounds = { limit: 64, ownerLimit: 32, firstUseSeconds: FIRST_USE_MS / 1000 };
 
   it("takes the budget on its first read, before any mint, and observes live rows stored before a restart", async () => {
@@ -745,7 +639,7 @@ describe("coordination diagnostics (D1c-3)", () => {
     expect(ports).toHaveBeenCalledTimes(1);
     const { opened } = await f.open(a.presented, "mcp");
     f.clock.now = NOW + 30_000;
-    expect(await f.built.coordinationDiagnostics()).toMatchObject({ ...bounds, slots: 1, live: 1, unused: 1, pending: 0, legacy: 0, draining: 0,
+    expect(await f.built.coordinationDiagnostics()).toMatchObject({ ...bounds, slots: 1, live: 1, unused: 1, pending: 0, draining: 0,
       largestOwnerSlots: 1, oldestUnusedSeconds: 30, observedAt: iso(NOW + 30_000) });
     // Requests and reads share the one budget taken by the first read.
     expect(ports).toHaveBeenCalledTimes(1);
@@ -753,12 +647,12 @@ describe("coordination diagnostics (D1c-3)", () => {
     f.clock.now = NOW + 45_000;
     const restarted = await f.restart();
     // Before any request to the new controller: the stored live row, read under strict admission.
-    expect(await restarted.built.coordinationDiagnostics()).toMatchObject({ ...bounds, slots: 1, live: 1, unused: 1, pending: 0, legacy: 0,
+    expect(await restarted.built.coordinationDiagnostics()).toMatchObject({ ...bounds, slots: 1, live: 1, unused: 1, pending: 0,
       largestOwnerSlots: 1, oldestUnusedSeconds: 45, observedAt: iso(NOW + 45_000) });
     expect(await restarted.store.admission.run(() => restarted.store.coordinationSessions().read(opened!.sessionId))).toMatchObject({ closedAt: null });
   });
 
-  it("counts reservations, pins and legacy leases, and observes without callbacks, limiter charges, expiry or invalidation", async () => {
+  it("counts reservations and pins, and observes without callbacks, limiter charges, expiry or invalidation", async () => {
     const f = await fixture();
     // Every revocation read goes through this reader, taken on the first admission.
     const readable = f.store.machineCredentialReader();
@@ -773,27 +667,24 @@ describe("coordination diagnostics (D1c-3)", () => {
     // Accepted work on agent-a's row pins it; the pin and the live row are one slot.
     const working = await f.built.mint("mcp", a.presented, null, {}, { kind: "active", secret: opened!.secret });
     expect(working).toMatchObject({ ok: true });
-    const legacy = await f.store.admission.run(() => f.built.legacyCoordination(null, "installation-credential", noop, null));
-    if (!legacy.allowed) throw new Error("legacy lease refused");
 
     const first = await f.built.coordinationDiagnostics();
-    expect(first).toMatchObject({ ...bounds, slots: 3, live: 1, unused: 1, pending: 1, legacy: 1, draining: 0, largestOwnerSlots: 1, oldestUnusedSeconds: 0 });
+    expect(first).toMatchObject({ ...bounds, slots: 2, live: 1, unused: 1, pending: 1, draining: 0, largestOwnerSlots: 1, oldestUnusedSeconds: 0 });
     // A read changes nothing a second read could see, the limiter's and attempt aggregates included.
     expect(await f.built.coordinationDiagnostics()).toEqual(first);
 
     // A revoked credential's row stays stored and counted: only an admission may invalidate it.
     await f.store.admission.run(() => f.store.revokeCredential(a.credentialId, iso(f.clock.now), "fixture"));
     const asked = reads.length;
-    expect(await f.built.coordinationDiagnostics()).toMatchObject({ slots: 3, live: 1, unused: 1 });
+    expect(await f.built.coordinationDiagnostics()).toMatchObject({ slots: 2, live: 1, unused: 1 });
     expect(reads.length).toBe(asked);
     expect(await f.row(opened!.sessionId)).toMatchObject({ closedAt: null });
 
     // Past first use the row is no longer live, but its pin keeps the slot while the work drains; nothing is expired.
     f.clock.now = NOW + FIRST_USE_MS + 1000;
-    expect(await f.built.coordinationDiagnostics()).toMatchObject({ slots: 3, live: 0, unused: 0, pending: 1, legacy: 1, draining: 1, oldestUnusedSeconds: null });
+    expect(await f.built.coordinationDiagnostics()).toMatchObject({ slots: 2, live: 0, unused: 0, pending: 1, draining: 1, oldestUnusedSeconds: null });
     (working as { coordination: CoordinationLease }).coordination.release();
     (pending as { coordination: CoordinationLease }).coordination.release();
-    legacy.release();
     expect(await f.built.coordinationDiagnostics()).toMatchObject({ ...empty, ...bounds });
     expect(reads.length).toBe(asked);
     expect(f.expired).toEqual([]);

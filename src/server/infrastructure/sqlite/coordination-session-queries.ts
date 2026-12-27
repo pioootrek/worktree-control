@@ -40,7 +40,7 @@ import { schemaTarget } from "./migration-registry";
  * owner's open-and-close churn cannot hold the physical bound; expired rows
  * and elapsed receipts are sweepable and count against nothing. No unexpired
  * receipt is evicted to make room, and close is never refused for capacity.
- * The shared legacy MCP budget is not part of this store.
+ * The controller's coordination budget is not part of this store.
  *
  * Deletion is the end of a row: {@link CoordinationSessionPort.expire}
  * deletes one exact expired row or elapsed receipt as soon as an operation

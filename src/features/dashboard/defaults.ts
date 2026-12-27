@@ -7,5 +7,4 @@ export const UNKNOWN_MCP_STATUS: McpDiagnosticsDto["server"] = {
   transport: "streamable-http",
   network: "loopback",
   authentication: "bearer",
-  activeSessions: 0,
 };

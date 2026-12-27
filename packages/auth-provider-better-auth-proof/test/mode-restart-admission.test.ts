@@ -12,6 +12,8 @@ import { AuthenticationRequestBudget } from "@/server/bootstrap/authentication-r
 import { createControllerShutdown } from "@/server/bootstrap/controller-shutdown";
 import { EventHub } from "@/server/bootstrap/event-hub";
 import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
+import { activateCoordinationSessions } from "@/server/bootstrap/coordination-activation";
+import { initializeOperationRetention } from "@/server/bootstrap/operation-retention";
 import { ControlService } from "@/server/control-service";
 import { acquireControllerLock } from "@/server/controller-lock";
 import { createControllerServer } from "@/server/http-server";
@@ -78,15 +80,17 @@ async function boot(root: string, paths: AppPaths) {
   const service = new ControlService(store, { list: async () => [] } as never, new ProcessManager());
   const events = new EventHub();
   let maintenance = false;
-  const operations = buildOperationsRuntime({ store, activeMode: authentication.mode(), now: Date.now, logs: nullLogWriter, listeners: { api: () => true },
+  await activateCoordinationSessions(store, authentication.mode());
+  const retention = await initializeOperationRetention({ store, now: Date.now, logs: nullLogWriter });
+  const operations = buildOperationsRuntime({ store, activeMode: authentication.mode(), now: Date.now, logs: nullLogWriter, retention, listeners: { api: () => true, mcp: () => true },
     eligibility: { controllerEligible: () => !maintenance, providerSessionEligible: () => false }, provider: null, requestBudget: new AuthenticationRequestBudget(16, 4),
     projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } }, events });
   const controller = createControllerServer({ identity, authentication, admission: store.admission, operations,
     webRoot: root, host: "127.0.0.1", port: 0, accessToken: "legacy-pairing", maintenance: () => maintenance });
-  const mcp = createMcpControllerServer({ service, identity, authentication, port: 0, accessToken: "legacy-mcp" });
+  const mcp = createMcpControllerServer({ port: 0, operations });
   const disconnect = vi.spyOn(events, "disconnectAll"), closeSessions = vi.spyOn(mcp, "closeSessions");
   const publish = vi.fn(() => writeServiceAccess(paths.serviceAccessPath, { pid: process.pid, startedAt: new Date().toISOString(), version: "fixture",
-    dashboardEndpoint: "http://localhost", mcpEndpoint: "http://localhost/mcp", accessUrl: authentication.mode() === "legacy" ? "http://localhost/#token=legacy-pairing" : "http://localhost", logDirectory: root, authenticationMode: authentication.mode() }));
+    dashboardEndpoint: "http://localhost", mcpEndpoint: "http://localhost/mcp/operations", accessUrl: authentication.mode() === "legacy" ? "http://localhost/#token=legacy-pairing" : "http://localhost", logDirectory: root, authenticationMode: authentication.mode() }));
   publish();
   const adminHandler = authenticationAdminHandler({ authentication, maintenance: () => maintenance,
     closeMcpSessions: () => store.admission.idle(() => mcp.closeSessions()), disconnectEvents: () => events.disconnectAll(), onPolicyChanged: publish });
@@ -96,7 +100,7 @@ async function boot(root: string, paths: AppPaths) {
   const shutdown = createControllerShutdown({ service: { closeAdmission: () => { maintenance = true; service.closeAdmission(); }, shutdown: async () => { await runtime.dispose(); await service.shutdown(); } },
     stopping: () => undefined, userSchedules: undefined, backups: { close: () => undefined }, remoteVerification: null, mcp, controller, adminSocket: admin,
     removeServiceAccess: () => removeServiceAccess(paths.serviceAccessPath), controllerLock });
-  const rpc = (token: string | undefined, method: string, params = {}, session?: string) => call(mcpPath, "/mcp", token, { jsonrpc: "2.0", id: 1, method, params }, session);
+  const rpc = (token: string | undefined, method: string, params = {}, session?: string) => call(mcpPath, "/mcp/operations", token, { jsonrpc: "2.0", id: 1, method, params }, session);
   const initialize = (token?: string) => rpc(token, "initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "mode-proof", version: "1" } });
   return { root, path: paths.databasePath, paths, store, authentication, identity, runtime, evidence, run, faults, httpPath, mcpPath,
     disconnect, closeSessions, publish, shutdown, rpc, initialize, maintenance: () => { maintenance = true; } };
@@ -105,14 +109,15 @@ async function boot(root: string, paths: AppPaths) {
 describe("restart-only CLI mode selection across real private/public listeners", () => {
   it.each(["token", "open", "legacy"] as const)("keeps %s authority until owning shutdown and a new boot", async mode => {
     const f = await fixture(mode), live = await boot(f.root, f.paths);
-    const credential = mode === "token" ? f.token : mode === "legacy" ? "legacy-mcp" : undefined;
+    const credential = mode === "token" ? f.token : undefined;
     const next = mode === "token" ? "open" : "token";
-    const init = await live.initialize(credential); expect(init.status).toBe(200); expect(init.session).toBeTypeOf("string");
+    // Legacy mode serves no operation, so it opens no MCP session.
+    const init = await live.initialize(credential); expect(init.status).toBe(mode === "legacy" ? 401 : 200); expect(typeof init.session).toBe(mode === "legacy" ? "undefined" : "string");
     const access = readFileSync(f.paths.serviceAccessPath, "utf8");
     try {
       const status = await cli(f.paths, ["mode", "set", next]);
       expect(status).toMatchObject({ mode, activeMode: mode, configuredMode: next, restartRequired: true, generation: 1 });
-      expect((await live.rpc(credential, "tools/list", {}, init.session)).status).toBe(200);
+      expect((await live.rpc(credential, "tools/list", {}, init.session)).status).toBe(mode === "legacy" ? 401 : 200);
       expect(live.disconnect).not.toHaveBeenCalled(); expect(live.closeSessions).not.toHaveBeenCalled(); expect(live.publish).toHaveBeenCalledOnce();
       expect(readFileSync(f.paths.serviceAccessPath, "utf8")).toBe(access);
       expect(await mcpConfigToken(f.paths, { environment: {}, processExists: () => false })).toEqual(mode === "open" ? null : mode === "legacy" ? expect.any(String) : INSTALLATION_TOKEN_PLACEHOLDER);
@@ -127,7 +132,7 @@ describe("restart-only CLI mode selection across real private/public listeners",
       expect(await cli(f.paths, ["status"])).toMatchObject({ mode: next, activeMode: next, configuredMode: next, restartRequired: false });
       expect(await describeStatus(restarted.httpPath)).toBe(next === "open" ? 200 : 401);
       expect((await restarted.initialize(next === "token" ? f.token : undefined)).status).toBe(200);
-      if (next === "token") expect((await restarted.initialize("legacy-mcp")).status).toBe(401);
+      if (next === "token") expect((await restarted.initialize("synthetic")).status).toBe(401);
     } finally { await restarted.shutdown(); }
   });
 
@@ -163,7 +168,10 @@ describe("restart-only CLI mode selection across real private/public listeners",
       expect(await describeStatus(live.httpPath, mode === "token" ? rotated.token : undefined)).toBe(200);
       expect(await live.run(() => live.authentication.isCurrentInstallationActor(actor))).toBe(mode === "open");
       expect(live.closeSessions).toHaveBeenCalledOnce(); expect(live.disconnect).toHaveBeenCalledOnce();
-      expect((await live.rpc(mode === "token" ? rotated.token : undefined, "tools/list", {}, session.session)).status).toBe(404);
+      // The handle belongs to the replaced policy: the new authority cannot continue it.
+      const continued = await live.rpc(mode === "token" ? rotated.token : undefined, "tools/list", {}, session.session);
+      expect(continued.body).toHaveProperty("error");
+      expect(continued.body).not.toHaveProperty("result");
       // A later selection rereads and preserves the newly rotated verifier/generation.
       await cli(f.paths, ["mode", "set", mode]);
       expect(await live.run(() => live.authentication.verifyInstallationToken(rotated.token))).toBe(true);

@@ -23,7 +23,7 @@ const fixtures: { [N in SystemOperationId]: SystemResult<N> } = {
   "capacity.set": capacity,
   "runtime_logs.read": { registrationId, lines: ["ready"], truncated: false },
   "diagnostics.mcp": {
-    server: { phase: "running", endpoint: "http://127.0.0.1:4570/mcp", transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 },
+    server: { phase: "running", endpoint: "http://127.0.0.1:4570/mcp/operations", transport: "streamable-http", network: "loopback", authentication: "bearer" },
     listen: "127.0.0.1:4569", status: "disabled", mcp: null, statusWaits: { waiters: 0, waiterTimers: 0 },
   },
   "directory.browse": { root: "/repo", current: "/repo", parent: null, directories: [{ name: "a", path: "/repo/a" }], files: [], truncated: false },

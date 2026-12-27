@@ -589,7 +589,7 @@ export function dashboardFixture(): FixtureDashboard {
   return {
     capacity: { enabled: false, limit: 2, used: 0, available: null, holders: [] },
     testQueue: { limit: 1, running: 0, queued: 0 },
-    mcp: { phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 },
+    mcp: { phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer" },
     listen: "127.0.0.1:47831",
     projects: [{
       project: {

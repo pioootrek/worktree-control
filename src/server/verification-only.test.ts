@@ -1,9 +1,6 @@
 // test-tier: heavy (child processes, network listeners, durable SQLite stores)
 import type { AddressInfo } from "node:net";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { createControllerServer } from "./http-server";
-import { createMcpControllerServer } from "./mcp-http-server";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -155,15 +152,12 @@ describe("verification-only application workflow", () => {
 });
 
 
-describe("verification-only HTTP/MCP handlers", () => {
-  it("keeps the retired claim, runtime and test routes and tools closed", async () => {
+describe("verification-only HTTP handlers", () => {
+  it("keeps the retired claim, runtime and test routes closed", async () => {
     const f = fixture();
     const http = createControllerServer({ webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture-token" });
-    const mcp = createMcpControllerServer({ service: f.service, port: 0, accessToken: "fixture-token" });
-    for (const controller of [http, mcp]) {
-      cleanup.push(() => controller.close());
-      await new Promise<void>(resolve => controller.server.listen(0, "127.0.0.1", resolve));
-    }
+    cleanup.push(() => http.close());
+    await new Promise<void>(resolve => http.server.listen(0, "127.0.0.1", resolve));
     const base = `http://127.0.0.1:${(http.server.address() as AddressInfo).port}`;
     const post = (path: string, body: unknown) => fetch(`${base}${path}`, { method: "POST", headers: { "Content-Type": "application/json", "X-Worktree-Control-Token": "fixture-token" }, body: JSON.stringify(body) });
     await f.registrations.register("Godot", { repositoryPath: f.repository, port: 3210, launchPreset: "none" });
@@ -179,15 +173,6 @@ describe("verification-only HTTP/MCP handlers", () => {
     for (const path of ["godot-web", "godot-web/rebuild", "storage/refresh", "storage/cache"]) expect((await post(`/api/projects/${project.id}/${path}`, {})).status, path).toBe(404);
     const tls = await post(`/api/projects/${project.id}/tls`, { mode: "generated", keyPath: null, certPath: null, caPath: null });
     expect(tls.status).toBe(404); expect(await tls.json()).toEqual({ code: "not_found" });
-    const client = new Client({ name: "godot-fixture", version: "1" }); cleanup.push(() => client.close());
-    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${(mcp.server.address() as AddressInfo).port}/mcp`), { requestInit: { headers: { Authorization: "Bearer fixture-token" } } }));
-    const names = (await client.listTools()).tools.map(tool => tool.name);
-    for (const name of ["list_test_presets", "run_test", "get_test_run", "cancel_test_run", "wait_for_status_change", "claim_project", "renew_project_claim", "release_project_claim", "start_project", "restart_project", "stop_project",
-      "configure_godot_web", "get_web_export_status", "rebuild_web_export"]) {
-      expect(names).not.toContain(name);
-      const retired = await client.callTool({ name, arguments: { projectId: project.id, worktreePath: f.repository, reason: "fixture", idempotencyKey: "no-server-claim" } });
-      expect(retired).toMatchObject({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
-    }
     expect(f.store.claimSlots().readSlot(project.id, Date.now())?.claim ?? null).toBeNull();
     expect(f.store.listTestRuns()).toEqual([]);
     expect(f.capacity().used).toBe(0);

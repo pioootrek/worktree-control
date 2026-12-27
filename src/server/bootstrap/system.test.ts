@@ -101,7 +101,7 @@ async function fixture(change: Partial<SystemOptions> = {}) {
     lifecycle, git, processes, storage, godotWeb, directories: new DirectoryBrowser(root), logs, changed, cacheCleaner,
     mcp: {
       diagnostics, listen: "127.0.0.1:4317",
-      server: () => ({ phase: "running", endpoint: "http://127.0.0.1:4318/mcp", transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 1 }),
+      server: () => ({ phase: "running", endpoint: "http://127.0.0.1:4318/mcp/operations", transport: "streamable-http", network: "loopback", authentication: "bearer" }),
     },
     ...change,
   });
@@ -624,7 +624,7 @@ describe("diagnostics and browsing", () => {
     const f = await fixture();
     f.diagnostics.mockResolvedValue({ mcp: null, status: "disabled", statusWaits: { waiters: 0, waiterTimers: 0 } });
     expect(await f.ports.diagnostics(new AbortController().signal))
-      .toMatchObject({ server: { phase: "running", activeSessions: 1 }, listen: "127.0.0.1:4317", status: "disabled", mcp: null });
+      .toMatchObject({ server: { phase: "running" }, listen: "127.0.0.1:4317", status: "disabled", mcp: null });
     expect(await refusal(f.ports.diagnostics(AbortSignal.abort()))).toEqual(unavailable("request_cancelled"));
     f.diagnostics.mockRejectedValue(new Error("private"));
     expect(await refusal(f.ports.diagnostics(new AbortController().signal))).toEqual(unavailable("diagnostics_unavailable"));

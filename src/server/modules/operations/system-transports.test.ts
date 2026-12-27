@@ -61,7 +61,7 @@ const LOGS = ["log line one", "log line two", "log line three"];
 const FAILURE_TEXT = "export failure text";
 const CONFIG = parseGodotWebConfig({ exporter: { kind: "command", command: ["node", "export.mjs"], outputDirectory: "out" }, watch: { paths: ["src"] } });
 const DIAGNOSTICS = { status: "disabled" as const, mcp: null, statusWaits: { waiters: 0, waiterTimers: 0 } };
-const SERVER = { phase: "running" as const, endpoint: "http://127.0.0.1:4318/mcp", transport: "streamable-http" as const, network: "loopback" as const, authentication: "bearer" as const, activeSessions: 1 };
+const SERVER = { phase: "running" as const, endpoint: "http://127.0.0.1:4318/mcp/operations", transport: "streamable-http" as const, network: "loopback" as const, authentication: "bearer" as const };
 const WRITES: readonly string[] = systemMutationIds;
 
 type Listener = "api" | "worker" | "mcp";

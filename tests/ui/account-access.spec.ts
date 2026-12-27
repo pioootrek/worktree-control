@@ -277,7 +277,7 @@ const CONTROLS: readonly ControlGroup[] = [
     rows: [
       ["the server count", readsAnything, page => page.locator("[data-system-capacity] [data-capacity-usage]")],
       ["the server limit", needsAll("capacity:write"), page => button(page.locator("[data-system-capacity]"), "common.save")],
-      ["the MCP sessions", needsAll("diagnostics:read"), page => page.locator("[data-mcp-sessions]")],
+      ["the MCP state", needsAll("diagnostics:read"), page => page.locator("[data-mcp-sessions]")],
       ["the test queue", not(needsAll("settings:write")), page => page.locator("[data-test-queue-usage]")],
       ["the test queue's limit", needsAll("settings:write"), page => button(page, "tests.openSettings")],
     ],
@@ -499,14 +499,14 @@ test("refused MCP diagnostics are read again, without a click, once the session 
   fixture.system.diagnostics = mcpDiagnosticsFixture;
   await openView(page, "layout.system");
   const sessions = page.locator("[data-mcp-sessions]");
-  await expect(sessions).toContainText("5 / 128");
+  await expect(sessions).toContainText("14 / 64");
   await quiet(page);
   const reads = () => fixture.system.calls.filter(call => call.operation === "diagnostics.mcp").length;
 
   fixture.system.override = call => (call.operation === "diagnostics.mcp" ? systemRefusal("forbidden", 403, "permission_denied", null) : null);
   await page.clock.fastForward(5_000);
   await expect(sessions).toContainText(en("mcpSessions.forbidden"));
-  await expect(sessions).not.toContainText("5 / 128");
+  await expect(sessions).not.toContainText("14 / 64");
   await quiet(page);
   const refused = reads();
   await page.clock.fastForward(20_000);
@@ -523,7 +523,7 @@ test("refused MCP diagnostics are read again, without a click, once the session 
   fixture.system.override = null;
   fixture.installationPermissions = ["diagnostics:read"];
   await page.clock.fastForward(60_000);
-  await expect(sessions).toContainText("5 / 128");
+  await expect(sessions).toContainText("14 / 64");
   await expect(sessions).not.toContainText(en("mcpSessions.forbidden"));
   expect(reads()).toBeGreaterThan(refused);
   expect(fixture.errors).toEqual([]);

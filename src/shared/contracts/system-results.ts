@@ -86,49 +86,24 @@ const runtimeLogs = z.strictObject({
 
 // MCP diagnostics -----------------------------------------------------------
 
-export const MCP_DIAGNOSTICS_SESSIONS_MAX = 100;
 const waits = z.strictObject({ waiters: count, waiterTimers: count, targets: count.optional(), samplerTimers: count.optional() });
-const mcpSession = z.strictObject({
-  label: count, createdAt: instant, initialized: z.boolean(), closed: z.boolean(),
-  lastClientMessageAt: instant.nullable(), lastClientRequestAt: instant.nullable(), lastQualifyingActivityAt: instant.nullable(),
-  lastTransportEndedAt: instant.nullable(), lastAutomaticRenewalAt: instant.nullable(), closeReason: label.nullable(),
-  openResponses: count, sseResponses: count, operations: count, claims: count,
-  renewalTimers: count, lifetimeTimers: count, drainTimers: count, renewalsSkippedByPolicy: count,
-  agentState: z.literal("unknown"), transportState: z.enum(["closed", "response-open", "no-open-response"]),
-  state: z.enum(["open", "draining", "closed"]), transportPhase: z.enum(["open", "interrupted", "request-only", "closed"]),
-  renewalPolicyState: z.enum(["none", "renewing", "stopped-idle"]),
-  closeDueAt: instant.nullable(), closeDueReason: label.nullable(), statusWaits: waits.nullable(),
-});
 const mcpCoordination = z.strictObject({
   observedAt: instant, slots: count, limit: count, ownerLimit: count, largestOwnerSlots: count,
-  legacy: count, pending: count, live: count, unused: count, draining: count, oldestUnusedSeconds: count.nullable(), firstUseSeconds: count,
+  pending: count, live: count, unused: count, draining: count, oldestUnusedSeconds: count.nullable(), firstUseSeconds: count,
   limiter: z.strictObject({ trackedOwners: count, maxOwners: count, ownerBurst: count, ownerRefillMs: count, globalBurst: count, globalRefillMs: count }),
   attempts: z.strictObject({ admitted: count, rateRefused: count, ownerRefused: count, globalRefused: count }),
 });
 const mcpSnapshot = z.strictObject({
-  schemaVersion: count, observedAt: instant, logicalSessions: count, initializingSessions: count, drainingSessions: count,
-  connections: count, openResponses: count, sseResponses: count, operations: count, claims: count,
-  renewalTimers: count, lifetimeTimers: count, drainTimers: count, runtimeRetryEntries: count, resourceSubscriptions: count,
-  // Fixed texts of the snapshot that say what a counter covers.
-  sdkInternalResources: text(200), clientProcesses: text(200), proxyProcesses: text(200), claimScope: text(200), operationScope: text(200), sessionOrder: text(200),
-  automaticRenewals: count, automaticRenewalFailures: count, renewalsSkippedByPolicy: count,
-  closeReasons: z.record(label, count).refine(value => Object.keys(value).length <= 32),
-  recentClosures: z.array(z.strictObject({ at: instant, reason: label, operationsAtClose: count })).max(100),
-  sessions: z.array(mcpSession).max(MCP_DIAGNOSTICS_SESSIONS_MAX), truncated: count, omittedSessions: count,
+  schemaVersion: z.literal(2), observedAt: instant, connections: count, removedAddressRequests: count,
   controllerProcess: z.strictObject({ sampledAt: instant, rssBytes: count, heapUsedBytes: count, cpuPercent: amount.nullable() }),
   processSampleAgeMs: amount, processSampleIntervalMs: amount,
-  admission: z.strictObject({ admittedSessions: count, credentials: count, largestCredentialSessions: count, limit: count, perCredentialLimit: count }),
-  policy: z.strictObject({
-    claimRenewalIdleSeconds: amount, sessionIdleSeconds: amount, openSessionIdleSeconds: amount,
-    reconnectGraceSeconds: amount, drainSeconds: amount, absoluteLifetimeSeconds: amount,
-  }),
-  coordination: mcpCoordination.nullable().optional(),
+  coordination: mcpCoordination.nullable(),
 });
 const mcpDiagnostics = z.strictObject({
   /** The MCP listener as the controller runs it. */
   server: z.strictObject({
     phase: z.enum(["running", "stopped", "disabled", "unknown"]), endpoint: z.string().min(1).max(300).nullable(),
-    transport: z.literal("streamable-http"), network: z.literal("loopback"), authentication: z.enum(["bearer", "none"]), activeSessions: count,
+    transport: z.literal("streamable-http"), network: z.literal("loopback"), authentication: z.enum(["bearer", "none"]),
   }),
   /** `host:port` of the API listener, so an open installation can show what it exposes. */
   listen: z.string().min(1).max(300).refine(value => !CONTROL.test(value)),

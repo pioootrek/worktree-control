@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { McpStatus, ServerCapacityStatus, WorktreeStorageSnapshot } from "@/shared/contracts";
 import type { WebExportStatus } from "@/shared/contracts/godot-web";
-import type { McpDiagnosticsResponse, McpDiagnosticsSnapshot, McpSessionDiagnostics } from "@/shared/contracts/mcp-diagnostics";
+import type { McpCoordinationDiagnostics, McpDiagnosticsResponse } from "@/shared/contracts/mcp-diagnostics";
 import {
-  CAPACITY_HOLDERS_MAX, MCP_DIAGNOSTICS_SESSIONS_MAX, RUNTIME_LOGS_MAX_BYTES, STORAGE_HISTORY_MAX, STORAGE_TOP_DIRECTORIES_MAX,
+  CAPACITY_HOLDERS_MAX, RUNTIME_LOGS_MAX_BYTES, STORAGE_HISTORY_MAX, STORAGE_TOP_DIRECTORIES_MAX,
 } from "@/shared/contracts/system-results";
 import {
   capacityDetailResult, capacityReadResult, capacitySetResult, godotWebStatusResult, mcpDiagnosticsResult, runtimeLogsResult, storageResult,
@@ -90,46 +90,31 @@ describe("runtime logs", () => {
 
 describe("MCP diagnostics", () => {
   const server: McpStatus = grown({
-    phase: "running", endpoint: "http://127.0.0.1:4318/mcp", transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 1,
+    phase: "running", endpoint: "http://127.0.0.1:4318/mcp/operations", transport: "streamable-http", network: "loopback", authentication: "bearer",
   });
-  const session = (label: number): McpSessionDiagnostics => grown({
-    label, createdAt: at, initialized: true, closed: false, lastClientMessageAt: at, lastClientRequestAt: at, lastQualifyingActivityAt: null,
-    lastTransportEndedAt: null, lastAutomaticRenewalAt: null, closeReason: null, openResponses: 0, sseResponses: 0, operations: 0, claims: 0,
-    renewalTimers: 0, lifetimeTimers: 1, drainTimers: 0, renewalsSkippedByPolicy: 0, agentState: "unknown", transportState: "no-open-response",
-    state: "open", transportPhase: "open", renewalPolicyState: "none", closeDueAt: null, closeDueReason: null, statusWaits: null,
-  });
-  const collected = (sessions: McpSessionDiagnostics[], change: Partial<McpDiagnosticsSnapshot> = {}): McpDiagnosticsResponse => grown({
+  const collected = (coordination: McpCoordinationDiagnostics | null): McpDiagnosticsResponse => grown({
     status: "enabled", statusWaits: grown({ waiters: 0, waiterTimers: 0 }),
     mcp: grown({
-      schemaVersion: 3, observedAt: at, logicalSessions: sessions.length, initializingSessions: 0, drainingSessions: 0, connections: 0,
-      openResponses: 0, sseResponses: 0, operations: 0, claims: 0, renewalTimers: 0, lifetimeTimers: 0, drainTimers: 0, runtimeRetryEntries: 0,
-      resourceSubscriptions: 0, sdkInternalResources: "unknown", clientProcesses: "unknown", proxyProcesses: "unknown", automaticRenewals: 0,
-      automaticRenewalFailures: 0, renewalsSkippedByPolicy: 0,
-      closeReasons: {
-        "client-delete": 1, "absolute-lifetime": 0, "authentication-policy": 0, "controller-shutdown": 0, "initialization-failed": 0,
-        "transport-close": 0, "idle-expired": 0, "abandoned-transport": 0, "admission-refused": 0,
-      },
-      recentClosures: [grown({ at, reason: "client-delete" as const, operationsAtClose: 0 })],
-      sessions, truncated: 0, omittedSessions: 0, sessionOrder: "newest first",
+      schemaVersion: 2, observedAt: at, connections: 3, removedAddressRequests: 5,
       controllerProcess: grown({ sampledAt: at, rssBytes: 1, heapUsedBytes: 1, cpuPercent: null }), processSampleAgeMs: -4, processSampleIntervalMs: 1_000,
-      claimScope: "sessions", operationScope: "requests",
-      admission: grown({ admittedSessions: 1, credentials: 1, largestCredentialSessions: 1, limit: 64, perCredentialLimit: 8 }),
-      policy: grown({ claimRenewalIdleSeconds: 1, sessionIdleSeconds: 1, openSessionIdleSeconds: 1, reconnectGraceSeconds: 1, drainSeconds: 1, absoluteLifetimeSeconds: 1 }),
-      ...change,
+      coordination,
     }),
   });
 
   it("copies named fields only and keeps a clock step from refusing the whole answer", () => {
-    const result = mcpDiagnosticsResult(collected([session(1)]), server, "127.0.0.1:4317");
-    expect(result).toMatchObject({ server: { phase: "running" }, listen: "127.0.0.1:4317", mcp: { sessions: [{ label: 1 }], processSampleAgeMs: 0 } });
+    const coordination = {
+      observedAt: at, slots: 3, limit: 64, ownerLimit: 32, largestOwnerSlots: 2, pending: 1, live: 2, unused: 1, draining: 0, oldestUnusedSeconds: 4, firstUseSeconds: 120,
+      limiter: { trackedOwners: 1, maxOwners: 256, ownerBurst: 8, ownerRefillMs: 10_000, globalBurst: 16, globalRefillMs: 5_000 },
+      attempts: { admitted: 3, rateRefused: 0, ownerRefused: 0, globalRefused: 0 },
+    };
+    const result = mcpDiagnosticsResult(collected(grown({ ...coordination, limiter: grown(coordination.limiter), attempts: grown(coordination.attempts) })), server, "127.0.0.1:4317");
+    expect(result).toMatchObject({ server: { phase: "running" }, listen: "127.0.0.1:4317", mcp: { connections: 3, removedAddressRequests: 5, processSampleAgeMs: 0 } });
+    expect(result.mcp!.coordination).toEqual(coordination);
     expect(JSON.stringify(result)).not.toContain(SECRET);
   });
 
-  it("counts the sessions beyond the bound", () => {
-    const { mcp } = mcpDiagnosticsResult(collected(Array.from({ length: MCP_DIAGNOSTICS_SESSIONS_MAX + 2 }, (_, index) => session(index)),
-      { truncated: 1, omittedSessions: 1 }), server, "127.0.0.1:4317");
-    expect(mcp!.sessions).toHaveLength(MCP_DIAGNOSTICS_SESSIONS_MAX);
-    expect(mcp).toMatchObject({ truncated: 3, omittedSessions: 3 });
+  it("releases a session budget that could not be read as unread", () => {
+    expect(mcpDiagnosticsResult(collected(null), server, "127.0.0.1:4317").mcp).toMatchObject({ connections: 3, coordination: null });
   });
 
   it("answers a disabled MCP server without a snapshot", () => {
