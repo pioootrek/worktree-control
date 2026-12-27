@@ -225,8 +225,8 @@ export class AuthenticationHttp {
     // Never carry that credential into the replacement error response.
     response.removeHeader("Set-Cookie");
     const known = committed ? new AuthenticationProviderError("outcome_committed", "The change committed.", true) : error;
-    const { status, code, committed: proven } = failure(known);
-    if (status === 429 || status === 503) response.setHeader("Retry-After", status === 429 ? "60" : "1");
+    const { status, code, committed: proven, lasts } = failure(known);
+    if (!lasts && (status === 429 || status === 503)) response.setHeader("Retry-After", status === 429 ? "60" : "1");
     response.setHeader("Connection", "close");
     authenticationJson(response, status, { code, ...(proven ? { committed: true } : {}) });
   }
@@ -241,12 +241,12 @@ export class AuthenticationHttp {
   }
 }
 
-/** One fixed public failure. No branch distinguishes account, mapping, generation or SQL detail. */
-function failure(error: unknown): { status: number; code: string; committed?: boolean } {
+/** One fixed public failure. No branch distinguishes account, mapping, generation or SQL detail. `lasts`: asking again cannot help. */
+function failure(error: unknown): { status: number; code: string; committed?: boolean; lasts?: boolean } {
   if (error instanceof BoundaryError) return { status: error.status, code: error.code };
   // A provider error that proves its commit keeps that proof below, whatever failed after it.
   const database = error instanceof AuthenticationProviderError && error.committed ? null : databaseFailure(error);
-  if (database) return { status: database.status, code: database.code };
+  if (database) return { status: database.status, code: database.code, lasts: !database.retryable };
   if (error instanceof AuthenticationProviderError) {
     if (error.code === "outcome_committed") return { status: 503, code: "completion_unconfirmed", committed: true };
     if (error.committed) return { status: 500, code: "committed_notification_failed", committed: true };

@@ -95,10 +95,14 @@ describe("authentication request lifetime and socket peer", () => {
     response.emit("finish");
   });
 
-  it("reports a security fence that waits as an unavailable database, to be asked again", async () => {
-    const f = adapter(() => { throw new SecurityFenceError("security_fence_pending"); }), response = outgoing();
+  it.each([
+    [new SecurityFenceError("security_fence_pending"), "1"],
+    [new SecurityFenceError("security_fence_recovery_required"), undefined],
+    [Object.assign(new Error("private storage detail"), { code: "SQLITE_CORRUPT" }), undefined],
+  ])("reports storage out of use as an unavailable database, to be asked again only if waiting helps: %s", async (error, retryAfter) => {
+    const f = adapter(() => { throw error; }), response = outgoing();
     await f.value.handle(incoming("127.0.0.1") as never, response as never);
-    expect([response.status, response.body, response.headers.get("retry-after")]).toEqual([503, { code: "database_unavailable" }, "1"]);
+    expect([response.status, response.body, response.headers.get("retry-after")]).toEqual([503, { code: "database_unavailable" }, retryAfter]);
     expect(f.browser).not.toHaveBeenCalled();
     response.emit("finish");
   });
