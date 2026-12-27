@@ -120,8 +120,11 @@ describe("restart-only CLI mode selection across real private/public listeners",
       expect((await live.rpc(credential, "tools/list", {}, init.session)).status).toBe(mode === "legacy" ? 401 : 200);
       expect(live.disconnect).not.toHaveBeenCalled(); expect(live.closeSessions).not.toHaveBeenCalled(); expect(live.publish).toHaveBeenCalledOnce();
       expect(readFileSync(f.paths.serviceAccessPath, "utf8")).toBe(access);
-      expect(await mcpConfigToken(f.paths, { environment: {}, processExists: () => false })).toEqual(mode === "open" ? null : mode === "legacy" ? expect.any(String) : INSTALLATION_TOKEN_PLACEHOLDER);
-      expect(await mcpConfigToken(f.paths, { environment: {} })).toEqual(mode === "open" ? null : mode === "legacy" ? expect.any(String) : INSTALLATION_TOKEN_PLACEHOLDER);
+      for (const dependencies of [{ processExists: () => false }, {}]) {
+        const configured = mcpConfigToken(f.paths, { environment: {}, locale: "en", ...dependencies });
+        if (mode === "legacy") await expect(configured).rejects.toThrow("No MCP endpoint serves legacy mode");
+        else expect(await configured).toBe(mode === "open" ? null : INSTALLATION_TOKEN_PLACEHOLDER);
+      }
       expect(await describeStatus(live.httpPath)).toBe(mode === "open" ? 200 : 401);
       expect(() => new SqliteStateStore(f.paths.databasePath)).toThrow();
     } finally { await live.shutdown(); }

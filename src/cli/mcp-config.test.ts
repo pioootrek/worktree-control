@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { acquireControllerLock } from "../server/controller-lock";
 import { resolveAppPaths } from "../server/paths";
 import { runAuthCommand } from "./auth-management";
-import { INSTALLATION_TOKEN_PLACEHOLDER, mcpConfigToken } from "./mcp-config";
+import { AGENT_TOKEN_PLACEHOLDER, INSTALLATION_TOKEN_PLACEHOLDER, mcpClientConfiguration, mcpConfigToken } from "./mcp-config";
 import { controllerAccessToken, writeServiceAccess, type ServiceAccessRecord } from "./service-access";
 
 const directories: string[] = [];
@@ -20,24 +20,55 @@ afterEach(() => { for (const directory of directories.splice(0)) rmSync(director
 
 const record = (overrides: Partial<ServiceAccessRecord> = {}): ServiceAccessRecord => ({
   pid: 4242, startedAt: "2026-09-26T12:00:00.000Z", version: "test", dashboardEndpoint: "http://127.0.0.1:47831",
-  mcpEndpoint: "http://127.0.0.1:47832/mcp", accessUrl: "http://127.0.0.1:47831/?session=s#token=pairing", logDirectory: "/logs",
+  mcpEndpoint: "http://127.0.0.1:47832/mcp/operations", accessUrl: "http://127.0.0.1:47831/?session=s#token=pairing", logDirectory: "/logs",
   ...overrides,
 });
 
+const url = "http://127.0.0.1:47999/mcp/operations";
+const bearer = (token: string) => ({ url, headers: { Authorization: `Bearer ${token}` } });
+
 describe("MCP configuration and controller access tokens", () => {
-  it("never prints the legacy mcp-token for a new token-mode installation", async () => {
+  it("prints the operations endpoint with the installation token of a stopped token-mode installation, and no header in open mode", async () => {
     const appPaths = paths();
-    expect(await mcpConfigToken(appPaths, { environment: {} })).toBe(INSTALLATION_TOKEN_PLACEHOLDER);
+    expect(await mcpClientConfiguration(appPaths, 47999, { environment: {} })).toEqual(bearer(INSTALLATION_TOKEN_PLACEHOLDER));
 
     const output: string[] = [];
     await runAuthCommand(["token", "generate"], appPaths, { write: (line) => output.push(line) });
     const { token } = JSON.parse(output[0]!) as { token: string };
-    expect(await mcpConfigToken(appPaths, { environment: {} })).toBe(INSTALLATION_TOKEN_PLACEHOLDER);
-    expect(await mcpConfigToken(appPaths, { environment: { WORKTREE_CONTROL_TOKEN: token } })).toBe(token);
-    expect(await mcpConfigToken(appPaths, { environment: { WORKTREE_SWITCHER_TOKEN: token } })).toBe(token);
+    expect(await mcpClientConfiguration(appPaths, 47999, { environment: {} })).toEqual(bearer(INSTALLATION_TOKEN_PLACEHOLDER));
+    expect(await mcpClientConfiguration(appPaths, 47999, { environment: { WORKTREE_CONTROL_TOKEN: token } })).toEqual(bearer(token));
+    expect(await mcpClientConfiguration(appPaths, 47999, { environment: { WORKTREE_SWITCHER_TOKEN: token } })).toEqual(bearer(token));
+    // Only an installation token opens the endpoint in token mode.
+    expect(await mcpConfigToken(appPaths, { environment: { WORKTREE_CONTROL_TOKEN: "wts_agent" } })).toBe(INSTALLATION_TOKEN_PLACEHOLDER);
 
     await runAuthCommand(["mode", "set", "open"], appPaths, { write: () => undefined });
-    expect(await mcpConfigToken(appPaths, { environment: {} })).toBeNull();
+    for (const environment of [{}, { WORKTREE_CONTROL_TOKEN: token }]) expect(await mcpClientConfiguration(appPaths, 47999, { environment })).toEqual({ url });
+    expect(existsSync(appPaths.mcpTokenPath)).toBe(false);
+  });
+
+  it("names the command that issues an agent's own token with accounts and never prints a supplied installation token", async () => {
+    const appPaths = paths();
+    writeServiceAccess(appPaths.serviceAccessPath, record({ authenticationMode: "better-auth" }));
+    for (const environment of [{}, { WORKTREE_CONTROL_TOKEN: "wsi_supplied" }]) {
+      expect(await mcpClientConfiguration(appPaths, 47999, { environment, processExists: () => true })).toEqual(bearer(AGENT_TOKEN_PLACEHOLDER));
+    }
+    expect(AGENT_TOKEN_PLACEHOLDER).toContain("worktree-control account token-issue");
+  });
+
+  it("refuses legacy mode with the command that changes it, whatever is supplied", async () => {
+    const appPaths = paths();
+    // A record without a mode was written before modes existed, by a legacy controller.
+    for (const overrides of [{}, { authenticationMode: "legacy" }]) {
+      writeServiceAccess(appPaths.serviceAccessPath, record(overrides));
+      const refused = (locale: "en" | "pl") => mcpClientConfiguration(appPaths, 47999, { environment: { WORKTREE_CONTROL_TOKEN: "wsi_supplied" }, processExists: () => true, locale })
+        .then(() => "", (error: Error) => error.message);
+      expect(await refused("en")).toContain("No MCP endpoint serves legacy mode");
+      for (const locale of ["en", "pl"] as const) {
+        expect(await refused(locale)).toContain("worktree-control auth mode set <open|token|better-auth>");
+        expect(await refused(locale)).not.toContain("wsi_");
+      }
+    }
+    expect(existsSync(appPaths.mcpTokenPath)).toBe(false);
   });
 
   it("reads the mode of a running service from its access record without opening the database", async () => {
@@ -46,21 +77,23 @@ describe("MCP configuration and controller access tokens", () => {
     try {
       writeServiceAccess(appPaths.serviceAccessPath, record({ authenticationMode: "token" }));
       expect(await mcpConfigToken(appPaths, { environment: {}, processExists: () => true })).toBe(INSTALLATION_TOKEN_PLACEHOLDER);
-      writeServiceAccess(appPaths.serviceAccessPath, record());
-      expect(await mcpConfigToken(appPaths, { environment: {}, processExists: () => true })).not.toBe(INSTALLATION_TOKEN_PLACEHOLDER);
+      writeServiceAccess(appPaths.serviceAccessPath, record({ authenticationMode: "open" }));
+      expect(await mcpConfigToken(appPaths, { environment: {}, processExists: () => true })).toBeNull();
     } finally {
       lock.release();
     }
   });
 
-  it("asks a foreground controller's admin socket instead of guessing the legacy token", async () => {
+  it("asks a foreground controller's admin socket instead of guessing", async () => {
     const appPaths = paths();
     const lock = acquireControllerLock(appPaths.controllerLockPath);
     try {
       const status = (mode: string) => ({ environment: {}, requestStatus: async () => ({ mode, token: null, generation: 1 }) });
       expect(await mcpConfigToken(appPaths, status("token"))).toBe(INSTALLATION_TOKEN_PLACEHOLDER);
       expect(await mcpConfigToken(appPaths, status("open"))).toBeNull();
-      expect(await mcpConfigToken(appPaths, status("legacy"))).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(await mcpConfigToken(appPaths, status("better-auth"))).toBe(AGENT_TOKEN_PLACEHOLDER);
+      await expect(mcpConfigToken(appPaths, { ...status("legacy"), locale: "en" })).rejects.toThrow("No MCP endpoint serves legacy mode");
+      await expect(mcpConfigToken(appPaths, status("future"))).rejects.toThrow("MCP credential is unknown");
       await expect(mcpConfigToken(appPaths, { environment: {}, requestStatus: async () => { throw new Error("ENOENT"); } }))
         .rejects.toThrow("MCP credential is unknown");
     } finally {

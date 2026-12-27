@@ -2,19 +2,27 @@ import type { AppPaths } from "../server/paths";
 import { requestAdminSocket } from "../server/admin-socket";
 import { ControllerAlreadyRunningError } from "../server/controller-lock";
 import { AuthenticationService } from "../server/modules/authentication";
-import { loadOrCreateSecret } from "../server/secret-file";
 import { SqliteStateStore } from "../server/sqlite-store";
+import { systemLocale, translate, type Locale } from "../i18n/messages";
 import { acquireCommandLock } from "./command-lock";
 import { readServiceAccess } from "./service-access";
 import { readProductEnvironment } from "../server/product-environment";
 
 export const INSTALLATION_TOKEN_PLACEHOLDER = "<installation token: worktree-control auth token rotate>";
+export const AGENT_TOKEN_PLACEHOLDER = "<the agent's own account token: worktree-control account token-issue AGENT_ACCOUNT_ID>";
 
 export interface McpConfigDependencies {
   environment?: Readonly<Record<string, string | undefined>>;
   processExists?: (pid: number) => boolean;
   /** Authentication status of a running controller; defaults to its admin socket. */
   requestStatus?: () => Promise<unknown>;
+  locale?: Locale;
+}
+
+/** The client configuration `config mcp` prints. */
+export interface McpClientConfiguration {
+  url: string;
+  headers?: { Authorization: string };
 }
 
 /**
@@ -48,14 +56,28 @@ async function currentMode(paths: AppPaths, dependencies: McpConfigDependencies)
 
 /**
  * Bearer for `config mcp`, or null when open mode needs none. The raw installation token is never
- * stored, so token mode uses WORKTREE_CONTROL_TOKEN or prints a placeholder, never the mcp-token.
+ * stored, so token mode uses WORKTREE_CONTROL_TOKEN or prints a placeholder. With accounts, the
+ * endpoint accepts only an agent's own token, so a supplied installation token is not printed there.
+ * Legacy mode is refused: no credential opens an MCP endpoint in it.
  */
 export async function mcpConfigToken(paths: AppPaths, dependencies: McpConfigDependencies = {}): Promise<string | null> {
-  const environment = dependencies.environment ?? process.env;
-  const supplied = readProductEnvironment(environment, "WORKTREE_CONTROL_TOKEN");
-  if (supplied?.startsWith("wsi_")) return supplied;
   const mode = await currentMode(paths, dependencies);
-  if (mode === "open") return null;
-  if (mode !== "legacy") return INSTALLATION_TOKEN_PLACEHOLDER;
-  return loadOrCreateSecret(paths.mcpTokenPath);
+  switch (mode) {
+    case "open": return null;
+    case "token": {
+      const supplied = readProductEnvironment(dependencies.environment ?? process.env, "WORKTREE_CONTROL_TOKEN");
+      return supplied?.startsWith("wsi_") ? supplied : INSTALLATION_TOKEN_PLACEHOLDER;
+    }
+    case "better-auth": return AGENT_TOKEN_PLACEHOLDER;
+    case "legacy": throw new Error(translate(dependencies.locale ?? systemLocale(process.env), "cli.mcpLegacyMode"));
+    default: throw new Error("The controller reports an authentication mode this version does not know, so its MCP credential is unknown. Run config mcp with the controller's own version.");
+  }
+}
+
+export async function mcpClientConfiguration(paths: AppPaths, port: number, dependencies: McpConfigDependencies = {}): Promise<McpClientConfiguration> {
+  const token = await mcpConfigToken(paths, dependencies);
+  return {
+    url: `http://127.0.0.1:${port}/mcp/operations`,
+    ...(token === null ? {} : { headers: { Authorization: `Bearer ${token}` } }),
+  };
 }
