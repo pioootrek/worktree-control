@@ -5,7 +5,7 @@ import { basename, delimiter, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GitCommandAdmission, SystemGitWorktreeReader, type GitCommandPriority } from "@/server/git-worktrees";
-import { LinuxWorkerRecoveryHost, SystemRemoteVerificationWorkspacePreparer, SystemRemoteWorkerExecution } from "@/server/infrastructure/git";
+import { LinuxWorkerRecoveryHost, SystemRemoteVerificationWorkspacePreparer, SystemRemoteWorkerExecution, type WorkerSetupFailure } from "@/server/infrastructure/git";
 import { ProjectLifecycle } from "@/server/modules/lifecycle";
 import { OwnedProcessGroup } from "@/server/owned-process-group";
 import { SqliteStateStore } from "@/server/sqlite-store";
@@ -222,8 +222,8 @@ snapshots:
   const jobs = new TestJobManager(store, nullLogWriter);
   let unknownCleanup = false;
   cleanup.push(async () => { if (unknownCleanup) await expect(jobs.shutdown()).rejects.toThrow(); else await jobs.shutdown(); reader.close(); });
-  const preparer = new SystemRemoteVerificationWorkspacePreparer(workspaces, admission);
-  const execution = new SystemRemoteWorkerExecution("worker", [mapping], store, lifecycle, reader, new ProjectTestCommandResolver(), preparer, workspaces, new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(join(root, "worker.sqlite3"))));
+  const preparer = new SystemRemoteVerificationWorkspacePreparer(workspaces, admission), failures: WorkerSetupFailure[] = [];
+  const execution = new SystemRemoteWorkerExecution("worker", [mapping], store, lifecycle, reader, new ProjectTestCommandResolver(), preparer, workspaces, new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(join(root, "worker.sqlite3"))), join(root, "worker.sqlite3"), failure => failures.push(failure));
   let counter = 0;
   const reports: RemoteWorkerReport[] = [];
   let assignment: RemoteAssignment | null = null;
@@ -247,7 +247,7 @@ snapshots:
     command: { executable: process.execPath, args: ["-e", "process.exit(0)"], cwd: root, preset: { id: "node:test", name: "test", adapter: "node", timeoutMs: 5_000 } },
     environment: { environment: {}, mode: "clean", profile: "fixture", inheritedServerProfile: null, variableNames: [] },
   });
-  return { root, seed, cache, human, workspaces, store, local, lifecycle, jobs, mapping, admission, preparer, worker, reports, commit, submit, terminal, receipt,
+  return { root, seed, cache, human, workspaces, store, local, lifecycle, jobs, mapping, admission, preparer, worker, reports, failures, commit, submit, terminal, receipt,
     enqueueFollowing,
     cancel: async (attempt: RemoteAssignment) => { cancelAttempt = attempt.attemptId; await worker.tick(); },
     expectUnknownCleanup: () => { unknownCleanup = true; } };
@@ -276,7 +276,8 @@ it("installs committed local dependencies with real preinstalled pnpm and retain
 
 it.each([
   ["disabled", "dependency_setup_disabled"], ["missing-lock", "dependency_lockfile_required"], ["wrong-lock", "lockfile_version_unsupported"],
-  ["package-manager", "package_manager_mismatch"], ["node", "worker_node_mismatch"], ["pnpm", "worker_pnpm_mismatch"], ["missing-tool", "worker_toolchain_unavailable"],
+  ["package-manager", "package_manager_mismatch"], ["node", "worker_node_mismatch"], ["pnpm", "worker_pnpm_mismatch"], ["missing-tool", "worker_toolchain_unavailable"], ["writable-tool", "worker_toolchain_unavailable"],
+  ["no-manifest", "project_manifest_invalid"], ["no-preset", "preset_unavailable"], ["failed-script", "dependency_script_failed"],
   ["failed-install", "dependency_install_failed"], ["mutated-lock", "dependency_metadata_changed"], ["mutated-source", "source_mismatch"],
 ] as const)("refuses %s preparation durably without starting the test", async (scenario, errorCode) => {
   const f = fixture();
@@ -287,6 +288,11 @@ it.each([
   if (scenario === "node") f.mapping.dependencySetup!.nodeVersion = "24.0.0";
   if (scenario === "pnpm") writeFileSync(f.mapping.dependencySetup!.pnpmEntryPoint, "#!/usr/bin/env node\nconsole.log('11.5.2')\n");
   if (scenario === "missing-tool") f.mapping.dependencySetup!.pnpmEntryPoint = join(f.root, "missing.cjs");
+  // pnpm's file is only read by Node, but nobody else may be able to change it.
+  if (scenario === "writable-tool") chmodSync(f.mapping.dependencySetup!.pnpmEntryPoint, 0o666);
+  if (scenario === "no-manifest") rmSync(join(f.seed, "package.json"));
+  if (scenario === "no-preset") writeFileSync(join(f.seed, "package.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(f.seed, "package.json"), "utf8")), scripts: {} }));
+  if (scenario === "failed-script") writeFileSync(join(f.seed, "setup.cjs"), "console.log('[ERR_PNPM_FETCH_404] private-setup-output');console.log('[ELIFECYCLE] Command failed with exit code 1.');process.exit(1)");
   if (scenario === "failed-install") writeFileSync(join(f.seed, "setup.cjs"), "console.log('private-setup-output');process.exit(37)");
   if (scenario === "mutated-lock") writeFileSync(join(f.seed, "setup.cjs"), "require('node:fs').appendFileSync('pnpm-lock.yaml','\\n# mutation\\n')");
   if (scenario === "mutated-source") writeFileSync(join(f.seed, "setup.cjs"), "require('node:fs').appendFileSync('postinstall.cjs','\\n// mutation\\n')");
@@ -305,8 +311,15 @@ it("reports a real frozen-lock mismatch as setup failure", async () => {
   manifest.dependencies["fixture-dep"] = "file:./different-dependency";
   writeFileSync(join(f.seed, "package.json"), JSON.stringify(manifest));
   const result = await f.terminal(await f.submit(f.commit()));
-  expect(result).toMatchObject({ phase: "failed", failureKind: "setup", errorCode: "dependency_install_failed", execution: { startedAt: null } });
+  expect(result).toMatchObject({ phase: "failed", failureKind: "setup", errorCode: "dependency_lockfile_outdated", execution: { startedAt: null } });
+  expect(f.failures).toEqual([expect.objectContaining({ code: "dependency_lockfile_outdated", exitCode: 1, problems: [] })]);
 }, 30_000);
+
+it("runs a pnpm file that only Node can read, as npm installs it", async () => {
+  const f = fixture();
+  chmodSync(f.mapping.dependencySetup!.pnpmEntryPoint, 0o664);
+  expect(await f.terminal(await f.submit(f.commit()))).toMatchObject({ phase: "succeeded" });
+});
 
 it("refuses pnpm config plugins before installation without starting verification", async () => {
   const f = fixture(true);

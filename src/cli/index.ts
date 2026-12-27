@@ -460,6 +460,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   try {
     remoteVerification = createRemoteVerificationRuntime(remoteVerificationConfig, {
       store, mode: authentication.mode(), logs, jobs: tests, lifecycle, git, admission: gitAdmission, recovery,
+      databasePath: paths.databasePath, report: message => console.error(message),
     });
   } catch (error) {
     userSchedules?.close(); await backups.close(); await tests.shutdown(); git.close(); await providerAdministration.dispose(); await logs.close(); store.close(); controllerLock.release(); throw error;

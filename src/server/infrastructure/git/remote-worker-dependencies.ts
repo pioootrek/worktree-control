@@ -1,10 +1,31 @@
-import { access, lstat, mkdir, readFile, realpath, symlink, writeFile } from "node:fs/promises";
-import { constants, createReadStream } from "node:fs";
+import { lstat, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { remoteDependencySetupSchema, fingerprint, type RemoteDependencySetupPolicy } from "@/server/modules/remote-verification";
 import { PreparationError, type VerificationPreparationContext } from "@/server/modules/verification";
+import type { RemoteFailureCode } from "@/shared/contracts/remote-setup-failures";
+import { NODE_ACCESS, PNPM_ACCESS, trustedToolFile } from "./remote-worker-check";
+
+/** pnpm prints its error codes on standard output. Its text can hold paths and addresses, so only our code goes on. */
+const INSTALL_FAILURES: readonly (readonly [string, RemoteFailureCode])[] = [
+  ["ERR_PNPM_OUTDATED_LOCKFILE", "dependency_lockfile_outdated"],
+  ["ERR_PNPM_FROZEN_LOCKFILE_WITH_OUTDATED_LOCKFILE", "dependency_lockfile_outdated"],
+  ["ERR_PNPM_LOCKFILE_CONFIG_MISMATCH", "dependency_lockfile_outdated"],
+  ["ELIFECYCLE", "dependency_script_failed"],
+  ["ERR_PNPM_META_FETCH_FAIL", "dependency_registry_unreachable"],
+  ["[ENOTFOUND]", "dependency_registry_unreachable"], ["[EAI_AGAIN]", "dependency_registry_unreachable"],
+  ["[ECONNREFUSED]", "dependency_registry_unreachable"], ["[ECONNRESET]", "dependency_registry_unreachable"], ["[ETIMEDOUT]", "dependency_registry_unreachable"],
+  ["ERR_PNPM_FETCH_401", "dependency_registry_refused"], ["ERR_PNPM_FETCH_403", "dependency_registry_refused"],
+  ["ERR_PNPM_FETCH_404", "dependency_package_not_found"], ["ERR_PNPM_NO_MATCHING_VERSION", "dependency_package_not_found"],
+  ["ERR_PNPM_UNSUPPORTED_ENGINE", "dependency_engine_unsupported"],
+  ["ERR_PNPM_TARBALL_INTEGRITY", "dependency_integrity_failed"],
+  ["ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION", "dependency_policy_refused"], ["ERR_PNPM_NO_MATURE_MATCHING_VERSION", "dependency_policy_refused"],
+  ["ERR_PNPM_TRUST_DOWNGRADE", "dependency_policy_refused"], ["ERR_PNPM_TRUST_CHECK_FAIL", "dependency_policy_refused"],
+  ["ERR_PNPM_IGNORED_BUILDS", "dependency_policy_refused"],
+  ["ENOSPC", "worker_disk_full"],
+];
 
 const digest = (value: Buffer | string) => createHash("sha256").update(value).digest("hex");
 async function toolDigest(path: string, signal: AbortSignal): Promise<string> {
@@ -57,13 +78,11 @@ export async function preparePnpmDependencies(input: {
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   try { await lstat(join(path, "node_modules")); throw new PreparationError("fresh_dependencies_required"); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-  let node: string, pnpm: string, nodeHash: string, pnpmHash: string;
+  // The start check of the worker uses the same test of the two files.
+  const node = trustedToolFile(policy.nodeExecutable, NODE_ACCESS), pnpm = trustedToolFile(policy.pnpmEntryPoint, PNPM_ACCESS);
+  if (!node || !pnpm) throw new PreparationError("worker_toolchain_unavailable");
+  let nodeHash: string, pnpmHash: string;
   try {
-    node = await realpath(policy.nodeExecutable); pnpm = await realpath(policy.pnpmEntryPoint);
-    for (const file of [node, pnpm]) {
-      if (!(await lstat(file)).isFile()) throw new Error();
-      await access(file, constants.X_OK);
-    }
     nodeHash = await toolDigest(node, context.signal); pnpmHash = await toolDigest(pnpm, context.signal);
   } catch { throw new PreparationError("worker_toolchain_unavailable"); }
   await mkdir(toolDirectory, { mode: 0o700 });
@@ -107,7 +126,7 @@ export async function preparePnpmDependencies(input: {
   }
   const args = [launcher, "install", "--frozen-lockfile", "--no-runtime", "--prod=false", "--pm-on-fail=error"];
   // Setup output is intentionally not published. Even trusted scripts can print credentials/URLs.
-  await context.command({ ...common, executable: node, args, maxOutputBytes: 0, errorCode: "dependency_install_failed" });
+  await context.command({ ...common, executable: node, args, maxOutputBytes: 0, errorCode: "dependency_install_failed", outputCodes: INSTALL_FAILURES });
   if (before !== await dependencyIdentity(path)) throw new PreparationError("dependency_metadata_changed");
   const normalize = (value: string) => value.replaceAll(environment.HOME, "fresh-home");
   return { fingerprint: fingerprint({ policy, nodeHash, pnpmHash, metadata: before, launcher: normalize(launcherSource),

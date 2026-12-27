@@ -103,7 +103,7 @@ it.each(["confirmed", "not_required", "unknown"] as const)("retains %s cleanup i
   const f = fixture();
   let workerStore = new SqliteStateStore(f.workerPath);
   const project = workerStore.addProject({ name: "Worker", repositoryPath: roots.at(-1)!, port: 3197, executable: "", args: [], launchPreset: "none" });
-  const run = localRun(project.id, project.repositoryPath);
+  const run = localRun(project.id, project.repositoryPath, { phase: "interrupted" });
   run.telemetry!.cleanup = cleanup;
   workerStore.saveTestRun(run);
   workerStore.remoteConnection.accept({ ...f.receipt, reports: [report(f.receipt.assignment, 1, "preparing"), report(f.receipt.assignment, 2, "running")] });
@@ -114,7 +114,7 @@ it.each(["confirmed", "not_required", "unknown"] as const)("retains %s cleanup i
   const first = new RemoteVerificationWorker("worker", workerStore.remoteConnection, jobs, id => workerStore.getTestRun(id), execution, transport);
   expect(workerStore.remoteConnection.receipt(f.receipt.assignment.attemptId)?.reports.at(-1)).toMatchObject({ phase: "uncertain", execution: { cleanup } });
   await first.close();
-  // Real detail retention, rather than a mock returning null, removes the cancelled run.
+  // Real detail retention, rather than a mock returning null, removes the interrupted run.
   for (let index = 0; index < 51; index++) workerStore.saveTestRun(localRun(project.id, project.repositoryPath, {
     id: `newer-${index}`, phase: "passed", queuedAt: new Date(Date.parse(run.queuedAt) + index + 1).toISOString(),
   }));
@@ -546,14 +546,15 @@ it("names an assignment it could not store by a fixed code, once and never by th
 it.each([
   ["local_mapping_forbidden", "local_mapping_forbidden"],
   ["ENOENT: no such file or directory, open '/home/someone/private'", "admission_failed"],
-  ["some_other_code", "admission_failed"],
+  ["some_other_code", "admission_failed"], ["worker_project_unknown", "worker_project_unknown"], ["dependency_policy_invalid", "dependency_policy_invalid"],
 ])("reports a failure before the queue by a known code only: %s", async (message, errorCode) => {
-  const f = fixture(), store = new SqliteStateStore(f.workerPath), enqueue = vi.fn();
+  const f = fixture(), store = new SqliteStateStore(f.workerPath), enqueue = vi.fn(), observe = vi.fn();
   const worker = new RemoteVerificationWorker("worker", store.remoteConnection, { enqueue, cancel: vi.fn(), blockAdmission: vi.fn() }, () => null,
-    { resolve: async () => { throw new Error(message); } }, f.transport);
+    { resolve: async () => { throw new Error(message); } }, f.transport, undefined, undefined, undefined, observe);
   try {
     await worker.tick();
     expect(f.broker.reports).toMatchObject([{ phase: "preparing" }, { phase: "failed", failureKind: "setup", errorCode }]);
+    expect(observe.mock.calls).toEqual([[{ state: "setup_failed", attemptId: "attempt", reason: errorCode }]]);
     expect(store.remoteConnection.receipt("attempt")).toMatchObject({ mayHaveStarted: false, acknowledgedSequence: 2 });
     expect(enqueue).not.toHaveBeenCalled();
   } finally { await worker.close(); store.close(); }
@@ -578,6 +579,25 @@ it.each([
     expect([end.failureKind, end.errorCode]).toEqual(phase === "failed" ? ["setup", error] : [undefined, undefined]);
     // The reason comes first, so the limit of twelve codes cannot cut it.
     expect(end.source!.reasonCodes).toEqual((named ? [error, ...reasonCodes] : reasonCodes).slice(0, 12));
+  } finally { await worker.close(); store.close(); }
+});
+
+it.each([
+  ["before its process started", false, "confirmed", { phase: "failed", failureKind: "setup", errorCode: "run_not_started" }],
+  ["while its process ran", true, "confirmed", { phase: "failed", failureKind: "execution", errorCode: "run_stopped_on_worker", executedCommitSha: "a".repeat(40) }],
+  ["while its process ran, without confirmed cleanup", true, "not_required", { phase: "uncertain" }],
+  ["before its process started, with processes left", false, "failed", { phase: "uncertain" }],
+] as const)("tells the broker how a run ended that was stopped on the worker %s", async (_when, executed, cleaned, end) => {
+  const f = fixture(), store = new SqliteStateStore(f.workerPath), assignment = f.receipt.assignment;
+  const reports = [report(assignment, 1, "preparing"), ...(executed ? [report(assignment, 2, "running")] : [])];
+  store.remoteConnection.accept({ ...f.receipt, mayHaveStarted: true, reports });
+  const run = localRun("local-project", "/fixture", { ...(executed ? {} : { startedAt: null }), error: executed ? null : "preparation_cancelled",
+    telemetry: { ...emptyTelemetry("observed"), termination: "cancel", cleanup: cleaned, ...(executed ? { spawnedAt: "2026-10-23T00:00:01.000Z" } : {}), finalizedAt: "2026-10-23T00:00:03.000Z" } });
+  const worker = new RemoteVerificationWorker("worker", store.remoteConnection, { enqueue: vi.fn(), cancel: vi.fn(), blockAdmission: vi.fn() }, () => run, { resolve: vi.fn() }, f.transport);
+  try {
+    const last = store.remoteConnection.receipt("attempt")!.reports.at(-1)!;
+    expect(last).toMatchObject({ ...end, execution: { termination: "cancel", cleanup: cleaned } });
+    if (end.phase === "uncertain") expect([last.failureKind, last.errorCode]).toEqual([undefined, undefined]);
   } finally { await worker.close(); store.close(); }
 });
 
