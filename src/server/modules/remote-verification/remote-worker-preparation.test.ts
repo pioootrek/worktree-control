@@ -213,10 +213,6 @@ snapshots:
   const store = new SqliteStateStore(join(root, "worker.sqlite3"));
   cleanup.push(async () => store.close());
   const local = store.addProject({ name: "Fixture", repositoryPath: human, port: 3199, executable: "", args: [], launchPreset: "none" });
-  store.saveRemotePrincipal({ id: "principal", kind: "worker", status: "active" }, "fixture");
-  store.saveRemoteWorker({ id: "worker", name: "Fixture", principalId: "principal", status: "active", lastContactAt: null }, "fixture");
-  store.saveRemoteProjectIdentity({ id: "project", name: "Fixture", sourceRemote: "origin", status: "active" }, "fixture");
-  store.saveRemoteWorkerProjectGrant({ workerId: "worker", projectId: "project", localProjectId: local.id, presetIds: ["node:test"], revokedAt: null }, "fixture");
   const policy: RemoteDependencySetupPolicy = { kind: "pnpm", nodeExecutable: process.execPath, nodeVersion: process.versions.node,
     pnpmEntryPoint: pnpm.path, pnpmVersion: pnpm.version, scripts: "trusted-repository" };
   const mapping = { projectId: "project", localProjectId: local.id, sourceCachePath: cache, sourceRemote: "origin", presetIds: ["node:test"], dependencySetup: policy as RemoteDependencySetupPolicy | undefined, preparationTimeoutMs: 15_000 };
@@ -233,7 +229,7 @@ snapshots:
   let assignment: RemoteAssignment | null = null;
   let cancelAttempt: string | null = null;
   const worker = new RemoteVerificationWorker("worker", store.remoteConnection, jobs, id => store.getTestRun(id), execution, {
-    poll: async () => ({ version: 1, assignments: assignment ? [assignment] : [], cancellations: cancelAttempt ? [cancelAttempt] : [] }),
+    poll: async () => ({ version: 2, assignments: assignment ? [assignment] : [], cancellations: cancelAttempt ? [cancelAttempt] : [] }),
     report: async report => { reports.push(report); },
   });
   cleanup.push(() => worker.close());
@@ -453,7 +449,8 @@ it.each(["fetch", "install"] as const)("cancels during %s and waits for owned de
     expect(permit).toBeNull(); permit?.();
   } finally { releaseStop(); }
   const result = await f.terminal(attempt); stop.mockRestore();
-  expect(result).toMatchObject({ phase: "cancelled", errorCode: "preparation_cancelled", execution: { startedAt: null, cleanup: "confirmed", termination: "cancel" } });
+  expect(result).toMatchObject({ phase: "cancelled", source: { reasonCodes: expect.arrayContaining(["preparation_cancelled"]) }, execution: { startedAt: null, cleanup: "confirmed", termination: "cancel" } });
+  for (const field of ["errorCode", "failureKind"]) expect(result).not.toHaveProperty(field);
   await vi.waitFor(() => expect(f.store.getTestRun(following.id)?.phase).toBe("passed"));
   expect(f.jobs.status().running).toBe(0);
   const pid = readFileSync(marker, "utf8");
@@ -487,7 +484,8 @@ it("retains workspace and capacity and reports durable uncertainty if cleanup ca
   try {
     await f.cancel(attempt);
     const result = await f.terminal(attempt);
-    expect(result).toMatchObject({ phase: "uncertain", errorCode: "preparation_cleanup_unconfirmed", execution: { cleanup: "failed" } });
+    expect(result).toMatchObject({ phase: "uncertain", source: { reasonCodes: expect.arrayContaining(["preparation_cleanup_unconfirmed"]) }, execution: { cleanup: "failed" } });
+    for (const field of ["errorCode", "failureKind"]) expect(result).not.toHaveProperty(field);
     expect(f.jobs.status()).toMatchObject({ running: 1, admissionBlockReason: "remote_execution_cleanup_unconfirmed" });
     expect(existsSync(join(f.workspaces, attempt.attemptId))).toBe(true);
     expect(f.lifecycle.acquireMaintenance(f.local.id, join(f.workspaces, attempt.attemptId))).toBeNull();
@@ -546,7 +544,8 @@ it("reports workspace disposal failure as uncertainty without releasing the owne
   try {
     const attempt = await f.submit(f.commit());
     const result = await f.terminal(attempt);
-    expect(result).toMatchObject({ phase: "uncertain", errorCode: "workspace_cleanup_failed", execution: { cleanup: "failed" } });
+    expect(result).toMatchObject({ phase: "uncertain", source: { reasonCodes: expect.arrayContaining(["workspace_cleanup_failed"]) }, execution: { cleanup: "failed" } });
+    for (const field of ["errorCode", "failureKind"]) expect(result).not.toHaveProperty(field);
     expect(f.jobs.status().admissionBlockReason).toBe("remote_execution_cleanup_unconfirmed");
     expect(f.lifecycle.acquireMaintenance(f.local.id, join(f.workspaces, attempt.attemptId))).toBeNull();
   } finally { remove.mockRestore(); }

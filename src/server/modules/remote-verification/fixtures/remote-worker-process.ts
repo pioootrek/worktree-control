@@ -5,7 +5,6 @@ import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { acquireControllerLock } from "@/server/controller-lock";
 import { SqliteStateStore } from "@/server/sqlite-store";
-import { IdentityService } from "@/server/modules/identity";
 import { ProjectLifecycle } from "@/server/modules/lifecycle";
 import { ProcessManager } from "@/server/process-manager";
 import { TestJobManager } from "@/server/test-job-manager";
@@ -14,17 +13,25 @@ import { GitCommandAdmission, SystemGitWorktreeReader } from "@/server/git-workt
 import { createRemoteVerificationRuntime } from "@/cli/remote-verification-runtime";
 import { remoteVerificationConfigSchema } from "@/cli/remote-verification";
 
-const [databasePath, lockPath, configPath] = process.argv.slice(2);
+const [databasePath, lockPath, configPath, dieAt] = process.argv.slice(2);
 const lock = acquireControllerLock(lockPath);
 const store = new SqliteStateStore(databasePath);
 const jobs = new TestJobManager(store, nullLogWriter);
+// The process ends itself between two durable steps of one acceptance, with no handler and no close.
+const die = (edge: string) => { if (dieAt === edge) process.kill(process.pid, "SIGKILL"); };
+const accept = store.remoteConnection.accept.bind(store.remoteConnection), saveReceipt = store.remoteConnection.saveReceipt.bind(store.remoteConnection), enqueue = jobs.enqueue.bind(jobs);
+const recovery = new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(databasePath)), recordStart = recovery.recordStart.bind(recovery);
+store.remoteConnection.accept = receipt => { die("before-receipt"); const accepted = accept(receipt); die("after-receipt"); return accepted; };
+store.remoteConnection.saveReceipt = receipt => { saveReceipt(receipt); die("after-first-report"); };
+recovery.recordStart = (...input) => { die("before-marker"); recordStart(...input); die("after-marker"); };
+jobs.enqueue = (...input) => { die("before-enqueue"); const run = enqueue(...input); die("after-enqueue"); return run; };
 const admission = new GitCommandAdmission();
 const git = new SystemGitWorktreeReader(admission);
 const processes = new ProcessManager(() => undefined, nullLogWriter);
 const lifecycle = new ProjectLifecycle(store, processes);
 const runtime = createRemoteVerificationRuntime(remoteVerificationConfigSchema.parse(JSON.parse(readFileSync(configPath, "utf8"))), {
-  store, identity: new IdentityService(store), jobs, lifecycle, git, admission,
-  recovery: new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(databasePath)),
+  store, mode: store.getAuthenticationPolicy().mode, logs: nullLogWriter, jobs, lifecycle, git, admission,
+  recovery,
 });
 await runtime!.start();
 process.send?.({ ready: true, admissionBlockReason: jobs.status().admissionBlockReason ?? null });

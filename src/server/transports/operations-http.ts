@@ -8,6 +8,9 @@ import { isBackupOperationId } from "@/shared/contracts/backup-operations";
 import { isWorkerRecoveryOperationId } from "@/shared/contracts/worker-recovery-operations";
 import { BACKUP_OVERVIEW_BYTES } from "@/shared/contracts/backup-results";
 import { USER_BACKUP_OVERVIEW_BYTES, USER_EXPORT_RESPONSE_BYTES } from "@/shared/contracts/user-backup-results";
+import { isRemoteOperationId, workerProtocolIds } from "@/shared/contracts/remote-operations";
+import { REMOTE_LOGS_BYTES } from "@/shared/contracts/remote-results";
+import { REMOTE_REPORT_MAX_ENVELOPE_BYTES } from "@/shared/contracts/remote-verification";
 import { isVaultOperationId, VAULT_BODY_BYTES, vaultValueWrites } from "@/shared/contracts/vault-operations";
 import { RUNTIME_METRICS_RESPONSE_BYTES, runtimeExtensionMs, TEST_ARGUMENT_BODY_BYTES } from "./runtime-limits";
 import type { ServerResponse, IncomingMessage } from "node:http";
@@ -63,11 +66,11 @@ export type OperationsMintResult =
 type Mint = (listener: "api" | "mcp" | "unix" | "worker", presented: PresentedCredentials, session: VerifiedProviderSession | null, options: DatabaseAdmissionOptions,
   presentation?: OperationsCoordinationPresentation, operatorBinding?: string) => Promise<OperationsMintResult>;
 /**
- * The credential-only check of a large API or MCP request before it takes a
+ * The credential-only check of a large API, MCP or worker request before it takes a
  * shared large slot (D3-2c): synchronous, at most one core admission now,
  * `busy`/`admission_refused` under contention; never a context or an effect.
  */
-export type OperationsLargeRequestCredentials = (listener: "api" | "mcp", presented: PresentedCredentials, session: VerifiedProviderSession | null) =>
+export type OperationsLargeRequestCredentials = (listener: "api" | "mcp" | "worker", presented: PresentedCredentials, session: VerifiedProviderSession | null) =>
   { readonly ok: true } | { readonly ok: false; readonly error: PublicOperationError };
 /**
  * The shared legacy/new logical-session budget's hold for one legacy MCP
@@ -86,7 +89,7 @@ export type OperationsLegacyCoordination = (accountId: string | null, credential
 export type OperationsHttpRuntime = { supported: false; mint: Mint } | {
   supported: true; mint: Mint; eligible(): boolean;
   /**
-   * Asked before a large API or MCP request takes a shared large slot. Absent
+   * Asked before a large API, MCP or worker request takes a shared large slot. Absent
    * (a composition without it): every such request is refused before a slot,
    * while ordinary requests and the unix listener are unchanged.
    */
@@ -174,6 +177,10 @@ const PROJECT_REGISTRATION_WRITES = Object.freeze(["project.create", "registrati
  */
 const SYSTEM_BODY_BYTES = 256 * 1024;
 const SYSTEM_LARGE_REQUESTS = Object.freeze(["storage.read", "godot_web.configure"] as const);
+/** The worker trims its output to the report envelope, which is the operation's whole input; the rest is room for the encoding. */
+const WORKER_REPORT_BODY_BYTES = REMOTE_REPORT_MAX_ENVELOPE_BYTES + 4 * 1024;
+/** `worker.poll` and `worker.report`: the worker listener serves them and nothing else does. */
+const isWorkerProtocol = (operation: string) => workerProtocolIds.some(id => id === operation);
 /** The allowances the worker listener does not take: it serves none of these operations. */
 const WORKER_DEFAULT_OPERATIONS: ReadonlySet<string> = new Set([...PROJECT_REGISTRATION_WRITES, ...configurationStructureWrites, ...configurationValueWrites,
   ...SYSTEM_LARGE_REQUESTS, ...vaultValueWrites]);
@@ -214,6 +221,7 @@ export const OPERATIONS_HTTP_LIMITS = Object.freeze({ bodyBytes: 64 * 1024, unix
     ...PROJECT_REGISTRATION_WRITES.map((id): [string, number] => [id, PROJECT_REGISTRATION_BODY_BYTES]),
     ...SYSTEM_LARGE_REQUESTS.map((id): [string, number] => [id, SYSTEM_BODY_BYTES]),
     ...vaultValueWrites.map((id): [string, number] => [id, VAULT_BODY_BYTES]),
+    ["worker.report", WORKER_REPORT_BODY_BYTES],
   ])) as Readonly<Record<string, number>>,
   operationJson: Object.freeze(Object.fromEntries<OperationsJsonCeiling>([
     ...KNOWLEDGE_CONTENT_SHAPED_WRITES.map((name): [string, OperationsJsonCeiling] => [`knowledge.${name}`, KNOWLEDGE_CONTENT_JSON]),
@@ -223,6 +231,7 @@ export const OPERATIONS_HTTP_LIMITS = Object.freeze({ bodyBytes: 64 * 1024, unix
     ...Object.fromEntries(configurationLargeReads.map(id => [id, CONFIGURATION_VALUE_BYTES])),
     "test_run.history_list": TEST_RUN_RESULT_MAX_BYTES,
     "backup.overview": BACKUP_OVERVIEW_BYTES, "user_backup.overview": USER_BACKUP_OVERVIEW_BYTES, "user_backup.artifact": USER_EXPORT_RESPONSE_BYTES,
+    "remote_verification.get_logs": REMOTE_LOGS_BYTES,
     "runtime.metrics": RUNTIME_METRICS_RESPONSE_BYTES, ...Object.fromEntries<number>(KNOWLEDGE_ATTACHMENT_LARGE_RESPONSES
     .map((name): [string, number] => [`knowledge.${name}`, knowledgeAttachmentResponseBytes(name)])) }) as Readonly<Record<string, number>>,
   responseBytes: 256 * 1024, deadlineMs: 10_000, maxInFlight: 32, json: Object.freeze({ maxDepth: 8, maxFields: 128 }) });
@@ -313,12 +322,13 @@ function retryAfterOf(value: unknown): number | undefined {
  * The body ceiling of one validated operation path on an HTTP listener: its
  * `operationBodyBytes` allowance (own names only), or the listener default.
  * The worker listener keeps its default for the project registration writes,
- * which it does not serve.
+ * which it does not serve, and is the only one that takes the allowance of
+ * `worker.report`.
  */
 export function operationsBodyLimit(limits: Pick<typeof OPERATIONS_HTTP_LIMITS, "bodyBytes" | "unixBodyBytes" | "operationBodyBytes">,
   listener: string, operation: string): number {
   const declared = Object.prototype.hasOwnProperty.call(limits.operationBodyBytes, operation)
-    && !(listener === "worker" && WORKER_DEFAULT_OPERATIONS.has(operation));
+    && !(listener === "worker" ? WORKER_DEFAULT_OPERATIONS.has(operation) : isWorkerProtocol(operation));
   if (declared) return limits.operationBodyBytes[operation];
   return listener === "unix" ? Math.min(limits.bodyBytes, limits.unixBodyBytes) : limits.bodyBytes;
 }
@@ -353,9 +363,9 @@ export function operationsResponseLimit(limits: { readonly responseBytes: number
  * The runtime's large-request credential check of one request, fail closed
  * (D3-2c): a missing method, a throw or a malformed answer refuses as
  * `internal`/`large_request_check_unavailable`; a refusal keeps its public
- * error. Shared by the API and MCP adapters; never throws.
+ * error. Shared by the API, worker and MCP adapters; never throws.
  */
-export function operationsLargeRequestCredentials(runtime: OperationsHttpRuntime, listener: "api" | "mcp", presented: PresentedCredentials,
+export function operationsLargeRequestCredentials(runtime: OperationsHttpRuntime, listener: "api" | "mcp" | "worker", presented: PresentedCredentials,
   session: VerifiedProviderSession | null): { readonly ok: true } | { readonly ok: false; readonly error: PublicOperationError } {
   const unavailable = () => Object.freeze({ ok: false as const, error: failure("internal", "large_request_check_unavailable") });
   try {
@@ -627,6 +637,7 @@ export function createOperationsHttp(options: {
       // either human-only force operation to the worker listener.
       if (listener === "worker" && (parsed.operation === "project.wait" || isTestRunOperationId(parsed.operation) || isConfigurationOperationId(parsed.operation)
         || isSystemOperationId(parsed.operation) || isVaultOperationId(parsed.operation) || isUserBackupOperationId(parsed.operation) || isBackupOperationId(parsed.operation)
+        || (isRemoteOperationId(parsed.operation) && !isWorkerProtocol(parsed.operation))
         || isWorkerRecoveryOperationId(parsed.operation) || parsed.operation.startsWith("claim.") || parsed.operation.startsWith("runtime."))) {
         writeRefusal(failure("not_found", "operation_not_found")); return;
       }
@@ -686,17 +697,17 @@ export function createOperationsHttp(options: {
       // and response settled; without one it is refused before any byte of the body is read.
       // The provider's resolution of a large API request's cookie, taken before its slot; the mint after the body stages it afresh.
       let resolved: { readonly session: VerifiedProviderSession | null } | undefined;
-      if (isLargeOperation(parsed.operation)) {
-        // On API, only a caller whose credential authenticates now may take a slot. The private unix socket
-        // keeps its own owner unchanged, and no large operation is served on the worker listener.
-        if (listener === "api") {
+      if (isLargeOperation(parsed.operation) && (listener === "worker" || !isWorkerProtocol(parsed.operation))) {
+        // Over the network, only a caller whose credential authenticates now may take a slot. The private unix
+        // socket keeps its own owner unchanged.
+        if (listener !== "unix") {
           if (nativeHeaders) {
             // Within the browser request budget taken above, after every origin and header guard.
             const resolution = runtime.resolveSession(nativeHeaders, { signal: abort.signal });
             started.push(resolution.settled);
             resolved = { session: (await resolution.result)?.session ?? null };
           }
-          const checked = operationsLargeRequestCredentials(runtime, "api", presented, resolved?.session ?? null);
+          const checked = operationsLargeRequestCredentials(runtime, listener, presented, resolved?.session ?? null);
           if (!checked.ok) { writeRefusal(checked.error); return; }
         }
         const large = acquireLargeOperation(runtime);

@@ -124,7 +124,8 @@ On the integration branch, use the configured `/mcp/operations` connection
 for [Knowledge content](authentication.md#use-knowledge-content-integration-branch).
 Use `project_list` and `project_status` for discovery, and the same endpoint
 for attachments, project management, registration changes, claims and
-server control. Keep the original `/mcp` connection for test runs.
+server control, test runs and remote verification. On this branch the original
+`/mcp` endpoint offers no tool or resource.
 A session ID belongs to one endpoint. If a write loses
 its response, check its outcome before changing clients.
 

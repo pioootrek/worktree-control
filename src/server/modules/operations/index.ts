@@ -118,6 +118,8 @@ export { createWorkerRecoveryOperations, type WorkerRecoveryOperations } from ".
 export type { WorkerRecoveryOperationPorts } from "./worker-recovery-ports";
 export { createUserBackupOperations, type UserBackupOperations } from "./user-backups";
 export type { UserBackupOperationPorts, UserBackupResolutionPorts } from "./user-backup-ports";
+export { createRemoteOperations, type RemoteOperations } from "./remote-verification";
+export type { RemoteOperationPorts, RemoteResolutionPorts, WorkerExecutor } from "./remote-ports";
 export { createVaultOperations, type VaultOperations } from "./vault";
 export type { VaultOperationPorts, VaultReadRequest, VaultWriteRequest } from "./vault-ports";
 export { createProjectTransferOperations, type ProjectTransferOperations } from "./project-transfer";

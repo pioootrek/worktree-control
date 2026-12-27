@@ -69,7 +69,7 @@ export function validateDatabase(database: Database.Database, version: number): 
   // authority row names it (see operator-principal-migration.ts). Nothing creates it here.
   if (version >= 56) {
     const marker = database.prepare("SELECT state FROM upgrade_marker WHERE singleton=1").pluck().get();
-    const rule = operatorPrincipalViolation(database, marker);
+    const rule = operatorPrincipalViolation(database, marker, version);
     if (rule) fail(rule);
   }
   // Step 57: owners are human accounts. A complete marker needs the continuity record; with it no

@@ -33,6 +33,7 @@ import {
 } from "./authority-upgrade-acts";
 import { CREDENTIAL_KINDS, INSTANT_CHARACTERS, OLD_GRANT_TABLES, resetInstant, REVISED_GRANT_TABLES } from "./authority-reset";
 import { exact, plain } from "./fixtures/exact-rows";
+import { legacyRemote } from "./fixtures/legacy-remote";
 import { createFencedAt49, openStoreAt49, RELEASED_SCHEMA_VERSION, schemaAt49 } from "./fixtures/released-schema";
 import { emptyTelemetry } from "../../modules/verification";
 import { legacySourceEvidence } from "../../test-source-attribution";
@@ -215,9 +216,13 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
     const activeAgentToken = agentTokens.issue({ principalId: agent, label: "active" }).credential.id;
     const revokedAgentToken = agentTokens.issue({ principalId: agent, label: "revoked" }).credential.id;
     agentTokens.revoke(revokedAgentToken);
-    const workerPrincipal = identity.createWorker(owner).id;
-    const workerToken = identity.issueWorkerToken({ principalId: workerPrincipal, label: "worker" }, owner).credential.id;
-    store.saveRemoteWorker({ id: "worker-a", principalId: workerPrincipal, name: "Worker A", status: "active", lastContactAt: null }, "fixture");
+    // A worker principal and its token as the writers removed in D3-12 stored them.
+    const workerPrincipal = randomUUID(), workerToken = randomUUID();
+    store.savePrincipal({ id: workerPrincipal, kind: "worker", status: "active" }, owner.principalId);
+    store.saveCredential({ id: workerToken, principalId: workerPrincipal, kind: "worker_token", label: "worker", tokenPrefix: `wts_${workerToken}`,
+      verifierHash: sha(`wts_${workerToken}_${randomBytes(32).toString("hex")}`), status: "active", expiresAt: null, createdAt: PAST, revokedAt: null, lastUsedAt: null }, owner.principalId);
+    const remote = legacyRemote(ownedFixtureDatabase(store));
+    remote.worker("worker-a", workerPrincipal, "Worker A");
     store.humanAccounts().createHumanPrincipal({ id: "human-a", kind: "human", status: "active" }, "fixture");
     // Knowledge: grants of the owner and both agents (one revoked), role bindings (one revoked). The owner's grant and
     // manager role are written as the owner-session administration wrote them. The agents' grants and role, whose
@@ -252,13 +257,12 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
     store.runtimeMemberships().saveRuntimeMembership({ principalId: "human-a", scope: { kind: "runtime-project", id: registrationB }, role: "reader", permissions: ["projects:read"], expectedRevision: 0 }, "fixture", EARLIER);
     store.runtimeMemberships().saveRuntimeMembership({ principalId: "human-a", scope: { kind: "runtime-project", id: registrationB }, expectedRevision: 1 }, "fixture", PAST);
     // Remote: an identity, principal grants (one revoked), worker bindings (one revoked), requests in every phase.
-    store.saveRemoteProjectIdentity({ id: "remote-a", name: "Remote A", sourceRemote: "origin", status: "active" }, "local-cli");
-    store.saveRemotePrincipalProjectGrant({ principalId: agent, projectId: "remote-a", permissions: ["submit", "read"], revokedAt: null }, "fixture");
-    store.saveRemotePrincipalProjectGrant({ principalId: agentB, projectId: "remote-a", permissions: ["read"], revokedAt: EARLIER }, "fixture");
-    store.saveRemoteWorkerProjectGrant({ workerId: "worker-a", projectId: "remote-a", localProjectId: registrationA, presetIds: ["node:test"], revokedAt: null }, "fixture");
+    remote.identity("remote-a", "Remote A");
+    remote.principalGrant(agent, "remote-a", ["submit", "read"]);
+    remote.principalGrant(agentB, "remote-a", ["read"], EARLIER);
+    remote.workerGrant("worker-a", "remote-a", registrationA, ["node:test"]);
     for (const phase of ["pending", "assigned", "completed", "cancelled"] as const) {
-      store.createOrReplayRemoteVerificationRequest({ id: `request-${phase}`, projectId: "remote-a", workerId: "worker-a", requestedBy: agent, commitSha: "c".repeat(40),
-        presetId: "node:test", idempotencyKey: `key-${phase}`, phase, createdAt: PAST, updatedAt: PAST });
+      remote.request({ id: `request-${phase}`, identity: "remote-a", workerId: "worker-a", requestedBy: agent, key: `key-${phase}`, phase, at: PAST });
     }
     // Reservations: an active claim on A, a released one on B, then an agent lease on B (its principal and
     // credential bound) and a provider-bound human lease on C with its lease row.

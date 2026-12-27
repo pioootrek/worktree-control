@@ -26,11 +26,6 @@ function fixture() {
   const store = new SqliteStateStore(join(root, "worker.sqlite3"));
   cleanup.push(() => store.close());
   const local = store.addProject({ name: "A selected", repositoryPath: human, port: 3199, executable: "", args: [], launchPreset: "none" });
-  store.saveRemotePrincipal({ id: "worker-principal", kind: "worker", status: "active" }, "fixture");
-  store.saveRemoteProjectIdentity({ id: "remote-project", name: "Fixture", sourceRemote: "origin", status: "active" }, "fixture");
-  store.saveRemoteWorker({ id: "worker", principalId: "worker-principal", name: "Fixture", status: "active", lastContactAt: null }, "fixture");
-  store.saveRemoteWorkerProjectGrant({ workerId: "worker", projectId: "remote-project", localProjectId: local.id,
-    presetIds: ["node:test"], revokedAt: null }, "fixture");
   const lifecycle = new ProjectLifecycle(store, { snapshot: vi.fn() });
   const preparer = { prepare: vi.fn<RemoteVerificationWorkspacePreparer["prepare"]>().mockRejectedValue(new Error("preparer_reached")), cleanup: vi.fn() };
   const mapping = { projectId: "remote-project", localProjectId: local.id, sourceCachePath: cache, sourceRemote: "origin", presetIds: ["node:test"] };
@@ -38,7 +33,7 @@ function fixture() {
     { canonicalRepositoryPath: vi.fn(), list: vi.fn(), observe: vi.fn() }, new ProjectTestCommandResolver([]), preparer, workspaces, new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(join(root, "worker.sqlite3"))));
   const assignment: RemoteAssignment = { requestId: "request", attemptId: "attempt", projectId: "remote-project",
     workerId: "worker", presetId: "node:test", commitSha: "a".repeat(40) };
-  const receipt: WorkerReceipt = { assignment, localRunId: "run", cancellationRequested: false, reports: [], acknowledgedSequence: 0 };
+  const receipt: WorkerReceipt = { assignment, localRunId: "run", mayHaveStarted: false, cancellationRequested: false, reports: [], acknowledgedSequence: 0 };
   store.remoteConnection.accept(receipt);
   const prepare = async () => {
     const input = await execution.resolve(assignment, receipt, vi.fn());
@@ -47,12 +42,17 @@ function fixture() {
   };
   const register = (path: string) => store.addProject({ name: "Z unrelated", repositoryPath: path,
     port: 3198, executable: "", args: [], launchPreset: "none" });
-  return { root, human, cache, workspaces, local, store, lifecycle, preparer, mapping, assignment, prepare, register };
+  return { root, human, cache, workspaces, local, store, lifecycle, preparer, mapping, execution, receipt, assignment, prepare, register };
 }
 
 it("reaches preparation with a valid selected project and an unrelated absent registration", async () => {
   const f = fixture();
   f.register(join(f.root, "absent"));
+  // The first step that runs Git finds the marker and the journal stored.
+  f.preparer.prepare.mockImplementation(async () => {
+    expect(f.store.remoteConnection.receipt("attempt")).toMatchObject({ mayHaveStarted: true, recovery: { provenance: { attemptId: "attempt" } } });
+    throw new Error("preparer_reached");
+  });
   await expect(f.prepare()).rejects.toThrow("preparer_reached");
   expect(f.preparer.prepare).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ requestId: f.assignment.attemptId,
     repositoryPath: f.cache, sourceRemote: "origin", commitSha: f.assignment.commitSha,
@@ -64,6 +64,17 @@ it("reaches preparation with a valid selected project and an unrelated absent re
   const releaseCache = f.lifecycle.acquireMaintenance(f.local.id, f.cache);
   expect(releaseWorkspace).not.toBeNull(); expect(releaseCache).not.toBeNull();
   releaseWorkspace?.(); releaseCache?.();
+});
+
+it.each([
+  ["another worker", { workerId: "other-worker" }],
+  ["a project outside the mappings", { projectId: "other-project" }],
+  ["a preset outside the mapping", { presetId: "node:build" }],
+] as const)("lets only the local configuration decide: %s is refused before any path is read", async (_label, change) => {
+  const f = fixture(), paths = vi.spyOn(fsPromises, "realpath");
+  await expect(f.execution.resolve({ ...f.assignment, ...change }, f.receipt, vi.fn())).rejects.toThrow("local_mapping_forbidden");
+  expect(paths).not.toHaveBeenCalled();
+  expect(f.preparer.prepare).not.toHaveBeenCalled();
 });
 
 it.each(["real-checkout", "symlink-cache", "symlink-registration"] as const)("rejects %s containment even with an unrelated absent registration", async kind => {
@@ -94,6 +105,7 @@ it("rejects a linked human worktree as a source cache", async () => {
   f.mapping.sourceCachePath = linked;
   await expect(f.prepare()).rejects.toThrow("independent_source_cache_required");
   expect(f.preparer.prepare).not.toHaveBeenCalled();
+  expect(f.store.remoteConnection.receipt("attempt")).toEqual(f.receipt);
 });
 
 it.each(["selected-repository", "selected-source-cache"] as const)("fails closed for a missing %s", async missing => {
@@ -119,5 +131,5 @@ it("refuses to reach the first Git/setup adapter when the durable pre-work journ
   vi.spyOn(f.store.remoteConnection, "saveRecovery").mockImplementation(() => { throw new Error("journal_failed"); });
   await expect(f.prepare()).rejects.toThrow("journal_failed");
   expect(f.preparer.prepare).not.toHaveBeenCalled();
-  expect(f.store.remoteConnection.receipt(f.assignment.attemptId)?.recovery).toBeUndefined();
+  expect(f.store.remoteConnection.receipt(f.assignment.attemptId)).toEqual(f.receipt);
 });

@@ -27,14 +27,18 @@ export class WorkerRecoveryService {
   recordStart(receipt: WorkerReceipt, root: string, cache: string): void {
     remoteAssignmentSchema.parse(receipt.assignment);
     exact(receipt.localRunId);
-    // Capture can create only the installation anchor. No work may execute until
-    // this transaction commits; an ambiguous save leaves a conservative blocker.
+    // Capture can create only the installation anchor, and refuses a host whose
+    // identity it cannot prove. No process may start until this transaction,
+    // which also sets `mayHaveStarted`, commits; an ambiguous save leaves a
+    // conservative blocker.
     const provenance = this.host.capture(receipt, root, cache);
     this.assertPathsAvailable(provenance.retainedPaths);
     this.connection.atomic(() => {
       const saved = this.connection.receipt(receipt.assignment.attemptId);
       if (!saved || saved.localRunId !== receipt.localRunId || JSON.stringify(saved.assignment) !== JSON.stringify(receipt.assignment)) throw new Error("recovery_receipt_mismatch");
-      if (saved.recovery) throw new Error("recovery_attempt_already_started");
+      if (saved.recovery || saved.mayHaveStarted) throw new Error("recovery_attempt_already_started");
+      // An attempt already reported as ended never starts, whatever the queue still holds.
+      if (saved.reports.some(report => !["preparing", "running"].includes(report.phase))) throw new Error("recovery_attempt_already_ended");
       this.connection.saveRecovery(receipt.assignment.attemptId, { provenance });
     });
   }

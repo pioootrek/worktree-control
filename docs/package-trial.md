@@ -31,9 +31,10 @@ worktree-control doctor
 ```
 
 A global install into the system prefix may need elevated rights. To stay
-without `sudo`, use the user-owned prefix shown below with `npm install --global
---prefix "$HOME/.local/worktree-control" worktree-control@0.2.0`. Then continue with
-the first-run steps under [Install without sudo](#install-without-sudo).
+without `sudo`, create the user-owned prefix with the first two commands under
+[Install without sudo](#install-without-sudo), then run `npm install --global
+--prefix "$HOME/.local/worktree-control" worktree-control@0.2.0` and continue
+with the first-run steps there.
 The registry package is named `worktree-control`; the unrelated `worktree-switcher`
 package on npm is a different project.
 
@@ -45,6 +46,7 @@ package on npm is a different project.
 - Installing production dependencies requires registry access. The native
   `better-sqlite3` dependency may need a compatible prebuilt binary or local
   compilation tools; the installer never installs operating-system tools.
+  Allow about 1 GB of free memory for the installation.
 - Managed repositories keep their own runtime and dependency requirements.
 - macOS arm64 and Windows remain unverified for this release.
 
@@ -77,12 +79,18 @@ the system npm prefix:
 
 ```bash
 mkdir -p "$HOME/.local/worktree-control"
+chmod go-w "$HOME/.local" "$HOME/.local/worktree-control"
 npm install --global \
   --prefix "$HOME/.local/worktree-control" \
   ./worktree-control-0.2.0.tgz
 export PATH="$HOME/.local/worktree-control/bin:$PATH"
 worktree-control doctor
 ```
+
+The `chmod` matters when your umask is `002`, as on Ubuntu. The controller
+refuses a data or state directory below one that group or others can write to,
+with `Unsafe data path or permissions`; the message does not name the directory.
+If it still refuses, check `~/.local/share` and `~/.local/state` too.
 
 Persist the `PATH` addition in the startup file for your shell. Installation
 resolves production dependencies at that time; the tarball checksum does not
@@ -299,14 +307,14 @@ carries every credential as of the backup, including any you revoked later, so
 rotate its installation token and revoke stale agent tokens before exposing it.
 This is a separate recovery copy, not a rollback of the upgraded installation.
 
-## Unreleased integration build: the explicit upgrade to schema 62
+## Unreleased integration build: the explicit upgrade to schema 63
 
 This section applies only to `integration/auth-unification`. The released
-versions above have their own upgrade instructions. Schema steps 50 to 61
+versions above have their own upgrade instructions. Schema steps 50 to 63
 may still change until the release candidate. Use disposable test data in
 isolated directories for this build.
 
-This build runs schema 62. It never migrates an existing database at an
+This build runs schema 63. It never migrates an existing database at an
 ordinary start: every ordinary opening of the store (`start`, the service,
 `service install`, `auth`, `identity`, `knowledge`, `project`, `doctor`,
 `config mcp`, `remote-verification`, `transfer`) admits only a database that is current, and refuses any
@@ -314,8 +322,8 @@ other one before it writes anything:
 
 | State | Recognised by | Refusal | Next step |
 | --- | --- | --- | --- |
-| Current | trusted fence, schema 62, upgrade marker `complete` | none | start |
-| Upgrade needed | trusted fence, and schema below 61 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply` |
+| Current | trusted fence, schema 63, upgrade marker `complete` | none | start |
+| Upgrade needed | trusted fence, and schema below 63 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply` |
 | Pre-fence (`0.1.1`) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish` |
 | Fenced | an unresolved or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume` |
 
@@ -328,7 +336,7 @@ still requires recovery. See [restart outcomes](authentication.md#after-an-uncle
 
 A fence refusal always wins: a rolled-back, restored or pending database goes
 to recovery, never to the upgrade. A database that an earlier integration build
-completed at schema 50 through 59 is not upgraded: `upgrade inspect` and
+completed at schema 50 through 62 is not upgraded: `upgrade inspect` and
 `upgrade apply` refuse it as `upgrade_intermediate_schema` before they write a
 plan or a backup. Such a database is disposable; start from a released
 database or a fresh installation. `service install` with a restore handoff
@@ -362,6 +370,10 @@ The upgrade is a one-way reset of the old authorization model:
 If the upgrade reports [unsupported account IDs](authentication.md#unsupported-account-ids),
 stop and preserve the original database. The upgrade leaves those IDs intact.
 
+A remote verification broker and its workers must be upgraded together, and
+each worker
+[registered again](https://github.com/pioootrek/worktree-control/blob/main/docs/remote-verification-plan.md#upgrade-an-existing-worker-integration-branch).
+
 ### From `0.1.1` (pre-fence)
 
 With the controller stopped and every command on the same data and state
@@ -376,7 +388,7 @@ directories:
    `nextStep: "auth fence establish"`.
 4. `worktree-control auth fence establish --expect <preflight> --backup-dir <dir>`.
    It writes `pre-establishment-v28-<UUID>` into `<dir>` before it changes
-   anything, migrates the structure to 61 with the upgrade marker `pending`,
+   anything, migrates the structure to 63 with the upgrade marker `pending`,
    and reports `nextStep: "upgrade inspect"`. `--backup-dir` is required.
 5. `worktree-control upgrade inspect`: the plan's hash, the operator's lines
    and the review: which registrations and remote identities map to which
@@ -385,7 +397,7 @@ directories:
    file with the keys `links`, `bindings` and `isolate` and run
    `upgrade inspect --decisions <file>` again.
 6. Review it, then `worktree-control upgrade apply --expect <plan hash> --backup-dir <dir>`.
-   It writes `pre-upgrade-v60-<UUID>` and completes the marker.
+   It writes `pre-upgrade-v63-<UUID>` and completes the marker.
 7. Check the [replacements for retired identity commands](authentication.md#retire-owner-sessions-integration-branch).
    In account mode, enroll or recover the converted human through the provider.
    Use the local operator for account administration. An old owner session

@@ -19,6 +19,7 @@ import { registrationId } from "@/shared/contracts/operations";
 import { canonicalJson } from "../release";
 import { resolveAll, sameResolution } from "../resolver";
 import { scheduleExecutionRef, scheduleRef, vacantScheduleRef } from "../schedule-address";
+import type { RemoteResolutionPorts } from "../remote-ports";
 import type { TestRunResolutionPorts } from "../test-run-ports";
 import type { UserBackupResolutionPorts } from "../user-backup-ports";
 import { KNOWLEDGE_RECORD_KINDS, knowledgeRecordRef, type KnowledgeRecordRefKind } from "../knowledge-record";
@@ -236,6 +237,7 @@ describe("SQLite resolver: projects", () => {
       // D3-3a: reads the destination project's status (`SELECT status`) before a move; it writes only registrations, the mapping clock,
       // runtime links and audit events, and detach goes through the store's existing registration removal.
       "src/server/infrastructure/sqlite/registration-transition-queries.ts",
+      "src/server/infrastructure/sqlite/remote-registration-migration.ts",
       // D3-1b: reads a project's status (`SELECT status`) for the stored facts of a project-scoped role change; it writes only account_grants and audit events.
       "src/server/infrastructure/sqlite/role-administration-queries.ts",
       "src/server/infrastructure/sqlite/schema-inspection.ts",
@@ -272,6 +274,32 @@ describe("SQLite resolver: namespaces and refusals", () => {
     // A Knowledge record ID that is not the helper's encoding is malformed, never a lookup of an existing project or record.
     expect(() => resolver.resolve({ kind: "knowledge_record", id })).toThrowError(internal("invalid_resource_reference"));
     expect(() => resolveAll(resolver, { a: { kind: "knowledge_record", id }, b: registration("missing") })).toThrowError(internal("invalid_resource_reference"));
+  });
+
+  it("reads a remote request and a worker attempt through the remote ports, and refuses each malformed row as internal", () => {
+    const base: ProjectDirectoryReader = { registration: () => null, project: () => null, projects: () => [] };
+    const with_ = (ports: Partial<Record<keyof RemoteResolutionPorts, () => unknown>>) =>
+      new SqliteResourceResolver(base, undefined, null, null, { resolveRequest: () => null, resolveAttempt: () => null, ...ports } as RemoteResolutionPorts);
+    const request = { kind: "remote_request", id: "request-1" } as const, attempt = { kind: "worker_attempt", id: "attempt-1" } as const;
+    expect(with_({}).resolve(request)).toBeNull(); expect(with_({}).resolve(attempt)).toBeNull();
+    const stored = { projectId: "project-a", submitter: { kind: "account", accountId: "sam" } }, assigned = { projectId: "project-a", version: 3, assignee: { accountId: "exe" } };
+    expect(with_({ resolveRequest: () => stored }).resolve(request)).toEqual({ ref: request, projectId: "project-a", version: 1, relation: { kind: "remote_request", submitter: stored.submitter } });
+    expect(with_({ resolveAttempt: () => assigned }).resolve(attempt)).toEqual({ ref: attempt, projectId: "project-a", version: 3, relation: { kind: "worker_attempt", assignee: { accountId: "exe" } } });
+    // The attempt of a registration that ended: known, and nobody's.
+    expect(with_({ resolveAttempt: () => ({ ...assigned, assignee: null }) }).resolve(attempt)).toMatchObject({ relation: { kind: "worker_attempt", assignee: null } });
+    // Of a project never mapped: parentless, for full authority alone.
+    expect(with_({ resolveRequest: () => ({ ...stored, projectId: null }) }).resolve(request)).toMatchObject({ projectId: null });
+    expect(with_({ resolveAttempt: () => ({ ...assigned, projectId: null }) }).resolve(attempt)).toMatchObject({ projectId: null });
+    for (const bad of [{ ...stored, submitter: "sam" }, { ...stored, submitter: undefined }, { ...stored, projectId: "" }, { ...stored, projectId: "../x" }, { submitter: stored.submitter }, "row"]) {
+      expect(() => with_({ resolveRequest: () => bad }).resolve(request), JSON.stringify(bad)).toThrowError(internal("invalid_stored_remote_request"));
+    }
+    for (const bad of [{ ...assigned, assignee: "exe" }, { ...assigned, assignee: {} }, { ...assigned, assignee: undefined }, { ...assigned, version: -1 }, { ...assigned, version: 1.5 },
+      { ...assigned, version: undefined }, { ...assigned, projectId: "" }, { ...assigned, projectId: "../x" }, "row"]) {
+      expect(() => with_({ resolveAttempt: () => bad }).resolve(attempt), JSON.stringify(bad)).toThrowError(internal("invalid_stored_worker_attempt"));
+    }
+    const failing = () => { throw new Error("disk /secret"); };
+    expect(() => with_({ resolveRequest: failing }).resolve(request)).toThrowError(internal("remote_request_read_failed"));
+    expect(() => with_({ resolveAttempt: failing }).resolve(attempt)).toThrowError(internal("worker_attempt_read_failed"));
   });
 
   it("is structurally the SQLite directory, and refuses every reader fault and malformed row as internal", () => {

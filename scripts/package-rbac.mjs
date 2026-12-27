@@ -17,7 +17,7 @@ import { PUBLIC_BASELINE, verifyPublicBaseline } from "./package-artifact.mjs";
 import { assertReleasePair, PROVIDER_RELEASE_FILES, shrinkwrapClosure } from "./provider-release.mjs";
 import {
   byOperation, createKnowledgeAcceptance, KNOWLEDGE_ATTACHMENT_TOOLS, KNOWLEDGE_CONTENT_TOOLS, KNOWLEDGE_FULL_AUTHORITY_TOOLS, KNOWLEDGE_MODULE_URL, KNOWLEDGE_TOOLS,
-  RETIRED_LEGACY_KNOWLEDGE, withKnowledgeOperationTools,
+  legacySessionListsNoTool, legacyToolRetired, RETIRED_LEGACY_KNOWLEDGE, withKnowledgeOperationTools,
 } from "./package-rbac-knowledge.mjs";
 const exec = promisify(execFile);
 const repository = resolve(import.meta.dirname, "..");
@@ -29,7 +29,7 @@ const legacyInput = process.argv[2] && !process.argv[2].startsWith("--") ? proce
 const input = legacyInput ? JSON.parse(await readFile(legacyInput, "utf8")) : {};
 const baseline = legacyInput ? "historical-installed" : argument("--baseline") ?? `public-${PUBLIC_BASELINE.version}`;
 assert(["historical-installed", `public-${PUBLIC_BASELINE.version}`, "fresh"].includes(baseline), "Unsupported baseline.");
-const CURRENT_SCHEMA = 62;
+const CURRENT_SCHEMA = 63;
 const reportPath = resolve(argument("--report") ?? join(repository, "dist/rbac-artifacts", `acceptance-${baseline}.json`));
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 let oldRoot, oldCli;
@@ -342,7 +342,7 @@ async function faultedCommand(fault, args) {
   for (const secret of passwordNeedles) assert(!stdout.includes(secret) && !stderr.includes(secret));
   return { ...ended, stdout, stderr };
 }
-let currentCli, currentRoot, endpoint, mcpURL, workerPort, workerCa, storedWorker;
+let currentCli, currentRoot, endpoint, mcpURL, workerPort, workerCa;
 /**
  * The controller's output is kept per stream and bounded: the last OUTPUT_WINDOW characters of stdout and of stderr.
  * Every chunk is scanned whole, with the last OUTPUT_CARRY characters of the same stream before it, so a value split
@@ -516,25 +516,29 @@ async function retiredClientRoutes(label, mode, credential, call) {
  * its retained output. Never its text, a path, a port or a secret; a failed start is not retried.
  */
 const startExits = [];
+/** Writes the worker listener's configuration on a new `workerPort`; `exposure` replaces fields of the loopback listener. */
+async function workerListenerConfig(excluded, exposure = {}) {
+  const key = join(root, "worker.key"), cert = join(root, "worker.crt"), config = join(root, "worker-listener.json");
+  if (!workerCa) {
+    await bounded("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", key, "-out", cert,
+      "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"]);
+    workerCa = await readFile(cert);
+  }
+  workerPort = await freePort(excluded);
+  await writeFile(config, JSON.stringify({ version: 1, listener: { host: "127.0.0.1", port: workerPort, keyFile: key, certFile: cert, ...exposure } }));
+  return config;
+}
 /**
  * Starts the controller: the installed CLI itself as the Node entry point. With `fault`, the same entry
  * point and arguments run with the trusted fixture preload package-installed-fence-fault.mjs, which arms
- * one test-only security-fence fault in that process only; see there.
+ * one test-only security-fence fault in that process only; see there. `exposure` is of {@link workerListenerConfig}.
  */
-async function start(cli = currentCli, assets = currentRoot, fault, options = []) {
+async function start(cli = currentCli, assets = currentRoot, fault, options = [], exposure) {
   // The fixture's own three listeners never share a port: each later draw excludes the earlier ones.
   const port = await freePort(), mcpPort = await freePort([port]); endpoint = `http://127.0.0.1:${port}`; mcpURL = `http://127.0.0.1:${mcpPort}/mcp`;
   const workerArgs = [];
   if (cli === currentCli) {
-    const key = join(root, "worker.key"), cert = join(root, "worker.crt"), config = join(root, "worker-listener.json");
-    if (!workerCa) {
-      await bounded("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", key, "-out", cert,
-        "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"]);
-      workerCa = await readFile(cert);
-    }
-    workerPort = await freePort([port, mcpPort]);
-    await writeFile(config, JSON.stringify({ version: 1, listener: { host: "127.0.0.1", port: workerPort, keyFile: key, certFile: cert } }));
-    workerArgs.push("--remote-verification-config", config);
+    workerArgs.push("--remote-verification-config", await workerListenerConfig([port, mcpPort], exposure));
   }
   const args = ["start", ...directoryArgs, ...workerArgs, "--service-mode", "--host", "127.0.0.1", "--port", String(port), "--mcp-port", String(mcpPort),
     "--public-url", origin, "--web-root", join(assets, "out"), "--no-open", ...options];
@@ -672,6 +676,9 @@ async function operationSocket(mode, secret) {
     await repositoryReads(`cli-socket/${mode}`, cliRead, true);
     await accountsOverSocket(mode);
     await rolesOverSocket(mode);
+    // D3-12: the protocol of a worker is served on the worker listener alone.
+    for (const id of WORKER_PROTOCOL) assert.deepEqual(await socketOperation(id, {}), { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") }, `unix/${mode} ${id}`);
+    remoteEvidence.notServed.push({ listener: "unix", mode, operations: WORKER_PROTOCOL });
     for (const closedStderr of [false, true]) await step(`session-describe-unix-${mode}-closed-stdout${closedStderr ? "-and-stderr" : ""}`,
       () => closedSessionOutput("socket", closedStderr));
     const socket = join(directoryArgs[3], "admin.sock"), hidden = socket + ".hidden";
@@ -1014,7 +1021,7 @@ async function operationWorker(mode, secret) {
     const reply = await call(secret); assert.equal(reply.status, 200); assert.equal(reply.body.mode, mode); assert.equal(reply.body.listener, "worker");
     assert.equal(reply.body.actor.kind, mode === "better-auth" ? "agent" : "installation");
     {
-      const refused = await call(storedWorker ?? storedCredential); assert.equal(refused.status, 401);
+      const refused = await call(storedCredential); assert.equal(refused.status, 401);
       assert.deepEqual(refused.body, { error: { category: "unauthenticated", status: 401, reason: mode === "better-auth" ? "invalid_credential" : mode === "open" ? "credential_in_open_mode" : "credential_not_accepted_here", retry: "reauthenticate", effect: null } });
     }
     if (mode !== "open") { const missing = await call(); assert.equal(missing.status, 401); assert.deepEqual(missing.body, operationRefusal("credential_required")); }
@@ -1051,7 +1058,7 @@ async function operationWorker(mode, secret) {
     }
     assert.deepEqual(projectMutationState(), projectRows, `worker/${mode}: no project mutation was served`);
     projectMutationEvidence.worker.push({ mode, operations: PROJECT_MUTATIONS.length, keyed: true, answer: "operation_not_found", written: false });
-    // D3-7: nor a test-run or queue operation: remote verification keeps its own protocol.
+    // D3-7: nor a test-run or queue operation: a worker receives its work through worker.poll.
     for (const id of TEST_RUN_OPERATIONS) {
       assert.deepEqual(await call(secret, {}, id, {}), { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") }, `worker/${mode} ${id}`);
     }
@@ -1076,6 +1083,14 @@ async function operationWorker(mode, secret) {
       assert.deepEqual(await call(secret, {}, id, {}), { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") }, `worker/${mode} ${id}`);
     }
     workerRecoveryEvidence.worker.push({ mode, operations: WORKER_RECOVERY_OPERATIONS.length, answer: "operation_not_found" });
+    // D3-12: a worker neither submits nor registers here, and the paths of protocol 1 are gone.
+    for (const id of REMOTE_OPERATIONS) {
+      assert.deepEqual(await call(secret, {}, id, {}), { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") }, `worker/${mode} ${id}`);
+    }
+    for (const path of RETIRED_WORKER_PATHS) for (const method of ["GET", "POST"]) {
+      assert.deepEqual(await workerRequest(path, { method, secret }), { status: 404, body: { error: "not_found" } }, `worker/${mode} ${method} ${path}`);
+    }
+    remoteEvidence.notServed.push({ listener: "worker", mode, operations: REMOTE_OPERATIONS, retiredPaths: RETIRED_WORKER_PATHS });
     assert.deepEqual(await call(secret, {}, EVENTS_SUBSCRIBE, {}), { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") }, `worker/${mode} ${EVENTS_SUBSCRIBE}`);
     eventEvidence.notServed.push({ listener: "worker", mode });
     matrixCell("worker-tls", mode, mode === "better-auth" ? "agent" : "installation", "worker", mode === "better-auth" ? "invalid_credential" : mode === "open" ? "credential_in_open_mode" : "credential_not_accepted_here", `operations-worker-${mode}`);
@@ -1218,7 +1233,7 @@ async function operationMcp(mode, secret) {
     }
     await accountsOverMcp(mode, secret);
     for (const name of ["X-Worktree-Control-Token", "X-Worktree-Switcher-Token"]) {
-      const refused = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", [name]: secret ?? storedWorker },
+      const refused = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", [name]: secret ?? storedCredential },
         body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }) });
       assert.equal(refused.status, 401); assert.equal((await refused.json()).error.reason, "legacy_credential");
     }
@@ -1227,9 +1242,7 @@ async function operationMcp(mode, secret) {
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
       assert.equal(missing.status, 401); assert.deepEqual(await missing.json(), operationRefusal("credential_required"));
     }
-    // A stored owner credential exists even before the worker fixture is provisioned.
-    const stored = storedWorker ?? storedCredential;
-    const refused = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${stored}` },
+    const refused = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${storedCredential}` },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "refusal", version: "1" } } }) });
     assert.equal(refused.status, 401);
     assert.deepEqual(await refused.json(), { error: { category: "unauthenticated", status: 401, reason: mode === "better-auth" ? "invalid_credential" : mode === "open" ? "credential_in_open_mode" : "credential_not_accepted_here", retry: "reauthenticate", effect: null } });
@@ -1255,6 +1268,9 @@ async function accountsOverMcp(mode, secret) {
   }
   assert.deepEqual(await rpc(MCP_TOOL(EVENTS_SUBSCRIBE), {}), unknown, `mcp/${mode}: the event stream is unknown even on a direct call`);
   eventEvidence.notServed.push({ listener: "mcp", mode });
+  const hiddenWorkerTools = [...WORKER_PROTOCOL.map(MCP_TOOL), ...(mode === "better-auth" ? [WORKER_REGISTER_TOOL] : [])];
+  for (const name of hiddenWorkerTools) assert.deepEqual(await rpc(name, {}), unknown, `mcp/${mode}: ${name} is unknown even on a direct call`);
+  remoteEvidence.notServed.push({ listener: "mcp", mode, tools: hiddenWorkerTools });
   const before = accountState(), provider = providerState();
   if (mode !== "better-auth") {
     for (const id of ACCOUNT_OPERATIONS) {
@@ -1350,6 +1366,9 @@ async function operationApi(mode, secret) {
       reason: mode === "better-auth" ? "human_only (admin_role.*), resource_not_found (role.*)" : "accounts_not_enabled", written: false });
     accountEvidence.refusals.push({ surfaces: ["api-bearer"], mode, actor: mode === "better-auth" ? "agent" : "installation",
       reason: mode === "better-auth" ? "human_only" : "accounts_not_enabled", written: false });
+    // D3-12: the protocol of a worker is served on the worker listener alone, whoever asks.
+    for (const id of WORKER_PROTOCOL) assert.deepEqual(await account(id, {}), { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") }, `api-bearer/${mode} ${id}`);
+    remoteEvidence.notServed.push({ listener: "api", mode, operations: WORKER_PROTOCOL });
     // D3-1e (#28): the removed client routes, with this mode's accepted bearer (none in open mode) and with no credential.
     await retiredClientRoutes(`api-bearer/${mode}`, mode, mode === "better-auth" ? "agent_token" : mode === "open" ? "none" : "installation_token", plainRouteCall(secret));
     if (secret) await retiredClientRoutes(`api-no-credential/${mode}`, mode, "none", plainRouteCall(undefined));
@@ -1854,23 +1873,22 @@ async function projectResources(label, client) {
   return { visible, uris: listed.resources.map(resource => resource.uri) };
 }
 /**
- * On /mcp, the old identity, project read, claim, runtime, test-run, system and Vault tools are unknown tools, and every former
- * resource is an unknown resource. An installation session (open or token mode) still answers its resource requests, with
- * empty lists; an agent session serves no resources.
+ * On /mcp, the old identity, project read, claim, runtime, test-run, system, Vault and remote verification tools and every former
+ * resource are gone. An installation session (open or token mode) still answers its tool and resource requests, with
+ * empty lists and unknown names; an agent session serves neither.
  */
 const REMOVED_LEGACY_TOOLS = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees",
   "claim_project", "renew_project_claim", "release_project_claim", "start_project", "restart_project", "stop_project",
   "claim_force_release", "runtime_force_stop",
   "run_test", "get_test_run", "get_test_run_status", "get_test_run_summary", "get_test_run_logs", "cancel_test_run", "list_test_runs", "get_test_metrics",
   "compare_test_runs", "get_test_queue", "wait_for_status_change",
-  "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export", "dev_vault"];
+  "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export", "dev_vault",
+  "submit_remote_verification", "get_remote_verification", "get_remote_verification_logs", "cancel_remote_verification"];
 async function legacyProjectReadsRemoved(label, client, { installation }) {
-  const names = (await client.listTools()).tools.map(tool => tool.name);
+  await legacySessionListsNoTool(client, label, { installation });
   const registrationId = observe(db => db.prepare("SELECT id FROM projects ORDER BY id LIMIT 1").get())?.id ?? MISSING_TOKEN;
   for (const name of REMOVED_LEGACY_TOOLS) {
-    assert(!names.includes(name), `${label}: ${name} is no longer listed`);
-    const result = await client.callTool({ name, arguments: name === "get_identity" || name === "list_projects" ? {} : { projectId: registrationId } });
-    assert.deepEqual([result.isError, result.content], [true, [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }]], `${label}: ${name} is an unknown tool`);
+    await legacyToolRetired(client, name, name === "get_identity" || name === "list_projects" ? {} : { projectId: registrationId }, label, { installation });
   }
   const rejection = async request => { const outcome = await request().then(value => ({ value }), error => ({ error })); assert(!("value" in outcome), `${label}: a removed resource request resolved`);
     assert(outcome.error instanceof operationsSdk.McpError, `${label}: a removed resource request rejects with an MCP error`); return outcome.error; };
@@ -1891,7 +1909,7 @@ async function legacyProjectReadsRemoved(label, client, { installation }) {
       assert.deepEqual([error.code, error.message], [-32601, "MCP error -32601: Method not found"], `${label}: the session serves no resources`);
     }
   }
-  legacyReadEvidence.push({ label, removedTools: REMOVED_LEGACY_TOOLS, toolAnswer: "unknown tool (-32602 in an isError result)",
+  legacyReadEvidence.push({ label, removedTools: REMOVED_LEGACY_TOOLS, toolAnswer: installation ? "unknown tool (-32602 in an isError result)" : "method not found (-32601)",
     resources: served ? "served, none listed" : "not served",
     projectForms: served ? "unknown resource (-32602)" : "method not found (-32601)" });
 }
@@ -1945,7 +1963,7 @@ const idempotencyRecords = key => observe(db => db.prepare(`SELECT state, attemp
 const OPERATOR = "operator";
 /**
  * The tables and principal columns that bind a principal to authority (OPERATOR_AUTHORITY_COLUMNS of
- * operator-principal-migration.ts). From step 56 none names the reserved author and a guard trigger refuses it.
+ * operator-principal-migration.ts), except `remote_verification_requests`: the operator submits there since step 63. From step 56 none names the reserved author and a guard trigger refuses it.
  */
 const OPERATOR_AUTHORITY_COLUMNS = [
   ["principal_credentials", ["principal_id"]], ["account_grants", ["account_id"]], ["knowledge_project_grants", ["principal_id"]],
@@ -1953,7 +1971,6 @@ const OPERATOR_AUTHORITY_COLUMNS = [
   ["runtime_delegations", ["principal_id", "sponsor_id"]], ["runtime_human_memberships", ["principal_id"]], ["authentication_provider_subjects", ["principal_id"]],
   ["reservations", ["principal_id"]], ["human_runtime_leases", ["principal_id"]], ["human_runtime_intents", ["principal_id"]],
   ["test_run_requesters", ["principal_id"]], ["human_test_run_requesters", ["principal_id"]], ["human_test_run_intents", ["principal_id"]],
-  ["remote_verification_requests", ["requested_by"]],
 ];
 /** The step-56 guard triggers: the reserved row's own three and an insert and update guard per authority table. */
 const OPERATOR_GUARDS = ["reserved_operator_principal_insert", "reserved_operator_principal_update", "reserved_operator_principal_delete",
@@ -2082,24 +2099,38 @@ const backupEvidence = { worker: [], offline: [], roles: null };
 /** D3-12: the recovery of a stopped worker; the controller lock is its authority, so it has no tool and no listener. */
 const WORKER_RECOVERY_OPERATIONS = ["worker.recovery_inspect", "worker.recovery_reconcile"];
 const workerRecoveryEvidence = { worker: [], offline: [] };
+/** D3-12: the four remote verification tools, in operation-ID order. None is `M†`: every caller may submit where its role allows. */
+const REMOTE_TOOLS = ["remote_verification_cancel", "remote_verification_get", "remote_verification_get_logs", "remote_verification_submit"];
+/** `worker_register` is `M†`. The protocol of the worker itself is served on the worker listener alone and has no tool. */
+const WORKER_REGISTER_TOOL = "worker_register", WORKER_PROTOCOL = ["worker.poll", "worker.report"];
+/** The two paths of protocol 1. */
+const RETIRED_WORKER_PATHS = ["/remote-verification/v1/poll", "/remote-verification/v1/report"];
+/** The removed commands and the whole last line of their refusals. */
+const REMOVED_REMOTE_COMMANDS = Object.freeze([
+  [["remote-verification", "provision", "--file", "missing.json"], "remote-verification provision was removed. Use: worker register PROJECT_ID --worker ID --name NAME --preset ID"],
+  [["remote-verification", "revoke-token", "--credential-id", "missing"], "remote-verification revoke-token was removed: workers have no tokens of their own. "
+    + "Use: account token-revoke ACCOUNT_ID TOKEN_ID (better-auth mode), or auth token rotate (token mode)"],
+]);
+/** What a worker's own listener does not serve, although it is about workers. */
+const REMOTE_OPERATIONS = [...REMOTE_TOOLS.map(name => name.replace("remote_verification_", "remote_verification.")), "worker.register"];
 const LOCAL_OPERATION_TOOLS = [...BACKUP_TOOLS, ...CAPACITY_TOOLS, ...CLAIM_TOOLS, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, "knowledge_create_thread", ...PROFILE_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait",
-  "project_worktrees", "registration_attach", "registration_detach", "registration_move", ...RUNTIME_TOOLS, "runtime_logs_read", "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS,
+  "project_worktrees", "registration_attach", "registration_detach", "registration_move", ...REMOTE_TOOLS, ...RUNTIME_TOOLS, "runtime_logs_read", "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS,
   ...USER_BACKUP_TOOLS, ...VAULT_TOOLS.filter(name => !VAULT_FULL_AUTHORITY_TOOLS.includes(name))];
-/** A better-auth agent lists 116 tools, including all Knowledge tools except approval. */
+/** A better-auth agent lists 120 tools, including all Knowledge tools except approval. */
 const OPERATION_TOOLS = withKnowledgeOperationTools(LOCAL_OPERATION_TOOLS, false);
 /** D3-1b: the five role tools, like the account tools listed to full authority only (`M†`). */
 const ROLE_TOOLS = ["admin_role_grant", "admin_role_revoke", "role_grant", "role_list", "role_revoke"];
 const LOCAL_FULL_TOOLS = ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke",
   "admin_role_grant", "admin_role_revoke", ...BACKUP_TOOLS, ...CAPACITY_TOOLS, ...CLAIM_TOOLS, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, "knowledge_create_thread", ...PROFILE_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait",
-  "project_worktrees", "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke", ...RUNTIME_TOOLS, "runtime_logs_read", "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS,
-  ...USER_BACKUP_TOOLS, ...VAULT_TOOLS];
-assert.deepEqual([...ACCOUNT_TOOLS, ...ROLE_TOOLS, ...VAULT_FULL_AUTHORITY_TOOLS, ...LOCAL_OPERATION_TOOLS].sort(byOperation), LOCAL_FULL_TOOLS);
-/** Full authority lists 131 tools, including all 32 Knowledge tools. */
+  "project_worktrees", "registration_attach", "registration_detach", "registration_move", ...REMOTE_TOOLS, "role_grant", "role_list", "role_revoke", ...RUNTIME_TOOLS, "runtime_logs_read", "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS,
+  ...USER_BACKUP_TOOLS, ...VAULT_TOOLS, WORKER_REGISTER_TOOL];
+assert.deepEqual([...ACCOUNT_TOOLS, ...ROLE_TOOLS, ...VAULT_FULL_AUTHORITY_TOOLS, WORKER_REGISTER_TOOL, ...LOCAL_OPERATION_TOOLS].sort(byOperation), LOCAL_FULL_TOOLS);
+/** Full authority lists 136 tools, including all 32 Knowledge tools. */
 const FULL_TOOLS = withKnowledgeOperationTools(LOCAL_FULL_TOOLS, true);
-assert.equal(LOCAL_FULL_TOOLS.length, 100); assert.equal(LOCAL_OPERATION_TOOLS.length, 86); assert.equal(TEST_RUN_TOOLS.length, 14); assert.equal(SYSTEM_TOOLS.length, 12); assert.equal(BACKUP_TOOLS.length, 9); assert.equal(KNOWLEDGE_CONTENT_TOOLS.length, 26);
+assert.equal(LOCAL_FULL_TOOLS.length, 105); assert.equal(LOCAL_OPERATION_TOOLS.length, 90); assert.equal(TEST_RUN_TOOLS.length, 14); assert.equal(SYSTEM_TOOLS.length, 12); assert.equal(BACKUP_TOOLS.length, 9); assert.equal(KNOWLEDGE_CONTENT_TOOLS.length, 26);
 assert.equal(KNOWLEDGE_ATTACHMENT_TOOLS.length, 5); assert.equal(RETIRED_LEGACY_KNOWLEDGE.length, 37); assert.equal(PROJECT_MUTATION_TOOLS.length, 6);
 assert.deepEqual([...PROJECT_MUTATION_TOOLS].sort(), PROJECT_MUTATION_TOOLS); assert.deepEqual([...LOCAL_OPERATION_TOOLS].sort(byOperation), LOCAL_OPERATION_TOOLS);
-assert.equal(FULL_TOOLS.length, 131); assert.equal(OPERATION_TOOLS.length, 116);
+assert.equal(FULL_TOOLS.length, 136); assert.equal(OPERATION_TOOLS.length, 120);
 assert(PROJECT_MUTATION_TOOLS.every(name => FULL_TOOLS.includes(name) && OPERATION_TOOLS.includes(name)), "Every caller lists the six project mutations.");
 /** D3-3c: the one bounded wait, listed to every caller right after project_status (it is not `M†`). */
 const PROJECT_WAIT_TOOL = "project_wait";
@@ -2112,21 +2143,22 @@ const FORCE_OPERATIONS = ["claim.force_release", "runtime.force_stop"];
 const EVENTS_SUBSCRIBE = "events.subscribe";
 /** D3-10b: served on the private socket and offline alone, because their input is a path on this host. */
 const TRANSFER_OPERATIONS = ["knowledge.project_export", "knowledge.project_import", "project.create_from_import"];
-const REGISTRY_OPERATIONS = 143, COORDINATION_OPERATIONS = 3;
-// The two single ones are the event stream (API alone) and the rebind of the remote repository (offline alone).
-assert.equal(FULL_TOOLS.length + COORDINATION_OPERATIONS + FORCE_OPERATIONS.length + TRANSFER_OPERATIONS.length + [EVENTS_SUBSCRIBE, BACKUP_OFFLINE_ONLY, ...WORKER_RECOVERY_OPERATIONS].length, REGISTRY_OPERATIONS);
+const REGISTRY_OPERATIONS = 150, COORDINATION_OPERATIONS = 3;
+// The single ones are the event stream (API alone), the rebind of the remote repository and the recovery of a worker
+// (offline alone), and the worker protocol (worker listener alone).
+assert.equal(FULL_TOOLS.length + COORDINATION_OPERATIONS + FORCE_OPERATIONS.length + TRANSFER_OPERATIONS.length + [EVENTS_SUBSCRIBE, BACKUP_OFFLINE_ONLY, ...WORKER_RECOVERY_OPERATIONS, ...WORKER_PROTOCOL].length, REGISTRY_OPERATIONS);
 assert.deepEqual(FULL_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS, "Full authority lists all 32 Knowledge tools.");
 assert.deepEqual(OPERATION_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS.filter(name => !KNOWLEDGE_FULL_AUTHORITY_TOOLS.includes(name)),
   "An agent lists the 31 Knowledge tools without the approval.");
 assert.equal(OPERATION_TOOLS.filter(name => name.startsWith("knowledge_")).length, 31);
 assert(KNOWLEDGE_ATTACHMENT_TOOLS.every(name => OPERATION_TOOLS.includes(name)), "No attachment tool is full authority's alone.");
-assert.deepEqual(FULL_TOOLS.filter(name => !OPERATION_TOOLS.includes(name)), [...ACCOUNT_TOOLS, ...ROLE_TOOLS, ...KNOWLEDGE_FULL_AUTHORITY_TOOLS, ...VAULT_FULL_AUTHORITY_TOOLS].sort(),
-  "Only the account, role, approval and Vault key recovery tools are full authority's alone.");
+assert.deepEqual(FULL_TOOLS.filter(name => !OPERATION_TOOLS.includes(name)), [...ACCOUNT_TOOLS, ...ROLE_TOOLS, ...KNOWLEDGE_FULL_AUTHORITY_TOOLS, ...VAULT_FULL_AUTHORITY_TOOLS, WORKER_REGISTER_TOOL].sort(),
+  "Only the account, role, approval, Vault key recovery and worker registration tools are full authority's alone.");
 knowledgeChecks.evidence.catalogue = { full: FULL_TOOLS.length, agent: OPERATION_TOOLS.length, knowledgeTools: { full: KNOWLEDGE_TOOLS.length, agent: KNOWLEDGE_TOOLS.length - 1 },
   contentTools: KNOWLEDGE_CONTENT_TOOLS.length, attachmentTools: KNOWLEDGE_ATTACHMENT_TOOLS.length, retiredLegacy: RETIRED_LEGACY_KNOWLEDGE.length,
-  projectMutationTools: PROJECT_MUTATION_TOOLS.length, registry: { operations: REGISTRY_OPERATIONS, tools: FULL_TOOLS.length, coordination: COORDINATION_OPERATIONS, excludedForce: FORCE_OPERATIONS, transfers: TRANSFER_OPERATIONS, apiOnly: EVENTS_SUBSCRIBE, offlineOnly: [BACKUP_OFFLINE_ONLY, ...WORKER_RECOVERY_OPERATIONS] },
+  projectMutationTools: PROJECT_MUTATION_TOOLS.length, registry: { operations: REGISTRY_OPERATIONS, tools: FULL_TOOLS.length, coordination: COORDINATION_OPERATIONS, excludedForce: FORCE_OPERATIONS, transfers: TRANSFER_OPERATIONS, apiOnly: EVENTS_SUBSCRIBE, offlineOnly: [BACKUP_OFFLINE_ONLY, ...WORKER_RECOVERY_OPERATIONS], workerOnly: WORKER_PROTOCOL },
   fullAuthorityOnly: KNOWLEDGE_FULL_AUTHORITY_TOOLS, order: "operation ID" };
-/** The operations catalogue of one MCP caller in `mode`: 131 tools for the installation, 116 for a better-auth agent. */
+/** The operations catalogue of one MCP caller in `mode`: 136 tools for the installation, 120 for a better-auth agent. */
 const mcpToolsFor = mode => mode === "better-auth" ? OPERATION_TOOLS : FULL_TOOLS;
 /** A syntactically valid account ID that names no principal of the fixture. */
 const MISSING_ACCOUNT = "missing-account";
@@ -2328,6 +2360,8 @@ function assertInvalidTokenInput(reply, label) {
   assert.deepEqual([reply.body.error.category, reply.body.error.status, reply.body.error.effect, reply.body.error.retry], ["invalid_request", 400, "not_started", "none"], `${label}: before any effect`);
   return reply.body.error.reason;
 }
+/** D3-12 installed evidence: no ID, commit, path or credential enters it. */
+const remoteEvidence = { notServed: [], removedCommands: null, protocol: null, exposure: null, modeChange: null, modes: {} };
 /** D3-1c installed evidence for the report: what each step observed. Never a token or its secret part. */
 const tokenEvidence = { seeding: null, offline: [], issuedOffline: null, lifecycle: null, removed: null, leaks: [], modeBoundary: [] };
 /**
@@ -2597,7 +2631,7 @@ async function rolesOffline(mode) {
 /** HTTP operations with a bearer credential and an optional Idempotency-Key. */
 const bearerCall = secret => async (operation, input, key) => {
   const reply = await fetch(endpoint + `/api/operations/${operation}`, { method: "POST", headers: { "Content-Type": "application/json",
-    ...(key ? { "Idempotency-Key": key } : {}), Authorization: `Bearer ${secret}` }, body: JSON.stringify(input) });
+    ...(key ? { "Idempotency-Key": key } : {}), ...(secret ? { Authorization: `Bearer ${secret}` } : {}) }, body: JSON.stringify(input) });
   return { status: reply.status, body: await reply.json() };
 };
 /** knowledge.create_thread over the operations MCP endpoint as one JSON-RPC request with the reserved key argument. */
@@ -2922,15 +2956,16 @@ async function rolesAgent(admin, humanId) {
     staleHumanGrant: { revision: "the one the race superseded", target: "the losing contender", refused: "role_revision_conflict", written: false },
     audited: { winner: "granted and revoked by operator/local_socket", loser: "nothing", refusals: "none" } };
 }
-/** One operation on the worker listener (TLS) with an optional bearer secret and headers. */
-const workerOperation = (secret, operation, body = {}, headers = {}) => new Promise((accept, reject) => {
-  const request = httpsRequest({ hostname: "127.0.0.1", port: workerPort, ca: workerCa, path: `/api/operations/${operation}`, method: "POST",
+/** One request to the worker listener (TLS) with an optional bearer secret and headers. */
+const workerRequest = (path, { method = "POST", secret, body = {}, headers = {} }) => new Promise((accept, reject) => {
+  const request = httpsRequest({ hostname: "127.0.0.1", port: workerPort, ca: workerCa, path, method,
     headers: { "Content-Type": "application/json", ...(secret ? { Authorization: `Bearer ${secret}` } : {}), ...headers } }, response => {
     const chunks = []; response.on("data", chunk => chunks.push(chunk)); response.on("error", reject);
     response.on("end", () => { try { accept({ status: response.statusCode, body: JSON.parse(Buffer.concat(chunks)) }); } catch (error) { reject(error); } });
   });
-  request.setTimeout(10_000, () => request.destroy(new Error("Worker operations deadline"))); request.on("error", reject); request.end(JSON.stringify(body));
+  request.setTimeout(10_000, () => request.destroy(new Error("Worker operations deadline"))); request.on("error", reject); request.end(method === "GET" ? undefined : JSON.stringify(body));
 });
+const workerOperation = (secret, operation, body, headers) => workerRequest(`/api/operations/${operation}`, { secret, body, headers });
 /** An installed operations SDK client connected with `secret`; close it with {@link closeClient}. */
 async function operationsClient(name, secret) {
   const client = new operationsSdk.Client({ name, version: "1" }); clients.push(client);
@@ -3341,6 +3376,201 @@ async function systemRoles({ none, reader, agent, human }, { registrationId, wor
   assert.deepEqual(testRunValue(await human("storage.refresh", target, key), `${label}: replay`), refreshed, `${label}: the key returns its first receipt`);
   systemEvidence.roles = { callers: ["agent without a role", "reader agent", "operator agent", "human admin (cookie)"], projectReads, installationReads: "administrators only", writes: "human admin" };
 }
+/** D3-12: the worker of the remote verification steps, the presets it is registered for and what its check prints. */
+const REMOTE_WORKER = "installed-worker", REMOTE_PRESETS = ["node:test", "node:test:hold"], REMOTE_OUTPUT = "installed remote evidence";
+/** Set by the token step: the project and its registered worker on the broker, the one commit, and the worker's installation. */
+let remoteFixture = null;
+/** The runs of the fixture's check on the worker, in all modes together: each one appends a line. */
+const remoteRuns = async () => existsSync(join(root, "remote-runs")) ? (await readFile(join(root, "remote-runs"), "utf8")).split("\n").filter(Boolean).length : 0;
+const remoteAttempts = requestId => observe(db => db.prepare("SELECT count(*) n FROM remote_verification_attempts WHERE request_id=?").get(requestId).n);
+/** The repository both installations know: a check that counts its runs, and one that only a cancellation ends. */
+async function remoteRepository() {
+  const repo = join(root, "worker-registration"); await mkdir(repo);
+  await writeFile(join(repo, "package.json"), JSON.stringify({ scripts: { test: "node check.mjs", "test:hold": "node hold.mjs" } }));
+  await writeFile(join(repo, "check.mjs"), `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(join(root, "remote-runs"))}, "run\\n");\nconsole.log(${JSON.stringify(REMOTE_OUTPUT)});\n`);
+  await writeFile(join(repo, "hold.mjs"), "setTimeout(() => {}, 120_000);\n");
+  const gitEnv = { ...env, GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@invalid.test", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@invalid.test" };
+  for (const args of [["init", "-q", "-b", "main"], ["add", "."], ["commit", "-q", "-m", "worker fixture"]]) await bounded("git", args, { cwd: repo, env: gitEnv });
+  return { repo, commitSha: (await bounded("git", ["rev-parse", "HEAD"], { cwd: repo })).stdout.trim() };
+}
+/** The worker's own installation: other data and state directories, its registration of the project and its private clone. */
+async function remoteWorkerInstallation(repo) {
+  const directory = name => join(root, `remote-worker-${name}`), originalArgs = directoryArgs;
+  // The worker refuses a directory others can write to, whatever this process's umask.
+  for (const name of ["data", "state", "workspaces", "source"]) await mkdir(directory(name), { mode: 0o700 });
+  await bounded("git", ["clone", "-q", repo, directory("source")]);
+  directoryArgs = ["--data-dir", directory("data"), "--state-dir", directory("state")];
+  try {
+    await json(currentCli, ["auth", "token", "generate"]);
+    const created = await json(currentCli, ["projects", "create", "--name", "Worker checkout", "--repository", repo, "--port", String(await freePort()), "--preset", "none"]);
+    return { args: directoryArgs, state: directory("state"), workspaceRoot: directory("workspaces"), sourceCachePath: directory("source"), localProjectId: projectWithRegistration(created, "Worker checkout") };
+  } finally { directoryArgs = originalArgs; }
+}
+/** Runs `action` while the installed worker process polls the running broker with `credential` (none in open mode). */
+async function withRemoteWorker(credential, action) {
+  const { args, state, workspaceRoot, sourceCachePath, localProjectId } = remoteFixture.installation;
+  const config = join(root, "remote-worker.json"), tokenFile = join(root, "remote-worker.token");
+  if (credential) await writeFile(tokenFile, `${credential}\n`, { mode: 0o600 });
+  await writeFile(config, JSON.stringify({ version: 1, worker: { workerId: REMOTE_WORKER, origin: `https://127.0.0.1:${workerPort}`, ...(credential ? { tokenFile } : {}), workspaceRoot,
+    mappings: [{ projectId: remoteFixture.registration.projectId, localProjectId, sourceCachePath, sourceRemote: "origin", presetIds: REMOTE_PRESETS }] } }));
+  const child = spawn(process.execPath, [currentCli, "start", ...args, "--remote-verification-config", config, "--service-mode", "--host", "127.0.0.1", "--port", String(await freePort()),
+    "--no-mcp", "--web-root", join(currentRoot, "out"), "--no-open"], { cwd: root, env: { ...env, NODE_EXTRA_CA_CERTS: join(root, "worker.crt") }, stdio: ["ignore", "pipe", "pipe"] });
+  children.add(child);
+  let output = "", result;
+  for (const stream of [child.stdout, child.stderr]) stream.setEncoding("utf8").on("data", chunk => { output = (output + chunk).slice(-OUTPUT_WINDOW); });
+  try {
+    await wait(async () => {
+      assert.equal(child.exitCode, null, "The installed worker exited before readiness.");
+      try { return JSON.parse(await readFile(join(state, "service-access.json"), "utf8")).pid === child.pid; } catch { return false; }
+    });
+    result = await action();
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    await wait(() => child.exitCode !== null || child.signalCode !== null, 15_000); children.delete(child);
+  }
+  assert.equal(child.exitCode, 0, "The installed worker drains and exits normally.");
+  const written = output + await readFile(join(state, "logs", "controller.log"), "utf8");
+  if (credential) for (const needle of [credential, credential.slice(-64)]) assert(!written.includes(needle), "The worker writes its credential nowhere.");
+  assert.deepEqual(await readdir(workspaceRoot), [], "The worker leaves no workspace.");
+  return result;
+}
+/** The request's status once `reached` accepts it. */
+const remoteStatus = (read, requestId, label, reached = status => ["completed", "cancelled"].includes(status.phase)) => wait(async () => {
+  const status = testRunValue(await read("remote_verification.get", { requestId }), `${label}: status`);
+  if (reached(status)) return status;
+  await new Promise(accept => setTimeout(accept, 200)); return null;
+}, 60_000);
+/** One keyed request of `call`, followed by `read` until the installed worker has executed it, exactly once. */
+async function remoteExecution(label, { call, read }) {
+  const { registration: { projectId }, commitSha } = remoteFixture, runs = await remoteRuns(), key = `installed-remote-${label}`;
+  const input = { projectId, workerId: REMOTE_WORKER, commitSha, presetId: "node:test" };
+  const submitted = testRunValue(await call("remote_verification.submit", input, key), `${label}: submit`), { requestId } = submitted;
+  assert.deepEqual(submitted, { requestId, ...input, phase: "pending", createdAt: submitted.createdAt });
+  assert.deepEqual(testRunValue(await call("remote_verification.submit", input, key), `${label}: replay`), submitted, `${label}: the key returns its first answer`);
+  const status = await remoteStatus(read, requestId, label);
+  assert.deepEqual([status.phase, status.attempt?.phase, status.attempt?.executedCommitSha, status.attempt?.failureKind, status.attempt?.errorCode, status.own, status.executionUncertain, status.cancellationRequested],
+    ["completed", "succeeded", commitSha, null, null, true, false, false], `${label}: the outcome`);
+  assert.deepEqual([status.report?.phase, status.report?.exitCode, status.report?.execution?.cleanup, status.report?.source?.finishCommitSha], ["succeeded", 0, "confirmed", commitSha], `${label}: the worker's evidence`);
+  const output = testRunValue(await read("remote_verification.get_logs", { requestId }), `${label}: logs`);
+  assert.deepEqual([output.requestId, output.attemptId], [requestId, status.attempt.attemptId]);
+  assert(output.logs.some(line => line.includes(REMOTE_OUTPUT)), `${label}: the output arrived`);
+  assert(!JSON.stringify(status).includes(REMOTE_OUTPUT) && !JSON.stringify(status).includes(root), `${label}: the status carries neither output nor a path of the worker`);
+  assert.deepEqual([await remoteRuns(), remoteAttempts(requestId)], [runs + 1, 1], `${label}: executed exactly once`);
+  return { requestId, status, output };
+}
+/**
+ * D3-12 in open mode: a worker listener that others can reach authenticates nobody. The start is refused, and nothing
+ * listens; with the acknowledgement it runs, for the moment of one poll, and the log says so.
+ */
+async function exposedWorkerListener() {
+  const port = await freePort(), mcpPort = await freePort([port]), config = await workerListenerConfig([port, mcpPort], { host: "0.0.0.0" });
+  const refused = await command(currentCli, ["start", "--remote-verification-config", config, "--service-mode", "--host", "127.0.0.1", "--port", String(port), "--mcp-port", String(mcpPort),
+    "--public-url", origin, "--web-root", join(currentRoot, "out"), "--no-open"]);
+  const reason = refused.stderr.trim().split("\n").at(-1);
+  assert.deepEqual([refused.code, reason.startsWith("worker_listener_open_mode_exposed: "), reason.includes("listener.acknowledgeOpenModeExposure")], [1, true, true], "The exposed start is refused by name.");
+  for (const closed of [port, mcpPort, workerPort]) await new Promise((accept, reject) => {
+    const socket = createConnection({ host: "127.0.0.1", port: closed });
+    socket.once("connect", () => { socket.destroy(); reject(new Error("A refused start listens.")); }); socket.once("error", () => accept());
+  });
+  assert.deepEqual(ownerLocks(), [false, false], "The refused start left no lock.");
+  await start(currentCli, currentRoot, undefined, [], { host: "0.0.0.0", acknowledgeOpenModeExposure: true });
+  assert.equal((await workerOperation(null, "worker.poll", { version: 2, workerId: REMOTE_WORKER })).status, 200, "The acknowledged listener answers.");
+  await stop();
+  assert((await readFile(join(directoryArgs[3], "logs", "controller.log"), "utf8")).includes("remote_verification.open_mode_exposure_acknowledged"), "The log names the acknowledged exposure.");
+  remoteEvidence.exposure = { host: "every interface", refused: "worker_listener_open_mode_exposed", listening: false, acknowledged: "starts and is logged" };
+}
+/** D3-12 in open mode: token mode's registration still holds, no credential is involved. Returns a request nobody was assigned. */
+async function remoteVerificationOpen() {
+  const { registration, registered, commitSha } = remoteFixture, client = await operationsClient("installed-remote-open", undefined);
+  try { assert.deepEqual(testRunValue(await testRunCall(client)("worker.register", registration), "open: register over MCP"), registered, "The same registration keeps its generation."); }
+  finally { await closeClient(client); }
+  assert.deepEqual(await workerOperation(storedCredential, "worker.poll", { version: 2, workerId: REMOTE_WORKER }), { status: 401, body: operationRefusal("credential_in_open_mode") });
+  await withRemoteWorker(null, () => remoteExecution("open", { call: bearerCall(undefined), read: bearerRead(undefined) }));
+  remoteEvidence.modes.open = { registered: "mcp, the generation of token mode", submitted: "api, replayed", worker: "installed process, no credential", outcome: "succeeded", executions: 1 };
+  return testRunValue(await bearerCall(undefined)("remote_verification.submit", { projectId: registration.projectId, workerId: REMOTE_WORKER, commitSha, presetId: "node:test" }), "open: an unstarted request")
+    .requestId;
+}
+/**
+ * D3-12 in better-auth: the submitter and the executor are two agents, each decided on by its own current roles.
+ * The human administrator gives the worker its executor; a worker ID authenticates nobody.
+ */
+async function remoteVerificationRoles(admin, { roleless, installationToken }) {
+  const label = "remote verification/better-auth", { registration, commitSha } = remoteFixture, { projectId } = registration;
+  const human = (operation, input, key) => admin.call(`/api/operations/${operation}`, input, key ? { "Idempotency-Key": key } : {});
+  const forbidden = reason => ({ status: 403, body: mutationRefusal(reason, "forbidden", 403) });
+  const roles = { executor: "executor", submitter: "operator", other: "operator" }, agents = {};
+  const change = async (name, verb) => {
+    const { revision } = await json(currentCli, ["role", "list", projectId]);
+    await json(currentCli, roleArgs(`role.${verb}`, { projectId, accountId: agents[name].accountId, role: roles[name], expectedRevision: revision }));
+  };
+  for (const name of Object.keys(roles)) {
+    const { accountId } = (await json(currentCli, ["account", "create", "agent"])).account;
+    agents[name] = { accountId, token: delivered(await json(currentCli, ["account", "token-issue", accountId]), accountId).token };
+    await change(name, "grant");
+  }
+  const poll = (secret, workerId = REMOTE_WORKER) => workerOperation(secret, "worker.poll", { version: 2, workerId });
+  const nothing = { status: 200, body: { version: 2, assignments: [], cancellations: [] } };
+
+  // 1. The registration. The executor role alone makes nobody this worker.
+  const asExecutor = { ...registration, accountId: agents.executor.accountId };
+  assert.deepEqual(await poll(agents.executor.token), forbidden("worker_not_registered"), `${label}: not registered yet`);
+  assert.deepEqual(await bearerCall(agents.submitter.token)("worker.register", asExecutor), forbidden("human_only"), `${label}: an agent registers no worker`);
+  for (const [input, reason, category, status] of [[registration, "worker_account_required", "invalid_request", 400], [asExecutor, "worker_executor_differs", "conflict", 409],
+    [{ ...registration, accountId: MISSING_ACCOUNT, replaceExecutor: true }, "worker_account_unavailable", "conflict", 409]]) {
+    assert.deepEqual(await human("worker.register", input), { status, body: mutationRefusal(reason, category, status) }, `${label}: ${reason}`);
+  }
+  const replaced = { ...asExecutor, replaceExecutor: true }, registerKey = "installed-remote-executor";
+  const registered = testRunValue(await human("worker.register", replaced, registerKey), `${label}: register`);
+  assert.deepEqual(registered, { ...asExecutor, generation: 2 });
+  assert.deepEqual(testRunValue(await human("worker.register", replaced, registerKey), `${label}: register replay`), registered, `${label}: the key replays the registration`);
+
+  // 2. Only the registered account polls, whatever worker ID a caller names.
+  assert.deepEqual(await poll(null), { status: 401, body: operationRefusal("credential_required") });
+  assert.deepEqual(await poll(storedCredential), { status: 401, body: operationRefusal("invalid_credential") });
+  assert.deepEqual(await poll(installationToken), { status: 401, body: operationRefusal("installation_token_in_account_mode") });
+  assert.deepEqual(await poll(agents.submitter.token), forbidden("worker_not_registered"), `${label}: another account with the right worker ID`);
+  assert.deepEqual(await poll(agents.executor.token, "unknown-worker"), forbidden("worker_not_registered"), `${label}: an unknown worker ID`);
+
+  const client = await operationsClient("installed-remote-submitter", agents.submitter.token), submitter = testRunCall(client), other = bearerCall(agents.other.token);
+  try {
+    // 3. A role withdrawn from either side leaves the request without an assignment.
+    const input = { projectId, workerId: REMOTE_WORKER, commitSha, presetId: "node:test:hold" };
+    const held = testRunValue(await submitter("remote_verification.submit", input), `${label}: submit`).requestId;
+    for (const name of ["executor", "submitter"]) {
+      await change(name, "revoke");
+      assert.deepEqual(await poll(agents.executor.token), nothing, `${label}: no assignment without the role of the ${name}`);
+      await change(name, "grant");
+    }
+    assert.equal(remoteAttempts(held), 0, `${label}: nothing was assigned`);
+    const hidden = { status: 404, body: operationRefusal("resource_not_found", "not_found", 404, "none") };
+    for (const requestId of [held, MISSING_TOKEN]) assert.deepEqual(await bearerRead(roleless)("remote_verification.get", { requestId }), hidden, `${label}: without a role an existing and a missing request answer alike`);
+
+    // 4. With both roles back the installed worker takes the waiting request; its submitter alone cancels it.
+    await withRemoteWorker(agents.executor.token, async () => {
+      const running = await remoteStatus(submitter, held, label, status => status.attempt?.phase === "running");
+      for (const refused of [await other("remote_verification.cancel", { requestId: held }), await human("remote_verification.cancel", { requestId: held })]) {
+        assert.deepEqual(refused, forbidden("not_submitter"), `${label}: neither another submitter nor an administrator cancels it`);
+      }
+      assert.equal(testRunValue(await submitter("remote_verification.cancel", { requestId: held }, "installed-remote-cancel"), `${label}: cancel`).cancellationRequested, true);
+      const ended = await remoteStatus(submitter, held, label);
+      assert.deepEqual([ended.phase, ended.attempt.phase, ended.attempt.attemptId, ended.report.execution.cleanup, ended.executionUncertain],
+        ["cancelled", "cancelled", running.attempt.attemptId, "confirmed", false], `${label}: the worker ended the run`);
+      const { requestId, status, output } = await remoteExecution("better-auth", { call: submitter, read: submitter });
+      const seen = testRunValue(await other("remote_verification.get", { requestId }), `${label}: another operator reads`);
+      assert.deepEqual([seen.own, seen.attempt], [false, status.attempt], `${label}: the same outcome, not its own request`);
+      assert.deepEqual(testRunValue(await other("remote_verification.get_logs", { requestId }), `${label}: another operator's logs`), output);
+      const foreign = { version: 2, workerId: REMOTE_WORKER, report: { attemptId: status.attempt.attemptId, localRunId: "foreign-run", sequence: 1, phase: "preparing", logs: [] } };
+      assert.deepEqual(await workerOperation(agents.other.token, "worker.report", foreign), forbidden("permission_denied"), `${label}: only the executor reports`);
+    });
+  } finally { await closeClient(client); }
+  for (const { accountId } of Object.values(agents)) await json(currentCli, ["account", "disable", accountId]);
+  assert.deepEqual(await poll(agents.executor.token), { status: 401, body: operationRefusal("invalid_credential") }, `${label}: a disabled account's worker`);
+  remoteEvidence.modes["better-auth"] = { registered: "api, human admin, replayed, generation 2 with the replaced executor", submitted: "mcp, agent with the operator role, replayed",
+    worker: "installed process, token of an agent with the executor role", outcome: "succeeded", executions: 1,
+    registrationRefusals: ["human_only", "worker_account_required", "worker_executor_differs", "worker_account_unavailable"],
+    pollRefusals: ["credential_required", "invalid_credential", "installation_token_in_account_mode", "worker_not_registered"],
+    withdrawnRole: { executor: "no assignment", submitter: "no assignment" }, cancel: { submitter: "cancelled, cleanup confirmed", others: "not_submitter" }, foreignReport: "permission_denied", withoutRole: "resource_not_found" };
+}
 /**
  * D3-7, the roles of a project's test runs in better-auth: three new agents (none, reader, operator on this project),
  * the signed-in human admin over the cookie and the local operator over the CLI. A caller without a role cannot tell a
@@ -3456,24 +3686,23 @@ async function tokenLifecycle(admin, humanId) {
   const auditMark = tokenAudit(agent.id).length, threads = threadsBy(agent.id), history = historyWatermark(), usage = credentialUsage(agent.id);
   assert.deepEqual(activeCredentials(agent.id), [T0.id], "The role agent holds exactly its one token from the operator.");
   // 1. Refusals before any effect: no account, a human, a disabled agent, tokens the account does not hold, malformed
-  // input, an agent caller and a worker credential. Nothing is written, retained or audited.
+  // input, an agent caller and a revoked credential. Nothing is written, retained or audited.
   const before = tokenState();
   const one = sql => observe(db => db.prepare(sql).get())?.id;
   const disabledAgent = one("SELECT id FROM remote_principals WHERE kind='agent' AND status='revoked' ORDER BY id LIMIT 1");
-  const workerPrincipal = one("SELECT id FROM remote_principals WHERE kind='worker' ORDER BY id LIMIT 1");
-  const workerCredential = one("SELECT id FROM principal_credentials WHERE kind='worker_token' ORDER BY id LIMIT 1");
+  // D3-12: nothing creates a worker principal or a worker token any more; the unit tests keep their refusals.
+  assert.equal(one("SELECT id FROM remote_principals WHERE kind='worker' LIMIT 1") ?? one("SELECT id FROM principal_credentials WHERE kind='worker_token' LIMIT 1"), undefined, "No worker holds an identity of its own.");
   const ownerCredential = one("SELECT id FROM principal_credentials WHERE kind='owner_session' ORDER BY id LIMIT 1");
   const otherToken = observe(db => db.prepare("SELECT id FROM principal_credentials WHERE principal_id=? AND kind='agent_token' ORDER BY id LIMIT 1").get(otherAgentId))?.id;
-  assert(disabledAgent && workerPrincipal && workerCredential && otherToken, "The fixture holds a disabled agent, a worker with its credential, and another agent's token.");
+  assert(disabledAgent && otherToken, "The fixture holds a disabled agent and another agent's token.");
   assert.equal(Boolean(ownerCredential), !fresh, "Only the upgraded lane holds a former owner session.");
   mark("token-refusals-recipient");
   for (const [accountId, expected, what] of [[MISSING_ACCOUNT, accountNotFound, "a missing account"], [OPERATOR, accountNotFound, "the reserved operator"],
-    [workerPrincipal, accountNotFound, "a worker principal"], [humanId, invalidTokenRecipient, "a human"], [disabledAgent, accountDisabled, "a disabled agent"]]) {
+    [humanId, invalidTokenRecipient, "a human"], [disabledAgent, accountDisabled, "a disabled agent"]]) {
     assert.deepEqual(await call("account.token_issue", { accountId }), { status: expected.error.status, body: expected }, `No token is issued to ${what}.`);
   }
   const revokeRefusals = [[MISSING_ACCOUNT, T0.id, "a missing account"], [agent.id, MISSING_TOKEN, "an unknown token"], [agent.id, otherToken, "another account's token"],
-    [otherAgentId, T0.id, "the token under another account"], [agent.id, workerCredential, "a worker credential"], [workerPrincipal, workerCredential, "a worker credential under its worker"],
-    [humanId, ownerCredential ?? MISSING_TOKEN, "a human account"]];
+    [otherAgentId, T0.id, "the token under another account"], [humanId, ownerCredential ?? MISSING_TOKEN, "a human account"]];
   if (ownerCredential) revokeRefusals.push([agent.id, ownerCredential, "a former owner session"]);
   mark("token-refusals-revoke");
   for (const [accountId, tokenId, what] of revokeRefusals) {
@@ -3490,18 +3719,18 @@ async function tokenLifecycle(admin, humanId) {
   for (const input of [{ accountId: agent.id }, { accountId: agent.id, tokenId: "not-a-token" }, { accountId: agent.id, tokenId: UPPERCASE_TOKEN }, { accountId: agent.id, tokenId: T0.id, label: "x" }]) {
     revokeInputReasons.push(assertInvalidTokenInput(await call("account.token_revoke", input), `account.token_revoke ${Object.keys(input).join(",")}`));
   }
-  // Agents never administer tokens, not even their own; a worker credential authenticates no token operation anywhere.
+  // Agents never administer tokens, not even their own; a revoked credential authenticates no token operation anywhere.
   // On the worker listener an excluded operation is operation_not_found before any credential is read
-  // (operations-http.ts: the path names no operation of that listener), for a worker credential, an agent token
-  // and no credential alike; the worker credential itself is refused there as invalid_credential in better-auth mode.
+  // (operations-http.ts: the path names no operation of that listener), for a revoked credential, an agent token
+  // and no credential alike; the revoked credential itself is refused there as invalid_credential in better-auth mode.
   mark("token-refusals-agent-and-worker");
   const asAgent = bearerCall(T0.token), notServed = { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") };
-  assert.deepEqual(await workerOperation(storedWorker, "session.describe"), denied, "The worker credential does not authenticate on the worker listener.");
+  assert.deepEqual(await workerOperation(storedCredential, "session.describe"), denied, "A revoked credential does not authenticate on the worker listener.");
   for (const [id, input] of [["account.token_issue", { accountId: agent.id }], ["account.token_revoke", { accountId: agent.id, tokenId: T0.id }]]) {
     assert.deepEqual(await asAgent(id, input, `${issueKey}-agent`), { status: 403, body: mutationRefusal("human_only", "forbidden", 403) }, `An agent cannot call ${id}, even on its own account.`);
-    const viaApi = await bearerCall(storedWorker)(id, input, `${issueKey}-worker`);
-    assert.deepEqual([viaApi.status, viaApi.body.error.category, viaApi.body.error.effect], [401, "unauthenticated", null], `A worker credential does not authenticate ${id} on the API.`);
-    for (const secret of [storedWorker, T0.token, undefined]) {
+    const viaApi = await bearerCall(storedCredential)(id, input, `${issueKey}-worker`);
+    assert.deepEqual([viaApi.status, viaApi.body.error.category, viaApi.body.error.effect], [401, "unauthenticated", null], `A revoked credential does not authenticate ${id} on the API.`);
+    for (const secret of [storedCredential, T0.token, undefined]) {
       assert.deepEqual(await workerOperation(secret, id, input, { "Idempotency-Key": `${issueKey}-worker` }), notServed, `The worker listener never serves ${id}.`);
     }
   }
@@ -4680,8 +4909,8 @@ try {
   /**
    * The same account token in better-auth, where it belongs. Its account holds no account grant and no live legacy
    * grant. The operations API names the agent account, and knowledge.task on the API and /mcp/operations answers like a
-   * missing project (D3-2b), and so does knowledge.attachment_policy (D3-2c). Its legacy MCP session lists no Knowledge
-   * tool and answers all 37 legacy Knowledge operations as unknown tools, and the retired route answers them 404 (D3-3b).
+   * missing project (D3-2b), and so does knowledge.attachment_policy (D3-2c). Its legacy MCP session serves no tool
+   * methods, so none of the 37 legacy Knowledge operations is reachable there, and the retired route answers them 404 (D3-3b).
    * A failed connection, a protocol error or a rejected call is not a denial and fails the step.
    */
   const betterAuthAgentWithoutGrant = async ({ token, accountId }, label) => {
@@ -4694,7 +4923,7 @@ try {
     const operationsKnowledgeTask = await knowledgeChecks.taskRead(`${label}: a credential without a role`, token, { projectId: knowledge.id, taskId: task.value.id, visible: false });
     const operationsAttachmentPolicy = await knowledgeChecks.attachmentPolicyRead(`${label}: a credential without a role`, token, { projectId: knowledge.id, visible: false });
     await knowledgeChecks.legacySurface(`${label}: legacy agent`, { client: await connect(token), call: legacyKnowledgeCall(token), authority: "agent", projectId: knowledge.id });
-    return { accountId, operationsActor: "agent", operationsKnowledgeTask, operationsAttachmentPolicy, legacyKnowledge: "retired (404 route, unknown tools, project unchanged)",
+    return { accountId, operationsActor: "agent", operationsKnowledgeTask, operationsAttachmentPolicy, legacyKnowledge: "retired (404 route, no tool methods, project unchanged)",
       knowledge: "retired route: 404 not_found",
       legacyRetired: `${RETIRED_LEGACY_KNOWLEDGE.length} operations refused on both`, accountGrants: 0, liveLegacyGrants: 0 };
   };
@@ -4897,24 +5126,62 @@ try {
       // mode (D3-1c), once the provider is configured; see account-tokens-refused-in-token-mode-and-agent-denied-without-grant-in-better-auth.
     });
   }
-  await step("worker-installed-stored-credential-token-mode", async () => {
-    const repo = join(root, "worker-registration"); await mkdir(repo);
-    const gitEnv = { ...env, GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@invalid.test", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@invalid.test" };
-    for (const args of [["init", "-b", "main"], ["commit", "--allow-empty", "-m", "worker fixture"]]) await bounded("git", args, { cwd: repo, env: gitEnv });
-    // D3-3b: the operator creates the worker's project with its registration under the controller lock (the legacy
-    // POST /api/projects is retired); the worker binds the registration.
+  await step("worker-registered-and-verified-token-mode", async () => {
+    const { repo, commitSha: executedCommit } = await remoteRepository();
     const created = await json(currentCli, ["projects", "create", "--name", "Worker fixture", "--repository", repo, "--port", String(await freePort()), "--preset", "none"]);
-    const local = { id: projectWithRegistration(created, "Worker fixture") };
-    const tokenFile = join(root, "worker-token"), provision = join(root, "worker-provision.json");
-    await writeFile(provision, JSON.stringify({ project: { id: "worker-fixture", name: "Worker fixture", sourceRemote: "origin" }, worker: { id: "worker-fixture", name: "Worker fixture" },
-      localProjectId: local.id, presetIds: ["node:test"], callerPrincipalIds: [oldAgent.id], workerTokenFile: tokenFile }));
-    // The installation token provisions the worker for the agent account (owner sessions are retired).
-    await json(currentCli, ["remote-verification", "provision", "--file", provision], installationEnv);
-    storedWorker = (await readFile(tokenFile, "utf8")).trim(); secretValues.add(storedWorker);
-    await start(); await operationWorker("token", installation.token); await stop();
+    projectWithRegistration(created, "Worker fixture");
+    const { projectId } = created.project, workerId = REMOTE_WORKER, commitSha = "a".repeat(40), presetId = "node:test";
+    // D3-12: the running controller alone registers a worker; the removed commands answer with their replacement and write nothing.
+    const register = ["worker", "register", projectId, "--worker", workerId, "--name", "Installed worker", ...REMOTE_PRESETS.flatMap(id => ["--preset", id]), "--idempotency-key", "installed-worker-register"];
+    const submit = ["remote-verification", "submit", projectId, "--worker", workerId, "--commit", commitSha, "--preset", presetId, "--idempotency-key", "installed-remote-submit"];
+    for (const args of [register, submit]) assert.equal((await refusal(currentCli, args)).error.reason, "controller_unavailable");
+    for (const [args, answer] of REMOVED_REMOTE_COMMANDS) {
+      const removed = await command(currentCli, args);
+      assert.deepEqual([removed.code, removed.stdout, removed.stderr.trim().split("\n").at(-1)], [1, "", answer], `${args.slice(0, 2).join(" ")} is removed`);
+    }
+    remoteEvidence.removedCommands = REMOVED_REMOTE_COMMANDS.map(([args]) => args.slice(0, 2).join(" "));
+    const installed = await remoteWorkerInstallation(repo);
+    await start(); await operationWorker("token", installation.token);
+    const registration = { projectId, workerId, name: "Installed worker", presetIds: REMOTE_PRESETS }, api = bearerCall(installation.token);
+    const registered = await json(currentCli, register);
+    assert.deepEqual(registered, { ...registration, accountId: null, generation: 1 });
+    assert.deepEqual(await json(currentCli, register), registered, "The key replays the registration.");
+    assert.deepEqual(testRunValue(await api("worker.register", registration), "token: register over the API"), registered, "The installation registers it again without a new generation.");
+    assert.deepEqual(await api("worker.register", { ...registration, accountId: MISSING_ACCOUNT }), { status: 400, body: mutationRefusal("worker_account_not_supported", "invalid_request", 400) });
+    remoteFixture = { registration, registered, commitSha: executedCommit, installation: installed };
+    // The protocol by hand. The worker presents the installation token on its own listener.
+    const poll = (secret = installation.token) => workerOperation(secret, "worker.poll", { version: 2, workerId });
+    const report = body => workerOperation(installation.token, "worker.report", { version: 2, workerId, report: { localRunId: "installed-run", logs: [], ...body } });
+    assert.deepEqual(await poll(), { status: 200, body: { version: 2, assignments: [], cancellations: [] } });
+    assert.deepEqual(await poll(null), { status: 401, body: operationRefusal("credential_required") });
+    assert.deepEqual(await poll(storedCredential), { status: 401, body: operationRefusal("credential_not_accepted_here") });
+    const request = await json(currentCli, submit), { requestId } = request;
+    assert.deepEqual([request.phase, request.projectId, request.workerId, request.commitSha, request.presetId], ["pending", projectId, workerId, commitSha, presetId]);
+    assert.equal((await json(currentCli, submit)).requestId, requestId, "The key replays the submission.");
+    const delivered = await poll(), [assignment] = delivered.body.assignments, { attemptId } = assignment;
+    assert.deepEqual(assignment, { projectId, workerId, commitSha, presetId, requestId, attemptId });
+    assert.deepEqual((await poll()).body.assignments, [assignment], "A lost answer is delivered again.");
+    for (let index = 0; index < 2; index++) assert.deepEqual(await report({ attemptId, sequence: 1, phase: "preparing" }), { status: 200, body: { version: 2, acceptedSequence: 1 } });
+    assert.equal((await json(currentCli, ["remote-verification", "cancel", requestId])).cancellationRequested, true);
+    assert.deepEqual((await poll()).body.cancellations, [attemptId]);
+    assert.equal((await report({ attemptId, sequence: 2, phase: "cancelled" })).status, 200);
+    const ended = await json(currentCli, ["remote-verification", "status", requestId]);
+    assert.deepEqual([ended.phase, ended.attempt.phase, ended.own, ended.executionUncertain], ["cancelled", "cancelled", true, false]);
+    assert.deepEqual((await json(currentCli, ["remote-verification", "logs", requestId])).logs, []);
+    remoteEvidence.protocol = { mode: "token", delivery: "one assignment, delivered again after a lost answer", report: "a repeated report is accepted once", ended: ended.phase,
+      refused: ["no credential", "a revoked credential", "offline registration and submission"] };
+    // The installed worker process executes a request submitted over MCP; the CLI prints what the API reads.
+    const client = await operationsClient("installed-remote-token", installation.token);
+    try {
+      const executed = await withRemoteWorker(installation.token, () => remoteExecution("token", { call: testRunCall(client), read: bearerRead(installation.token) }));
+      assert.deepEqual((await json(currentCli, ["remote-verification", "status", executed.requestId])).attempt, executed.status.attempt);
+      assert.deepEqual(await json(currentCli, ["remote-verification", "logs", executed.requestId]), executed.output);
+    } finally { await closeClient(client); }
+    remoteEvidence.modes.token = { registered: "cli-socket, replayed; api, same generation", submitted: "mcp, replayed", worker: "installed process, installation token", outcome: "succeeded", executions: 1 };
+    await stop();
   });
   await step("community-open-mode-without-provider", async () => {
-    await json(currentCli, ["auth", "mode", "set", "open"]); await operationOffline("open"); await start();
+    await json(currentCli, ["auth", "mode", "set", "open"]); await operationOffline("open"); await exposedWorkerListener(); await start();
     await operationApi("open"); await operationSocket("open");
     // D3-1e: the anonymous legacy session of open mode is the installation's, without identity or project reads.
     const anonymousLegacy = await connect(null);
@@ -4929,7 +5196,11 @@ try {
     assert.equal(cookieRefused.status, 401); assert.deepEqual(cookieRefused.body, operationRefusal("credential_in_open_mode"));
     matrixCell("api-cookie", "open", null, "api", "credential_in_open_mode", "community-open-mode-without-provider");
     const anonymous = await bearerProbe(sessionURL()); await anonymous.arrayBuffer(); assert.equal(anonymous.status, 200);
+    const unstarted = await remoteVerificationOpen();
     await stop(); await json(currentCli, ["auth", "mode", "set", "token"]);
+    // Whoever could act as the installation in open mode may not be able to in the next one.
+    assert.equal(observe(db => db.prepare("SELECT phase FROM remote_verification_requests WHERE id=?").get(unstarted).phase), "cancelled", "Another mode cancels the installation's request that no worker has.");
+    remoteEvidence.modeChange = { from: "open", to: "token", pendingRequestOfTheInstallation: "cancelled" };
   });
   /**
    * D3-1d, operator-first enrollment with the real provider, while the controller is stopped. The provider is
@@ -5236,16 +5507,14 @@ try {
     // D3-1e: its legacy session (better-auth) serves no identity or project read; project.list of the same credential
     // on the operations surface releases nothing (no role), and its resources only the root.
     await legacyProjectReadsRemoved("mcp-legacy/better-auth agent", old, { installation: false });
-    // D3-2b and D3-2c: the same session keeps only the project archive, restore and link operations, which Knowledge
-    // authorization refuses it.
+    // D3-2b, D3-2c and D3-3b: nor any Knowledge operation, by route or by tool.
     await knowledgeChecks.legacySurface("mcp-legacy/better-auth agent", { client: old, call: legacyKnowledgeCall(currentAgentCredential.token), authority: "agent", projectId: knowledge.id });
     assert.deepEqual(await bearerRead(currentAgentCredential.token)("project.list", { limit: 50 }), { status: 200, body: { items: [], nextCursor: null } });
-    const names = (await old.listTools()).tools.map(tool => tool.name);
-    for (const name of ["get_runtime_logs", "get_project_storage", "get_server_capacity", "get_test_queue"]) assert(!names.includes(name));
     await old.close(); clients.splice(clients.indexOf(old), 1);
   });
   // The human admin of the token step stays signed in: the provider limits sign-ins, so no further login here.
   await step("test-run-roles-cancel-takeover-and-queue", () => testRunRoles(tokenAdmin, { registrationId: project.id, projectId: project.projectId, worktreePath: repo }));
+  await step("remote-verification-by-role-with-an-installed-worker", () => remoteVerificationRoles(tokenAdmin, { roleless: currentAgentCredential.token, installationToken: installation.token }));
   /**
    * The legacy stdio launcher and client configuration shapes, with `token` (the installation token in token mode,
    * since the scoped runtime credential it used is retired with owner sponsorship). Its own step, inside the diagnostics.
@@ -5263,9 +5532,9 @@ try {
         AGENT_MCP_SECRETS_FILE: secrets, WORKTREE_SWITCHER_MCP_HEADER_FILE: headers, BROWSER: "false",
         npm_config_cache: join(root, "proxy-npm-cache"), npm_config_userconfig: join(root, "empty-npmrc"), npm_config_globalconfig: join(root, "empty-global-npmrc") }, stderr: "pipe" });
       await proxy.connect(transport);
-      // D3-1e, D3-7, D3-8a and D3-9: the frozen launcher reaches the legacy session, where only remote verification is left.
-      assert((await proxy.listTools()).tools.some(tool => tool.name === "get_remote_verification"));
-      for (const name of ["list_projects", "get_test_queue", "get_server_capacity", "dev_vault"]) {
+      // D3-1e, D3-7, D3-8a and D3-9: the frozen launcher reaches the legacy session, which lists no tool since D3-12.
+      assert.deepEqual((await proxy.listTools()).tools, []);
+      for (const name of ["submit_remote_verification", "get_remote_verification", "list_projects", "get_test_queue", "get_server_capacity", "dev_vault"]) {
         const removed = await proxy.callTool({ name, arguments: {} });
         assert.deepEqual([removed.isError, removed.content], [true, [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }]]);
       }
@@ -5892,7 +6161,7 @@ try {
   const boundary = tokenEvidence.modeBoundary.at(-1);
   assert.equal(boundary.tokenMode.tokens.length, 3, "The lane agent's token and both new agents' tokens were refused in token mode.");
   assert.deepEqual([boundary.betterAuth.accountId, boundary.betterAuth.operationsKnowledgeTask, boundary.betterAuth.operationsAttachmentPolicy, boundary.betterAuth.knowledge,
-    boundary.betterAuth.legacyKnowledge], [oldAgent.id, "resource_not_found", "resource_not_found", "retired route: 404 not_found", "retired (404 route, unknown tools, project unchanged)"]);
+    boundary.betterAuth.legacyKnowledge], [oldAgent.id, "resource_not_found", "resource_not_found", "retired route: 404 not_found", "retired (404 route, no tool methods, project unchanged)"]);
   assert.equal(boundary.tokenMode.installation.operationsAttachmentPolicy, "served (api, mcp)", "The installation token read the attachment policy on both operations surfaces.");
   for (const mode of ["open", "token"]) for (const surface of ["unix", "cli-socket", "cli-offline", "worker-tls", "mcp", "api-bearer"]) {
     assert(accountEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} account and token refusals`);
@@ -5987,6 +6256,13 @@ try {
     assert(backupEvidence[surface].some(entry => entry.mode === mode), `${surface}/${mode}: the backup operations are refused`);
     assert(workerRecoveryEvidence[surface].some(entry => entry.mode === mode), `${surface}/${mode}: the worker recovery operations are served offline alone`);
   }
+  // D3-12: an installed worker executed one request in every mode, once each across all its restarts.
+  assert.deepEqual(Object.keys(remoteEvidence.modes).sort(), ["better-auth", "open", "token"], "The installed worker ran in every mode.");
+  assert.equal(await remoteRuns(), 3, "No request was executed again.");
+  assert(remoteEvidence.removedCommands && remoteEvidence.protocol && remoteEvidence.exposure && remoteEvidence.modeChange, "The remaining remote verification evidence was collected.");
+  for (const mode of ["open", "token", "better-auth"]) for (const listener of ["api", "mcp", "unix", "worker"]) {
+    assert(remoteEvidence.notServed.some(entry => entry.listener === listener && entry.mode === mode), `${listener}/${mode}: what the listener does not serve is refused by name`);
+  }
   // D3-8b: the event stream ran for every kind of caller and is offered on the API listener alone.
   assert.deepEqual(eventEvidence.installation.map(entry => entry.mode).sort(), ["open", "token"], "The installation subscribed in open and token mode.");
   assert(eventEvidence.accounts, "The accounts subscribed in better-auth.");
@@ -6028,7 +6304,8 @@ try {
     roles: roleEvidence,
     provider: { ...providerEvidence, operations: ["account.enroll", "account.recover"], retiredCommands: ["auth provider enroll", "auth provider recover"] },
     tokens: { ...tokenEvidence, delivered: issuedTokens.length, removedIssuers: "identity issue-agent-token, revoke-token, issue-runtime-credential, rotate-runtime-credential",
-      workers: "remote-verification provision and the worker-only revoke stay as they are (D3-12)" },
+      workers: "none: a worker presents the installation token or an agent account's token (D3-12)" },
+    remoteVerification: { tools: [...REMOTE_TOOLS, WORKER_REGISTER_TOOL], workerListenerOnly: WORKER_PROTOCOL, cli: "remote-verification submit|status|logs|cancel, worker register", ...remoteEvidence },
     coordination: { ...coordinationEvidence, secretForm: "wcs_<session ID>_<64 hex>, never reported", cli: "session open|renew|close over the private socket" },
     durationMs: steps.reduce((sum, entry) => sum + (entry.ms ?? 0), 0) };
   const evidenceText = JSON.stringify(snapshot);

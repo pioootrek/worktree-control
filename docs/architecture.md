@@ -363,6 +363,17 @@ the queued revision. The status digest describes bounded Git status records, not
 file contents: edits restored between observations, ignored inputs, environment,
 and external services remain outside this source-attribution guarantee.
 
+Remote verification has a broker side and a worker side. On the integration
+branch the broker is an application module behind the operations registry
+(D3-12): the API, MCP, socket and worker listeners call the same operations,
+and the SQLite store keeps requests, attempts, reports and worker
+registrations. The worker is an outbound loop. It calls `worker.poll` and
+`worker.report` on the broker's worker listener, runs an assignment through the
+existing finite queue and keeps its receipts in its own database. An assignment
+is decided in one admitted phase on the executor's and the submitter's current
+grants. The [contract](authorization-contract.md#remote-verification-and-the-worker-protocol-d3-12)
+holds the rules.
+
 Remote-worker preparation may explicitly enable a worker-local pinned pnpm 11
 policy for trusted exact-SHA repositories. Its cancellable Git/setup subprocesses
 use the same owned-process-group adapter, shared Git admission and finite queue
@@ -381,8 +392,9 @@ slots and the source cache. Same-boot or insufficient evidence stays blocked.
 The finite queue rechecks retained-path exclusions before work, even without
 remote configuration. This operation uses the existing singleton connection and
 locks; it adds no process signalling, database owner or report protocol.
-See the [remote verification setup contract](remote-verification-plan.md) for
-commands, proof assumptions, retained artifacts and remaining acceptance gates.
+See the [remote verification guide](remote-verification-plan.md#connect-a-worker-integration-branch)
+for setup, commands, proof assumptions, retained artifacts and remaining
+acceptance gates.
 
 The production authentication bootstrap owns one lazy provider composition.
 Protected administration and the internal browser preparation method share its
@@ -1240,18 +1252,18 @@ migration remain release gates. The five historical factor negatives remain visi
 
 ### Upgrade marker, schema step 50 (integration branch only)
 
-On `integration/auth-unification`, steps 50 through 61 apply by default.
+On `integration/auth-unification`, steps 50 through 63 apply by default.
 They may change until the release candidate. Treat any database migrated by
 an unreleased build as disposable.
 
-`SUPPORTED_SCHEMA_VERSION` is 61. It sets the default schema target and
+`SUPPORTED_SCHEMA_VERSION` is 63. It sets the default schema target and
 recognition ceiling.
 `initializeSchema`, `inspectSchema`, the owned database, offline fence
 maintenance, the quarantine, the upgrade and backup manifest validation take an
 optional target or ceiling that defaults to it. Each target and ceiling passes
-through `schemaTarget`, which accepts 49 to 61 and refuses 62 and above,
+through `schemaTarget`, which accepts 49 to 63 and refuses 64 and above,
 whichever alias, re-export or wrapper passes the value. The provisional switch
-of earlier integration builds is gone. Explicit lower targets (49 to 60)
+of earlier integration builds is gone. Explicit lower targets (49 to 62)
 remain for the steps themselves and for versioned test fixtures and snapshots.
 
 `schemaTarget` also refuses any value below `SECURITY_FENCE_SCHEMA_VERSION`
@@ -1353,8 +1365,7 @@ enforce this:
 
 - An `INSERT` that brings a stamp of its own is refused. After every other
   `INSERT`, a trigger advances the clock and stamps both columns of the new row.
-  So the writers (project registration and remote provisioning), which do not
-  know these columns, still get a fresh incarnation. Each row of a multi-row
+  So writers that do not know these columns, such as project registration, still get a fresh incarnation. Each row of a multi-row
   `INSERT` gets its own advance. A row deleted and created again with the same
   ID gets a new, larger one, including through `INSERT OR REPLACE` on any unique
   key, whatever `recursive_triggers` says. The insert's own `changes` and
@@ -1449,9 +1460,10 @@ malformed, behind a stamp, or at its maximum) refuses with
 `security_fence_recovery_required` and rolls back everything, schema steps
 included. At target 49 the quarantine runs exactly the statements it ran
 before step 50; target 50 adds only the marker reset. The default target is the
-supported schema 62, so a default resume also runs this mapping quarantine,
+supported schema 63, so a default resume also runs this mapping quarantine,
 deletes every account grant (step 52), invalidates every idempotency record
-(step 53) and releases every active claim slot (step 60). The explicit offline upgrade lists step
+(step 53), releases every active claim slot (step 60) and revokes every remote
+worker (step 63). The explicit offline upgrade lists step
 51 among its structural steps, and at target 51 and above its plan carries the
 project mapping acts.
 
@@ -1740,9 +1752,10 @@ unrelated worker or credential may itself have ID `operator`. A forbidden
 binding fails with `reserved_operator_principal`.
 SQLite guards also protect the row against replacement, revocation and
 deletion and reject references from credentials, provider subjects, roles,
-grants, memberships, leases, workers and requester records. In particular,
-the legacy remote verification service uses `requested_by` for replay and
-cancellation, so the reserved author cannot occupy that column. A project
+grants, memberships, leases, workers and requester records. Through step 62
+this covers `remote_verification_requests.requested_by`, which the earlier
+remote service used for replay and cancellation. Step 63 drops those two
+guards, because the local operator may submit a remote verification. A project
 role named `operator` remains available to real accounts.
 The [operator plan](auth-phase-p-operator-plan.md)
 distinguishes historical authorship, live local authority and trusted
@@ -2049,6 +2062,35 @@ and does not keep one open.
 The callback that checks authority before a run starts lives only in the
 controller process. An origin without it cannot start work.
 
+### Remote worker registrations, schema step 63 (integration branch only)
+
+Step 63 changes structure only and keeps every row. It is provisional until the
+release candidate. It rebuilds three tables and adds one:
+
+- `remote_workers` gains the executor account (NULL for the installation), the
+  generation, and who registered the worker and when. A worker of an earlier
+  release keeps its principal and has generation 0 until an administrator
+  registers it.
+- `remote_verification_requests.project_id` names a project. The remote identity
+  of an old request moves to `identity_project_id`; exactly one of the two is
+  set. A request without a mapped project is visible to full authority only.
+- `remote_verification_attempts` gains the generation of the registration the
+  attempt was assigned under, NULL for an old attempt.
+- `remote_worker_projects` holds the projects and presets of a worker. It is
+  covered by the security fence.
+
+The guards that kept the reserved `operator` author out of
+`remote_verification_requests.requested_by` are dropped. The grant tables of
+earlier releases stay as data and nothing reads them. A fence quarantine revokes
+every worker and advances the generation of each registered one, so no restored
+registration or assignment works. Registering a revoked worker again drops its
+other projects. The migration is in
+`remote-registration-migration.ts`.
+
+At every controller start, an attempt in phase `preparing` or `running`, or one
+left by an earlier release, becomes `uncertain`. An assignment without a report
+stays assigned under its generation and is delivered again.
+
 ### Agent token replacement (integration branch only)
 
 The [agent token operations](authorization-contract.md#agent-tokens-d3-1c)
@@ -2326,7 +2368,7 @@ the backup's schema ceiling (`createControllerBackup`'s optional
 `schemaCeiling`), so the backup recognises exactly the schemas the run
 recognises; a test run at a lower target cannot back up a newer source.
 Without the option every backup keeps the supported ceiling. Omitted, `target`
-is the supported schema 62. The commands use this default, and a step-62
+is the supported schema 63. The commands use this default, and a step-63
 database whose marker a resume set to `pending` is its ordinary
 source, beside the released 49.
 
@@ -2370,9 +2412,9 @@ The admission check then reads the following in order.
 1. The fence. Fence refusals (`security_fence_establishment_required`,
    `security_fence_recovery_required`) take precedence over the upgrade.
    A fresh, initialising database the fence accepts is admitted.
-2. The schema version must equal the target (the supported 61) and the upgrade
+2. The schema version must equal the target (the supported 63) and the upgrade
    marker must be `complete`; otherwise `UpgradeError("upgrade_required",
-   "upgrade inspect", false, "upgrade_needed")`. A schema-62 database without a
+   "upgrade inspect", false, "upgrade_needed")`. A schema-63 database without a
    marker row is corrupt and gets `validateDatabase`'s refusal, which ownership
    gave already.
 
@@ -2382,7 +2424,7 @@ keep working on a database that needs the upgrade):
 | Opening | Class |
 | --- | --- |
 | Controller start (`openControllerStore`), service install's pre-bootstrap (`openCurrentControllerStore`) | ordinary |
-| Offline `auth` status, token and mode; `auth provider`; `identity`; `knowledge execute-import`; `project` and `doctor`; `config mcp`; `remote-verification` provision, revoke-token and reconcile; `transfer`; the sandbox (fresh) | ordinary, through `SqliteStateStore` |
+| Offline `auth` status, token and mode; `auth provider`; `identity`; `knowledge execute-import`; `project` and `doctor`; `config mcp`; `remote-verification reconcile`; `transfer`; the sandbox (fresh) | ordinary, through `SqliteStateStore` |
 | `remote-verification inspect` (`openRemoteRecoveryInspection`) | ordinary, inspection-only owner |
 | `auth fence inspect`, `establish`, `resume` | maintenance |
 | `upgrade inspect`, `apply` | maintenance |
@@ -2809,7 +2851,7 @@ per displayed name.
 
 This section describes `integration/auth-unification`, not a release. The acts
 run through the mounted `upgrade` commands. The authority domain needs target
-52 or more. The supported version is 60. The code is in `authority-upgrade-acts.ts` (the pass, the review and
+52 or more. The supported version is 63. The code is in `authority-upgrade-acts.ts` (the pass, the review and
 the act kinds) and `authority-reset.ts` (the reset statements it shares with
 the quarantine), under `src/server/infrastructure/sqlite/`.
 
@@ -3031,7 +3073,7 @@ NUL-free value, made absolute. Only the fence command calls the composition
 (`schema-entry-points.test.ts`). It shares the one implementation of
 `maintainSqliteSecurityFence`, which keeps its synchronous signature and
 behaviour for inspect and resume. At the supported target a non-fresh source
-reaches schema 62 with the upgrade marker `pending`. Every fence result carries
+reaches schema 63 with the upgrade marker `pending`. Every fence result carries
 `nextStep`. A trusted fence normally leads to `upgrade inspect`. A reserved
 ID collision requires a reviewed migration first, even on a trusted source.
 Establishment follows this order:

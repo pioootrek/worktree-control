@@ -23,7 +23,7 @@ modules still share the facade's lifecycle dependencies.
 | Runtime start/stop/switch or TLS | `src/server/modules/runtime/` and shared `lifecycle/` | `src/features/projects/` for start, stop and switch, `src/features/configuration/tls-section.tsx` for TLS | `pnpm test src/server/control-service-capacity.test.ts src/server/control-service-agent.test.ts src/server/modules/lifecycle` |
 | Test-run SQL or storage history | `src/server/infrastructure/sqlite/test-run-queries.ts` or `storage-queries.ts` | Owning feature, if payload presentation changes | `pnpm test src/server/infrastructure/sqlite` |
 | Per-run temporary directory (TMPDIR) and its startup sweep | `src/server/modules/verification/run-directory.ts` (contract), `src/server/infrastructure/run-directories/` (filesystem adapter), wired in `src/cli/index.ts`, created and bound to each run's process group in `src/server/test-job-manager.ts` | None | `pnpm test:run-directory`; opt-in removal scale measurement on the OS temporary directory and a disk-backed directory, `pnpm test:run-directory-scale` |
-| Remote verification admission, identity storage, and exact-commit workspaces | `src/server/modules/remote-verification/`, `src/server/infrastructure/sqlite/remote-verification-queries.ts`, and `src/server/infrastructure/git/remote-verification-workspace.ts` | None until a transport slice is implemented | `pnpm test src/server/modules/remote-verification src/server/infrastructure/sqlite src/server/infrastructure/git` |
+| Remote verification: submissions, worker registration and protocol, exact-commit workspaces | `src/server/modules/remote-verification/`, `src/server/modules/operations/remote-verification.ts`, `src/server/bootstrap/remote-verification.ts`, `src/server/infrastructure/sqlite/remote-verification-queries.ts` and `src/server/infrastructure/git/remote-verification-workspace.ts` | `src/cli/remote-operation-commands.ts` and `src/server/transports/remote-worker-http.ts` | `pnpm test src/server/modules/remote-verification src/server/infrastructure/sqlite src/server/infrastructure/git` |
 | Installation authentication and live administration | `src/server/modules/authentication/`, `src/server/admin-socket.ts`, `src/cli/auth-management.ts` | `src/features/dashboard/access-token-form.tsx` and `use-installation-session.ts` | `pnpm test src/server/modules/authentication src/server/installation-token-transports.test.ts src/cli/auth-management.test.ts` |
 | Knowledge identity, content and recovery | `src/server/modules/identity/`, `src/server/modules/knowledge/`, Knowledge definitions in `src/server/modules/operations/`, SQLite helpers and transports | `src/features/knowledge/` | `pnpm test:knowledge-content` for the shared operations and SQLite, `pnpm test:project-transfer` for exporting and importing a project, `pnpm test:knowledge` for storage and existing clients, built integration and Knowledge UI suites |
 | MCP session admission, idle cleanup and claim renewal policy | `src/server/modules/mcp-sessions/`, wired by `src/server/transports/mcp/mcp-runtime.ts` | `src/features/mcp/` shows the sessions in the System view | `pnpm test src/server/modules/mcp-sessions src/server/transports/mcp src/server/mcp-http-server.test.ts src/server/mcp-diagnostics.test.ts` |
@@ -76,12 +76,13 @@ loads dominated the remote-backup continuation test
 child against a disposable clone, with the same schema, checksum, integrity and
 foreign-key checks.
 
-`RemoteVerificationService` accepts an authenticated principal supplied by a
-future transport and checks both principal and worker grants before persisting a
-full-SHA request. `RemoteVerificationQueries` uses the controller's existing
-SQLite connection. Its create-or-replay transaction owns the unique
-principal/idempotency-key boundary. This slice does not connect workers or run
-remote commands.
+`RemoteVerificationService` is the broker. The operations registry authorizes
+each call; the service keeps requests, worker registrations and assignments,
+and `RemoteVerificationAttemptService` applies the rules of a report.
+`RemoteVerificationQueries` uses the controller's existing SQLite connection.
+`RemoteVerificationWorker` is the outbound loop of a worker installation. It
+runs assignments through the existing finite queue. See the
+[contract](authorization-contract.md#remote-verification-and-the-worker-protocol-d3-12).
 
 `SystemRemoteVerificationWorkspacePreparer` fetches only a registered Git
 remote and accepts a commit only when a fetched remote-tracking ref contains
@@ -90,7 +91,7 @@ without registering another project worktree or moving the development
 checkout. Cleanup reconstructs the owned path from the request ID and leaves
 sibling workspaces alone. The adapter receives the controller's shared
 `GitCommandAdmission`; remote fetches use at most one shared slot and cannot occupy
-the whole pool. Queue integration and attempt recovery remain separate work.
+the whole pool.
 
 ## Verification commands
 

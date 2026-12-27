@@ -96,7 +96,11 @@ const safeCount = (value: unknown): number => {
   return value as number;
 };
 
-/** Unfinished remote verification phases: `removeProject` cancels these on removal. */
+/**
+ * Unfinished remote verification phases: `removeProject` cancels these on
+ * removal. Only work of an old release is bound to a registration, by its
+ * worker grant; a request of this release names a project and no registration.
+ */
 const OPEN_ATTEMPT = "('assigned','preparing','running','uncertain','cancel_requested')";
 const OPEN_REQUEST = "('pending','assigned')";
 
@@ -108,9 +112,9 @@ const MOVE_BLOCKERS: ReadonlyArray<readonly [RegistrationTransitionRefusal, stri
     WHERE s.project_id=@id AND c.status='active' AND c.revoked_at IS NULL AND (c.expires_at IS NULL OR c.expires_at>@now) LIMIT 1`],
   ["worker_grant_active", "SELECT 1 FROM remote_worker_project_grants WHERE local_project_id=@id AND revoked_at IS NULL LIMIT 1"],
   ["remote_work_pending", `SELECT 1 FROM remote_worker_project_grants g WHERE g.local_project_id=@id AND (
-      EXISTS (SELECT 1 FROM remote_verification_requests q WHERE q.worker_id=g.worker_id AND q.project_id=g.project_id AND q.phase IN ${OPEN_REQUEST})
+      EXISTS (SELECT 1 FROM remote_verification_requests q WHERE q.worker_id=g.worker_id AND q.identity_project_id=g.project_id AND q.phase IN ${OPEN_REQUEST})
       OR EXISTS (SELECT 1 FROM remote_verification_attempts a JOIN remote_verification_requests q ON q.id=a.request_id
-        WHERE a.worker_id=g.worker_id AND q.project_id=g.project_id AND a.phase IN ${OPEN_ATTEMPT})) LIMIT 1`],
+        WHERE a.worker_id=g.worker_id AND q.identity_project_id=g.project_id AND a.phase IN ${OPEN_ATTEMPT})) LIMIT 1`],
 ];
 
 interface StoredMapping { readonly parent: string | null; readonly incarnation: number; readonly version: number }

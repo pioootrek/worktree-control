@@ -5,7 +5,7 @@ import type { LogWriter } from "../log-writer";
 import { AuthenticationProviderError, type VerifiedProviderSession } from "../modules/authentication";
 import {
   AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createAccountProviderOperations, createAccountTokenOperations,
-  createConfigurationOperations, createCoordinationOperations, createEventsSubscribe, createKnowledgeAttachmentOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectMutations, createProjectReads, createProjectTransferOperations, createProjectWait,
+  createConfigurationOperations, createCoordinationOperations, createEventsSubscribe, createKnowledgeAttachmentOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectMutations, createProjectReads, createProjectTransferOperations, createProjectWait, createRemoteOperations,
   createBackupOperations, createRoleOperations, createRuntimeOperations, createSystemOperations, createTestRunOperations, createUserBackupOperations, createVaultOperations, createWorkerRecoveryOperations, InstallationVerifier, OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
   sqliteGrants, SqliteResourceResolver, admissionFailureOf, classify, coordinationFacts, currentAuthorityWithCredential, mintOfflineContext, publicError,
   resolveAcceptance,
@@ -27,6 +27,7 @@ import { knowledgeAttachmentPorts, knowledgeContentPorts, type KnowledgeAttachme
 import type { OperationRetention } from "./operation-retention";
 import { projectMutationPorts, unavailableProjectMutationPorts, type ProjectMutationOptions } from "./project-mutations";
 import { projectTransferPorts } from "./project-transfer";
+import { remoteVerificationPorts, type RemoteVerificationStorage } from "./remote-verification";
 import { runtimeLifecycle, type RuntimeLifecycleOptions } from "./runtime-lifecycle";
 
 export type { ProjectMutationOptions } from "./project-mutations";
@@ -194,6 +195,8 @@ export interface OperationsRuntimeOptions {
   userBackups?: UserBackupOperationPorts;
   /** The controller's backups of the whole installation (D3-11); `launchRestore` starts the accepted restore, if it is the one named, and does nothing without one. Partial compositions fail closed. */
   backups?: { ports: BackupOperationPorts; launchRestore(operationId: string): void };
+  /** The remote verification's records (D3-12). Absent: the store's own. */
+  remoteVerification?: RemoteVerificationStorage;
   /** The online controller's event hub (D3-8b). Absent: `events.subscribe` stays registered and refuses as `stream_closed`. */
   events?: EventSource;
 }
@@ -337,9 +340,10 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
     if (transaction.inTransaction() !== (phase === "recheck")) throw new OperationError("internal", "provider_transaction_state");
     storage.runControllerOperation(decide);
   };
+  const remote = remoteVerificationPorts({ store, mode, now, storage: () => options.remoteVerification ?? { records: store, connection: store.remoteConnection } });
   const runtime: OperationRuntime = Object.freeze({
     admission: store.admission,
-    resolver: new SqliteResourceResolver(store.projectDirectoryReader(), claimSlotResolution(store, now), options.testRuns ?? null, options.userBackups ?? null),
+    resolver: new SqliteResourceResolver(store.projectDirectoryReader(), claimSlotResolution(store, now), options.testRuns ?? null, options.userBackups ?? null, remote),
     // sqliteGrants returns a FACTORY, not a snapshot. The runner calls it in each phase.
     grants: sqliteGrants(store.accountGrantsReader()),
     now,
@@ -358,6 +362,7 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
     catalog,
     placement,
     discovery: new CoalescingWorktreeDiscovery(options.projectReads.git),
+    workers: remote.workers,
   });
   registry.register(projectReads.list);
   registry.register(projectReads.status);
@@ -376,6 +381,7 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   for (const operation of Object.values(createVaultOperations(options.vault))) registry.register(operation);
   for (const operation of Object.values(createUserBackupOperations(options.userBackups))) registry.register(operation);
   for (const operation of Object.values(createBackupOperations(options.backups?.ports))) registry.register(operation);
+  for (const operation of Object.values(createRemoteOperations(remote))) registry.register(operation);
   // Served over a stopped installation alone (`offline-worker-recovery.ts`); registered here so that every listener refuses them by name.
   for (const operation of Object.values(createWorkerRecoveryOperations(undefined))) registry.register(operation);
   registry.register(createEventsSubscribe({ source: options.events ?? { subscribe: () => "closed" }, resolver: runtime.resolver }));
@@ -665,7 +671,7 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   };
   /**
    * The credential-only check before a large request takes one of the shared
-   * large slots (D3-2c), on the API and MCP listeners alone. Synchronous: one
+   * large slots (D3-2c), on the API, MCP and worker listeners. Synchronous: one
    * core admission now or `busy`/`admission_refused`, never queued, so a
    * reader's `onLargeBody` can ask it. Inside it, as `refusedMcpPresentation`:
    * the unbound preflight, the staged credentials and the credential-only
@@ -674,7 +680,7 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
    * reservation or effect. Typed refusals keep their public error.
    */
   const largeRequestCredentials = (listener: unknown, presented: PresentedCredentials, resolvedSession: VerifiedProviderSession | null): LargeRequestCheck => {
-    if (listener !== "api" && listener !== "mcp") return refused("large_request_listener_excluded") as LargeRequestCheck;
+    if (listener !== "api" && listener !== "mcp" && listener !== "worker") return refused("large_request_listener_excluded") as LargeRequestCheck;
     let checked: { ran: true; value: LargeRequestCheck } | { ran: false };
     try {
       checked = store.admission.tryRun((): LargeRequestCheck => {

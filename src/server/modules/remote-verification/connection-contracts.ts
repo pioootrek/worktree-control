@@ -1,11 +1,17 @@
 import type { WorkerRecoveryJournal } from "./recovery-contracts";
 import type { RemoteAssignment, RemoteWorkerReport } from "@/shared/contracts/remote-verification";
-import type { RemoteVerificationAttemptStore, RemoteVerificationStore } from "./contracts";
 
 export interface WorkerReceipt {
   recovery?: WorkerRecoveryJournal;
   assignment: RemoteAssignment;
   localRunId: string;
+  /**
+   * False until a process may have been started for the attempt: it turns with
+   * the recovery journal, in one write, before the first Git or setup command.
+   * So false proves that nothing ran, whatever the queue holds. Absent in a
+   * receipt of an older worker, which proves nothing.
+   */
+  mayHaveStarted?: boolean;
   cancellationRequested: boolean;
   /** Durable ordered outbox. An acknowledged report remains immutable for replay. */
   reports: RemoteWorkerReport[];
@@ -17,6 +23,7 @@ export interface WorkerReceiptSummary {
   recovery?: WorkerRecoveryJournal;
   assignment: RemoteAssignment;
   localRunId: string;
+  mayHaveStarted?: boolean;
   cancellationRequested: boolean;
   acknowledgedSequence: number;
   reportCount: number;
@@ -27,6 +34,7 @@ export function summarizeReceipt(receipt: WorkerReceipt): WorkerReceiptSummary {
   const last = receipt.reports.at(-1);
   return {
     ...(receipt.recovery ? { recovery: receipt.recovery } : {}),
+    ...(receipt.mayHaveStarted === undefined ? {} : { mayHaveStarted: receipt.mayHaveStarted }),
     assignment: receipt.assignment, localRunId: receipt.localRunId,
     cancellationRequested: receipt.cancellationRequested, acknowledgedSequence: receipt.acknowledgedSequence,
     reportCount: receipt.reports.length, lastPhase: last?.phase ?? null, cleanup: last?.execution?.cleanup ?? null,
@@ -45,13 +53,17 @@ export interface RemoteConnectionStore {
   report(attemptId: string, sequence: number): RemoteWorkerReport | null;
   latestReport(attemptId: string): RemoteWorkerReport | null;
   saveReport(report: RemoteWorkerReport): void;
-  accept(receipt: WorkerReceipt): WorkerReceipt;
+  /**
+   * Stores a new receipt, or returns the stored one of the same attempt. At the
+   * limit it first removes the oldest receipt that is no longer needed, whose
+   * attempt `removed` is given; without one it refuses.
+   */
+  accept(receipt: WorkerReceipt, removed?: (attemptId: string) => void): WorkerReceipt;
   /** Bounded metadata only; never hydrates report bodies. */
   receipts(): WorkerReceiptSummary[];
   /** Read one durable outbox on demand, including immutable acknowledged evidence. */
   receipt(attemptId: string): WorkerReceipt | null;
   saveReceipt(receipt: WorkerReceipt): void;
-  /** Monotonic local recovery journal; never alters report or acknowledgement bytes. */
+  /** Monotonic local recovery journal, and `mayHaveStarted` with it; never alters report or acknowledgement bytes. */
   saveRecovery(attemptId: string, journal: WorkerRecoveryJournal): void;
 }
-export type RemoteControllerStore = RemoteVerificationStore & RemoteVerificationAttemptStore;

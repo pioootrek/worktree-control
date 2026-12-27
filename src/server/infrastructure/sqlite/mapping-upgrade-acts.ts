@@ -3,6 +3,7 @@ import type Database from "better-sqlite3";
 import { z } from "zod";
 import { OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND } from "@/shared/contracts/operator-provenance";
 import { schemaTarget } from "./migration-registry";
+import { REMOTE_REGISTRATION_VERSION } from "./remote-registration-migration";
 import { MAPPING_CLOCK_MAX, PROJECT_MAPPING_VERSION } from "./mapping-structure-migration";
 import {
   compareText, escapeDisplay, FindingList, sampled, UPGRADE_FINDINGS_LIMIT, UPGRADE_PLAN_LIMITS, UpgradeError,
@@ -308,6 +309,9 @@ export interface StoredColumns {
   readonly key: string;
   /** Only from step 51 on (the table or column does not exist before). */
   readonly mapped?: boolean;
+  /** Only from this step on, or only below it: a later step changed the columns. */
+  readonly since?: number;
+  readonly before?: number;
   readonly columns: ReadonlyArray<readonly [column: string, rule: StorageRule, mapped?: boolean]>;
 }
 /**
@@ -326,7 +330,8 @@ const STORED_COLUMNS: StoredColumns[] = [
   { table: "knowledge_projects", key: "id", columns: [["id", "text"], ["name", "text"], ["status", "text"]] },
   { table: "knowledge_project_runtime_links", key: "knowledge_project_id", columns: [["knowledge_project_id", "text"], ["runtime_project_id", "text_or_null"], ["linked_at", "text"], ["unlinked_at", "text_or_null"]] },
   { table: "remote_worker_project_grants", key: "project_id", columns: [["worker_id", "text"], ["project_id", "text"], ["local_project_id", "text"], ["revoked_at", "text_or_null"]] },
-  { table: "remote_workers", key: "id", columns: [["id", "text"], ["principal_id", "text"], ["name", "text"], ["status", "text"]] },
+  { table: "remote_workers", key: "id", before: REMOTE_REGISTRATION_VERSION, columns: [["id", "text"], ["principal_id", "text"], ["name", "text"], ["status", "text"]] },
+  { table: "remote_workers", key: "id", since: REMOTE_REGISTRATION_VERSION, columns: [["id", "text"], ["principal_id", "text_or_null"], ["name", "text"], ["status", "text"]] },
   { table: "remote_principals", key: "id", columns: [["id", "text"], ["kind", "text"], ["status", "text"]] },
   { table: "project_mapping_clock", key: "singleton", mapped: true, columns: [["singleton", "integer"], ["value", "integer"]] },
   { table: "project_mapping_journal", key: "subject_id", mapped: true, columns: [["sequence", "integer"], ["subject_kind", "text"], ["subject_id", "text"], ["subject_incarnation", "integer"],
@@ -334,7 +339,8 @@ const STORED_COLUMNS: StoredColumns[] = [
   { table: "dev_environment_vaults", key: "project_id", columns: [["project_id", "text"]] },
   { table: "reservations", key: "id", columns: [["project_id", "text"], ["released_at", "text_or_null"]] },
   { table: "test_runs", key: "id", columns: [["project_id", "text"]] },
-  { table: "remote_verification_requests", key: "id", columns: [["id", "text"], ["project_id", "text"]] },
+  { table: "remote_verification_requests", key: "id", before: REMOTE_REGISTRATION_VERSION, columns: [["id", "text"], ["project_id", "text"]] },
+  { table: "remote_verification_requests", key: "id", since: REMOTE_REGISTRATION_VERSION, columns: [["id", "text"], ["identity_project_id", "text_or_null"]] },
   { table: "remote_verification_attempts", key: "id", columns: [["request_id", "text"]] },
   { table: "knowledge_history", key: "id", columns: [["project_id", "text"], ["record_kind", "text"], ["record_id", "text"], ["operation", "text"], ["principal_id", "text"],
     ["authentication_method", "text"], ["created_at", "text"]] },
@@ -385,9 +391,10 @@ function texts(database: Database.Database, mapped: boolean, findings: FindingLi
 }
 
 /** Adds a finding for every row of {@link MAPPING_STORED_COLUMNS} whose value is of another storage class (the first 100 per table read, all counted). */
-function storageClasses(database: Database.Database, mapped: boolean, findings: FindingList): void {
+function storageClasses(database: Database.Database, schemaVersion: number, findings: FindingList): void {
+  const mapped = schemaVersion >= PROJECT_MAPPING_VERSION;
   for (const entry of MAPPING_STORED_COLUMNS) {
-    if (entry.mapped && !mapped) continue;
+    if ((entry.mapped && !mapped) || schemaVersion < (entry.since ?? 0) || schemaVersion >= (entry.before ?? Infinity)) continue;
     const columns = entry.columns.filter(([, , onlyMapped]) => mapped || !onlyMapped);
     const where = `NOT (${columns.map(([column, rule]) => holdsSql(column, rule)).join(" AND ")})`;
     const name = `CASE typeof("${entry.key}") WHEN 'text' THEN "${entry.key}" WHEN 'integer' THEN CAST("${entry.key}" AS TEXT) ELSE '<' || typeof("${entry.key}") || '>' END`;
@@ -482,7 +489,7 @@ export function proposeProjectMapping(database: Database.Database, context: Upgr
 
   // 0. Storage classes of every value read below, before any is used.
   const storage = new FindingList();
-  storageClasses(database, mapped, storage);
+  storageClasses(database, context.schemaVersion, storage);
   storage.raise("upgrade_mapping_malformed");
   // 0b. Identifiers compared or written back read back exactly (U+FFFD read back for an invalid stored sequence).
   const unreadable = new FindingList();
@@ -743,8 +750,10 @@ export function proposeProjectMapping(database: Database.Database, context: Upgr
   const profiles = new Map((database.prepare(`SELECT id,CASE WHEN typeof(environment_profiles_json)='text' AND json_valid(environment_profiles_json)
     AND json_type(environment_profiles_json)='array' THEN json_array_length(environment_profiles_json) END FROM projects`).raw().all() as Array<[unknown, number | null]>)
     .filter(row => typeof row[0] === "string").map(row => [row[0] as string, row[1]]));
-  const requests = grouped(database, "SELECT project_id,count(*) FROM remote_verification_requests GROUP BY project_id");
-  const attempts = grouped(database, "SELECT r.project_id,count(*) FROM remote_verification_attempts a JOIN remote_verification_requests r ON r.id=a.request_id GROUP BY r.project_id");
+  // Step 63 moves the remote identity of an old request to its own column; the counts per identity stay the same.
+  const identity = context.schemaVersion >= REMOTE_REGISTRATION_VERSION ? "identity_project_id" : "project_id";
+  const requests = grouped(database, `SELECT ${identity},count(*) FROM remote_verification_requests GROUP BY ${identity}`);
+  const attempts = grouped(database, `SELECT r.${identity},count(*) FROM remote_verification_attempts a JOIN remote_verification_requests r ON r.id=a.request_id GROUP BY r.${identity}`);
   const lastChange = database.prepare(`SELECT h.operation,h.principal_id AS principalId,p.kind AS principalKind,h.authentication_method AS authenticationMethod,h.created_at AS at
     FROM knowledge_history h LEFT JOIN remote_principals p ON p.id=h.principal_id
     WHERE h.project_id=? AND h.record_kind='project' AND h.record_id=? AND h.operation IN ('linked','unlinked') ORDER BY h.id DESC LIMIT 1`);
@@ -813,7 +822,8 @@ export function proposeProjectMapping(database: Database.Database, context: Upgr
   const runtimeMemberships = counter("SELECT p.kind,g.revoked_at IS NULL AS unrevoked FROM runtime_human_memberships g LEFT JOIN remote_principals p ON p.id=g.principal_id WHERE g.project_id=?");
   const credentialScopes = counter(`SELECT p.kind,c.status='active' AS unrevoked FROM runtime_credential_scopes s LEFT JOIN principal_credentials c ON c.id=s.credential_id
     LEFT JOIN remote_principals p ON p.id=c.principal_id WHERE s.project_id=?`);
-  const workerBindings = counter(`SELECT p.kind,g.revoked_at IS NULL AS unrevoked FROM remote_worker_project_grants g LEFT JOIN remote_workers w ON w.id=g.worker_id
+  // A worker registered again (step 63) has no principal any more; the binding of its old release was a worker's.
+  const workerBindings = counter(`SELECT CASE WHEN w.id IS NOT NULL AND w.principal_id IS NULL THEN 'worker' ELSE p.kind END AS kind,g.revoked_at IS NULL AS unrevoked FROM remote_worker_project_grants g LEFT JOIN remote_workers w ON w.id=g.worker_id
     LEFT JOIN remote_principals p ON p.id=w.principal_id WHERE g.local_project_id=?`);
   const remotePrincipalGrants = counter("SELECT p.kind,g.revoked_at IS NULL AS unrevoked FROM remote_principal_project_grants g LEFT JOIN remote_principals p ON p.id=g.principal_id WHERE g.project_id=?");
   const inventory = Object.fromEntries(([

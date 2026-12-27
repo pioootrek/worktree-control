@@ -7,7 +7,7 @@ status: "active"
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains 143 operations.
+**Unreleased breaking change.** The registry contains 150 operations.
 The original four reads now run alongside [thread creation](#knowledge-thread-write-d2b-2),
 26 other [Knowledge content operations](#knowledge-content-and-approvals-d3-2a),
 five [attachment operations](#knowledge-attachments-d3-2c),
@@ -25,14 +25,17 @@ three [coordination operations](#coordination-authority-d1c-1),
 six [DEV Vault operations](#dev-vault-d3-9),
 seven [export schedule operations](#user-schedules-and-exports-d3-10),
 ten [installation backup operations](#installation-backups-and-restore-d3-11),
+seven [remote verification and worker operations](#remote-verification-and-the-worker-protocol-d3-12),
 two [worker recovery operations](#worker-recovery-d3-12), which only the
 offline CLI serves,
 three [project transfers](#project-transfer-d3-10b), which only the unix socket
 and the offline CLI serve, and
 one [event stream](#event-stream-d3-8b), which only the API listener serves.
 The coordination operations serve the API, the online unix socket and MCP protocol
-messages. The MCP catalogue contains 131 tool descriptors for a full-authority caller.
-Only `session.describe` reaches the worker listener. It
+messages. The MCP catalogue contains 136 tool descriptors for a full-authority caller.
+Only `session.describe` and the two
+[worker protocol operations](#remote-verification-and-the-worker-protocol-d3-12)
+reach the worker listener. `session.describe`
 is served through `POST /api/operations/session.describe` on the API listener,
 private unix socket and configured HTTPS worker listener, through the MCP
 operations namespace, and through lock-first `session describe` on the CLI. The
@@ -106,10 +109,6 @@ new-namespace observations, not statements about legacy public/status routes.
 
 Recorded release blockers, with owners:
 
-- Owner decision 4(b): non-loopback worker binding in open mode, with the
-  exposure and interim guidance [below](#mounted-worker-boundary).
-  The owner decides before the release (left open on 2026-11-20); no
-  restriction is implemented.
 - Knowledge project ID grammar: the owner owns the recorded hand migration;
   the Knowledge create/Hub import implementation owns prevention and an approved
   repair procedure. Release remains blocked on conforming IDs, prevention and
@@ -780,57 +779,55 @@ provider artifact; it does not run listener checks itself.
 D1a-6 mounts the same `createOperationsHttp` adapter with `listener=worker`
 when the remote-verification configuration includes a listener. Without that
 configuration there is no worker server and no mount. The composition receives
-the listener's current listening state for mint and every revalidation.
+the listener's current listening state for mint and every revalidation. Since
+D3-12 the listener serves operations and nothing else: `session.describe`,
+`worker.poll` and `worker.report`. Every other operation is
+`operation_not_found`, and every other path answers 404.
 
-TLS, when configured, precedes HTTP dispatch. The raw operations parser claims
-the namespace before protocol routing and authentication. Both surfaces call
-one shared transport refusal function: the explicit plaintext fixture must have
-a loopback peer, and a nonempty Origin is forbidden. The operations refusal uses
-the five-field envelope; poll and report retain their original bodies. In TLS
-mode the existing listener has no additional peer restriction or client-certificate
-requirement. Fetch Metadata alone and unrelated cookies remain permitted.
-Host has no canonical-origin requirement on worker; duplicate singleton headers
-are refused by the operations adapter. Browser cookie-size, alias, managed-cookie
-duplicate and completion-reserve checks do not apply: a recognized provider
-cookie receives `unauthenticated` / `provider_cookie_not_supported` before body
-reads, slots, admission or provider work, in every mode, including mixed requests.
-The peer and Origin checks still precede that refusal.
+TLS, when configured, precedes HTTP dispatch. The listener then applies its
+transport refusals: the explicit plaintext fixture must have a loopback peer
+(`loopback_fixture_only`), and a nonempty Origin is forbidden
+(`origin_forbidden`). Both use the five-field envelope. In TLS mode the listener
+has no additional peer restriction or client-certificate requirement. Fetch
+Metadata alone and unrelated cookies remain permitted. Host has no
+canonical-origin requirement on worker; duplicate singleton headers are refused
+by the operations adapter. Browser cookie-size, alias, managed-cookie duplicate
+and completion-reserve checks do not apply: a recognized provider cookie
+receives `unauthenticated` / `provider_cookie_not_supported` before body reads,
+slots, admission or provider work, in every mode, including mixed requests. The
+peer and Origin checks still precede that refusal.
 
 | Mode | Accepted on worker | Refused credentials |
 | --- | --- | --- |
 | `open` | No credential, installation actor | Credential-shaped bearer: `credential_in_open_mode` |
-| `token` | Installation token, installation actor | Agent, stored owner and stored worker token: `credential_not_accepted_here`; none: `credential_required` |
-| `better-auth` | Current agent token, its own account | Stored owner/worker and unknown machine token: `invalid_credential`; installation: `installation_token_in_account_mode`; none: `credential_required` |
+| `token` | Installation token, installation actor | Agent token, a worker token of an earlier release included: `credential_not_accepted_here`; none: `credential_required` |
+| `better-auth` | Current agent token, its own account | Unknown, revoked or replaced token, a worker token of an earlier release included: `invalid_credential`; installation: `installation_token_in_account_mode`; none: `credential_required` |
 
 These credential refusals are 401 / `unauthenticated`, retry `reauthenticate`.
 Unrecognized bearer syntax is `unrecognized_credential`; legacy pairing/MCP
 secret headers are `legacy_credential`; duplicate or mixed bearer credentials
 are `mixed_credentials`. Unsupported modes answer `unknown_mode`. The acceptance
-table is the only credential policy. The new surface never calls the worker
-protocol authenticator or writes `last_used_at`. A stored worker token continues
-to authenticate poll and report through the existing handler.
+table is the only credential policy. Workers have no credential type of their
+own.
 
-This changes what callers can learn through the worker port. Open mode now
+`session.describe` tells a caller of the worker port its authority. Open mode
 gives a reachable anonymous caller the actor kind, mode, listener,
 `fullAuthority: true`, installation permissions, up to 500 project IDs with
 permissions (fewer when the 248 KiB serialized-DTO budget is reached),
-`projectsTruncated` and `freshLogin`. Token mode gives the same
-fields to the installation token. Account mode accepts any current agent token
-and returns that account's installation permissions and projects where it has
-a role. No names, paths, secrets or history are included. The old worker protocol
-required a worker token in every mode. This mount runs on synthetic fixtures;
-acceptance is not approval to expose a live host.
+`projectsTruncated` and `freshLogin`. Token mode gives the same fields to the
+installation token. Account mode accepts any current agent token and returns
+that account's installation permissions and projects where it has a role. No
+names, paths, secrets or history are included. The mount is accepted on
+synthetic fixtures; acceptance is not approval to expose a live host.
 
-The shared server retains its 32-connection limit, 15000 ms request timeout and
-10000 ms header timeout. There was no accepted-request counter on the protocol
-handler. Operations use the adapter's single 32-request owner, retaining capacity
-through response completion and all started work. Its body ceiling is 65536
-bytes, response ceiling 262144 bytes and default deadline 10000 ms. Only a
-[project wait](#waits) adds its requested wait time. The legacy
-protocol retains its 2 MiB ceiling. Controller maintenance and shutdown refusal,
-strict JSON, cancellation, no-store, retry headers and admitted fresh Node writes
-are the same as on API. Provider configuration refusal applies only to provider
-sessions; bearer authority survives a provider configuration change.
+The server has a 32-connection limit, a 15000 ms request timeout and a 10000 ms
+header timeout. Operations use the adapter's single 32-request owner, retaining
+capacity through response completion and all started work. Its body ceiling is
+65536 bytes, and 516 KiB for `worker.report`; the response ceiling is 262144
+bytes and the default deadline 10000 ms. Controller maintenance and shutdown
+refusal, strict JSON, cancellation, no-store, retry headers and admitted fresh
+Node writes are the same as on API. Provider configuration refusal applies only
+to provider sessions; bearer authority survives a provider configuration change.
 
 Shutdown stops operations synchronously with provider administration, before any
 drain. Remote-runtime close also stops them before awaiting its worker loop.
@@ -844,37 +841,32 @@ limits, namespace aliases, maintenance, admission contention, disconnect,
 deadline, release changes and shutdown ownership. Exact `ConformanceFailure`
 negative controls cover Origin omission, early capacity release and premature
 success. The peer fixture controls the socket address because the test binds only
-loopback. The older worker tests use plaintext fixtures; this suite generates an
-ephemeral local certificate. Pending provider work and completion reserve are
-inapplicable here because cookies are refused before work; their executable API
-proofs remain in the same suite. Production timeout settings and real slow-header/request expiry are asserted by
+loopback. Pending provider work and completion reserve are inapplicable here
+because cookies are refused before work; their executable API proofs remain in
+the same suite. Production timeout settings and real slow-header/request expiry are asserted by
 `%s production timeouts remain documented; real slow headers and request expiry refuse before mint`
 with bounded fixture overrides (see the [gate evidence](authorization-gate-evidence.md)).
-Installed TLS worker checks run under `node:test:rbac-artifact` in all three modes,
-using a stored token issued through `remote-verification provision`. They start a
-fixture listener only, without a remote execution worker loop. `node:check` runs
-the conformance suite and unchanged legacy worker suites. No additional approved
-module importer is needed: the worker and CLI wiring consume the existing
-transport value API, not the operations module or composition.
+Installed TLS worker checks run under `node:test:rbac-artifact` in all three
+modes. They start a fixture listener only, without a remote execution worker
+loop. `node:check` runs the conformance suite.
 
-**Open release blocker, owner decision 4(b).** Decide whether `open` mode may
-serve the worker listener on a non-loopback address at all, or only with an
-explicit operator acknowledgement. Recommend: refuse a non-loopback worker
-binding in `open` mode unless the operator explicitly acknowledges the disclosed
-authority and data exposure; settle this before the release. D1a-6 does not
-implement that restriction. On 2026-11-20 the owner chose to leave the
-decision open until the release.
+**Owner decision 4(b), 2026-12-26.** In `open` mode the controller refuses a
+worker listener on a non-loopback address, at start and before anything
+listens. The operator can allow it with `"acknowledgeOpenModeExposure": true`
+in the `listener` of the remote verification configuration. Only literal
+loopback addresses (`127.0.0.0/8`, `::1`) count: a hostname, `localhost`
+included, and a wildcard address do not. `token` and `better-auth` mode are
+unaffected.
 
-What is exposed today: in `open` mode an anonymous caller that reaches the
-worker port and completes TLS receives the installation DTO: actor kind
+What the acknowledgement accepts: an anonymous caller that reaches the worker
+port and completes TLS receives the installation DTO: actor kind
 `installation`, mode, `listener: "worker"`, `fullAuthority: true`, the
 installation permissions, the bounded project-ID prefix with each project's
 permissions (at most 500 entries and the serialized-DTO byte budget),
 `projectsTruncated` and `freshLogin`. No project names, paths, secrets,
-history, credential or session identifiers. Poll and report still require a
-stored worker token. Interim operator guidance, repeated in the changelog and
-[authentication](authentication.md): in `open` mode keep the worker listener on
-loopback, or use `token` or `better-auth` mode before exposing it.
+history, credential or session identifiers. In `open` mode such a caller also
+is the installation for `worker.poll` and `worker.report`: naming a registered
+worker, it can take that worker's queued work and report results for it.
 
 ### Mounted MCP boundary (D1a-7b)
 
@@ -1254,6 +1246,9 @@ API, worker and unix session description.
   alone.
 - With the user backup ports, `SqliteResourceResolver` also resolves
   `schedule` (see [User schedules and exports](#user-schedules-and-exports-d3-10)).
+- With the remote ports, it also resolves `remote_request`, with its stored
+  submitter, and `worker_attempt`, with its executor at the worker's generation
+  (see [Remote verification](#remote-verification-and-the-worker-protocol-d3-12)).
 - A Knowledge record reference encodes the project ID, kind and record ID as
   a canonical JSON array in the reference's ID field. This keeps all three
   values in the retained resource snapshot. The resolver selects a fixed
@@ -3673,6 +3668,134 @@ made is an error, never a receipt. A running controller
 refuses `remote_rebind` with `conflict` / `backup_offline_required`, and nothing
 falls back from the socket to offline.
 
+### Remote verification and the worker protocol (D3-12)
+
+The integration branch mounts the nine operations of
+[section 3.12](authorization-operation-dispositions.md#312-remote-verification-and-workers).
+The [input](../src/shared/contracts/remote-operations.ts),
+[protocol](../src/shared/contracts/remote-verification.ts) and
+[result](../src/shared/contracts/remote-results.ts) schemas are strict. The
+[operator guide](remote-verification-plan.md#connect-a-worker-integration-branch)
+describes setup. The two recovery operations are
+[described below](#worker-recovery-d3-12).
+
+| Operation | Requirement | API, MCP | Socket | Worker | Offline CLI |
+| --- | --- | --- | --- | --- | --- |
+| `remote_verification.submit` | `tests:run` on the project | yes | yes | no | no |
+| `remote_verification.get`, `get_logs` | `tests:run` on the request's project | yes | yes | no | no |
+| `remote_verification.cancel` | `tests:run` on the request's project and `request_submitter` | yes | yes | no | no |
+| `worker.register` | installation `workers:manage`, `agents: false`, fresh login | yes | yes | no | no |
+| `worker.poll` | `authenticated`, then the two decisions below | no | no | yes | no |
+| `worker.report` | `worker:execute` on the attempt's project and `worker_assignment` | no | no | yes | no |
+
+The MCP tools are `remote_verification_submit`, `remote_verification_get`,
+`remote_verification_get_logs`, `remote_verification_cancel` and
+`worker_register`, the last one for full authority only. The CLI commands are
+`remote-verification submit|status|logs|cancel` and `worker register`, on the
+online socket. `submit`, `cancel` and `register` are retained under an
+idempotency key. `poll` and `report` are not: the protocol's assignment
+identity and report sequence serve that purpose.
+
+**Requests.** `submit` takes `projectId`, `workerId`, a full 40 or 64 character
+`commitSha` and `presetId`. It refuses `project_archived`,
+`worker_unavailable` (unknown, withdrawn or registered for other projects) and
+`preset_unavailable`. `get` releases the request, `own`,
+`cancellationRequested`, `executionUncertain`, the worker's last contact, the
+attempt and the latest report without its logs. `get_logs` releases at most
+200 lines of 2,000 characters. No submitter, credential or host path is
+released. `cancel` records the request for cancellation; only the worker's
+report confirms it. As everywhere with `request_submitter`, full authority does
+not cancel another principal's request. A request that an old release stored
+and no project took over has no project: full authority only, and `get`
+answers `conflict` / `remote_request_unmapped`.
+
+The `project.status` read lists a project's workers for `tests:run`: ID, name,
+presets, last contact, `connected` (contact within 30 seconds), `ready` (the
+executor may take work of the project now) and, with `workers:manage`, the
+account.
+
+#### Registration and generations
+
+`register` takes `projectId`, `workerId`, `name`, `presetIds`, and optionally
+`accountId` and `replaceExecutor`.
+
+- The **executor** is who the worker acts as: an active agent account in
+  `better-auth` (`accountId` is required), the installation in `open` and
+  `token` mode (`accountId` is refused). One worker has one executor and one
+  name for all its projects.
+- `presetIds` states what this project may request. An empty list withdraws
+  the project.
+- The **generation** advances when the worker is not registered yet or its
+  executor changes, which needs `replaceExecutor` (`worker_executor_differs`
+  otherwise). A new name, project or preset keeps it. A new generation ends the
+  unfinished attempts of earlier ones as `uncertain` and completes their
+  requests.
+- No operation revokes a worker. Removing its executor's role, disabling the
+  account or revoking its token stops it through the decisions below. A fence
+  quarantine revokes every worker and advances its generation. Registering a
+  revoked worker keeps only the project it names; a replaced executor keeps all.
+- A worker serves at most 16 projects with 16 presets each, a project has at
+  most 16 workers and an installation at most 64 registered workers with a
+  project; revoked and withdrawn ones do not count. A registration writes the
+  audit event `remote.worker_registered`.
+
+#### An assignment takes two decisions
+
+`poll` takes `{version: 2, workerId}`. The registration must name the caller's
+executor: the agent's account, or the installation for full authority. A human
+never executes. Otherwise the answer is `forbidden` /
+`worker_not_registered`.
+
+For each candidate request the broker decides two stored facts separately, both
+on current grants and mode:
+
+1. the executor holds `worker:execute` on the request's project;
+2. the request's stored submitter still holds `tests:run` there.
+
+A candidate that fails either stays pending and the next one is examined. One
+poll assigns at most one request. It examines a page of at most 100 candidates,
+which rotates so that refused requests cannot block the others, and also
+returns at most 100 cancellations. An assignment nobody has reported on stays
+assigned and is delivered again, under the same checks: after a lost answer or
+a controller restart.
+
+When the installation token rotates or another mode is selected, the pending
+requests that `installation` submitted are cancelled, and an assigned one that
+the worker has not reported on yet gets a cancellation request. A reported run
+goes on. A request submitted between the selection and the restart
+stays and is decided under the new mode. Requests of accounts stay in every
+mode and are decided at assignment, on the grants the account holds then. The local operator is a submitter of its own only in `better-auth`,
+where its requests stay; in `open` and `token` mode it is the installation.
+
+One installation serves a worker ID. The broker binds the ID to its executor, not
+to a receipt journal: two controllers that run at the same time with the same ID
+and credential can both start an assignment nobody has reported on. The broker
+takes the reports of one of them and refuses the other.
+
+#### The rules of a report
+
+`report` takes `{version: 2, workerId, report}`, at most 512 KiB.
+
+- The attempt must belong to the worker, and its generation must still be
+  current with the caller as its executor; otherwise `forbidden` /
+  `not_assigned`. A withdrawn project or preset does not stop a report; a lost
+  `executor` role does.
+- The sequence is exactly the next one, up to 8, else `stale_report`. An
+  identical repeat of an accepted report is acknowledged; a different one is
+  `report_conflict`.
+- The local run ID, the executed SHA and the fingerprints never change
+  (`invalid_evidence`).
+- `running`, `succeeded` and an execution failure need both fingerprints and
+  the requested SHA. `succeeded` also needs an `observed_match` source, that
+  SHA at the finish and exit code 0.
+- A terminal report of an attempt with an executed SHA needs confirmed cleanup
+  (`cleanup_unconfirmed`). `cancelled` needs a requested cancellation
+  (`cancellation_not_requested`).
+
+At a controller start, an execution without a reported end becomes `uncertain`
+until its worker reports again. An assignment without any report stays
+assigned. One left by an earlier release becomes `uncertain`.
+
 ### Worker recovery (D3-12)
 
 `worker.recovery_inspect` and `worker.recovery_reconcile`
@@ -4477,7 +4600,7 @@ implementation.
 | Deviation | Status |
 | --- | --- |
 | Any credential in open mode is rejected | Accepted: stricter and safe. |
-| Worker assignment binds session and account | Accepted: stricter and safe; provisional until the worker protocol is migrated. |
+| Worker assignment binds session and account | Replaced by D3-12. An assignment binds the executor, an agent account or the installation, and the generation of the worker's registration, not a session. See [registration and generations](#registration-and-generations). |
 | `conflict`/`resource_changed` when a resolution changes between phases | Accepted: stricter and safe. |
 | A changed coordination session is `unauthenticated` | Accepted: stricter and safe. |
 | `outcome_unknown` uses status 409 | Accepted with this note: generic clients must not retry it as a 503. |
@@ -4636,8 +4759,8 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   composition that mounts the claim operations must pass the store's claim
   reader and the runtime's own clock, the clock the runner reads as the
   phase's `now`. `schedule` has an adapter since D3-10, over the export
-  schedule ledger. `remote_request` carries its stored submitter and still has
-  no adapter.
+  schedule ledger. `remote_request` carries its stored submitter. D3-12 adds its
+  adapter and the one of `worker_attempt`.
 - **Store adapter for transitions and receipts.** Done in D1b: a `completed`
   record keeps its confirmed transitions (a removed slot as a JSON `null`), and
   the fingerprint key file and its rotation (D6) are the adapter's.

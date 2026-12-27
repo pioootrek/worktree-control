@@ -1,44 +1,23 @@
 // test-tier: heavy (durable SQLite stores)
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { acquireControllerLock } from "@/server/controller-lock";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteStateStore } from "@/server/sqlite-store";
-import { IdentityService } from "@/server/modules/identity";
 import { LinuxWorkerRecoveryHost } from "@/server/infrastructure/git";
 import { linuxRecoveryIdentity } from "@/server/infrastructure/git/remote-worker-recovery";
-import { tokenModeIdentity } from "@/server/infrastructure/sqlite/fixtures/token-mode-identity";
 import { WorkerRecoveryService, type WorkerReceipt } from "@/server/modules/remote-verification";
 import { resolveAppPaths } from "@/server/paths";
-import { authenticateOfflineActor } from "./offline-actor";
-import { loadRemoteVerificationConfig, readRemoteWorkerToken, remoteVerificationConfigSchema, runRemoteVerificationCommand } from "./remote-verification";
+import { loadRemoteVerificationConfig, readRemoteWorkerToken, remoteVerificationConfigSchema } from "./remote-verification";
 import { SessionDescribeError } from "./session-describe";
 import { runWorkerRecoveryCommand } from "./worker-recovery-commands";
 
 const roots: string[] = [];
 afterEach(() => { vi.unstubAllEnvs(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 function directory() { const root = mkdtempSync(join(tmpdir(), "wtc-remote-cli-")); roots.push(root); return root; }
-/** Offers exactly one CLI credential: the retired owner variable stays empty. */
-function stubCredential(token: string) { vi.stubEnv("WORKTREE_CONTROL_OWNER_TOKEN", ""); vi.stubEnv("WORKTREE_CONTROL_TOKEN", token); }
-/**
- * Test setup only: an active agent and its token written through the store's
- * principal and credential writers, as an earlier release left them. No
- * identity command or service method issues agent tokens any more (D3-1c):
- * `account.token_issue` does, in better-auth. The stored verifier is the one
- * the given token-mode identity service expects for an agent token (the
- * synthetic agent verifier, OPEN-19), so the token is one the controller's
- * real token mode accepts; the test never picks the verifier itself.
- */
-function seedAgentToken(store: SqliteStateStore, principalId: string, identity: Pick<IdentityService, "syntheticAgentTokenVerifier">): { id: string; token: string } {
-  store.savePrincipal({ id: principalId, kind: "agent", status: "active" }, "fixture");
-  const id = randomUUID(), token = `wts_${id}_${randomBytes(32).toString("hex")}`;
-  store.saveCredential({ id, principalId, kind: "agent_token", label: "fixture", tokenPrefix: `wts_${id}`,
-    verifierHash: identity.syntheticAgentTokenVerifier(token), status: "active", expiresAt: null,
-    createdAt: new Date().toISOString(), revokedAt: null, lastUsedAt: null }, "fixture");
-  return { id, token };
-}
+
 it("validates worker-local pinned setup and preparation bounds while leaving older mappings disabled", () => {
   const mapping = { projectId: "project", localProjectId: "local", sourceCachePath: "/fixture/cache", sourceRemote: "origin", presetIds: ["node:test"] };
   const config = { version: 1, worker: { workerId: "worker", origin: "https://worker.invalid", tokenFile: "/fixture/token", workspaceRoot: "/fixture/attempts", mappings: [mapping] } };
@@ -60,112 +39,39 @@ it("requires production TLS or an explicit numeric loopback fixture and rejects 
   expect(loadRemoteVerificationConfig(undefined)).toBeNull();
 });
 
-it("provisions a worker-only revocable token into a private file with the installation token and never returns the secret", async () => {
-  const root = directory(), paths = resolveAppPaths(root), tokenFile = join(root, "worker-token");
-  const store = new SqliteStateStore(paths.databasePath);
-  // Token mode lets the installation token provision workers; the caller granted
-  // remote submission is an agent, since owners are historical (D3-1a).
-  const { installationToken } = tokenModeIdentity(store);
-  store.savePrincipal({ id: "remote-caller", kind: "agent", status: "active" }, "fixture");
-  const local = store.addProject({ name: "Fixture", repositoryPath: root, port: 3199, executable: "", args: [], launchPreset: "none" });
-  store.close();
-  stubCredential(installationToken);
-  const file = join(root, "provision.json");
-  writeFileSync(file, JSON.stringify({ project: { id: "project", name: "Fixture", sourceRemote: "origin" }, worker: { id: "worker", name: "Fixture" }, localProjectId: local.id, presetIds: ["node:test"], callerPrincipalIds: ["remote-caller"], workerTokenFile: tokenFile }));
-  const lines: string[] = [];
-  await runRemoteVerificationCommand(["provision", "--file", file], paths, line => lines.push(line));
-  const token = readRemoteWorkerToken(tokenFile);
-  expect(lines.join("\n")).not.toContain(token);
-  expect(lines.join("\n")).not.toContain(installationToken);
-  expect(statSync(tokenFile).mode & 0o777).toBe(0o600);
-  const provisioned = JSON.parse(lines[0]) as { credentialId: string; workerPrincipalId: string };
-  const reopened = new SqliteStateStore(paths.databasePath);
-  const currentIdentity = new IdentityService(reopened);
-  expect(currentIdentity.authenticateBearer(token)).toMatchObject({ principalId: provisioned.workerPrincipalId, authenticationMethod: "worker_token" });
-  expect(reopened.getRemoteWorkerProjectGrant("worker", "project")?.presetIds).toEqual(["node:test"]);
-  expect(reopened.getRemotePrincipalProjectGrant("remote-caller", "project")).toMatchObject({ permissions: ["submit", "read"], revokedAt: null });
-  reopened.close();
-  await runRemoteVerificationCommand(["revoke-token", "--credential-id", provisioned.credentialId], paths, () => undefined);
-  const revoked = new SqliteStateStore(paths.databasePath);
-  try { expect(() => new IdentityService(revoked).authenticateBearer(token)).toThrow(); }
-  finally { revoked.close(); }
-  expect(readFileSync(file, "utf8")).not.toContain(token);
-  chmodSync(tokenFile, 0o644); expect(() => readRemoteWorkerToken(tokenFile)).toThrow("owner-only");
-  chmodSync(tokenFile, 0o600); symlinkSync(tokenFile, join(root, "token-link")); expect(() => readRemoteWorkerToken(join(root, "token-link"))).toThrow();
-});
-
-it("revokes only a known worker token: an agent token, an unknown or a non-worker credential is refused and left untouched (D3-1c)", async () => {
-  const root = directory(), paths = resolveAppPaths(root);
-  const store = new SqliteStateStore(paths.databasePath);
-  const fixture = tokenModeIdentity(store);
-  const agent = seedAgentToken(store, "agent-holder", fixture.identity);
-  const worker = fixture.identity.createWorker(fixture.installation);
-  const workerToken = fixture.identity.issueWorkerToken({ principalId: worker.id, label: "fixture" }, fixture.installation);
-  store.close();
-  const stored = () => {
-    const reader = new SqliteStateStore(paths.databasePath);
-    try { return { agent: reader.listPrincipalCredentials("agent-holder"), worker: reader.listPrincipalCredentials(worker.id) }; }
-    finally { reader.close(); }
-  };
-  const before = stored();
-  expect(before.agent).toEqual([expect.objectContaining({ id: agent.id, kind: "agent_token", status: "active" })]);
-  stubCredential(fixture.installationToken);
-  const lines: string[] = [];
-  for (const credentialId of [agent.id, randomUUID()]) {
-    await expect(runRemoteVerificationCommand(["revoke-token", "--credential-id", credentialId], paths, line => lines.push(line))).rejects.toThrow("tokenu workera");
+it("names no store row in a mapping, takes an optional token file and refuses a non-boolean exposure field", () => {
+  const mapping = { projectId: "p".repeat(160), localProjectId: "local", sourceCachePath: "/fixture/cache", sourceRemote: "origin", presetIds: ["node:test"] };
+  const worker = { workerId: "worker", origin: "https://worker.invalid", workspaceRoot: "/fixture/attempts", mappings: [mapping] };
+  expect(remoteVerificationConfigSchema.parse({ version: 1, worker }).worker).toMatchObject({ mappings: [{ projectId: "p".repeat(160) }] });
+  expect(remoteVerificationConfigSchema.parse({ version: 1, worker }).worker).not.toHaveProperty("tokenFile");
+  expect(remoteVerificationConfigSchema.safeParse({ version: 1, worker: { ...worker, mappings: [{ ...mapping, projectId: "a project" }] } }).success).toBe(false);
+  for (const extra of [{ tokenFile: "relative/token" }, { tokenFile: "" }, { tokenFile: null }, { token: "inline-secret-value" }]) {
+    expect(remoteVerificationConfigSchema.safeParse({ version: 1, worker: { ...worker, ...extra } }).success, JSON.stringify(extra)).toBe(false);
   }
-  expect(lines).toEqual([]);
-  expect(stored()).toEqual(before);
-  expect(before.agent[0]!.lastUsedAt).toBeNull();
-  // An agent credential cannot revoke even a worker token: it holds no installation authority. The CLI accepts the
-  // token under the persisted token mode (it records the use) and refuses only for the missing installation
-  // authority, not as an invalid credential; the worker token stays exactly as it was.
-  stubCredential(agent.token);
-  await expect(runRemoteVerificationCommand(["revoke-token", "--credential-id", workerToken.credential.id], paths, line => lines.push(line)))
-    .rejects.toThrowError(expect.objectContaining({ code: "owner_authentication_required" }));
-  expect(lines).toEqual([]);
-  expect(stored().worker).toEqual(before.worker);
-  expect(stored().agent).toEqual([{ ...before.agent[0]!, lastUsedAt: expect.any(String) }]);
-  // The agent token still authenticates offline under the persisted token mode: nothing was revoked or rewritten.
-  const reopened = new SqliteStateStore(paths.databasePath);
-  try { expect(authenticateOfflineActor(reopened, agent.token).actor).toMatchObject({ principalId: "agent-holder", authenticationMethod: "agent_token" }); }
-  finally { reopened.close(); }
-  // Positive control: the installation token revokes the worker token.
-  stubCredential(fixture.installationToken);
-  await runRemoteVerificationCommand(["revoke-token", "--credential-id", workerToken.credential.id], paths, line => lines.push(line));
-  expect(lines).toEqual([JSON.stringify({ revoked: true })]);
-  expect(stored().worker).toEqual([expect.objectContaining({ id: workerToken.credential.id, kind: "worker_token", status: "revoked" })]);
-  // Authenticating the agent above recorded its use; it is otherwise as before, and still active.
-  expect(stored().agent).toEqual([{ ...before.agent[0]!, lastUsedAt: expect.any(String) }]);
+  const listener = { host: "10.0.0.2", port: 18000, keyFile: "/fixture/key", certFile: "/fixture/cert" };
+  expect(remoteVerificationConfigSchema.parse({ version: 1, listener }).listener!.acknowledgeOpenModeExposure).toBe(false);
+  expect(remoteVerificationConfigSchema.parse({ version: 1, listener: { ...listener, acknowledgeOpenModeExposure: true } }).listener!.acknowledgeOpenModeExposure).toBe(true);
+  for (const acknowledgeOpenModeExposure of ["true", 1, null]) {
+    expect(remoteVerificationConfigSchema.safeParse({ version: 1, listener: { ...listener, acknowledgeOpenModeExposure } }).success).toBe(false);
+  }
 });
 
-it("revokes the new worker token, and only it, when the provisioned token file cannot be created", async () => {
-  const root = directory(), paths = resolveAppPaths(root), tokenFile = join(root, "worker-token");
-  const store = new SqliteStateStore(paths.databasePath);
-  const { installationToken, identity } = tokenModeIdentity(store);
-  const agent = seedAgentToken(store, "remote-caller", identity);
-  const local = store.addProject({ name: "Fixture", repositoryPath: root, port: 3199, executable: "", args: [], launchPreset: "none" });
-  store.close();
-  // An existing file: the exclusive create fails after the token was issued.
-  writeFileSync(tokenFile, "operator content\n", { mode: 0o600 });
-  stubCredential(installationToken);
-  const file = join(root, "provision.json"), lines: string[] = [];
-  writeFileSync(file, JSON.stringify({ project: { id: "project", name: "Fixture", sourceRemote: "origin" }, worker: { id: "worker", name: "Fixture" }, localProjectId: local.id, presetIds: ["node:test"], callerPrincipalIds: ["remote-caller"], workerTokenFile: tokenFile }));
-  await expect(runRemoteVerificationCommand(["provision", "--file", file], paths, line => lines.push(line))).rejects.toThrow("new credential revoked");
-  expect(lines).toEqual([]);
-  expect(readFileSync(tokenFile, "utf8")).toBe("operator content\n");
-  const reopened = new SqliteStateStore(paths.databasePath);
-  try {
-    const workerPrincipalId = reopened.getRemoteWorker("worker")!.principalId;
-    expect(reopened.listPrincipalCredentials(workerPrincipalId)).toEqual([expect.objectContaining({ kind: "worker_token", status: "revoked" })]);
-    expect(reopened.listPrincipalCredentials("remote-caller")).toEqual([expect.objectContaining({ id: agent.id, kind: "agent_token", status: "active", revokedAt: null })]);
-  } finally { reopened.close(); }
-});
-
-it("refuses recovery verbs here: they are a command of their own, with the lock as authority", async () => {
-  const paths = resolveAppPaths(directory());
-  for (const args of [["inspect"], ["reconcile", "--attempt-id", "attempt", "--operation-id", "operation"], ["unknown"]]) await expect(runRemoteVerificationCommand(args, paths)).rejects.toThrow("Usage: remote-verification");
-  expect(existsSync(paths.databasePath)).toBe(false);
+it("reads the worker credential only from an owner-only regular file, as opaque visible ASCII, and names neither path nor content", () => {
+  const root = directory(), file = join(root, "worker-credential");
+  const store = (content: string, mode = 0o600) => { rmSync(file, { force: true }); writeFileSync(file, content, { mode }); chmodSync(file, mode); };
+  const refusal = (path = file) => { try { readRemoteWorkerToken(path); } catch (error) { return (error as Error).message; } return "accepted"; };
+  for (const token of [`wsi_${"a".repeat(64)}`, `wts_${randomUUID()}_${"b".repeat(64)}`, "x".repeat(16), "~!".repeat(1024)]) {
+    store(`${token}\n`); expect(readRemoteWorkerToken(file)).toBe(token);
+  }
+  for (const content of ["", "x".repeat(15), "x".repeat(2049), "x".repeat(5000), "with a space inside it", "two-lines-of-it\nsecond-line-of-it", "\u0142".repeat(20)]) {
+    store(content); expect(refusal(), JSON.stringify(content.slice(0, 20))).toBe("Invalid worker token file.");
+  }
+  for (const mode of [0o644, 0o640, 0o604]) { store("valid-credential-value", mode); expect(refusal()).toBe("Worker token must be in an owner-only regular file."); }
+  store("valid-credential-value");
+  symlinkSync(file, join(root, "link"));
+  expect(refusal(join(root, "link"))).toBe("Worker token file could not be opened as a regular file.");
+  expect(refusal(join(root, "missing"))).toBe("Worker token file could not be opened as a regular file.");
+  expect(refusal(root)).toBe("Worker token must be in an owner-only regular file.");
 });
 
 /** A worker that started one attempt in an earlier boot of this very machine: only the boot of the journal is simulated. */

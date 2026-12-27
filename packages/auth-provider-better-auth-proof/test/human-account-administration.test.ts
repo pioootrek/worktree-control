@@ -371,10 +371,9 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
       expect(providerEvents(f.paths.databasePath, "authentication.provider.password_recovered")).toEqual([]);
       expect(await f.a.session()).toMatchObject({ status: 200, body: { principal: { id: f.h1, kind: "human" } } });
       for (const action of runtimeActions) await expect(f.runCore(() => f.identity.authorizeRuntime(actor, f.k1, action))).rejects.toMatchObject({ code: "runtime_forbidden" });
-      // The legacy agent token and runtime credential writers are removed (D3-1c); the remaining owner-session entry points refuse the human.
-      for (const retired of ["issueAgentToken", "issueRuntimeCredential", "rotateRuntimeCredential", "revokeCredential"]) expect(retired in f.identity, retired).toBe(false);
-      for (const effect of [() => f.identity.issueWorkerToken({ principalId: "agent", label: "denied" }, actor),
-        () => f.identity.createWorker(actor), () => f.identity.requireOwnerSession(actor)]) await expect(f.runCore(effect)).rejects.toMatchObject({ code: "owner_authentication_required" });
+      // The legacy writers of agent tokens, runtime credentials (D3-1c) and workers (D3-12) are removed; the remaining owner-session entry point refuses the human.
+      for (const retired of ["issueAgentToken", "issueRuntimeCredential", "rotateRuntimeCredential", "revokeCredential", "createWorker", "issueWorkerToken", "revokeWorkerToken"]) expect(retired in f.identity, retired).toBe(false);
+      await expect(f.runCore(() => f.identity.requireOwnerSession(actor))).rejects.toMatchObject({ code: "owner_authentication_required" });
       for (const path of ["/api/identity/admin", "/api/projects", "/api/backups", "/api/dev-vault", "/api/remote-verification", "/api/events"]) {
         for (const action of ["human-create", "owner-create", "recover"]) {
           expect((await f.a.call(path, { body: { command: "auth-provider", action, actor: "local-cli" } })).status).toBe(401);

@@ -34,6 +34,20 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ### Changed
 
+- **Breaking: remote verification uses the shared operations on the
+  authorization integration branch.** Workers have no token or grants of their
+  own. An administrator registers each one for a project and its presets, with
+  `worktree-control worker register`, the `worker_register` MCP tool or the
+  project's workers view. A worker signs in as an agent account holding
+  `executor` in `better-auth`, and with the installation token in `token` mode.
+  Submitting needs `tests:run`, and only the submitter can cancel. Worker
+  protocol 2 (`worker.poll`, `worker.report`) replaces
+  `/remote-verification/v1/`, so upgrade broker and worker together and register
+  each worker again; the upgrade to schema 63 cancels pending remote work.
+  `remote-verification submit|status|logs|cancel` and the
+  `remote_verification_*` tools on `/mcp/operations` replace the remote tools on
+  `/mcp`. `remote-verification provision` and `revoke-token` are removed. See
+  [connect a worker](docs/remote-verification-plan.md#connect-a-worker-integration-branch).
 - **Breaking: worker recovery needs no owner session on the authorization
   integration branch.** `remote-verification inspect` and `reconcile` work again
   on a stopped controller: whoever holds its lock is the authority, and no
@@ -200,7 +214,7 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   prints a notice. The backup catalogue accepts and protects
   `pre-upgrade-v<n>-<UUID>` and `pre-establishment-v<n>-<UUID>`; operators
   remove them. See
-  [the unreleased upgrade procedure](docs/package-trial.md#unreleased-integration-build-the-explicit-upgrade-to-schema-62).
+  [the unreleased upgrade procedure](docs/package-trial.md#unreleased-integration-build-the-explicit-upgrade-to-schema-63).
 
 - In a Node.js project, an invalid `scripts/worktree-control-presets.json` now
   fails Node.js preset discovery. Before, only Godot projects read the file.
@@ -223,8 +237,8 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ### Known issues
 
-- **Release blocker, open owner decision: in `open` mode the HTTPS worker
-  listener now answers `session.describe` to anyone who can reach it.** Before
+- **In `open` mode the HTTPS worker listener needs no credential, so it stays
+  on loopback unless the operator accepts the exposure.** Before
   this integration build that port refused every caller without a worker
   token. Now, in `open` mode, a caller with no credential that can reach the
   worker port and complete TLS receives the installation's authority
@@ -232,17 +246,14 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   installation permissions, up to 500 project IDs with the permissions held on
   each (fewer when the response byte budget is reached), `projectsTruncated`
   and `freshLogin`. It receives no project names, paths, secrets or history,
-  and it cannot poll or report work. Affected: an installation in `open` mode
-  that configures the worker listener on an address other than loopback.
-  `token` and `better-auth` modes are not affected in this way; there the port
-  accepts only the installation token or an agent token. Until the decision:
-  in `open` mode bind the worker listener to `127.0.0.1` or `::1`, or switch the
-  installation to `token` or `better-auth` mode before exposing the worker
-  port. The owner decided on 2026-11-20 to settle this before the release
-  (decision 4(b) in the [authorization contract](docs/authorization-contract.md));
-  the recommended outcome is to refuse a non-loopback worker listener in
-  `open` mode unless the operator explicitly acknowledges the exposure. This
-  build implements no restriction.
+  but with the ID of a registered worker it can take that worker's queued work
+  and report results for it. Affected: an installation in `open` mode that
+  configures the worker listener on an address other than loopback. The
+  controller now refuses to start there. Bind the listener to `127.0.0.1` or
+  `::1`, switch the installation to `token` or `better-auth` mode, or accept the
+  exposure with `"acknowledgeOpenModeExposure": true` in the `listener` of the
+  remote verification configuration. In the other two modes the port accepts
+  only the installation token or an agent token.
 
 - **A stop the controller cannot catch, or a storage failure, during a
   protected write can leave the installation refusing to start until

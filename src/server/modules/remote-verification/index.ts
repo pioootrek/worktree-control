@@ -1,40 +1,21 @@
-export {
-  RemoteVerificationError,
-  RemoteVerificationService,
-  type RemoteVerificationErrorCode,
-} from "./remote-verification-service";
-export {
-  RemoteVerificationAttemptError,
-  RemoteVerificationAttemptService,
-  type RemoteVerificationAttemptErrorCode,
-} from "./remote-verification-attempt-service";
+export { RemoteVerificationError, type RemoteVerificationErrorCode } from "./remote-verification-error";
+export { RemoteVerificationService, type RemoteBrokerConnection, type RemoteBrokerContext, type RemoteBrokerRecords, type RemoteWorkerSummary } from "./remote-verification-service";
+export { RemoteVerificationAttemptService } from "./remote-verification-attempt-service";
 export type {
-  AssignRemoteVerificationAttemptInput,
-  RemoteIdentityStatus,
-  RemotePrincipal,
-  RemotePrincipalKind,
-  RemotePrincipalProjectGrant,
-  RemoteProjectIdentity,
-  RemoteVerificationActor,
   RemoteVerificationAttempt,
   RemoteVerificationAttemptPhase,
-  RemoteVerificationAttemptStore,
-  RemoteVerificationProvisioningStore,
   RemoteVerificationRequest,
   RemoteVerificationRequestPhase,
   RemoteVerificationStore,
   RemoteVerificationWorkspace,
   RemoteVerificationWorkspacePreparer,
-  RemoteWorkerProjectGrant,
+  RemoteWorkerProject,
   RemoteWorkerRegistration,
   PrepareRemoteVerificationWorkspaceInput,
-  ReportRemoteVerificationAttemptInput,
-  SubmitRemoteVerificationInput,
 } from "./contracts";
 
-export type { RemoteConnectionStore, RemoteControllerStore, WorkerReceipt, WorkerReceiptSummary } from "./connection-contracts";
-export { RemoteVerificationController, RemoteProtocolError } from "./remote-verification-controller";
-export { RemoteVerificationWorker, hasUnconfirmedRemoteExecution, fingerprint, type RemoteWorkerExecution, type RemoteWorkerTransport } from "./remote-worker";
+export type { RemoteConnectionStore, WorkerReceipt, WorkerReceiptSummary } from "./connection-contracts";
+export { RemoteVerificationWorker, hasUnconfirmedRemoteExecution, fingerprint, type RemoteWorkerExchangeEvent, type RemoteWorkerExecution, type RemoteWorkerTransport } from "./remote-worker";
 
 export { summarizeReceipt } from "./connection-contracts";
 export { remoteDependencySetupSchema, remotePreparationTimeoutSchema, type RemoteDependencySetupPolicy } from "./dependency-setup-policy";

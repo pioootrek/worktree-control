@@ -168,43 +168,41 @@ describe("decision", () => {
     expect(verdict(check(authority({ kind: "installation" }, { session: null }), requirement, run(mySession)))).toBe("forbidden:not_originating_session");
   });
 
-  it("binds worker reports to the exact assignment", () => {
-    const attempt = (assignee: { accountId: typeof bot | null; session: CoordinationSessionRef } | null) =>
+  it("binds worker reports to the assigned executor, whatever the session", () => {
+    const attempt = (assignee: { accountId: typeof bot | null } | null) =>
       ({ a: resource("worker_attempt", "attempt-1", projectA, { kind: "worker_attempt", assignee }) });
     const requirement = { require: allOf(onProject("worker:execute", "a"), workerAssignment("a")) };
-    const executor = grants().grant({ accountId: bot, role: "executor", scope: { kind: "project", projectId: projectA } })
-      .grant({ accountId: bot, role: "reader", scope: { kind: "project", projectId: projectA } });
-    expect(verdict(check(agent(), requirement, attempt({ accountId: bot, session: mySession }), executor))).toBe("allowed");
-    expect(verdict(check(agent(), requirement, attempt({ accountId: A("other-bot"), session: mySession }), executor))).toBe("forbidden:not_assigned");
-    expect(verdict(check(agent(), requirement, attempt({ accountId: null, session: mySession }), executor))).toBe("forbidden:not_assigned");
-    expect(verdict(check(agent(), requirement, attempt({ accountId: bot, session: otherSession }), executor))).toBe("forbidden:not_assigned");
-    for (const [, session] of nearMisses) expect(verdict(check(agent(), requirement, attempt({ accountId: bot, session }), executor))).toBe("forbidden:not_assigned");
-    expect(verdict(check(installationActor(), requirement, attempt({ accountId: null, session: mySession })))).toBe("allowed");
-    expect(verdict(check(installationActor(), requirement, attempt({ accountId: null, session: otherSession })))).toBe("forbidden:not_assigned");
-    // Full authority holds only an assignment of no account, even with its own session.
-    expect(verdict(check(installationActor(), requirement, attempt({ accountId: bot, session: mySession })))).toBe("forbidden:not_assigned");
-    expect(verdict(check(authority({ kind: "installation" }, { session: null }), requirement, attempt({ accountId: null, session: mySession })))).toBe("forbidden:not_assigned");
+    const executor = grants().grant({ accountId: bot, role: "executor", scope: { kind: "project", projectId: projectA } });
+    for (const session of [mySession, otherSession, null]) {
+      const caller = authority({ kind: "agent", accountId: bot }, { session }), full = authority({ kind: "installation" }, { session });
+      expect(verdict(check(caller, requirement, attempt({ accountId: bot }), executor))).toBe("allowed");
+      expect(verdict(check(caller, requirement, attempt({ accountId: A("other-bot") }), executor))).toBe("forbidden:not_assigned");
+      expect(verdict(check(caller, requirement, attempt({ accountId: null }), executor))).toBe("forbidden:not_assigned");
+      expect(verdict(check(caller, requirement, attempt(null), executor))).toBe("forbidden:not_assigned");
+      expect(verdict(check(full, requirement, attempt({ accountId: null })))).toBe("allowed");
+      // Full authority holds only an assignment of no account.
+      expect(verdict(check(full, requirement, attempt({ accountId: bot })))).toBe("forbidden:not_assigned");
+      expect(verdict(check(full, requirement, attempt(null)))).toBe("forbidden:not_assigned");
+    }
     // Without executor on the attempt's project the agent is refused before the predicate.
     const readerOnly = grants().grant({ accountId: bot, role: "reader", scope: { kind: "project", projectId: projectA } });
-    expect(verdict(check(agent(), requirement, attempt({ accountId: bot, session: mySession }), readerOnly))).toBe("forbidden:permission_denied");
+    expect(verdict(check(agent(), requirement, attempt({ accountId: bot }), readerOnly))).toBe("forbidden:permission_denied");
+    // A person never executes, not even as the account an assignment names.
+    const person = grants().grant({ accountId: alice, role: "operator", scope: { kind: "project", projectId: projectA } });
+    expect(verdict(check(human(), { require: allOf(authenticated(), workerAssignment("a")) }, attempt({ accountId: alice }), person))).toBe("forbidden:not_assigned");
   });
 
   it("gives the online unix operator ownership of its own local-operator session only", () => {
     const unix = authority({ kind: "operator", via: "unix" }, { session: unixSession });
     const claim = (holder: CoordinationSessionRef | null) => ({ c: resource("claim", "claim-1", projectA, { kind: "claim", holder }) });
     const run = (origin: CoordinationSessionRef | null) => ({ r: resource("test_run", "run-1", projectA, { kind: "test_run", origin }) });
-    const attempt = (session: CoordinationSessionRef) =>
-      ({ a: resource("worker_attempt", "attempt-1", projectA, { kind: "worker_attempt", assignee: { accountId: null, session } }) });
     const holder = { require: allOf(onProject("runtime:control", "c"), claimHolder("c")) };
     const cancel = { require: allOf(onProject("tests:run", "r"), runOriginatingSession("r")) };
-    const report = { require: allOf(onProject("worker:execute", "a"), workerAssignment("a")) };
     expect(verdict(check(unix, holder, claim(localOperatorSession("s-unix"))))).toBe("allowed");
     expect(verdict(check(unix, cancel, run(localOperatorSession("s-unix"))))).toBe("allowed");
-    expect(verdict(check(unix, report, attempt(localOperatorSession("s-unix"))))).toBe("allowed");
     for (const [, other] of otherUnixSessions) {
       expect(verdict(check(unix, holder, claim(other)))).toBe("claim_held:claim_held_by_another_session");
       expect(verdict(check(unix, cancel, run(other)))).toBe("forbidden:not_originating_session");
-      expect(verdict(check(unix, report, attempt(other)))).toBe("forbidden:not_assigned");
     }
     // Full authority with a credential-bound session or no session owns no local-operator session.
     expect(verdict(check(operatorActor(), holder, claim(unixSession)))).toBe("claim_held:claim_held_by_another_session");
@@ -214,11 +212,8 @@ describe("decision", () => {
   it("denies every ownership predicate to a malformed caller session, even against an identical malformed owner", () => {
     const claim = (holder: CoordinationSessionRef | null) => ({ c: resource("claim", "claim-1", projectA, { kind: "claim", holder }) });
     const run = (origin: CoordinationSessionRef | null) => ({ r: resource("test_run", "run-1", projectA, { kind: "test_run", origin }) });
-    const attempt = (accountId: typeof bot | null, session: CoordinationSessionRef) =>
-      ({ a: resource("worker_attempt", "attempt-1", projectA, { kind: "worker_attempt", assignee: { accountId, session } }) });
     const holder = { require: allOf(onProject("runtime:control", "c"), claimHolder("c")) };
     const cancel = { require: allOf(onProject("tests:run", "r"), runOriginatingSession("r")) };
-    const report = { require: allOf(onProject("worker:execute", "a"), workerAssignment("a")) };
     const executor = grants().grant({ accountId: bot, role: "executor", scope: { kind: "project", projectId: projectA } })
       .grant({ accountId: bot, role: "operator", scope: { kind: "project", projectId: projectA } });
     for (const forged of [
@@ -228,17 +223,14 @@ describe("decision", () => {
     ]) {
       const caller = forged.binding.kind === "local_operator"
         ? authority({ kind: "operator", via: "unix" }, { session: forged }) : authority({ kind: "agent", accountId: bot }, { session: forged });
-      const accountId = forged.binding.kind === "local_operator" ? null : bot;
       // A positive control first: the same facts at generation one are the caller's own under a valid session.
       const valid = { ...forged, generation: 1 };
       const validCaller = { ...caller, coordinationSession: valid };
       expect(verdict(check(validCaller, holder, claim(valid), executor))).toBe("allowed");
       expect(verdict(check(validCaller, cancel, run(valid), executor))).toBe("allowed");
-      expect(verdict(check(validCaller, report, attempt(accountId, valid), executor))).toBe("allowed");
       for (const owner of [forged, { ...forged, binding: { ...forged.binding } }, valid]) {
         expect(verdict(check(caller, holder, claim(owner), executor))).toBe("claim_held:claim_held_by_another_session");
         expect(verdict(check(caller, cancel, run(owner), executor))).toBe("forbidden:not_originating_session");
-        expect(verdict(check(caller, report, attempt(accountId, owner), executor))).toBe("forbidden:not_assigned");
       }
     }
   });

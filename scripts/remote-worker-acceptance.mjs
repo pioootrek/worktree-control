@@ -10,6 +10,7 @@ export const baseline = '681c0c1a763cb7e2659c35755fdbf696e90cb77a';
 export const fixtureBaseline = 'a5cea6ea5a19ab07ad24bb780738a8f81513d8be';
 export const failedSha = 'f3055ed4bc5e401b8e5bd8c6004ae6171471802b';
 export const fixedSha = 'f6fbceed97875ab5d13755b37020599d5c185ff8';
+export const workerId = 'acceptance-worker';
 export const presets = ['node:test:remote', 'node:test:remote:slow'];
 // Only errors created by local gates may contribute a public diagnostic code.
 // Never classify filesystem, SDK or dependency errors by their message/name/code.
@@ -70,10 +71,9 @@ export function markers(logs) {
 function absolute(path) { assert(typeof path === 'string' && isAbsolute(path) && resolve(path) === path, 'absolute_path_required'); return path; }
 function within(root, path) { absolute(path); assert(path.startsWith(root + '/'), 'trial_path_required'); return path; }
 function port(value) { assert(Number.isInteger(value) && value >= 1024 && value <= 65535, 'invalid_trial_port'); return value; }
-function cli(config, args, ownerToken) {
+function cli(config, args) {
   const result = spawnSync(config.nodeExecutable, [config.cliEntry, ...args, '--data-dir', join(config.root, 'data'), '--state-dir', join(config.root, 'state')], {
-    env: { PATH: `${dirname(config.nodeExecutable)}:/usr/local/bin:/usr/bin:/bin`, HOME: join(config.root, 'home'), LANG: 'C.UTF-8',
-      ...(ownerToken ? { WORKTREE_CONTROL_OWNER_TOKEN: ownerToken } : {}) },
+    env: { PATH: `${dirname(config.nodeExecutable)}:/usr/local/bin:/usr/bin:/bin`, HOME: join(config.root, 'home'), LANG: 'C.UTF-8' },
     encoding: 'utf8', timeout: 30_000, maxBuffer: 1024 * 1024,
   });
   // CLI output may contain freshly issued secrets. Never include it in an error.
@@ -112,40 +112,43 @@ function init(path) {
   save(join(root, 'trial.json'), { ...input, version: 1, baseline, fixtureBaseline, created: new Date().toISOString(), identity: hostIdentity() });
   console.log(JSON.stringify({ phase: 'initialized', role: input.role, baseline }));
 }
+/** Offline, before the first start: token mode, the installation token and one project with this host's clone. */
 function provision(config) {
   const root = config.root;
   assert(!existsSync(join(root, 'data')), 'provision_once_preserve_partial_state');
-  const owner = JSON.parse(cli(config, ['identity', 'bootstrap-owner', '--label', 'remote acceptance', '--lifetime-seconds', '3600']));
-  assert(typeof owner.token === 'string' && typeof owner.principalId === 'string', 'invalid_owner_bootstrap');
-  writeFileSync(join(root, 'owner.token'), owner.token + '\n', { mode: 0o600, flag: 'wx' });
+  // The worker maps the broker's project and presents the broker's installation token; both arrive privately.
+  const broker = config.role === 'worker' ? JSON.parse(privateFile(join(root, 'broker-provision.json'))) : null;
+  if (broker) {
+    assert(typeof broker.projectId === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(broker.projectId), 'broker_project_required');
+    assert(/^wsi_\S{16,}$/.test(privateFile(join(root, 'worker.token')).trim()), 'broker_installation_token_required');
+  }
   // Fresh token-mode installations refuse non-TTY first starts without this.
   const installation = JSON.parse(cli(config, ['auth', 'token', 'generate']));
   assert(typeof installation.token === 'string', 'installation_token_not_issued');
   writeFileSync(join(root, 'installation.token'), installation.token + '\n', { mode: 0o600, flag: 'wx' });
   cli(config, ['auth', 'mode', 'set', 'token']);
-  cli(config, ['project', 'add', config.repositoryPath, '--name', 'Angular acceptance', '--preset', 'none'], owner.token);
-  const projects = JSON.parse(cli(config, ['project', 'list', '--json'], owner.token));
-  assert(projects.length === 1 && projects[0].launchPreset === 'none', 'verification_only_project_required');
-  const broker = config.role === 'worker' ? JSON.parse(privateFile(join(root, 'broker-provision.json'))) : null;
-  if (broker) assert(broker.projectId === 'angular-acceptance' && broker.workerId === 'acceptance-worker' && /^[a-f0-9-]{36}$/.test(broker.workerPrincipalId), 'broker_identity_required');
-  const input = {
-    project: { id: 'angular-acceptance', name: 'Angular acceptance', sourceRemote: 'origin' },
-    worker: { id: 'acceptance-worker', name: 'Angular acceptance worker', ...(broker ? { principalId: broker.workerPrincipalId } : {}) },
-    localProjectId: projects[0].id, presetIds: presets,
-    callerPrincipalIds: config.role === 'broker' ? [owner.principalId] : [],
-    ...(config.role === 'broker' ? { workerTokenFile: join(root, 'worker.token') } : {}),
-  };
-  save(join(root, 'provision-input.json'), input);
-  const result = JSON.parse(cli(config, ['remote-verification', 'provision', '--file', join(root, 'provision-input.json')], owner.token));
-  save(join(root, 'provision-result.json'), result);
+  const created = JSON.parse(cli(config, ['projects', 'create', '--name', 'Angular acceptance', '--repository', config.repositoryPath, '--preset', 'none', '--port', String(config.port)]));
+  const projectId = created.project?.projectId, registrationId = created.registration?.registrationId;
+  assert(typeof projectId === 'string' && typeof registrationId === 'string', 'verification_only_project_required');
+  save(join(root, 'provision-result.json'), { projectId });
   const runtime = config.role === 'broker'
     ? { version: 1, listener: { host: '127.0.0.1', port: config.remotePort, keyFile: config.keyFile, certFile: config.certFile } }
-    : { version: 1, worker: { workerId: 'acceptance-worker', origin: config.origin, tokenFile: join(root, 'worker.token'), workspaceRoot: config.workspaceRoot,
-      mappings: [{ projectId: 'angular-acceptance', localProjectId: projects[0].id, sourceCachePath: config.sourceCachePath, sourceRemote: 'origin', presetIds: presets,
+    : { version: 1, worker: { workerId, origin: config.origin, tokenFile: join(root, 'worker.token'), workspaceRoot: config.workspaceRoot,
+      mappings: [{ projectId: broker.projectId, localProjectId: registrationId, sourceCachePath: config.sourceCachePath, sourceRemote: 'origin', presetIds: presets,
         preparationTimeoutMs: 600_000, dependencySetup: { kind: 'pnpm', nodeExecutable: config.nodeExecutable, nodeVersion: '24.19.0',
           pnpmEntryPoint: config.pnpmEntryPoint, pnpmVersion: '11.22.0', scripts: 'ignore' } }] } };
   save(join(root, 'runtime.json'), runtime);
-  console.log(JSON.stringify({ phase: 'provisioned', ...result }));
+  console.log(JSON.stringify({ phase: 'provisioned', projectId }));
+}
+/** On the broker, through its running controller: which worker may verify the project and with which presets. */
+function register(config) {
+  assert(config.role === 'broker', 'broker_root_required');
+  const { projectId } = JSON.parse(privateFile(join(config.root, 'provision-result.json')));
+  const registered = JSON.parse(cli(config, ['worker', 'register', projectId, '--worker', workerId, '--name', 'Angular acceptance worker',
+    ...presets.flatMap(preset => ['--preset', preset]), '--idempotency-key', 'angular-acceptance-worker']));
+  assert(registered.workerId === workerId && registered.projectId === projectId && registered.accountId === null, 'worker_registration_mismatch');
+  save(join(config.root, 'worker-registration.json'), registered);
+  console.log(JSON.stringify({ phase: 'registered', ...registered }));
 }
 async function run(config) {
   const root = config.root;
@@ -193,11 +196,12 @@ async function run(config) {
 
 async function main() {
   const [phase, flag, value, ...extra] = process.argv.slice(2);
-  assert(!extra.length && value && (phase === 'init' ? flag === '--config' : flag === '--root'), 'usage: init --config PRIVATE_JSON | provision/run --root TRIAL_ROOT');
+  assert(!extra.length && value && (phase === 'init' ? flag === '--config' : flag === '--root'), 'usage: init --config PRIVATE_JSON | provision/run/register --root TRIAL_ROOT');
   if (phase === 'init') return init(value);
   const config = load(value);
   if (phase === 'provision') return provision(config);
   if (phase === 'run') return run(config);
+  if (phase === 'register') return register(config);
   throw localFailure('unknown_trial_phase');
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

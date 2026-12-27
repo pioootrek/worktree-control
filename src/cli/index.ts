@@ -17,7 +17,8 @@ import { runVaultCommand, vaultWrite } from "./vault-commands";
 import { scheduleOwnerRefusal, userBackupPorts } from "../server/bootstrap/user-backups";
 import { runUserBackupCommand, userBackupWrite } from "./user-backup-commands";
 import { runTransferCommand } from "./transfer-commands";
-import { loadRemoteVerificationConfig, runRemoteVerificationCommand } from "./remote-verification";
+import { isRemoteOperationCommand, remoteOperationWrite, runRemoteOperationCommand } from "./remote-operation-commands";
+import { loadRemoteVerificationConfig } from "./remote-verification";
 import { isWorkerRecoveryCommand, runWorkerRecoveryCommand, workerRecoveryWrite } from "./worker-recovery-commands";
 import { LinuxWorkerRecoveryHost } from "../server/infrastructure/git";
 import { hasUnconfirmedRemoteExecution, WorkerRecoveryService } from "../server/modules/remote-verification";
@@ -157,6 +158,12 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     await runUserBackupCommand(process.argv.slice(3), sessionOutput);
     return;
   }
+  if (isRemoteOperationCommand(process.argv.slice(2))) {
+    const args = process.argv.slice(2);
+    sessionOutput = remoteOperationWrite(args) ? createThreadsCreateOutput() : createSessionDescribeOutput();
+    await runRemoteOperationCommand(args, sessionOutput);
+    return;
+  }
   if (command === "transfer") {
     sessionOutput = createThreadsCreateOutput();
     await runTransferCommand(process.argv.slice(3), sessionOutput);
@@ -294,7 +301,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   const paths = knowledgeArgs
     ? resolveAppPaths(knowledgeArgs.dataDir, knowledgeArgs.stateDir)
     : resolveAppPaths(option("--data-dir"), option("--state-dir"));
-  if (["remote-verification", "knowledge", "auth", "doctor"].includes(command) || (command === "config" && process.argv[3] === "mcp")) assertBackupHandoffCompleted(paths.databasePath);
+  if (["knowledge", "auth", "doctor"].includes(command) || (command === "config" && process.argv[3] === "mcp")) assertBackupHandoffCompleted(paths.databasePath);
   if (command === "config" && process.argv[3] === "path") {
     writeCliLine(paths.databasePath);
     return;
@@ -313,10 +320,6 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   }
   if (command === "auth") {
     await runAuthCommand(withoutPathOptions(process.argv.slice(3)), paths, { write: writeCliLine });
-    return;
-  }
-  if (command === "remote-verification") {
-    await runRemoteVerificationCommand(withoutPathOptions(process.argv.slice(3)), paths, writeCliLine);
     return;
   }
   if (command === "doctor") {
@@ -454,7 +457,9 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   const git = new SystemGitWorktreeReader(gitAdmission);
   let remoteVerification: ReturnType<typeof createRemoteVerificationRuntime>;
   try {
-    remoteVerification = createRemoteVerificationRuntime(remoteVerificationConfig, { store, identity, jobs: tests, lifecycle, git, admission: gitAdmission, recovery });
+    remoteVerification = createRemoteVerificationRuntime(remoteVerificationConfig, {
+      store, mode: authentication.mode(), logs, jobs: tests, lifecycle, git, admission: gitAdmission, recovery,
+    });
   } catch (error) {
     userSchedules?.close(); await backups.close(); await tests.shutdown(); git.close(); await providerAdministration.dispose(); await logs.close(); store.close(); controllerLock.release(); throw error;
   }
@@ -465,7 +470,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   const commands = godotWebRuntime.commands;
   const godotWeb = godotWebRuntime.godotWeb;
   preview.service = godotWeb;
-  const service = new ControlService(store, git, processes, logs, commands, storage, undefined, undefined, tests, lifecycle, undefined, remoteVerification?.controller, identity, godotWeb);
+  const service = new ControlService(store, git, processes, logs, commands, storage, undefined, undefined, tests, lifecycle, undefined, undefined, identity, godotWeb);
   let browserAuthentication;
   let retention: OperationRetention | null = null;
   try {

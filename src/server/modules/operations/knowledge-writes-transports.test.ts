@@ -4,6 +4,7 @@ import { CAPACITY_TOOLS, DIAGNOSTIC_TOOLS, RUNTIME_LOGS_TOOLS, STORAGE_TOOLS } f
 import { TEST_RUN_TOOLS } from "@/server/transports/test-run-expectations-fixture";
 import { USER_BACKUP_TOOLS } from "@/server/transports/user-backup-expectations-fixture";
 import { VAULT_TOOLS } from "@/server/transports/vault-expectations-fixture";
+import { REMOTE_TOOLS, WORKER_TOOLS } from "@/server/transports/remote-expectations-fixture";
 import { EXPECTED_PROJECT_TRANSFER_IDS } from "@/server/transports/project-transfer-expectations-fixture";
 import { CONFIG_TOOLS, PROFILE_TOOLS, TEST_CONFIG_TOOLS } from "./configuration-expectations-fixture";
 import { writeFileSync } from "node:fs";
@@ -185,7 +186,7 @@ async function owners(t: Transports, setup: { drainAccepted?: boolean } = {}) {
   const socketPath = join(t.f.root, "owner-admin.sock");
   const admin = await listenAdminSocket(socketPath, vi.fn(), runtime);
   cleanups.push(() => admin.close());
-  const mcpOptions = { service: { admission: t.f.store.admission, remoteVerificationEnabled: () => false } as unknown as ControlService,
+  const mcpOptions = { service: { admission: t.f.store.admission } as unknown as ControlService,
     port: 0, accessToken: "synthetic-mcp-secret", operations: runtime };
   const mcp = createMcpControllerServer(mcpOptions);
   await new Promise<void>(resolve => mcp.server.listen(0, "127.0.0.1", resolve));
@@ -530,8 +531,8 @@ describe("knowledge.create_thread on MCP", () => {
     expect((await c.listTools()).tools.map(each => each.name)).toEqual(["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
       ...BACKUP_TOOLS, ...CAPACITY_TOOLS, "claim_acquire", "claim_release", "claim_renew",
       ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, ...EXPECTED_KNOWLEDGE_TOOLS, ...PROFILE_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait", "project_worktrees",
-      "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke",
-      "runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch", ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS, ...USER_BACKUP_TOOLS, ...VAULT_TOOLS]);
+      "registration_attach", "registration_detach", "registration_move", ...REMOTE_TOOLS, "role_grant", "role_list", "role_revoke",
+      "runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch", ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS, ...USER_BACKUP_TOOLS, ...VAULT_TOOLS, ...WORKER_TOOLS]);
     const described = (await c.listTools()).tools.find(each => each.name === "knowledge_create_thread")!;
     expect(described.inputSchema).toMatchObject({ required: ["projectId", "title", "body"], additionalProperties: false, properties: { idempotencyKey: { type: "string" } } });
     const first = await c.callTool({ name: "knowledge_create_thread", arguments: { ...input(), idempotencyKey: "m-1" } });
@@ -711,6 +712,10 @@ describe("knowledge.create_thread on MCP", () => {
       "backup.restore": { backupId: `backup-${CLAIM_ID}`, confirmation: "replace-entire-installation" },
       "backup.remote_reupload": { backupId: `backup-${CLAIM_ID}` },
       "backup.remote_retry": { backupId: `backup-${CLAIM_ID}`, generation: 1 },
+      // D3-12: the three mutations of remote verification that people make.
+      "remote_verification.submit": { projectId: "project-a", workerId: "worker", commitSha: "a".repeat(40), presetId: "node:test" },
+      "remote_verification.cancel": { requestId: CLAIM_ID },
+      "worker.register": { projectId: "project-a", workerId: "worker", name: "Worker", presetIds: ["node:test"] },
       // D3-10b: the project transfers, on the private socket and offline alone.
       "knowledge.project_export": { projectId: "project-a", directory: "/bundle" },
       "knowledge.project_import": { projectId: "project-a", directory: "/bundle" },
@@ -721,7 +726,7 @@ describe("knowledge.create_thread on MCP", () => {
     for (const id of ["claim.acquire", "claim.release", "claim.renew", "coordination.close", "coordination.open", "coordination.renew", "knowledge.create_thread",
       ...EXPECTED_KNOWLEDGE_CONTENT_WRITES, ...EXPECTED_KNOWLEDGE_ATTACHMENT_WRITES, "project.archive", "project.create", "project.restore", "registration.attach",
       "registration.detach", "registration.move", "runtime.restart", "runtime.start", "runtime.stop", "runtime.switch"]) expect(mutations, id).toContain(id);
-    expect(Object.keys(valid)).toHaveLength(74);
+    expect(Object.keys(valid)).toHaveLength(77);
     expect(Object.keys(valid).filter(id => !offMcp.includes(id)).sort()).toEqual(mutations);
     // The two forced mutations and the transfers are registered, mutations, and off MCP; their parse refuses the reserved name as well.
     for (const id of offMcp) {

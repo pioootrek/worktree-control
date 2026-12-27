@@ -5,7 +5,7 @@ import { acquireControllerLock } from '../src/server/controller-lock.ts';
 import { SqliteStateStore } from '../src/server/sqlite-store.ts';
 import { WorkerRecoveryService } from '../src/server/modules/remote-verification/index.ts';
 import { LinuxWorkerRecoveryHost } from '../src/server/infrastructure/git/index.ts';
-import { assert, failureDiagnostic, fixedSha, failedSha, hostIdentity, json, load, markers, processIdentity, save } from './remote-worker-acceptance.mjs';
+import { assert, failureDiagnostic, fixedSha, failedSha, hostIdentity, json, load, markers, processIdentity, save, workerId } from './remote-worker-acceptance.mjs';
 
 function exited(root) {
   const owned = json(join(root, 'controller-process.json'));
@@ -55,7 +55,7 @@ async function main() {
       const sha = name === 'failed' ? failedSha : fixedSha;
       const phase = name === 'failed' ? 'failed' : name === 'cancel' ? 'cancelled' : 'succeeded';
       const preset = ['cancel', 'disconnect'].includes(name) ? 'node:test:remote:slow' : 'node:test:remote';
-      assert(receipt.assignment.commitSha === sha && receipt.assignment.presetId === preset && receipt.assignment.workerId === 'acceptance-worker', 'assignment_mismatch');
+      assert(receipt.assignment.commitSha === sha && receipt.assignment.presetId === preset && receipt.assignment.workerId === workerId, 'assignment_mismatch');
       const body = store.remoteConnection.receipt(receipt.assignment.attemptId);
       const report = body?.reports.at(-1);
       const run = store.getTestRun(receipt.localRunId);

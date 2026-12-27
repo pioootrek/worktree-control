@@ -4,7 +4,7 @@ import type { GitWorktreeReader } from "@/server/git-worktrees";
 import type { ProjectLifecycle } from "@/server/modules/lifecycle";
 import { testProfileFor } from "@/server/modules/environments";
 import type { ResolvedTestEnvironment } from "@/server/modules/environments";
-import { fingerprint, type RemoteControllerStore, type RemoteVerificationWorkspace, type RemoteVerificationWorkspacePreparer, type RemoteWorkerExecution, type WorkerRecoveryService, type WorkerReceipt, remoteDependencySetupSchema, remotePreparationTimeoutSchema, type RemoteDependencySetupPolicy } from "@/server/modules/remote-verification";
+import { fingerprint, type RemoteVerificationWorkspace, type RemoteVerificationWorkspacePreparer, type RemoteWorkerExecution, type WorkerRecoveryService, type WorkerReceipt, remoteDependencySetupSchema, remotePreparationTimeoutSchema, type RemoteDependencySetupPolicy } from "@/server/modules/remote-verification";
 import type { StateStore } from "@/server/state-store";
 import { admissionOf } from "@/server/database-admission";
 import type { ProjectTestCommandResolver, TestCommand } from "@/server/test-command";
@@ -28,7 +28,7 @@ export class SystemRemoteWorkerExecution implements RemoteWorkerExecution {
   constructor(
     private readonly workerId: string,
     private readonly mappings: RemoteWorkerProjectMapping[],
-    private readonly store: Pick<StateStore, "listProjects"> & Pick<RemoteControllerStore, "getRemoteWorkerProjectGrant" | "getRemoteProjectIdentity" | "getRemoteWorker" | "getRemotePrincipal">,
+    private readonly store: Pick<StateStore, "listProjects">,
     private readonly lifecycle: ProjectLifecycle,
     private readonly git: GitWorktreeReader,
     private readonly commands: ProjectTestCommandResolver,
@@ -110,8 +110,9 @@ export class SystemRemoteWorkerExecution implements RemoteWorkerExecution {
             }
             await mkdir(this.workspaceRoot, { recursive: true, mode: 0o700 });
             if (!(await lstat(this.workspaceRoot)).isDirectory() || (await lstat(this.workspaceRoot)).isSymbolicLink()) throw new PreparationError("workspace_root_invalid");
-            // Commit boot/installation/path provenance before any Git/setup command
-            // or execution can spawn, including the launcher-death crash window.
+            // Commit boot/installation/path provenance, and that a process may have
+            // started, before any Git/setup command or execution can spawn, including
+            // the launcher-death crash window. Until here a crash left nothing running.
             this.recovery.recordStart(receipt, this.workspaceRoot, cache);
             await mkdir(home, { mode: 0o700 });
             ownsHome = true;
@@ -149,7 +150,7 @@ export class SystemRemoteWorkerExecution implements RemoteWorkerExecution {
             definitionCommand = command;
             if (mapping.dependencySetup) {
               try {
-                // Dependency installation never holds admission; the grant is rechecked once it finishes.
+                // Dependency installation never holds admission; the mapping is rechecked once it finishes.
                 const prepared = await idleOwned(() => preparePnpmDependencies({ path, policy: mapping.dependencySetup!, context: context!, environment: environment.environment, toolDirectory: join(home, "bin") }));
                 this.mapping(assignment);
                 dependencyFingerprint = prepared.fingerprint;
@@ -225,13 +226,10 @@ export class SystemRemoteWorkerExecution implements RemoteWorkerExecution {
     const within = relative(repository, cache);
     if (!within || (!isAbsolute(within) && within !== ".." && !within.startsWith(`..${sep}`))) throw new Error("independent_source_cache_required");
   }
+  /** The configuration file of this machine alone decides what a delivery may run here. */
   private mapping(assignment: RemoteAssignment): RemoteWorkerProjectMapping {
     const mapping = this.mappings.find(x => x.projectId === assignment.projectId);
-    const worker = this.store.getRemoteWorker(this.workerId);
-    const principal = worker ? this.store.getRemotePrincipal(worker.principalId) : null;
-    const project = this.store.getRemoteProjectIdentity(assignment.projectId);
-    const grant = this.store.getRemoteWorkerProjectGrant(this.workerId, assignment.projectId);
-    if (assignment.workerId !== this.workerId || worker?.status !== "active" || principal?.status !== "active" || principal.kind !== "worker" || !mapping || project?.status !== "active" || project.sourceRemote !== mapping.sourceRemote || !grant || grant.revokedAt || grant.localProjectId !== mapping.localProjectId || !grant.presetIds.includes(assignment.presetId) || !mapping.presetIds.includes(assignment.presetId)) throw new Error("local_mapping_forbidden");
+    if (assignment.workerId !== this.workerId || !mapping || !mapping.presetIds.includes(assignment.presetId)) throw new Error("local_mapping_forbidden");
     return mapping;
   }
   private async definitionFingerprint(path: string, command: TestCommand): Promise<string> {

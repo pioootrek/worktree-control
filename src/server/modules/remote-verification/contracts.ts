@@ -1,37 +1,25 @@
-import type { IdentityStatus, Principal, PrincipalKind } from "@/server/modules/identity";
-
-export type RemotePrincipalKind = PrincipalKind;
-export type RemoteIdentityStatus = IdentityStatus;
-export type RemotePrincipal = Principal;
-
-export interface RemoteProjectIdentity {
-  id: string;
-  name: string;
-  sourceRemote: string;
-  status: RemoteIdentityStatus;
-}
-
 export interface RemoteWorkerRegistration {
   id: string;
-  principalId: string;
   name: string;
-  status: RemoteIdentityStatus;
+  status: "active" | "revoked";
+  /** The agent account the worker signs in with, or null for one that acts as the installation. */
+  accountId: string | null;
+  /**
+   * Advances whenever the executor changes or a revoked worker is registered
+   * again. 0: a worker of an old release, which is never active until an
+   * administrator registers it.
+   */
+  generation: number;
+  registeredAt: string | null;
+  /** The durable principal of the administrator (`installation`, `operator` or the account's ID). */
+  registeredBy: string | null;
   lastContactAt: string | null;
 }
 
-export interface RemotePrincipalProjectGrant {
-  principalId: string;
-  projectId: string;
-  permissions: Array<"submit" | "read">;
-  revokedAt: string | null;
-}
-
-export interface RemoteWorkerProjectGrant {
+export interface RemoteWorkerProject {
   workerId: string;
   projectId: string;
-  localProjectId: string;
   presetIds: string[];
-  revokedAt: string | null;
 }
 
 export type RemoteVerificationRequestPhase = "pending" | "assigned" | "completed" | "cancelled";
@@ -47,12 +35,13 @@ export type RemoteVerificationAttemptPhase =
 
 export interface RemoteVerificationRequest {
   id: string;
-  projectId: string;
+  /** Null for a request of an old release whose project was never mapped. */
+  projectId: string | null;
   workerId: string;
+  /** Principal ID of the submitter: `installation`, `operator` or an account's ID. */
   requestedBy: string;
   commitSha: string;
   presetId: string;
-  idempotencyKey: string;
   phase: RemoteVerificationRequestPhase;
   createdAt: string;
   updatedAt: string;
@@ -62,6 +51,8 @@ export interface RemoteVerificationAttempt {
   id: string;
   requestId: string;
   workerId: string;
+  /** The worker's generation at the assignment; null for an attempt of an old release. */
+  workerGeneration: number | null;
   sequence: number;
   phase: RemoteVerificationAttemptPhase;
   version: number;
@@ -74,67 +65,39 @@ export interface RemoteVerificationAttempt {
   finishedAt: string | null;
 }
 
-export interface AssignRemoteVerificationAttemptInput {
-  requestId: string;
-  workerId: string;
-}
-
-export interface ReportRemoteVerificationAttemptInput {
-  attemptId: string;
-  expectedVersion: number;
-  phase: RemoteVerificationAttemptPhase;
-  localRunId?: string;
-  executedCommitSha?: string;
-  failureKind?: "setup" | "execution";
-  errorCode?: string;
-}
-
-export interface SubmitRemoteVerificationInput {
-  projectId: string;
-  workerId: string;
-  commitSha: string;
-  presetId: string;
-  idempotencyKey: string;
-}
-
-/** The transport authenticates the caller and supplies this trusted identity. */
-export interface RemoteVerificationActor {
-  principalId: string;
-}
-
+/**
+ * The broker's records. SQLite keeps them on the controller's own connection;
+ * a compound change runs inside `RemoteConnectionStore.atomic`.
+ */
 export interface RemoteVerificationStore {
-  getRemotePrincipal(id: string): RemotePrincipal | null;
-  getRemoteProjectIdentity(id: string): RemoteProjectIdentity | null;
   getRemoteWorker(id: string): RemoteWorkerRegistration | null;
-  getRemotePrincipalProjectGrant(principalId: string, projectId: string): RemotePrincipalProjectGrant | null;
-  getRemoteWorkerProjectGrant(workerId: string, projectId: string): RemoteWorkerProjectGrant | null;
-  findRemoteVerificationRequestByIdempotency(principalId: string, idempotencyKey: string): RemoteVerificationRequest | null;
-  /** Atomically creates the request or returns the request that already owns its principal/key pair. */
-  createOrReplayRemoteVerificationRequest(request: RemoteVerificationRequest): RemoteVerificationRequest;
-}
-
-export interface RemoteVerificationAttemptStore {
+  /** Workers that are registered now and have a project. No row of a worker is ever deleted, so the others do not count. */
+  countRemoteWorkers(): number;
+  /** By worker ID. */
+  listRemoteWorkerProjects(by: { workerId: string } | { projectId: string }): RemoteWorkerProject[];
+  /**
+   * Writes the registration and the project (removed when `presetIds` is
+   * empty) with one audit event. A worker stored as revoked loses its other
+   * projects with it; an active one keeps them. A new generation also closes the worker's
+   * unfinished attempts of earlier generations as `uncertain` and their
+   * requests as `completed`: no executor can report them any more.
+   */
+  saveRemoteWorkerRegistration(worker: RemoteWorkerRegistration, project: RemoteWorkerProject, actor: string): void;
   getRemoteVerificationRequest(id: string): RemoteVerificationRequest | null;
+  createRemoteVerificationRequest(request: RemoteVerificationRequest): void;
   getRemoteVerificationAttempt(id: string): RemoteVerificationAttempt | null;
   findRemoteVerificationAttemptForRequest(requestId: string): RemoteVerificationAttempt | null;
-  /** Atomically creates the first attempt and assigns its request, or returns that attempt on replay. */
-  createOrReplayRemoteVerificationAttempt(attempt: RemoteVerificationAttempt): RemoteVerificationAttempt | null;
+  /** Creates the first attempt and assigns its pending request; false when the request is no longer pending or has an attempt. */
+  createRemoteVerificationAttempt(attempt: RemoteVerificationAttempt): boolean;
   /** Atomically applies an optimistic attempt update and keeps the parent request phase in sync. */
-  updateRemoteVerificationAttempt(
-    attempt: RemoteVerificationAttempt,
-    expectedVersion: number,
-    requestPhase: RemoteVerificationRequestPhase,
-  ): boolean;
-  /** Converts controller-owned in-flight attempts into honest, recoverable uncertainty after a restart. */
+  updateRemoteVerificationAttempt(attempt: RemoteVerificationAttempt, expectedVersion: number, requestPhase: RemoteVerificationRequestPhase): boolean;
+  /**
+   * At a restart, marks the executions whose end was not reported as
+   * `uncertain`. An `assigned` attempt has no report yet, so its answer may
+   * have been lost with the controller: it stays, and the next poll delivers
+   * it again. One without a generation can never be delivered and is marked too.
+   */
   markRemoteVerificationAttemptsUncertain(observedAt: string): number;
-}
-
-export interface RemoteVerificationProvisioningStore {
-  saveRemotePrincipal(principal: RemotePrincipal, actor: string): void;
-  saveRemoteProjectIdentity(project: RemoteProjectIdentity, actor: string): void;
-  saveRemoteWorker(worker: RemoteWorkerRegistration, actor: string): void;
-  saveRemotePrincipalProjectGrant(grant: RemotePrincipalProjectGrant, actor: string): void;
-  saveRemoteWorkerProjectGrant(grant: RemoteWorkerProjectGrant, actor: string): void;
 }
 
 export interface PrepareRemoteVerificationWorkspaceInput {

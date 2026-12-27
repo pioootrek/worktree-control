@@ -157,7 +157,7 @@ describe("parentless resources through the runner", () => {
         { require: allOf(onProject("knowledge:export", "item"), scheduleOwner("item")) }, accounts.maintainer],
       ["remote request", { kind: "remote_request", id: "request-1" }, { kind: "remote_request", submitter: { kind: "account", accountId: maintainer.id } },
         { require: allOf(onProject("tests:run", "item"), requestSubmitter("item")) }, accounts.maintainer],
-      ["worker attempt", { kind: "worker_attempt", id: "attempt-1" }, { kind: "worker_attempt", assignee: { accountId: robot.id, session: robot.session } },
+      ["worker attempt", { kind: "worker_attempt", id: "attempt-1" }, { kind: "worker_attempt", assignee: { accountId: robot.id } },
         { require: allOf(onProject("worker:execute", "item"), workerAssignment("item")) }, accounts.robot],
     ];
     for (const [name, ref, relation, requirement, owner] of cases) {

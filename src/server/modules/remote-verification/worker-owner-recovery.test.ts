@@ -90,7 +90,7 @@ it("uses a simulated same-host reboot to release admission after reopen, retaini
   if (f.blocked()) jobs.blockAdmission("remote_execution_cleanup_unconfirmed");
   const execution = { resolve: vi.fn() };
   const worker = new RemoteVerificationWorker("worker", f.store.remoteConnection, jobs, () => null, execution,
-    { poll: async () => ({ version: 1, assignments: [receipt.assignment], cancellations: [] }), report: async () => undefined }, summary => f.recovery.isReconciled(summary));
+    { poll: async () => ({ version: 2, assignments: [receipt.assignment], cancellations: [] }), report: async () => undefined }, summary => f.recovery.isReconciled(summary));
   try {
     await worker.tick(); expect(execution.resolve).not.toHaveBeenCalled();
     expect(() => jobs.enqueue(f.input(f.cache))).toThrow("recovery_artifacts_excluded");
@@ -227,13 +227,28 @@ it("retains the block on ambiguous journal/save failures and retries without fil
 it("never executes without a committed pre-work journal and refuses reusing a started attempt", () => {
   const f = fixture(); const receipt = f.start();
   expect(() => f.recovery.recordStart(receipt, f.workspaceRoot, f.cache)).toThrow();
-  const next: WorkerReceipt = { ...receipt, assignment: { ...receipt.assignment, attemptId: "not-started" }, localRunId: "next-run", reports: [], acknowledgedSequence: 0 };
+  const next: WorkerReceipt = { ...receipt, assignment: { ...receipt.assignment, attemptId: "not-started" }, localRunId: "next-run", mayHaveStarted: false, reports: [], acknowledgedSequence: 0 };
   f.store.remoteConnection.accept(next);
   const save = vi.spyOn(f.store.remoteConnection, "saveRecovery").mockImplementation(() => { throw new Error("journal_failed"); });
   expect(() => f.recovery.recordStart(next, f.workspaceRoot, f.cache)).toThrow("journal_failed");
   expect(existsSync(join(f.workspaceRoot, "not-started"))).toBe(false);
-  expect(f.store.remoteConnection.receipt("not-started")!.recovery).toBeUndefined();
+  // Neither the journal nor the marker is stored without the other.
+  expect(f.store.remoteConnection.receipt("not-started")).toEqual(next);
   save.mockRestore(); expect(f.blocked()).toBe(true);
+  f.recovery.recordStart(next, f.workspaceRoot, f.cache);
+  // The caller's receipt is older than the journal: saving it takes back neither.
+  f.store.remoteConnection.saveReceipt(next);
+  expect(f.store.remoteConnection.receipt("not-started")).toMatchObject({ mayHaveStarted: true, recovery: { provenance: { attemptId: "not-started" } } });
+  expect(() => f.recovery.recordStart(next, f.workspaceRoot, f.cache)).toThrow("recovery_attempt_already_started");
+});
+
+it.each(["failed", "cancelled", "uncertain"] as const)("starts nothing for an attempt already reported as %s", phase => {
+  const f = fixture(), receipt: WorkerReceipt = { assignment: { attemptId: "ended", requestId: "request-ended", workerId: "worker", projectId: "remote-project", presetId: "node:test", commitSha: "a".repeat(40) },
+    localRunId: "run-ended", mayHaveStarted: false, cancellationRequested: false, acknowledgedSequence: 0,
+    reports: [remoteReportSchema.parse({ attemptId: "ended", localRunId: "run-ended", sequence: 1, phase })] };
+  f.store.remoteConnection.accept(receipt);
+  expect(() => f.recovery.recordStart(receipt, f.workspaceRoot, f.cache)).toThrow("recovery_attempt_already_ended");
+  expect(f.store.remoteConnection.receipt("ended")).toEqual(receipt);
 });
 
 it("permits a new attempt slot with a new independent cache while retaining the original exclusions", () => {

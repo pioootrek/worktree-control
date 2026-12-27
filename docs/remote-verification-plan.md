@@ -7,8 +7,13 @@ status: "active"
 
 # Remote verification of pushed commits
 
-**Integration branch (D3-12).** The worker recovery commands below need the
-lock of the stopped controller and no credential. [Owner sessions are retired](authentication.md#retire-owner-sessions-integration-branch).
+**Integration branch (D3-12).** Workers use the shared operations and worker
+protocol 2. They have no tokens, grants or provisioning file of their own.
+[Connect a worker](#connect-a-worker-integration-branch) describes the setup, and
+[Upgrade an existing worker](#upgrade-an-existing-worker-integration-branch) the
+change. Released builds keep the earlier setup, which their copy of this
+document describes. The worker recovery commands need the lock of the stopped
+controller and no credential. [Owner sessions are retired](authentication.md#retire-owner-sessions-integration-branch).
 The historical crash and reboot results below apply to their recorded builds,
 which used an owner session.
 
@@ -125,10 +130,11 @@ required; an authorized Git source only needs to supply the requested commit.
 
 Each controller owns its local SQLite/runtime state. Do not share a database
 file across machines. A remote protocol reconciles durable request and attempt
-identities. The experimental contract below defines transport, provisioning,
-revocation and local persistence. Credential rotation and operational enrollment
-remain open. Existing pairing and loopback MCP are not
-sufficient remote authorization.
+identities. [Connect a worker](#connect-a-worker-integration-branch) defines
+transport, registration, credentials and local persistence. The worker listener
+is separate from the API and MCP listeners, and reaching it grants no rights
+beyond those of the presented credential and the registration, except in
+`open` mode.
 
 ## Initial execution scope
 
@@ -221,54 +227,391 @@ into a conversation. Measure submission-to-result time, manual steps, failed
 recoveries, resource usage, and repeat use. A phone-driven demo does not replace
 failure-path verification. Use throwaway repos for development verification.
 
-## Experimental setup contract
+## Connect a worker (integration branch)
 
-This contract describes the development slice, not an instruction to modify
-an existing installation. Use dedicated fixture data/state directories first.
-Each installation keeps its own SQLite owner and singleton lock. Provisioning
-requires a stopped installation and its local owner session credential;
-installation-wide and worker tokens cannot administer these grants.
+This is experimental. Try it with disposable data and state directories first.
+Two installations take part:
 
-1. Register a local verification-only project on each installation with the
-   existing project command and the `none` launch preset.
-2. Prepare an independent worker-owned clone as the source cache, outside
-   registered project repositories. Keep the configured named remote there;
-   requests cannot supply repository URLs or filesystem paths.
-   The finite trial requires owner-only clone directories (`0700`), canonical
-   paths without symlinks and safe ancestor permissions. A group-writable cache
-   was refused before execution. See the runbook's prerequisites; correct only
-   disposable clone modes, without recursive chmod or host policy changes.
-3. On the broker, run `remote-verification provision --file FILE`. The JSON
-   contains `project: {id, name, sourceRemote}`, `worker: {id, name}`,
-   `localProjectId`, `presetIds`, `callerPrincipalIds`, and `workerTokenFile`.
-   Caller IDs must refer to existing active owner/agent principals. The command
-   creates the token file exclusively with mode `0600` and prints identifiers,
-   including the worker principal and credential IDs, without the token.
-4. On the worker, provision the same project/worker IDs with its local project
-   ID, `worker.principalId` from the broker, and `callerPrincipalIds: []`.
-   Omit `workerTokenFile`; transfer the broker token through a private channel.
-5. Supply `start --remote-verification-config FILE` explicitly. The broker
-   configuration is `{version: 1, listener: {host, port, keyFile, certFile}}`.
-   The worker configuration is `{version: 1, worker: {workerId, origin,
-   tokenFile, workspaceRoot, mappings}}`. Each mapping contains `projectId`,
-   `localProjectId`, `sourceCachePath`, `sourceRemote` and `presetIds`. File
-   and directory paths are absolute, local configuration. Production transport
-   requires HTTPS; `allowLoopbackHttpFixture: true` permits HTTP only with a
-   numeric loopback origin/listener. Worker software supports Linux in this
-   trial; no worker service installer is introduced.
-6. Connect the existing MCP client with an owner/agent credential granted on
-   the broker. Call `submit_remote_verification` with `projectId`, `workerId`,
-   full `commitSha`, `presetId` and a stable `idempotencyKey`. Use the returned
-   request ID with `get_remote_verification`, `get_remote_verification_logs`
-   or `cancel_remote_verification`. A repeated identical submission returns
-   the original request. A correction uses a new SHA and idempotency key.
-7. Credential revocation uses `remote-verification revoke-token
-   --credential-id ID` under the same stopped-installation owner boundary.
-   Local active work may finish while disconnected; revocation does not prove
-   that a remote process has stopped.
+- The **broker** holds the project, takes requests and keeps the results.
+- The **worker** is a second Linux installation. It fetches the source and runs
+  the presets.
 
-Status distinguishes setup failure, execution failure and uncertainty. The
-reported result includes requested/executed SHA, local run/attempt identity,
+Each keeps its own SQLite database and singleton lock. The worker connects out
+to the broker. The broker never connects to the worker. Both controllers need
+`start --remote-verification-config FILE`. `service install` does not accept
+this option yet.
+
+The examples use `/srv/wtc-broker`, `/srv/wtc-worker`, `broker.example.test`
+and the address `192.0.2.10` as placeholders. Add your own `--data-dir` and
+`--state-dir` to each command.
+
+### Prepare the worker installation
+
+1. Create a project with a registration for the repository, with the `none`
+   launch preset. The presets the worker will run must be test presets of this
+   registration. Note `registration.registrationId` in the output.
+
+   ```bash
+   worktree-control projects create --name Game --repository /srv/wtc-worker/game --preset none
+   ```
+
+2. Prepare an independent clone as the source cache, outside registered
+   repositories. Configure a named remote there that has the commits to verify.
+   Requests cannot supply repository URLs or filesystem paths. Use owner-only
+   directories (`0700`), canonical paths without symlinks and safe parent
+   permissions.
+3. Choose a workspace root for the per-run clones.
+4. Give the worker's own controller a credential. A first start in an
+   interactive terminal prints its installation token. Before a start without a
+   terminal, run `worktree-control auth token generate` and keep the output
+   private, or [select another mode](authentication.md#modes).
+
+### Choose the credential
+
+The broker's authentication mode decides what the worker presents and how it is
+registered.
+
+| Broker mode | `worker.tokenFile` | Registration | Who else can submit |
+| --- | --- | --- | --- |
+| `open` | Omit it | Without `--account` | Anyone who reaches the broker's API or MCP |
+| `token` | The broker's installation token | Without `--account` | Holders of the installation token |
+| `better-auth` | A token of the agent account named at registration | `--account AGENT_ID` | Accounts with `tests:run` on the project: `operator` or a role above it |
+
+The local operator can submit in every mode.
+
+In `token` mode the worker machine holds a credential with full authority over
+the broker. Use `better-auth` to give a worker only one account's rights. In
+`open` mode anyone who reaches the worker listener can take and report work as
+any registered worker, so the broker accepts an exposed listener only on an
+explicit [acknowledgement](#configure-the-broker).
+
+In `better-auth`, create the agent account, grant it `executor` on the project
+and issue its token. `role grant` needs the current revision from `role list`.
+[Issuing a token](authentication.md#manage-agent-tokens-integration-branch)
+replaces the account's previous token and prints the new one once.
+
+```bash
+worktree-control account create agent
+worktree-control role list BROKER_PROJECT_ID
+worktree-control role grant BROKER_PROJECT_ID AGENT_ID executor --expected-revision REV
+worktree-control account token-issue AGENT_ID --label "Build worker"
+```
+
+### Configure the broker
+
+```json
+{
+  "version": 1,
+  "listener": {
+    "host": "192.0.2.10",
+    "port": 8443,
+    "keyFile": "/srv/wtc-broker/tls/worker.key",
+    "certFile": "/srv/wtc-broker/tls/worker.crt"
+  }
+}
+```
+
+The listener requires TLS. `allowLoopbackHttpFixture: true` permits plain HTTP
+only on `127.0.0.1` or `::1`, for fixtures. In `open` mode the controller
+refuses to start with `worker_listener_open_mode_exposed` unless `host` is a
+literal `127.0.0.0/8` or `::1` address; a name such as `localhost` counts as
+exposed. `"acknowledgeOpenModeExposure": true` in `listener` accepts the
+exposure. The controller then logs
+`remote_verification.open_mode_exposure_acknowledged` at each start. The other
+modes ignore the field.
+
+```bash
+worktree-control start --remote-verification-config /srv/wtc-broker/remote.json
+```
+
+Give the broker a disk space alarm. Routine work writes protected rows, such as
+the last use of a credential. If the disk fills during such a write, the broker
+may then open only after
+[explicit recovery](authentication.md#after-an-unclean-stop-or-a-storage-failure),
+which revokes every credential, grant and worker registration.
+
+### Register the worker
+
+Register on the broker, with its controller running. Use the broker's project
+ID, which `worktree-control projects list` prints. The worker ID is your choice:
+1 to 128 ASCII letters, digits, periods, underscores, colons or hyphens, starting
+with a letter or digit. Give each worker installation an ID of its own: two that
+run with the same ID can both execute one request. Name the presets this project
+may request.
+
+```bash
+worktree-control worker register BROKER_PROJECT_ID --worker build-worker --name "Build worker" --preset node:test
+```
+
+In `better-auth` add `--account AGENT_ID`. Repeat `--preset` for more presets.
+
+The project's workers view in the dashboard does the same. So do the
+`worker_register` MCP tool and the
+[`worker.register` operation](authorization-contract.md#remote-verification-and-the-worker-protocol-d3-12).
+Registration needs installation `workers:manage`: an installation
+administrator, the installation token, `open` mode or the local operator. A
+signed-in administrator needs a fresh login. Agent accounts cannot register
+workers.
+
+Running the command again changes the name and this project's presets.
+`--replace-executor` confirms another account, or the change of mode, for a
+known worker. The unfinished work of the previous executor then becomes
+uncertain.
+
+| Refusal | What to do |
+| --- | --- |
+| `worker_account_required` | In `better-auth`, add `--account AGENT_ID`. |
+| `worker_account_not_supported` | In `open` and `token` mode, omit `--account`. |
+| `worker_account_unavailable` | Name an active agent account. |
+| `worker_unavailable` | `--no-presets` names a worker without a registration, for example one that a fence recovery revoked. It has no access, so there is nothing to withdraw. |
+| `worker_executor_differs` | The worker is registered for another account or mode. Check which, then add `--replace-executor`. |
+| `project_archived` | Restore the project first. |
+| `worker_project_limit`, `project_worker_limit`, `installation_worker_limit` | A worker serves at most 16 projects, a project has at most 16 workers, an installation at most 64 registered workers with a project. Revoked workers and workers without a project do not count. |
+
+### Configure the worker
+
+Put the credential in its file with an editor. Never pass it on a command line.
+The file must be a regular file, not a symlink, owned by the user who runs the
+worker's controller and readable by nobody else (mode `0600`). It holds the
+token and nothing else; surrounding white space is ignored.
+
+```bash
+install -m 600 /dev/null /srv/wtc-worker/credential
+```
+
+```json
+{
+  "version": 1,
+  "worker": {
+    "workerId": "build-worker",
+    "origin": "https://broker.example.test:8443",
+    "tokenFile": "/srv/wtc-worker/credential",
+    "workspaceRoot": "/srv/wtc-worker/workspaces",
+    "mappings": [
+      {
+        "projectId": "BROKER_PROJECT_ID",
+        "localProjectId": "WORKER_REGISTRATION_ID",
+        "sourceCachePath": "/srv/wtc-worker/sources/game",
+        "sourceRemote": "origin",
+        "presetIds": ["node:test"]
+      }
+    ]
+  }
+}
+```
+
+- `workerId` and `projectId` match the registration on the broker.
+  `localProjectId` is the registration ID on the worker.
+- `origin` is the broker's worker listener, without a path. HTTPS is required,
+  except for the loopback fixture (`allowLoopbackHttpFixture: true`). For a
+  private certificate authority set `NODE_EXTRA_CA_CERTS` for the worker's
+  controller.
+- A worker takes 1 to 16 mappings of 1 to 16 presets. A request outside them
+  fails as a setup failure, `local_mapping_forbidden`.
+- [`dependencySetup` and `preparationTimeoutMs`](#worker-local-dependency-preparation)
+  are optional per mapping.
+
+```bash
+worktree-control start --remote-verification-config /srv/wtc-worker/remote.json
+```
+
+The controller refuses to start with an unusable credential file. It reads the
+file again for every request, so replacing its content needs no restart.
+
+### Check the worker and submit a check
+
+`worktree-control projects status BROKER_PROJECT_ID` lists the project's
+workers, and so does the project's workers view. `connected` means a contact
+within the last 30 seconds. `ready: false` means the worker cannot take work of
+the project: the project is archived, the installation changed between
+`better-auth` and another mode since registration or, in `better-auth`, its
+account is disabled or lacks `executor`. `ready` says nothing
+about the worker's own state. A worker blocked by an
+[unconfirmed cleanup](#offline-recovery-on-linux) still shows `ready: true`, and
+its new requests end with `admission_failed`.
+
+```bash
+worktree-control remote-verification submit BROKER_PROJECT_ID --worker build-worker --commit FULL_COMMIT_SHA --preset node:test --idempotency-key KEY
+worktree-control remote-verification status REQUEST_ID
+worktree-control remote-verification logs REQUEST_ID
+worktree-control remote-verification cancel REQUEST_ID
+```
+
+Use a full 40 or 64 character commit ID. A repeated submission with the same
+key and input returns the first answer, with the same request ID and
+`phase: pending`; read the current state with `status`. A correction uses a new
+SHA and a new key. MCP clients use `remote_verification_submit`,
+`remote_verification_get`, `remote_verification_get_logs` and
+`remote_verification_cancel` on `/mcp/operations`.
+
+Submitting and reading need `tests:run` on the project. Only the submitter can
+cancel, and full authority is no exception. In `better-auth` the CLI acts as the
+local operator, so it cancels only what the CLI submitted. In `open` and `token`
+mode the CLI and the installation are one submitter: each cancels the requests of
+the other. An unfinished request therefore outlives its submitter's rights. If the
+account loses `tests:run`, a request the worker has not reported on is not
+delivered and nobody can cancel it. It goes on when the account gets the role
+back. A disabled account cannot be enabled again, so its request stays pending.
+
+A submission is refused with `worker_unavailable` when the worker is not
+registered for the project, with `preset_unavailable` when its registration
+does not name the preset, and with `project_archived` for an archived project.
+
+### Worker log codes
+
+The worker's controller writes these lines to `logs/controller.log` in its state
+directory. An exchange line appears when the state changes, not on every poll.
+The codes carry no token, address or path.
+
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| `remote_verification.worker_exchange_refused` | The broker refused the poll. The line has `status`, `category` and `reason`. | See the reasons below. |
+| `remote_verification.worker_exchange_unreachable` | No valid answer from the broker. | Check that the broker runs, `origin`, the network and the certificate. Check that both run the same release. |
+| `remote_verification.worker_credential_unusable` | The credential file cannot be read or used. | Fix its type, owner, mode or content. |
+| `remote_verification.worker_exchange_restored` | The broker answers again. | Nothing. |
+| `remote_verification.worker_report_refused` | The broker refused a report. The line names the attempt and the reason, once per attempt and process. | See below. |
+| `remote_verification.worker_assignment_not_accepted` | The worker did not store an assignment. The line names the attempt and the reason. | `worker_receipt_capacity_exhausted`: 1,000 receipts and none [can be replaced](#results-and-delivery). Recovery does not free a receipt; [prepare a new installation](#prepare-the-worker-installation) for this worker with new directories. Other reasons: check the worker ID and the worker's database. |
+| `test_queue.admission_blocked` | This installation runs no new tests, because it cannot confirm that an earlier execution was cleaned up. | See [offline recovery](#offline-recovery-on-linux). |
+
+| Reason of a refused poll | What to do |
+| --- | --- |
+| `credential_required` | Add `tokenFile`; the broker is not in `open` mode. |
+| `credential_in_open_mode` | Remove `tokenFile`. |
+| `credential_not_accepted_here` | The broker is in `token` mode. Use its installation token, not an account token or an old worker token. |
+| `installation_token_in_account_mode` | Use the token of the worker's agent account. |
+| `invalid_credential` | The token was revoked, replaced or has expired, or the account is disabled. Issue a new one. |
+| `unrecognized_credential` | The file does not hold a token of a known form, for example a cut one or one with extra characters. Put the whole token there, and nothing else. |
+| `credential_no_longer_valid` | The token stopped being valid during the request. A broker with a full disk can also answer this for a valid token, so check its disk before you replace the token. |
+| `worker_not_registered` | [Register the worker](#register-the-worker) again, with the account it now signs in with. |
+
+A worker whose account lacks `executor` polls successfully and gets no work. It
+logs nothing; the project status shows `ready: false`.
+
+A refused report stays in the worker's database. The worker tries it again,
+waiting longer after each definite refusal, up to five minutes. A restart tries
+at once. The log line gives the status and reason:
+
+- `404` `resource_not_found`: the account has no role left on the project.
+- `403` `permission_denied`: the account lost `executor` and kept another role
+  there.
+- `403` `not_assigned`: the registration of the attempt was replaced.
+- `409`, such as `report_conflict` or `stale_report`: the broker cannot accept
+  this report for the attempt. Keep the reason and read the request's status
+  before submitting again.
+
+### Stop or replace a worker
+
+Withdraw a project by registering it without presets. In `better-auth` keep
+`--account AGENT_ID`.
+
+```bash
+worktree-control worker register BROKER_PROJECT_ID --worker build-worker --name "Build worker" --no-presets
+```
+
+Pending requests for a withdrawn project or preset stay pending until it is
+registered again or they are cancelled. A run already assigned can still report.
+
+No operation deletes a worker. To stop its access, withdraw its projects and:
+
+- in `better-auth`, revoke its token, disable its account or revoke its
+  `executor` role;
+- in `token` mode, [rotate the installation token](authentication.md#use-token-mode),
+  which affects every client and cancels pending requests submitted with it;
+- in `open` mode, close the listener or change the mode. Selecting another mode
+  cancels the pending requests of the installation.
+
+A [fence recovery](authentication.md#external-security-fence-and-protected-resume-p3b)
+of the broker revokes every worker. Register each one again afterwards, once for
+each of its projects: the first registration of a revoked worker keeps only the
+project it names.
+
+### After a crash or restart
+
+- **Broker.** An execution that was not reported as finished shows
+  `executionUncertain` until its worker reports again. An assignment without
+  any report stays assigned and is delivered again, under all current checks.
+- **Worker.** It reports the results it saved. A run whose process cleanup it
+  cannot confirm becomes `uncertain` and blocks new tests on the worker. After a
+  reboot, start the controller, then use
+  [offline recovery](#offline-recovery-on-linux) for what is still blocked.
+- **Network loss.** Accepted work continues. Results and cancellation requests
+  are exchanged after the connection returns.
+- **Loss of power.** A leftover lock file can
+  [refuse the start](authentication.md#a-start-refused-by-a-lock-file) of either
+  controller.
+
+### Upgrade an existing worker (integration branch)
+
+Earlier releases provisioned each side from a file, with a worker token and
+grants per principal. Protocol 2 replaces that protocol, so upgrade the broker
+and the worker together.
+
+The [explicit upgrade](authentication.md#the-explicit-upgrade-unreleased-integration-build),
+run on each installation:
+
+- revokes worker tokens, worker and principal grants and owner sessions, and
+  cancels pending remote work;
+- keeps the old requests. The plan gives every old remote project a project: the
+  one a `bindings` decision names, otherwise a new one of its own. Its requests
+  are readable with `tests:run` there, so grant roles on a new project before
+  other accounts can read them;
+- does not replay old idempotency keys: repeating an old submission creates a
+  new request;
+- keeps the worker's receipts. One with unconfirmed cleanup still blocks new
+  tests until [recovery](#offline-recovery-on-linux).
+
+To register the worker again:
+
+1. Stop submitting and wait until the worker has finished its queue and
+   delivered the results. Stop the worker's controller normally, with `Ctrl-C`
+   or `SIGTERM`, never with `SIGKILL`. Then stop the broker's.
+2. On each installation, run `upgrade inspect` and review the plan. A
+   [`bindings` decision](authentication.md#upgrade-decisions) joins an old remote
+   project with the project of its registration. Then run `upgrade apply`. The
+   upgrade refuses an ID used by both an old remote project and a Knowledge
+   project (`upgrade_mapping_collision`).
+3. Start the broker. Find the project ID with `projects list`.
+4. [Choose the credential](#choose-the-credential) for the broker's mode.
+5. [Register the worker](#register-the-worker). The old worker ID can be used.
+6. On the worker, replace the content of the token file, or remove `tokenFile`
+   for an `open` broker. Set each `mappings[].projectId` to the broker's project
+   ID. `localProjectId` stays.
+7. Start the worker with the same option, and submit again the work that was
+   cancelled.
+
+The worker can log `remote_verification.worker_report_refused` for an attempt
+from before the upgrade. The report stays in its database.
+
+#### A worker that was killed with work waiting
+
+An earlier release saved no recovery evidence for a request that still waited in
+the worker's queue. If its controller was killed then, the receipt blocks all
+tests on that installation for good: `inspect` shows `recovery_provenance_missing` with
+`recoverable: false`, and `reconcile` refuses it. The way out is a new
+installation for this worker:
+
+1. Reboot the machine, so that no process of the old installation is left.
+2. Do not start the old installation again. Keep its directories.
+3. [Prepare the worker installation](#prepare-the-worker-installation) again,
+   with a new data directory, state directory, source clone and workspace root.
+4. Continue with step 4 above. Use the same worker ID, and set `localProjectId`
+   to the new registration ID.
+
+The broker keeps its projects and the old requests; the upgrade already
+cancelled the unfinished ones. The worker's configuration and credential files
+can be used again, with the new paths and registration ID. Nothing in the old
+database moves: the worker's projects,
+registrations and settings, its own token and mode, run history, and reports it
+had not delivered.
+
+### Results and delivery
+
+Status distinguishes setup failure, execution failure and uncertainty. A worker
+that reports an attempt as `uncertain` sends nothing more about it. The request
+then stays `assigned` with `executionUncertain: true`, and neither `cancel` nor
+recovery ends it; submit the work again with a new key.
+
+The reported result includes requested/executed SHA, local run/attempt identity,
 preset/environment fingerprints, source observations, exit and cleanup evidence.
 Logs are the last uploaded tail, at most 200 lines of 2,000 characters, further
 trimmed so the serialized report envelope stays within 512 KiB. Live
@@ -277,19 +620,24 @@ Cancellation intent can be read while the worker is offline; confirmation waits
 for owned-process cleanup. Terminal reports and acknowledgements survive
 reopening the databases and are replayed without creating a new execution.
 
-Each worker tick makes at most three report-upload calls before polling again,
-rotating among attempts so rejected reports cannot monopolize delivery. With
-the transport's 15-second timeout, upload waits contribute at most 45 seconds
+The worker polls every second and takes at most one assignment per poll. Each
+tick makes at most three report-upload calls before polling again, rotating
+among attempts so rejected reports cannot monopolize delivery. With the
+transport's 15-second timeout, upload waits contribute at most 45 seconds
 between polls regardless of backlog size. Polling, preparation and cleanup add
 their own time; this is not an end-to-end cancellation deadline. Cancellation
 pages also rotate, and each delivered assignment includes its own durable
 cancellation intent.
 
-Worker receipt retention currently stops new acceptance at 1,000 records;
-existing report delivery continues when that limit is reached. Local run details
-remain protected from normal history pruning until a durable receipt outcome
-preserves their completion evidence. This can retain up to 1,000 additional run
-details while collection is delayed. Routine retention maintenance remains open.
+A worker keeps at most 1,000 receipts. At that limit a new assignment replaces
+the oldest receipt whose final report the broker acknowledged and whose process
+cleanup is confirmed. A receipt with a recovery audit is never replaced. When no
+receipt can go, for example because the broker refuses the reports of a replaced
+registration, the worker accepts no new assignment and logs
+`remote_verification.worker_assignment_not_accepted`; reports are still
+delivered. Local run details remain protected from normal history pruning until
+a durable receipt outcome preserves their completion evidence. This can retain
+up to 1,000 additional run details while collection is delayed.
 
 ### Worker-local dependency preparation
 
@@ -430,6 +778,10 @@ jobs in the worker installation, even if the remote configuration is omitted.
 There is no automatic release. The recovery operation below can reconcile
 one attempt with sufficient evidence; all other unresolved attempts retain the
 block. Do not delete receipts or assume a PID/port proves process ownership.
+Work for which the worker had not started a process yet does not block, even when
+it waited in the test queue. It ends as `failed` with `run_not_started`; submit it
+again. This does not cover a receipt that
+[an earlier release left behind](#a-worker-that-was-killed-with-work-waiting).
 
 ### Offline recovery on Linux
 
@@ -440,6 +792,20 @@ at that PID. Recovery never signals a saved process, retries an assignment or
 changes its execution outcome. A reboot is an operator prerequisite, not an
 action performed by this command. This fragment does not provide a same-boot
 recovery procedure.
+
+Start the worker's controller before you recover anything, with its remote
+configuration. The start can finish an interrupted fence write, and it records
+the results of runs whose cleanup the run history confirms. `inspect` does
+neither. Right after a crash it can therefore refuse with
+`security_fence_recovery_required`, or show `blocked: true` for an attempt that
+a start would clear. Do not resume the fence for that refusal. Follow
+[after an unclean stop](authentication.md#after-an-unclean-stop-or-a-storage-failure)
+only if the start refuses too.
+
+Recover only if that start logs `test_queue.admission_blocked`. Each
+reconciliation excludes the attempt's source cache for good. While tests are
+blocked, a request that the worker takes ends with `admission_failed`; submit it
+again.
 
 With the controller stopped, run the commands as the account that owns the
 installation, with its normal data/state options. The controller lock is the
@@ -512,7 +878,7 @@ aliases are refused. To run further remote checks, configure a new independent
 worker-owned source clone at a different path; the original source cache may
 contain interrupted Git state. New attempt slots can use the original workspace
 root when they do not overlap retained paths. Do not repurpose the retained
-paths. Removing artifacts, reclaiming receipt history and releasing these
+paths. Removing artifacts, reclaiming audited receipts and releasing these
 exclusions require a later maintenance design. These checks do not sandbox
 trusted repository code or constrain unrelated programs running as the account.
 
@@ -522,8 +888,8 @@ another attempt, or another operation ID for that attempt, is a conflict. The
 audit and provenance are monotonic; stale report callbacks cannot erase them.
 Failures before/during the transaction leave the attempt blocked. Recovery
 performs no filesystem cleanup, so there is no deletion/save crash window or
-partial cleanup to disguise. Missing local run history, revoked worker grants
-and omitted/changed remote configuration cannot select replacement paths or
+partial cleanup to disguise. Missing local run history, a withdrawn or replaced
+registration and omitted/changed remote configuration cannot select replacement paths or
 erase another attempt's blocker. Receipt metadata scans retain the 1,000-record
 cap; recovery and assignment metadata projections are also byte-bounded.
 
@@ -552,7 +918,7 @@ cancel supported agent sessions. Ownership of development/test processes does
 not imply control of an external LLM client.
 
 The experimental fragment makes initial choices for transport, access scopes,
-trusted sources, fingerprints, provisioning and offline cancellation. Operational
-enrollment, credential rotation, retention maintenance and same-boot recovery
-from unknown process ownership remain open. No provider,
+trusted sources, fingerprints, registration and offline cancellation. Enrollment
+of many workers, unattended credential rotation, retention maintenance and
+same-boot recovery from unknown process ownership remain open. No provider,
 price, remote-client compatibility, or deployment is agreed by this plan.

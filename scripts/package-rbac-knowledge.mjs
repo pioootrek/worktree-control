@@ -77,6 +77,20 @@ export function withKnowledgeOperationTools(local, fullAuthority) {
  */
 const RETIRED_HTTP = Object.freeze({ status: 404, body: Object.freeze({ code: "not_found" }) });
 const retiredTool = name => [true, [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }]];
+/** What a legacy /mcp session of an agent answers to every tool request: it serves no tool methods. */
+const NO_TOOL_METHODS = [-32601, "MCP error -32601: Method not found"];
+/** The legacy session's tool list for one kind of caller: empty for the installation, no such method for an agent. */
+export async function legacySessionListsNoTool(client, label, { installation }) {
+  if (installation) return assert.deepEqual((await client.listTools()).tools, [], `${label}: the legacy session lists no tool`);
+  const refused = await client.listTools().then(() => null, error => error);
+  assert.deepEqual([refused?.code, refused?.message], NO_TOOL_METHODS, `${label}: the legacy session serves no tool list`);
+}
+/** One retired name on a legacy session: an unknown tool for the installation, no such method for an agent. */
+export async function legacyToolRetired(client, name, input, label, { installation }) {
+  const { result, error } = await client.callTool({ name, arguments: input }).then(value => ({ result: value }), failure => ({ error: failure }));
+  if (installation) assert.deepEqual([result?.isError, result?.content], retiredTool(name), `${label}: ${name} is an unknown legacy tool`);
+  else assert.deepEqual([error?.code, error?.message], NO_TOOL_METHODS, `${label}: ${name} reaches no legacy tool method`);
+}
 
 /**
  * The Knowledge part of the installed acceptance. `ctx` supplies the fixture's own primitives:
@@ -162,33 +176,31 @@ export function createKnowledgeAcceptance(ctx) {
 
   /**
    * The legacy surfaces after the D3-3b cutover, for one authenticated caller. Each of the 37 operations is the fixed
-   * 404 of the retired /api/knowledge route and an unknown tool on the legacy /mcp session, which lists no Knowledge
-   * tool. The session's own tools/list is the positive control: the caller holds a working legacy session, so an
-   * unknown tool is the retired name and not the credential. The three lifecycle names are sent with the project's
+   * 404 of the retired /api/knowledge route and no tool of the legacy /mcp session, which has none left since D3-12:
+   * an unknown tool for the installation, an unknown method for an agent. The session's ping is the positive control:
+   * the caller holds a working legacy session, so the refusal is the retired name and not the credential. The three lifecycle names are sent with the project's
    * current revision and a key, the input that would have archived, restored or linked before D3-3b: the project
    * keeps its status and revision, no legacy idempotency record is retained, and nothing is written.
    * `call(operation, input)` is the caller's /api/knowledge.
    */
   async function legacySurface(label, { client, call, authority, projectId }) {
-    const before = knowledgeState(), project = projectRow(projectId);
+    const before = knowledgeState(), project = projectRow(projectId), caller = { installation: authority === "installation" };
     assert.equal(project?.status, "active", `${label}: the probes' project is active`);
-    const tools = (await client.listTools()).tools.map(tool => tool.name);
-    assert(tools.length > 0, `${label}: the legacy session lists its tools`);
-    assert.deepEqual(tools.filter(name => name.startsWith("knowledge_")), [], `${label}: the legacy session lists no Knowledge tool`);
+    assert.deepEqual(await client.ping(), {}, `${label}: the legacy session answers`);
+    await legacySessionListsNoTool(client, label, caller);
     const key = "installed-legacy-retired-lifecycle";
     for (const name of RETIRED_LEGACY_KNOWLEDGE) {
       const input = LEGACY_PROJECT_LIFECYCLE.includes(name) ? { projectId, idempotencyKey: key, expectedRevision: project.revision,
         ...(name === "link_runtime" ? { runtimeProjectId: "installed-retired-registration" } : {}) } : { projectId };
       // The route is retired before any parsing, so one envelope serves every name and input.
       assert.deepEqual(await call(name, input), RETIRED_HTTP, `${label}: /api/knowledge ${name} is a retired route`);
-      const tool = await client.callTool({ name: `knowledge_${name}`, arguments: input });
-      assert.deepEqual([tool.isError, tool.content], retiredTool(`knowledge_${name}`), `${label}: knowledge_${name} is an unknown legacy tool`);
+      await legacyToolRetired(client, `knowledge_${name}`, input, label, caller);
     }
     assert.deepEqual(projectRow(projectId), project, `${label}: the project is neither archived, restored nor revised`);
     assert.equal(legacyRecords(key), 0, `${label}: no legacy idempotency record was retained`);
     assert.deepEqual(knowledgeState(), before, `${label}: the legacy probes wrote nothing`);
-    evidence.legacy.push({ label, authority, retired: RETIRED_LEGACY_KNOWLEDGE.length, http: "404 not_found (retired route)", mcp: "unknown tool (-32602)",
-      listed: 0, positiveControl: "the legacy session's tools/list; the lifecycle names with the current revision left the project unchanged", written: false });
+    evidence.legacy.push({ label, authority, retired: RETIRED_LEGACY_KNOWLEDGE.length, http: "404 not_found (retired route)", mcp: caller.installation ? "unknown tool (-32602)" : "method not found (-32601)",
+      listed: 0, positiveControl: "the legacy session's ping; the lifecycle names with the current revision left the project unchanged", written: false });
   }
 
   // D3-2c attachments ------------------------------------------------------------------------------------------------

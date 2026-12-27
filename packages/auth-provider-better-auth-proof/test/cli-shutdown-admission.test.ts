@@ -12,7 +12,6 @@ import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { createMcpControllerServer } from "@/server/mcp-http-server";
 import { ProcessManager } from "@/server/process-manager";
 import { createRemoteVerificationServer } from "@/server/transports/remote-verification-http";
-import type { RemoteVerificationController } from "@/server/modules/remote-verification";
 import type { ProofFaultInjection } from "../src/index";
 import { readCommitted } from "./fixture";
 import { cleanupStrictRoots, closeStrictProof, gate, pauseProvisioning, pauseThenExpire, strictProof } from "./strict-fixture";
@@ -47,7 +46,7 @@ async function fixture(options = {}) {
     maintenance: () => maintenance,
     webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture" });
   const mcp = createMcpControllerServer({ service, identity: f.identity, accessToken: "fixture", port: 0 });
-  const remote = createRemoteVerificationServer({ controller: {} as RemoteVerificationController, identity: f.identity, admission: f.store.admission, allowLoopbackHttpFixture: true });
+  const remote = createRemoteVerificationServer({ allowLoopbackHttpFixture: true });
   const adminProject = await f.run(() => f.store.addProject({ name: "Admin audit", repositoryPath: f.root, port: 3902, executable: "", args: [], launchPreset: "none" }));
   const adminEffect = vi.fn(() => f.store.recordProjectEvent(adminProject.id, "fixture.admin-completion", "test", {}));
   const adminPath = join(f.root, "admin.sock");

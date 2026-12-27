@@ -98,7 +98,7 @@ function fixture(installationAuthority: InstallationAuthority | null = { isCurre
     getKnowledgeRoleBinding: (principalId, projectId) => roles.get(`${principalId}:${projectId}`) ?? null,
     getKnowledgeProjectRuntimeLink: (projectId) => links.get(projectId) ?? null,
   };
-  const service = new IdentityService(store, () => NOW, () => AGENT_CREDENTIAL_ID, () => "b".repeat(64),
+  const service = new IdentityService(store, () => NOW, () => AGENT_CREDENTIAL_ID, undefined,
     installationAuthority ?? undefined, runtimeAccess, providerSessions);
   return { service, store, principals, credentials, projects, grants, roles };
 }
@@ -182,8 +182,6 @@ describe("IdentityService", () => {
     expectCode(() => service.authorizeKnowledgeRuntimeLink(FORGED_OWNER), "invalid_credential");
     expectCode(() => service.requireOwnerSession(FORGED_OWNER), "invalid_credential");
     expectCode(() => service.createKnowledgeProject({ name: "forged" }, FORGED_OWNER), "invalid_credential");
-    expectCode(() => service.createWorker(FORGED_OWNER), "invalid_credential");
-    expectCode(() => service.revokeWorkerToken(OWNER_CREDENTIAL_ID, FORGED_OWNER), "invalid_credential");
     expect({ credentials: credentials.size, grants: grants.size, projects: projects.size }).toEqual(before);
   });
 
@@ -243,23 +241,19 @@ describe("IdentityService", () => {
     expectCode(() => service.authenticateBearer(issued.token), "invalid_credential");
   });
 
-  it("issues a 256-bit worker token once and persists only its verifier", () => {
-    const { service, credentials } = fixture();
-    const worker = service.createWorker(INSTALLATION);
-    const issued = service.issueWorkerToken({ principalId: worker.id, label: "worker", expiresAt: "2027-01-01T00:00:00Z" }, INSTALLATION);
-    expect(issued.token).toBe(`wts_${AGENT_CREDENTIAL_ID}_${"b".repeat(64)}`);
-    expect(issued.credential).not.toHaveProperty("verifierHash");
-    expect(issued.credential.expiresAt).toBe("2027-01-01T00:00:00.000Z");
-    expect(credentials.get(AGENT_CREDENTIAL_ID)).toMatchObject({
-      principalId: worker.id,
-      kind: "worker_token",
-      tokenPrefix: `wts_${AGENT_CREDENTIAL_ID}`,
-      verifierHash: hash(issued.token),
-    });
-    expect(JSON.stringify(credentials.get(AGENT_CREDENTIAL_ID))).not.toContain("b".repeat(8));
-    // Only to a worker: an agent or a historical owner receives no token from this issuer.
-    for (const principalId of ["agent-1", "owner-1"]) {
-      expectCode(() => service.issueWorkerToken({ principalId, label: "x" }, INSTALLATION), "principal_forbidden");
+  it("has no worker token administration left and authenticates no stored worker token, recording no use (D3-12)", () => {
+    for (const mode of ["open", "token", "better-auth"] as const) {
+      const { service, credentials, principals } = fixture(modeAuthority(mode));
+      for (const removed of ["createWorker", "issueWorkerToken", "revokeWorkerToken"]) expect(removed in service, removed).toBe(false);
+      principals.set("worker-1", { id: "worker-1", kind: "worker", status: "active" });
+      seedAgentToken(credentials);
+      const agent = credentials.get(AGENT_CREDENTIAL_ID)!;
+      // As an old release stored it, and with either half relabelled.
+      for (const change of [{ kind: "worker_token", principalId: "worker-1" }, { kind: "worker_token" }, { principalId: "worker-1" }] as const) {
+        credentials.set(AGENT_CREDENTIAL_ID, { ...agent, ...change });
+        expectCode(() => service.authenticateBearer(AGENT_TOKEN), "invalid_credential");
+        expect(credentials.get(AGENT_CREDENTIAL_ID)?.lastUsedAt).toBeNull();
+      }
     }
   });
 
@@ -337,51 +331,10 @@ describe("IdentityService", () => {
     expect({ grants: [...grants.entries()], roles: [...roles.entries()] }).toEqual(before);
   });
 
-  it("revokes only a known worker token of the named worker, refusing every other credential untouched before the store write", () => {
-    const { service, store, credentials, principals } = fixture();
-    const revoke = vi.spyOn(store, "revokeCredential");
-    seedAgentToken(credentials);
-    const agent = service.authenticateBearer(AGENT_TOKEN);
-    for (const id of ["worker-1", "worker-2"]) principals.set(id, { id, kind: "worker", status: "active" });
-    const workerToken = (id: string, principalId: string): CredentialAuthenticationRecord => ({
-      ...credentials.get(AGENT_CREDENTIAL_ID)!, id, principalId, kind: "worker_token", label: "worker", tokenPrefix: `wts_${id}`, lastUsedAt: null,
-    });
-    credentials.set("worker-token-1", workerToken("worker-token-1", "worker-1"));
-    credentials.set("worker-token-2", workerToken("worker-token-2", "worker-2"));
-    // A worker-token row whose principal is an agent is not a known worker token.
-    credentials.set("mislabelled", workerToken("mislabelled", "agent-1"));
-    const before = new Map(credentials);
-
-    // The agent token, the historical owner session, an unknown, a mislabelled row and another worker's token.
-    for (const [credentialId, workerPrincipalId] of [
-      [AGENT_CREDENTIAL_ID, undefined], [AGENT_CREDENTIAL_ID, "agent-1"], [OWNER_CREDENTIAL_ID, undefined], [OWNER_CREDENTIAL_ID, "owner-1"],
-      ["missing", undefined], ["mislabelled", undefined], ["mislabelled", "agent-1"], ["worker-token-1", "worker-2"],
-    ] as const) {
-      expectCode(() => service.revokeWorkerToken(credentialId, INSTALLATION, workerPrincipalId), "invalid_request");
-    }
-    // Without installation authority nothing is looked up or revoked, even a real worker token.
-    expectCode(() => service.revokeWorkerToken("worker-token-1", agent), "owner_authentication_required");
-    expect(revoke).not.toHaveBeenCalled();
-    expect(credentials).toEqual(before);
-    expect(service.authenticateBearer(AGENT_TOKEN)).toMatchObject({ principalId: "agent-1", authenticationMethod: "agent_token" });
-
-    // Positive controls: with and without the expected worker principal.
-    service.revokeWorkerToken("worker-token-1", INSTALLATION, "worker-1");
-    service.revokeWorkerToken("worker-token-2", INSTALLATION);
-    expect(revoke.mock.calls).toEqual([["worker-token-1", NOW, "installation"], ["worker-token-2", NOW, "installation"]]);
-    expect(credentials.get("worker-token-1")).toMatchObject({ status: "revoked", revokedAt: NOW });
-    expect(credentials.get("worker-token-2")).toMatchObject({ status: "revoked", revokedAt: NOW });
-    expect(credentials.get(OWNER_CREDENTIAL_ID)).toEqual(before.get(OWNER_CREDENTIAL_ID));
-    expect(credentials.get(AGENT_CREDENTIAL_ID)).toMatchObject({ kind: "agent_token", status: "active", revokedAt: null });
-    // A revoked worker token is no longer known as an active one.
-    expectCode(() => service.revokeWorkerToken("worker-token-1", INSTALLATION, "worker-1"), "invalid_request");
-  });
-
   it("gives the current installation authority installation-level access and nothing that needed an owner session", () => {
     let current = true;
     const { service, projects } = fixture({ isCurrentInstallationActor: () => current });
     const project = service.createKnowledgeProject({ name: "Installation project" }, INSTALLATION);
-    expect(service.issueWorkerToken({ principalId: service.createWorker(INSTALLATION).id, label: "worker" }, INSTALLATION).token).toMatch(/^wts_/);
     expect(() => service.requireOwnerSession(INSTALLATION)).not.toThrow();
     expect(() => service.authorizeKnowledge(INSTALLATION, project.id, "knowledge:approve")).not.toThrow();
     expectCode(() => service.authorizeKnowledge(INSTALLATION, "missing", "knowledge:read"), "knowledge_forbidden");
@@ -433,17 +386,9 @@ describe("IdentityService", () => {
     }), "invalid_credential");
   });
 
-  it("refuses a worker a runtime link", () => {
-    const { service } = fixture();
-    const worker = service.createWorker(INSTALLATION);
-    const actor = service.authenticateBearer(service.issueWorkerToken({ principalId: worker.id, label: "worker" }, INSTALLATION).token);
-    expectCode(() => service.authorizeKnowledgeRuntimeLink(actor), "knowledge_forbidden");
-  });
-
   it("rejects an installation actor when no installation authority is wired", () => {
     const { service } = fixture(null);
     expectCode(() => service.createKnowledgeProject({ name: "unwired" }, INSTALLATION), "invalid_credential");
-    expectCode(() => service.revokeWorkerToken(AGENT_CREDENTIAL_ID, INSTALLATION), "invalid_credential");
   });
 });
 
@@ -479,19 +424,13 @@ describe("agent token verifiers by installation mode (OPEN-19)", () => {
     expect(credentials.get(AGENT_CREDENTIAL_ID)?.lastUsedAt).toBeNull();
   });
 
-  it("accepts in token mode the synthetic agent verifier and a worker token with the plain one", () => {
+  it("accepts in token mode the synthetic agent verifier", () => {
     const { service, credentials, grants } = fixture(modeAuthority("token"));
     seedGrant(grants, "agent-1", "project-a", ["knowledge:read"]);
     const agent = service.authenticateBearer(withVerifier(credentials, syntheticHash(AGENT_TOKEN)));
     expect(agent).toEqual({ principalId: "agent-1", principalKind: "agent", credentialId: AGENT_CREDENTIAL_ID, authenticationMethod: "agent_token" });
     expect(credentials.get(AGENT_CREDENTIAL_ID)?.lastUsedAt).toBe(NOW);
     expect(() => service.authorizeKnowledge(agent, "project-a", "knowledge:read")).not.toThrow();
-    // Workers keep the verifier every release wrote, in token mode too.
-    const worker = service.createWorker(INSTALLATION);
-    credentials.delete(AGENT_CREDENTIAL_ID);
-    const issued = service.issueWorkerToken({ principalId: worker.id, label: "worker" }, INSTALLATION);
-    expect(credentials.get(issued.credential.id)?.verifierHash).toBe(hash(issued.token));
-    expect(service.authenticateBearer(issued.token)).toMatchObject({ principalId: worker.id, principalKind: "worker", authenticationMethod: "worker_token" });
   });
 
   it.each(["better-auth", "legacy", null] as const)("keeps the account verifier valid and refuses the synthetic one under %s", mode => {
@@ -593,7 +532,6 @@ describe("agent token verifiers by installation mode (OPEN-19)", () => {
     const { service, credentials } = fixture(null);
     const actor = service.authenticateBearer(withVerifier(credentials, hash(AGENT_TOKEN)));
     expectCode(() => service.requireOwnerSession(actor), "owner_authentication_required");
-    expectCode(() => service.createWorker(actor), "owner_authentication_required");
     expectCode(() => service.authorizeKnowledgeRuntimeLink(actor), "knowledge_forbidden");
   });
 });

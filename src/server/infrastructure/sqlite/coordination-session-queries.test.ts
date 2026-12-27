@@ -40,9 +40,22 @@ const temporaryPath = () => {
   directories.push(directory);
   return join(directory, "state.sqlite3");
 };
-const fresh = (filename = ":memory:") => {
+const migrated = (filename: string) => {
   const database = unmanagedFixtureDatabase(filename);
   initializeSchema(database, undefined, candidate => { inspectSchema(candidate, SUPPORTED_SCHEMA_VERSION); });
+  return database;
+};
+/** The serialized image of a fresh database, built once: the in-memory cases start from a copy instead of migrating again. */
+let image: Buffer | undefined;
+const freshImage = () => {
+  if (!image) {
+    const built = migrated(":memory:");
+    try { image = built.serialize(); } finally { built.close(); }
+  }
+  return image;
+};
+const fresh = (filename?: string) => {
+  const database = filename === undefined ? unmanagedFixtureDatabase(freshImage()) : migrated(filename);
   database.pragma("foreign_keys = ON");
   return database;
 };

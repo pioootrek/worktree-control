@@ -485,11 +485,11 @@ async function main() {
     await refuseRemovedRegistrationCommands(runtimeEnv, createdRegistration.registrationId);
     return { project: createdProject, registration: createdRegistration };
   });
-  // A fresh installation is created at schema 62 with a complete upgrade marker and no plan hash: nothing to upgrade.
-  await step("fresh-schema-62-marker-complete", async () => {
+  // A fresh installation is created at schema 63 with a complete upgrade marker and no plan hash: nothing to upgrade.
+  await step("fresh-schema-63-marker-complete", async () => {
     const inspection = JSON.parse((await run(cliCommand, ["upgrade", "inspect", ...common], { cwd: root, env: runtimeEnv })).stdout);
-    check(inspection.state === "current" && inspection.nextStep === "none" && inspection.schemaVersion === 62 && inspection.marker === "complete"
-      && inspection.appliedPlan === null && inspection.planHash === undefined, "A fresh installation is not current at schema 62 with a complete marker and no plan hash.");
+    check(inspection.state === "current" && inspection.nextStep === "none" && inspection.schemaVersion === 63 && inspection.marker === "complete"
+      && inspection.appliedPlan === null && inspection.planHash === undefined, "A fresh installation is not current at schema 63 with a complete marker and no plan hash.");
   });
   // The runtime and claim operations address the fixture by its registration ID; the operations project reads and resources
   // by its project ID. Neither ID resolves as the other.
@@ -658,7 +658,7 @@ async function main() {
       // (D3-2c), the six project and registration mutations (D3-3b) and project_wait right after project_status
       // (D3-3c), plus the eight ordinary claim and runtime tools (D3-4/5), 19 configuration tools (D3-6), 14 test-run and queue
       // tools (D3-7), 12 system tools (D3-8a), seven export schedule tools (D3-10), nine installation backup tools (D3-11; the offline-only
-      // rebind has none) and six Vault tools (D3-9), for 131 in all. The order is that of the operation IDs.
+      // rebind has none), six Vault tools (D3-9), and the four remote verification tools and the worker registration (D3-12), for 136 in all. The order is that of the operation IDs.
       check((await operations.listTools()).tools.map(tool => tool.name).join(",") === ["account_create", "account_disable", "account_enroll", "account_get", "account_list",
         "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
         "backup_create", "backup_monitor", "backup_overview", "backup_preview", "backup_remote_retry", "backup_remote_reupload", "backup_remote_status", "backup_restore", "backup_status",
@@ -667,14 +667,15 @@ async function main() {
         "diagnostics_mcp", "directory_browse", "godot_web_configure", "godot_web_rebuild", "godot_web_status",
         ...KNOWLEDGE_OPERATIONS_TOOLS, "preset_timeout_set", "profile_delete", "profile_list", "profile_select", "profile_structure_save", "profile_values_read", "profile_values_set",
         "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait", "project_worktrees",
-        "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke",
+        "registration_attach", "registration_detach", "registration_move",
+        "remote_verification_cancel", "remote_verification_get", "remote_verification_get_logs", "remote_verification_submit", "role_grant", "role_list", "role_revoke",
         "runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch", "runtime_logs_read", "session_describe",
         "storage_cache_delete", "storage_read", "storage_refresh",
         "test_preset_assign_profile", "test_preset_list", "test_profile_delete", "test_profile_list", "test_profile_structure_save", "test_profile_values_read", "test_profile_values_set",
         "test_queue_read", "test_queue_set", "test_run_admin_inspect", "test_run_admin_stop", "test_run_cancel", "test_run_compare", "test_run_enqueue", "test_run_history_list",
         "test_run_logs", "test_run_lookup_intent", "test_run_metrics", "test_run_read", "test_run_summary", "test_run_wait",
         "user_backup_artifact", "user_backup_overview", "user_backup_save", "user_backup_status", "user_export_recovery_cleanup", "user_export_recovery_list", "user_export_recovery_preview",
-        "vault_audit", "vault_import", "vault_list", "vault_read", "vault_recover_key", "vault_update"].join(","), "Installed operations descriptors differ.");
+        "vault_audit", "vault_import", "vault_list", "vault_read", "vault_recover_key", "vault_update", "worker_register"].join(","), "Installed operations descriptors differ.");
       const notEnabled = effect => JSON.stringify({ error: { category: "unavailable", status: 503, reason: "accounts_not_enabled", retry: "none", effect } });
       const accounts = await operations.callTool({ name: "account_list", arguments: {} });
       check(accounts.isError === true && JSON.stringify(accounts.structuredContent) === notEnabled(null),
@@ -886,8 +887,8 @@ async function main() {
     check(error?.category === "invalid_request" && error.reason === "invalid_project_wait", "Installed projects wait did not refuse a timeout over 20 s as invalid_project_wait.");
   });
   // The legacy /mcp session no longer serves identity, project reads, claims, runtime operations, test runs, their
-  // wait and the test queue, storage, logs, capacity and Godot Web (D3-8a) or the DEV Vault (D3-9). This installation
-  // configures no remote verification, so no tool and no resource is left.
+  // wait and the test queue, storage, logs, capacity and Godot Web (D3-8a), the DEV Vault (D3-9)
+  // or remote verification (D3-12): no tool and no resource is left.
   await step("legacy-mcp-project-reads-removed", async () => {
     const { McpError } = await import(pathToFileURL(join(packageRoot, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm", "types.js")));
     const removed = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees",
@@ -897,7 +898,8 @@ async function main() {
       "list_test_environment_profiles", "save_test_environment_profile", "delete_test_environment_profile", "assign_test_preset_profile", "set_test_preset_timeout",
       "run_test", "get_test_run", "get_test_run_status", "get_test_run_summary", "get_test_run_logs", "cancel_test_run", "list_test_runs", "get_test_metrics",
       "compare_test_runs", "get_test_queue", "wait_for_status_change",
-      "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export", "dev_vault"];
+      "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export", "dev_vault",
+      "submit_remote_verification", "get_remote_verification", "get_remote_verification_logs", "cancel_remote_verification"];
     const tools = (await client.listTools()).tools.map(({ name }) => name);
     for (const name of removed) {
       check(!tools.includes(name), `Removed legacy MCP tool is still listed: ${name}`);
