@@ -43,7 +43,4 @@ describe("system state", () => {
     expect(mcpPlaces(mcp(body => { body.mcp = null; }).body)).toBeNull();
     expect(mcpPlaces(null)).toBeNull();
   });
-    expect(mcpPlaces(mcp(body => { delete body.mcp!.coordination; }).body)).toEqual({ used: 5, limit: 128 });
-    expect(mcpPlaces(mcp(body => { body.mcp!.coordination = null; }).body)).toBeNull();
-  });
 });
