@@ -141,9 +141,9 @@ export function showsRegistered(workers: readonly ProjectWorker[], input: Regist
 /**
  * What the other machine has to do: everything (`new`, and `first` once the list has shown that its ID is new too), one
  * more project (`joined`), its new token (`executor`), both of these (`taken`: an ID of somebody else's was taken over),
- * its new presets, or nothing (null).
+ * its new presets, a new token and new presets (`renewed`), or nothing (null).
  */
-export type SetupReason = "new" | "first" | "joined" | "taken" | "presets" | "executor";
+export type SetupReason = "new" | "first" | "joined" | "taken" | "presets" | "executor" | "renewed";
 /**
  * What a new worker turns out to be once the list names it. One that has reported before existed already: its machine only
  * lacks this project.
@@ -151,10 +151,11 @@ export type SetupReason = "new" | "first" | "joined" | "taken" | "presets" | "ex
 export const setupOnceListed = ({ lastContactAt }: ProjectWorker, reason: SetupReason | null): SetupReason | null => (reason !== "new" ? reason : lastContactAt === null ? "first" : "joined");
 export function setupAfter(before: ProjectWorker | null, input: RegisterInput): SetupReason | null {
   if (before === null) return input.replaceExecutor === true ? "taken" : "new";
-  if (changesExecutor(before, input)) return "executor";
-  if (samePresets(before.presetIds, input.presetIds)) return null;
+  const executor = changesExecutor(before, input), presets = !samePresets(before.presetIds, input.presetIds);
+  if (!executor && !presets) return null;
   // One that never reported still has everything before it.
-  return before.lastContactAt === null ? "first" : "presets";
+  if (before.lastContactAt === null) return "first";
+  return executor ? presets ? "renewed" : "executor" : "presets";
 }
 
 /** What the presets field offers: everything the page knows, by name. */
@@ -165,7 +166,9 @@ export const presetOffers = (known: readonly string[], workers: readonly Project
 
 /** What only the person at the other machine knows; the slash belongs to the path that takes the place of the word. */
 export const BLANKS = ["CONTROLLER_ADDRESS", "/TOKEN_FILE", "/WORKSPACE_DIRECTORY", "LOCAL_PROJECT_ID", "/CLONE_DIRECTORY"] as const;
-export type Blank = (typeof BLANKS)[number];
+/** The same for a project with dependencies. */
+export const DEPENDENCY_BLANKS = ["/NODE_PROGRAM", "NODE_VERSION", "/PNPM_PROGRAM", "PNPM_VERSION"] as const;
+export type Blank = (typeof BLANKS)[number] | (typeof DEPENDENCY_BLANKS)[number];
 /** The same in the commands, where the words above them explain it. */
 const COMMAND_BLANKS = ["/CONFIGURATION_FILE", "COMMIT_SHA"] as const;
 
@@ -185,7 +188,15 @@ export const workerConfiguration = (worker: Configured, projectId: string, mode:
 /** What a change of the presets puts into the worker's entry for the project. */
 export const workerPresets = ({ presetIds }: Configured): string => `"presetIds": ${JSON.stringify(presetIds, null, 2)}`;
 
-const MARKED: readonly string[] = [...BLANKS, ...COMMAND_BLANKS];
+/**
+ * What the worker's entry for a project with dependencies needs besides (`remoteDependencySetupSchema`): without it the
+ * worker refuses to prepare one. It starts with the policy that runs no script of a package.
+ */
+export const workerDependencies = `"dependencySetup": ${JSON.stringify({
+  kind: "pnpm", nodeExecutable: "/NODE_PROGRAM", nodeVersion: "NODE_VERSION", pnpmEntryPoint: "/PNPM_PROGRAM", pnpmVersion: "PNPM_VERSION", scripts: "ignore",
+}, null, 2)}`;
+
+const MARKED: readonly string[] = [...BLANKS, ...DEPENDENCY_BLANKS, ...COMMAND_BLANKS];
 /** `text` in pieces, each blank on its own so that the page can mark it. */
 export const withBlanks = (text: string): { text: string; blank: boolean }[] =>
   text.split(new RegExp(`(${MARKED.join("|")})`)).filter(Boolean).map(piece => ({ text: piece, blank: MARKED.includes(piece) }));

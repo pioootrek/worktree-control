@@ -15,23 +15,27 @@ import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import type { ProjectWorker } from "@/shared/contracts/remote-results";
 import type { Agents } from "./use-agents";
-import { BLANKS, standingOf, withBlanks, workerConfiguration, workerMapping, workerPresets, type Blank, type SetupReason, type WorkerMode } from "./worker-model";
+import {
+  BLANKS, DEPENDENCY_BLANKS, standingOf, withBlanks, workerConfiguration, workerDependencies, workerMapping, workerPresets, type Blank, type SetupReason, type WorkerMode,
+} from "./worker-model";
 import { WRAPS_SMALL, type WorkerPlaces } from "./worker-parts";
 import { hindranceText } from "./worker-texts";
 
-type StepName = "prepare" | "repository" | "token" | "newToken" | "file" | "mapping" | "presets" | "start" | "restart" | "try";
-const EVERY_STEP: readonly StepName[] = ["prepare", "token", "file", "start", "try"];
+type StepName = "prepare" | "repository" | "token" | "newToken" | "file" | "mapping" | "dependencies" | "presets" | "start" | "restart" | "try";
+const EVERY_STEP: readonly StepName[] = ["prepare", "token", "file", "dependencies", "start", "try"];
 /** A machine that is set up already is told only what changes: the steps of a new one would replace its token and file. */
 const STEPS: Readonly<Record<SetupReason | "known", readonly StepName[]>> = {
-  new: EVERY_STEP, first: EVERY_STEP, known: ["try"], presets: ["presets", "restart"], executor: ["newToken"],
-  joined: ["repository", "mapping", "restart", "try"], taken: ["repository", "newToken", "mapping", "restart", "try"],
+  new: EVERY_STEP, first: EVERY_STEP, known: ["try"], presets: ["presets", "restart"], executor: ["newToken"], renewed: ["newToken", "presets", "restart"],
+  joined: ["repository", "mapping", "dependencies", "restart", "try"], taken: ["repository", "newToken", "mapping", "dependencies", "restart", "try"],
 };
 const INTRO = {
   new: "workers.setup.explain", first: "workers.setup.explain", joined: "workers.setup.joined", taken: "workers.setup.taken", presets: "workers.setup.presets", executor: "workers.setup.executor",
+  renewed: "workers.setup.renewed",
 } as const satisfies Record<SetupReason, TranslationKey>;
 const BLANK_KEYS = {
   CONTROLLER_ADDRESS: "workers.blank.CONTROLLER_ADDRESS", "/TOKEN_FILE": "workers.blank.TOKEN_FILE", "/WORKSPACE_DIRECTORY": "workers.blank.WORKSPACE_DIRECTORY",
   LOCAL_PROJECT_ID: "workers.blank.LOCAL_PROJECT_ID", "/CLONE_DIRECTORY": "workers.blank.CLONE_DIRECTORY",
+  "/NODE_PROGRAM": "workers.blank.NODE_PROGRAM", NODE_VERSION: "workers.blank.NODE_VERSION", "/PNPM_PROGRAM": "workers.blank.PNPM_PROGRAM", PNPM_VERSION: "workers.blank.PNPM_VERSION",
 } as const satisfies Record<Blank, TranslationKey>;
 const START = "worktree-control start --remote-verification-config /CONFIGURATION_FILE";
 
@@ -40,10 +44,10 @@ const START = "worktree-control start --remote-verification-config /CONFIGURATIO
  * that by itself. A token is described and never shown: this page has none.
  */
 export function WorkerSetup({ worker, reason, current, project, mode, agents, places, onClose }: {
-  /** Null while the list does not name it: the read after the registration is on its way, or somebody withdrew it. */
+  /** Null while the read after the registration is on its way, or once somebody withdrew it. */
   worker: ProjectWorker | null;
   reason: SetupReason | null;
-  /** The list was asked for since this page opened. */
+  /** The list was asked for since the registration was accepted: an earlier one still says what the worker was. */
   current: boolean;
   project: { projectId: string; name: string };
   mode: WorkerMode;
@@ -122,6 +126,19 @@ function Steps({ steps, worker, project, mode, agents, places }: { steps: readon
     mapping: { title: "workers.setup.fileJoined", body: (
       <><p className="max-w-prose text-sm">{t("workers.setup.fileJoinedHint")}</p><Configuration name="mappings" value={workerMapping(worker, projectId)} /></>
     ) },
+    dependencies: { title: "workers.setup.dependencies", body: (
+      <>
+        <p className="max-w-prose text-sm">{t("workers.setup.dependenciesHint")}</p>
+        <Collapsible className="grid min-w-0 grid-cols-1 gap-2.5" data-worker-dependencies>
+          <CollapsibleTrigger asChild><Button type="button" variant="outline" size="sm" className={cn(WRAPS_SMALL, "group w-fit")}><ChevronDown aria-hidden className="group-data-[state=open]:rotate-180" />{t("workers.setup.dependenciesShow")}</Button></CollapsibleTrigger>
+          <CollapsibleContent className="grid min-w-0 grid-cols-1 gap-2.5">
+            <p className="max-w-prose text-sm">{t("workers.setup.dependenciesWhere")}</p>
+            <Configuration name="dependencySetup" value={workerDependencies} />
+            <p className="max-w-prose text-sm text-muted-foreground">{t("workers.setup.dependenciesScripts")}</p>
+          </CollapsibleContent>
+        </Collapsible>
+      </>
+    ) },
     presets: { title: "workers.setup.filePresets", body: (
       <><p className="max-w-prose text-sm wrap-anywhere">{t("workers.setup.filePresetsHint", { project: projectId })}</p><Configuration name="presetIds" value={workerPresets(worker)} /></>
     ) },
@@ -151,7 +168,7 @@ const MarkedCommand = ({ value }: { value: string }) => <Command value={value}><
 /** A part of the worker's configuration to copy, and what goes into its marked places. */
 function Configuration({ name, value }: { name: string; value: string }) {
   const { t } = useI18n();
-  const blanks = BLANKS.filter(blank => value.includes(blank));
+  const blanks = [...BLANKS, ...DEPENDENCY_BLANKS].filter(blank => value.includes(blank));
   return (
     <>
       <div className="grid min-w-0 overflow-hidden rounded-lg border">

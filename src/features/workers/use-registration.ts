@@ -25,7 +25,7 @@ const UNDECIDED = new Set(["session", "freshLogin", "access", "retryable", "fail
 export interface Registration {
   /** Null while the list is shown. */
   step: Step | null;
-  /** When the step began; 0 for one the tab had kept. */
+  /** When the registration behind the step was accepted; 0 when any list will do. */
   began: number;
   sending: boolean;
   /** The outcome of the registration in the form is open: only the same one can be sent again. */
@@ -161,7 +161,7 @@ export function useRegistration({ session, owner, projectId, workers, onAccepted
     }, [flight, form, launch, workers]),
     repeat: useCallback(() => { if (form?.sent && flight === null) launch(form, form.sent, true); }, [flight, form, launch]),
     // A machine that has reported has everything; its page says so, and no later contact changes what the page shows.
-    showSetup: useCallback(({ workerId, lastContactAt }) => { setBegan(Date.now()); start({ kind: "setup", workerId, reason: lastContactAt === null ? "first" : null }); }, [start]),
+    showSetup: useCallback(({ workerId, lastContactAt }) => { setBegan(0); start({ kind: "setup", workerId, reason: lastContactAt === null ? "first" : null }); }, [start]),
     close: useCallback(() => start(null), [start]),
   };
 }

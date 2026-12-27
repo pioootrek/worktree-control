@@ -173,7 +173,8 @@ project get no work and can only be withdrawn.
   to copy, with marked places to fill in. It never shows or asks for a token. It
   notices the first contact by itself, and says where to look when none comes.
   [Connect a worker](remote-verification-plan.md#connect-a-worker-integration-branch)
-  has the details. **Setup** opens the page again later.
+  has the details. A project with dependencies needs one more setting, which the
+  page shows. **Setup** opens the page again later.
 - **Edit** changes the name and the presets. After a change of presets, change
   them in the configuration on the other machine too. Another account has to be
   confirmed, because it ends the test the worker has under way.

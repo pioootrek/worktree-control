@@ -477,6 +477,8 @@ for (const session of ["installation", "administrator"] as const) for (const wid
     await shoot("setup-presets");
     await page.locator("[data-worker-every-step]").getByRole("button").first().click();
     await shoot("setup-every-step");
+    await page.locator("[data-worker-dependencies]").getByRole("button").first().click();
+    await shoot("setup-dependencies");
     await page.locator("[data-worker-done]").click();
     await page.locator("[data-worker-setup]").click();
     await expect(guide).toBeVisible();

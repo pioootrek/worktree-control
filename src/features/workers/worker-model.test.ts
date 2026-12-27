@@ -4,8 +4,8 @@ import { WORKER_MAX_PRESETS } from "@/shared/contracts/remote-operations";
 import type { ProjectWorker } from "@/shared/contracts/remote-results";
 import { remoteVerificationConfigSchema } from "@/cli/remote-verification";
 import {
-  BLANKS, changesExecutor, changesNothing, draftInput, draftOf, draftProblems, newWorker, nextReadIn, presetOffers, randomSuffix, rereadIn, setupAfter, setupOnceListed, showsRegistered, standingOf,
-  suggestedId, withBlanks, withdrawable, withdrawalInput, workerConfiguration, workerMapping, workerPresets, workersVerdict, type WorkerDraft,
+  BLANKS, DEPENDENCY_BLANKS, changesExecutor, changesNothing, draftInput, draftOf, draftProblems, newWorker, nextReadIn, presetOffers, randomSuffix, rereadIn, setupAfter, setupOnceListed, showsRegistered, standingOf,
+  suggestedId, withBlanks, withdrawable, withdrawalInput, workerConfiguration, workerDependencies, workerMapping, workerPresets, workersVerdict, type WorkerDraft,
 } from "./worker-model";
 
 const AT = "2026-12-26T10:00:00.000Z", PROJECT = "p-web";
@@ -127,7 +127,9 @@ describe("a change of a worker", () => {
     expect(setupAfter(null, same)).toBe("new");
     expect(setupAfter(worker(), { ...same, name: "Rack" })).toBeNull();
     expect(setupAfter(worker(), { ...same, presetIds: ["node:test"] })).toBe("presets");
-    expect(setupAfter(worker(), { ...same, accountId: "agent-b", presetIds: ["node:test"] })).toBe("executor");
+    expect(setupAfter(worker(), { ...same, accountId: "agent-b", presetIds: ["node:test"] })).toBe("renewed");
+    expect(setupAfter(worker(), { ...same, accountId: "agent-b" })).toBe("executor");
+    expect(setupAfter(worker({ lastContactAt: null }), { ...same, accountId: "agent-b" })).toBe("first");
     expect(setupAfter(worker({ ready: false }), { ...same, presetIds: ["node:test"] })).toBe("presets");
     expect(setupAfter(worker({ lastContactAt: null }), { ...same, presetIds: ["node:test"] })).toBe("first");
     expect(setupAfter(null, { ...same, replaceExecutor: true })).toBe("taken");
@@ -136,7 +138,7 @@ describe("a change of a worker", () => {
   it("tells a new machine from one that already works for another project, once", () => {
     expect(setupOnceListed(worker({ lastContactAt: null }), "new")).toBe("first");
     expect(setupOnceListed(worker(), "new")).toBe("joined");
-    for (const reason of ["first", "joined", "taken", "presets", "executor", null] as const) expect(setupOnceListed(worker(), reason)).toBe(reason);
+    for (const reason of ["first", "joined", "taken", "presets", "executor", "renewed", null] as const) expect(setupOnceListed(worker(), reason)).toBe(reason);
   });
 
   it("withdraws under the present account, and in a mode without accounts takes over what an account left", () => {
@@ -172,6 +174,17 @@ describe("the configuration of the other machine", () => {
     const whole = JSON.parse(workerConfiguration(worker(), PROJECT, "token")) as { worker: { mappings: unknown[] } };
     expect(whole.worker.mappings).toEqual([JSON.parse(workerMapping(worker(), PROJECT))]);
     expect(JSON.parse(`{${workerPresets(worker())}}`)).toEqual({ presetIds: ["node:test", "node:lint"] });
+  });
+
+  it("has a setting for dependencies that the worker takes in that entry, and that runs no script of a package", () => {
+    const values = { "/NODE_PROGRAM": "/opt/node", NODE_VERSION: "24.15.0", "/PNPM_PROGRAM": "/opt/pnpm.cjs", PNPM_VERSION: "11.5.2" };
+    expect(withBlanks(workerDependencies).flatMap(piece => (piece.blank ? [piece.text] : []))).toEqual([...DEPENDENCY_BLANKS]);
+    const setting = JSON.parse(`{${DEPENDENCY_BLANKS.reduce((text, blank) => text.replaceAll(blank, values[blank]), workerDependencies)}}`) as { dependencySetup: { scripts: string } };
+    expect(setting.dependencySetup.scripts).toBe("ignore");
+    const whole = JSON.parse(filled(workerConfiguration(worker(), PROJECT, "token"))) as { worker: { mappings: object[] } };
+    Object.assign(whole.worker.mappings[0]!, setting);
+    const parsed = remoteVerificationConfigSchema.safeParse(whole);
+    expect(parsed.success, JSON.stringify(parsed.error?.issues)).toBe(true);
   });
 
   it("is shown in pieces that make the same text, each blank on its own", () => {

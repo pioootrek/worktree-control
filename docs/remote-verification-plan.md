@@ -408,8 +408,10 @@ install -m 600 /dev/null /srv/wtc-worker/credential
   controller.
 - A worker takes 1 to 16 mappings of 1 to 16 presets. A request outside them
   fails as a setup failure, `local_mapping_forbidden`.
-- [`dependencySetup` and `preparationTimeoutMs`](#worker-local-dependency-preparation)
-  are optional per mapping.
+- A project whose `package.json` lists dependencies needs
+  [`dependencySetup`](#worker-local-dependency-preparation) in its mapping.
+  Without it the worker refuses to prepare the project
+  (`dependency_setup_disabled`). `preparationTimeoutMs` is optional.
 
 ```bash
 worktree-control start --remote-verification-config /srv/wtc-worker/remote.json

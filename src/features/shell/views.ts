@@ -52,6 +52,7 @@ export const VIEWS: readonly ViewDef[] = [
   { id: "analysis", icon: ChartNoAxesGantt, label: "dashboard.navAnalysis", key: "a", ofProjects: true, offered: inAnyProject("tests:read"), permission: "tests:read", Page: AnalysisPage },
   { id: "resources", icon: HardDrive, label: "dashboard.navResources", key: "r", ofProjects: true, offered: inAnyProject("project:read"), permission: "project:read", Page: ResourcesPage },
   { id: "logs", icon: ScrollText, label: "project.logs", key: "l", ofProjects: true, offered: inAnyProject("logs:read"), permission: "logs:read", Page: LogsPage },
+  // Whoever holds `workers:manage` may run tests in every project, but there may be no project yet.
   {
     id: "workers", icon: ServerCog, label: "workers.title", key: "m", ofProjects: true, permission: "tests:run",
     offered: either(inAnyProject("tests:run"), inInstallation("workers:manage")), Page: WorkersPage,

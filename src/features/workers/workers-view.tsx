@@ -109,7 +109,9 @@ export function WorkersView({ credential, coordination, onSessionLost, owner, mo
       <WorkerForm key={shown.editing ?? "new"} registration={registration} step={shown} projectId={projectId} mode={mode} workers={value} presets={presets} agents={agents} places={places} onClose={back} />
     );
   } else if (shown?.kind === "setup") {
-    content = <WorkerSetup worker={value.find(({ workerId }) => workerId === shown.workerId) ?? null} reason={shown.reason} current={askedAt >= registration.began} project={project} mode={mode} agents={agents} places={places} onClose={back} />;
+    // Until a list asked for after the registration arrives, the one here has the presets and the account from before it.
+    const current = askedAt >= registration.began;
+    content = <WorkerSetup worker={(current && value.find(({ workerId }) => workerId === shown.workerId)) || null} reason={shown.reason} current={current} project={project} mode={mode} agents={agents} places={places} onClose={back} />;
   } else if (value.length === 0) {
     content = (
       <ViewEmpty title={t("workers.none")} action={register}

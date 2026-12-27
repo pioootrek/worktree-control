@@ -142,6 +142,7 @@ const pl = {
   "workers.setup.taken": "Worker o tym ID już istniał, a teraz pracuje jako ktoś inny. Na jego maszynie zmień token i dopisz ten projekt.",
   "workers.setup.presets": "Presety się zmieniły. Worker uruchomi tylko te, które miał, dopóki nie zmienisz ich też na tamtej maszynie.",
   "workers.setup.executor": "Worker pracuje teraz jako ktoś inny. Na tamtej maszynie zmień tylko token.",
+  "workers.setup.renewed": "Worker pracuje teraz jako ktoś inny i ma inne presety. Na tamtej maszynie zmień token i presety.",
   "workers.setup.reading": "Odczytuję zapisanego workera…",
   "workers.setup.gone": "Tego workera nie ma już w projekcie",
   "workers.setup.goneHint": "Ktoś go wycofał. Możesz zarejestrować go ponownie z listy.",
@@ -171,6 +172,11 @@ const pl = {
   "workers.setup.copy": "Kopiuj konfigurację",
   "workers.setup.copyShort": "Kopiuj",
   "workers.setup.more": "Ta maszyna pracuje już dla innego projektu? Dopisz wtedy do jej pliku tylko nową pozycję na liście mappings.",
+  "workers.setup.dependencies": "Dodaj zależności, jeśli projekt je ma",
+  "workers.setup.dependenciesHint": "Jeśli package.json projektu wymienia zależności, worker musi je instalować w każdej świeżej kopii. Bez tego ustawienia taki test kończy się błędem dependency_setup_disabled. Działa to z pnpm 11, od wersji 11.1. Projekt bez zależności nie potrzebuje tego kroku.",
+  "workers.setup.dependenciesShow": "Pokaż ustawienie zależności",
+  "workers.setup.dependenciesWhere": "Dodaj to po przecinku do pozycji tego projektu na liście mappings i wypełnij zaznaczone miejsca.",
+  "workers.setup.dependenciesScripts": "Przy „ignore” skrypty instalacyjne pakietów się nie uruchamiają. Jeśli projekt ich potrzebuje, a ufasz każdemu, kto może do niego wypychać, wpisz zamiast tego trusted-repository. Więcej w docs/remote-verification-plan.md, rozdział „Worker-local dependency preparation”.",
   "workers.setup.start": "Uruchom Worktree Control z tą konfiguracją",
   "workers.setup.startHint": "W zaznaczone miejsce wpisz pełną ścieżkę zapisanego pliku. Jeśli Worktree Control już tam działa, najpierw go zatrzymaj. Usługa nie przyjmuje jeszcze tej opcji, więc na razie uruchamiaj go tym poleceniem.",
   "workers.setup.restart": "Uruchom tam Worktree Control ponownie",
@@ -183,6 +189,10 @@ const pl = {
   "workers.blank.WORKSPACE_DIRECTORY": "Pełna ścieżka katalogu, w którym worker tworzy i usuwa kopie robocze. Powstanie sam.",
   "workers.blank.LOCAL_PROJECT_ID": "ID rejestracji tego repozytorium na tamtej maszynie. Pokaże je tam polecenie worktree-control projects list, w polu registrationId.",
   "workers.blank.CLONE_DIRECTORY": "Pełna ścieżka osobnego klonu z kroku 1. Nie może to być repozytorium dodane w Worktree Control.",
+  "workers.blank.NODE_PROGRAM": "Pełna ścieżka programu node na tamtej maszynie. Pokaże ją tam polecenie node -p process.execPath.",
+  "workers.blank.NODE_VERSION": "Dokładna wersja tego programu, na przykład 24.15.0. Co najmniej 22.",
+  "workers.blank.PNPM_PROGRAM": "Pełna ścieżka pliku JavaScript samego pnpm, na przykład /opt/pnpm/bin/pnpm.cjs, a nie polecenia pnpm.",
+  "workers.blank.PNPM_VERSION": "Dokładna wersja pnpm, taka sama jak packageManager w package.json projektu.",
 } as const;
 
 const en: Record<keyof typeof pl, string> = {
@@ -329,6 +339,7 @@ const en: Record<keyof typeof pl, string> = {
   "workers.setup.taken": "A worker with this ID already existed and now acts as somebody else. On its machine, change the token and add this project.",
   "workers.setup.presets": "The presets have changed. The worker runs only those it had until you change them on the other machine too.",
   "workers.setup.executor": "The worker now acts as somebody else. On the other machine, change only the token.",
+  "workers.setup.renewed": "The worker now acts as somebody else and has other presets. On the other machine, change the token and the presets.",
   "workers.setup.reading": "Reading the saved worker…",
   "workers.setup.gone": "This worker is no longer in the project",
   "workers.setup.goneHint": "Somebody withdrew it. You can register it again from the list.",
@@ -358,6 +369,11 @@ const en: Record<keyof typeof pl, string> = {
   "workers.setup.copy": "Copy the configuration",
   "workers.setup.copyShort": "Copy",
   "workers.setup.more": "Does this machine already work for another project? Then add only the new entry to mappings in the file it has.",
+  "workers.setup.dependencies": "Add the dependencies, if the project has any",
+  "workers.setup.dependenciesHint": "If the project's package.json lists dependencies, the worker has to install them in every fresh copy. Without this setting such a test ends with dependency_setup_disabled. It works with pnpm 11, from 11.1 on. A project without dependencies does not need this step.",
+  "workers.setup.dependenciesShow": "Show the setting for dependencies",
+  "workers.setup.dependenciesWhere": "Add this to the entry of this project in mappings, after a comma, and fill in the marked places.",
+  "workers.setup.dependenciesScripts": "With “ignore”, the install scripts of packages do not run. If the project needs them and you trust everybody who can push to it, enter trusted-repository instead. More in docs/remote-verification-plan.md, section “Worker-local dependency preparation”.",
   "workers.setup.start": "Start Worktree Control with this configuration",
   "workers.setup.startHint": "In the marked place, enter the full path of the saved file. If Worktree Control already runs there, stop it first. A service cannot take this option yet, so for now start it with this command.",
   "workers.setup.restart": "Restart Worktree Control there",
@@ -370,6 +386,10 @@ const en: Record<keyof typeof pl, string> = {
   "workers.blank.WORKSPACE_DIRECTORY": "The full path of a directory where the worker makes and removes its working copies. It is created by itself.",
   "workers.blank.LOCAL_PROJECT_ID": "The ID of this repository's registration on the other machine. There, worktree-control projects list shows it as registrationId.",
   "workers.blank.CLONE_DIRECTORY": "The full path of the separate clone from step 1. It cannot be the repository added to Worktree Control.",
+  "workers.blank.NODE_PROGRAM": "The full path of the node program on the other machine. There, node -p process.execPath shows it.",
+  "workers.blank.NODE_VERSION": "The exact version of that program, for example 24.15.0. At least 22.",
+  "workers.blank.PNPM_PROGRAM": "The full path of pnpm's own JavaScript file, for example /opt/pnpm/bin/pnpm.cjs, and not of the pnpm command.",
+  "workers.blank.PNPM_VERSION": "The exact version of pnpm, the same as packageManager in the project's package.json.",
 };
 
 export const workers = { pl, en };

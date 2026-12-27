@@ -26,7 +26,7 @@ const NAME = "worker-steps";
 const MAX_PROJECTS = 8;
 
 const record = (value: unknown): Record<string, unknown> | null => (typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null);
-const REASONS: readonly SetupReason[] = ["new", "first", "joined", "taken", "presets", "executor"];
+const REASONS: readonly SetupReason[] = ["new", "first", "joined", "taken", "presets", "executor", "renewed"];
 const reasonOf = (value: unknown): SetupReason | null => REASONS.find(reason => reason === value) ?? null;
 const KINDS: readonly Refusal["kind"][] = ["committed", "unknown", "conflict", "access", "freshLogin", "invalid", "retryable", "failed"];
 function refusalOf(value: unknown): Refusal | null {

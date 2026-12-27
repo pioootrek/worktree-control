@@ -278,6 +278,14 @@ test.describe("a new worker", () => {
     await expect(page.locator("[data-worker-configuration] mark")).toHaveText(["CONTROLLER_ADDRESS", "/TOKEN_FILE", "/WORKSPACE_DIRECTORY", "LOCAL_PROJECT_ID", "/CLONE_DIRECTORY"]);
     await expect(page.locator('[data-worker-stage="start"] mark')).toHaveText(["/CONFIGURATION_FILE"]);
     await expect(page.locator("[data-worker-blanks] dt")).toHaveCount(5);
+    // A project with dependencies needs one more setting, and a project without them is not bothered with it.
+    const dependencies = page.locator("[data-worker-dependencies]");
+    await expect(page.locator('[data-worker-stage="dependencies"]')).toContainText("dependency_setup_disabled");
+    await expect(dependencies.locator("mark")).toHaveCount(0);
+    await button(page, "workers.setup.dependenciesShow").click();
+    await expect(dependencies.locator("mark")).toHaveText(["/NODE_PROGRAM", "NODE_VERSION", "/PNPM_PROGRAM", "PNPM_VERSION"]);
+    await expect(dependencies.locator("dt")).toHaveCount(4);
+    await button(page, "workers.setup.dependenciesShow").click();
     await expect(guide(page)).toContainText(`worktree-control remote-verification submit ${PROJECT} --worker ${workerId} --commit COMMIT_SHA --preset node:test`);
 
     // The other machine reports, and the page says so by itself.
@@ -567,6 +575,41 @@ test.describe("a change", () => {
       { projectId: PROJECT, workerId: "rack", name: "Rack A", presetIds: ["node:test", "node:lint"] }, { projectId: PROJECT, workerId: "rack", name: "Rack A", presetIds: ["node:test"] },
     ]);
     expect(new Set(keys(workers)).size).toBe(2);
+    expect(errors).toEqual([]);
+  });
+
+  test("the page of the next steps waits for the changed worker, and never shows the presets it had", async ({ page }) => {
+    const { errors } = await mountInstallation(page, state => { state.stored = [storedWorker("rack", PROJECT, RACK)]; });
+    await openWorkers(page);
+    await row(page, "rack").locator("[data-worker-edit]").click();
+    await preset(page, "node:lint").uncheck();
+    let answer = () => {};
+    const asked = new Promise<void>(resolve => { answer = resolve; });
+    await page.route("**/api/operations/project.status", async route => { await asked; await route.fallback(); });
+    await save(page).click();
+    await expect(heading(page)).toHaveText(en("workers.setup.reading"));
+    await expect(heading(page)).toBeFocused();
+    await expect(page.locator("[data-worker-configuration]")).toHaveCount(0);
+    answer();
+    await expect(page.locator("[data-worker-configuration]")).toHaveText('"presetIds": [ "node:test" ]');
+    await expect(heading(page)).toBeFocused();
+    expect(errors).toEqual([]);
+  });
+
+  test("another account and other presets at once lead to both steps", async ({ page }) => {
+    const { workers, errors } = await mountAdministrator(page, state => { state.stored = [storedWorker("rack", FIXTURE_PROJECT_ID, { name: "Rack", accountId: "agent-ci" })]; }, { agents: { "agent-ci": ["executor"], "agent-new": ["executor"] } });
+    await openWorkers(page);
+    await row(page, "rack").locator("[data-worker-edit]").click();
+    await page.locator("[data-worker-account]").getByRole("combobox").click();
+    await page.getByRole("option", { name: /^agent-new/ }).click();
+    await page.locator("[data-worker-preset-other]").fill("node:build");
+    await page.keyboard.press("Enter");
+    await save(page).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: en("workers.replace.confirm"), exact: true }).click();
+    await expect(page.getByText(en("workers.setup.renewed"))).toBeVisible();
+    expect(await page.locator("[data-worker-stage]").evaluateAll(stages => stages.map(stage => stage.getAttribute("data-worker-stage")))).toEqual(["newToken", "presets", "restart"]);
+    await expect(page.locator("[data-worker-configuration]")).toHaveText('"presetIds": [ "node:test", "node:build" ]');
+    expect(sent(workers)).toEqual([{ projectId: FIXTURE_PROJECT_ID, workerId: "rack", name: "Rack", presetIds: ["node:test", "node:build"], accountId: "agent-new", replaceExecutor: true }]);
     expect(errors).toEqual([]);
   });
 
