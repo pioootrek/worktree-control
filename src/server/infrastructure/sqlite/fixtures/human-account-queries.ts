@@ -1,18 +1,26 @@
-import { effectiveKnowledgePermissions } from "@/server/modules/authorization";
 import type Database from "better-sqlite3";
-import { assertNotReservedOperator, HumanAccountError, type HumanAccountStore, type Principal } from "@/server/modules/identity";
-import type { HumanKnowledgeMembership, HumanKnowledgeSet, HumanKnowledgeRevoke, HumanMembershipPage } from "@/shared/contracts/human-accounts";
-import { IdentityQueries } from "./identity-queries";
+import { assertNotReservedOperator, type Principal } from "@/server/modules/identity";
+import type { HumanKnowledgeMembership, HumanKnowledgeSet, HumanKnowledgeRevoke, HumanMembershipPage } from "./human-memberships";
+import { KnowledgeAuthorityQueries } from "./knowledge-authority-queries";
 
-/** One owner connection; aggregate CAS, grant, binding and audit commit together. */
-export class HumanAccountQueries implements HumanAccountStore {
-  private readonly identity: IdentityQueries;
-  constructor(private readonly database: Database.Database) { this.identity = new IdentityQueries(database); }
-  /**
-   * Synthetic fixture seed of an active human row, kept only for existing
-   * tests outside provider administration. No production path calls it:
-   * accounts are created by account.create (AccountAdministrationQueries).
-   */
+export class HumanAccountError extends Error {
+  constructor(readonly code: "principal_unavailable" | "membership_revision_conflict" | "invalid_input") {
+    super(code === "membership_revision_conflict" ? "Human membership revision changed; inspect current state." :
+      code === "principal_unavailable" ? "The requested active human principal is unavailable." : "Invalid human account operation.");
+  }
+}
+
+/**
+ * Test-only: human accounts and their Knowledge memberships as earlier
+ * releases stored them. Accounts are created by `account.create`, and an
+ * account's access comes from its roles; no product code reads or writes
+ * these memberships outside the explicit upgrade. Grant, binding and audit
+ * commit together, on the revision the caller expects.
+ */
+export class HumanAccountQueries {
+  private readonly identity: KnowledgeAuthorityQueries;
+  constructor(private readonly database: Database.Database) { this.identity = new KnowledgeAuthorityQueries(database); }
+  /** An active human row alone: no credential, grant, role or enrollment. */
   createHumanPrincipal(principal: Principal, actor: string): void {
     if (principal.kind !== "human" || principal.status !== "active") throw new HumanAccountError("invalid_input");
     assertNotReservedOperator(principal);
@@ -61,12 +69,9 @@ export class HumanAccountQueries implements HumanAccountStore {
     const binding = this.identity.getKnowledgeRoleBinding(principal.id, projectId);
     if (!binding) throw new HumanAccountError("invalid_input");
     const grant = this.identity.getKnowledgeProjectGrant(principal.id, projectId);
-    const permissions = effectiveKnowledgePermissions({ id: principal.id, kind: "human", humanSession: false }, projectId,
-      { ordinaryHuman: true, grant: principal.status === "active" ? grant : null, binding });
     return { principalId: principal.id, scope: { kind: "knowledge-project", id: projectId }, role: binding.role,
       revision: binding.revision, updatedAt: binding.updatedAt, revokedAt: binding.revokedAt,
-      grant: grant && { permissions: grant.permissions, revokedAt: grant.revokedAt },
-      effectivePermissions: permissions.filter((p): p is "knowledge:read" | "knowledge:write" => p === "knowledge:read" || p === "knowledge:write") };
+      grant: grant && { permissions: grant.permissions, revokedAt: grant.revokedAt } };
   }
   private audit(event: string, actor: string, details: unknown) {
     this.database.prepare("INSERT INTO controller_audit_events(event_type,actor,details_json,created_at) VALUES(?,?,?,?)")

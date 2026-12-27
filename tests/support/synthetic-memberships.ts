@@ -3,7 +3,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { acquireControllerLock } from "../../src/server/controller-lock";
 import { resolveAppPaths } from "../../src/server/paths";
 import { SqliteStateStore } from "../../src/server/sqlite-store";
-import { humanKnowledgeSetSchema, type HumanKnowledgeMembership, type HumanKnowledgeSet } from "../../src/shared/contracts/human-accounts";
+import { humanKnowledgeSetSchema, type HumanKnowledgeMembership, type HumanKnowledgeSet } from "../../src/server/infrastructure/sqlite/fixtures/human-memberships";
 import { runtimeMembershipSetSchema, type RuntimeMembership, type RuntimeMembershipSet } from "../../src/shared/contracts/runtime-memberships";
 import { humanAccounts, runtimeMemberships } from "./stored-state";
 
@@ -13,14 +13,14 @@ const FIXTURE_ACTOR = "local-admin";
 /**
  * Test-only setup for the built-controller HTTPS and integration fixtures:
  * the legacy human runtime memberships and human Knowledge memberships that
- * the deferred runtime and Knowledge consumers still read. Their production
+ * an earlier release stored. Their production
  * writers, the provider `runtime-access` and `knowledge-access`
  * list/set/revoke actions, are retired (D3-1b, dispositions 11.29 to 11.34);
  * project roles are administered only by `role.list`, `role.grant` and
  * `role.revoke`, and nothing here touches them.
  *
  * Each membership is parsed with the same strict contract schema the retired
- * action used, then written by the store's own compare-and-set writer inside
+ * action used, then written by the fixture class's compare-and-set writer inside
  * one admitted core phase. Nothing is inserted directly and nothing is granted
  * implicitly: every authority recheck stays in the product code, and the
  * writer itself refuses a missing or inactive human, a missing or inactive

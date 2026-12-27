@@ -2,8 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
 import type { GodotWebConfig } from "../../src/shared/contracts/godot-web";
 import type { LaunchPreset, Project, Reservation } from "../../src/shared/contracts";
-import { HumanAccountQueries } from "../../src/server/infrastructure/sqlite/human-account-queries";
-import { RuntimeMembershipQueries } from "../../src/server/infrastructure/sqlite/runtime-membership-queries";
+import { HumanAccountQueries } from "../../src/server/infrastructure/sqlite/fixtures/human-account-queries";
+import { HumanRuntimeQueries } from "../../src/server/infrastructure/sqlite/fixtures/human-runtime-queries";
+import { KnowledgeAuthorityQueries } from "../../src/server/infrastructure/sqlite/fixtures/knowledge-authority-queries";
+import { RuntimeAccessQueries } from "../../src/server/infrastructure/sqlite/fixtures/runtime-access-queries";
+import { RuntimeMembershipQueries } from "../../src/server/infrastructure/sqlite/fixtures/runtime-membership-queries";
 import type { SqliteStateStore } from "../../src/server/infrastructure/sqlite/sqlite-state-store";
 import type { CredentialAuthenticatedPrincipal, KnowledgeProject } from "../../src/server/modules/identity";
 
@@ -98,6 +101,16 @@ export function releaseLegacyReservation(store: SqliteStateStore, projectId: str
 export const humanAccounts = (store: SqliteStateStore): HumanAccountQueries => new HumanAccountQueries(databaseOf(store));
 /** The stored legacy runtime memberships of human accounts. */
 export const runtimeMemberships = (store: SqliteStateStore): RuntimeMembershipQueries => new RuntimeMembershipQueries(databaseOf(store));
+/** The stored legacy Knowledge grants, role bindings and runtime links. */
+export const knowledgeAuthority = (store: SqliteStateStore): KnowledgeAuthorityQueries => new KnowledgeAuthorityQueries(databaseOf(store));
+/** The stored legacy runtime delegations and scoped credentials. */
+export const runtimeAccess = (store: SqliteStateStore): RuntimeAccessQueries => new RuntimeAccessQueries(databaseOf(store));
+/** The stored runtime leases and request receipts of provider sessions before schema 61. */
+export const providerLeases = (store: SqliteStateStore): HumanRuntimeQueries => new HumanRuntimeQueries(databaseOf(store));
+
+/** Every stored Knowledge project by name, archived ones too. */
+export const storedKnowledgeProjects = (store: SqliteStateStore): KnowledgeProject[] => databaseOf(store)
+  .prepare("SELECT id, name, status, revision, created_at AS createdAt, updated_at AS updatedAt FROM knowledge_projects ORDER BY name, id").all() as KnowledgeProject[];
 
 /** An active Knowledge project without registrations or grants, recorded under `actor`. */
 export function addKnowledgeProject(store: Pick<SqliteStateStore, "saveKnowledgeProject">, name: string, actor: Pick<CredentialAuthenticatedPrincipal, "principalId">,

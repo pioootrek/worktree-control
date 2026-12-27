@@ -9,6 +9,7 @@ import { SqliteStateStore } from "../src/server/infrastructure/sqlite/sqlite-sta
 import { AuthenticationService } from "../src/server/modules/authentication";
 import { OPERATOR_PRINCIPAL_ID } from "../src/server/modules/identity";
 import { executeLocalHubImport, exportKnowledgeProject, HUB_IMPORT_OPERATOR_METHOD, HubImportLockError, importKnowledgeProject, planHubImport } from "../src/server/modules/knowledge";
+import { knowledgeAuthority, storedKnowledgeProjects } from "../tests/support/stored-state";
 
 // Explicit inputs keep host paths and the live controller out of this exercise.
 const [repository, commit, validatorRepository, destination] = process.argv.slice(2);
@@ -74,7 +75,7 @@ const lock = acquireControllerLock(join(root, "state/controller.lock"));
 let store = new SqliteStateStore(database);
 try {
   assert.equal(new AuthenticationService(store).status().mode, "token");
-  assert.deepEqual(store.listKnowledgeProjects(null, 10, 0).items, []); // The refused commands created no project.
+  assert.deepEqual(storedKnowledgeProjects(store), []); // The refused commands created no project.
   await store.backup(join(root, "identity-baseline.sqlite3"));
   // A fresh installation holds the reserved operator row from step 56 on, never exposed as an ordinary principal.
   // Its kind and active status are what publication itself requires below; a published batch shows both held.
@@ -175,10 +176,10 @@ try {
   // The operator is provenance only: the new project has no grant or role binding for it, and none for the installation,
   // whose Knowledge authority comes from its current authentication, not from a grant.
   for (const principalId of [OPERATOR_PRINCIPAL_ID, "installation"]) {
-    assert.equal(store.getKnowledgeProjectGrant(principalId, projectId), null);
-    assert.equal(store.getKnowledgeRoleBinding(principalId, projectId), null);
+    assert.equal(knowledgeAuthority(store).getKnowledgeProjectGrant(principalId, projectId), null);
+    assert.equal(knowledgeAuthority(store).getKnowledgeRoleBinding(principalId, projectId), null);
   }
-  assert.deepEqual(store.listKnowledgeProjectGrants(OPERATOR_PRINCIPAL_ID), []);
+  assert.deepEqual(knowledgeAuthority(store).listKnowledgeProjectGrants(OPERATOR_PRINCIPAL_ID), []);
   const importAttribution = { batchActorPrincipalId: publishedBatch.actorPrincipalId, batchAuthenticationMethod: publishedBatch.authenticationMethod, importedRecordCreator: OPERATOR_PRINCIPAL_ID, importedHistoryRows: snapshot.history.length, operatorGrants: 0 };
   checks.push("import batch records the reserved operator with local_lock; every imported record, relation and attachment names it; no history row and no grant or role for it");
   // A replay of the published batch returns it unchanged without re-planning or reading a source object.

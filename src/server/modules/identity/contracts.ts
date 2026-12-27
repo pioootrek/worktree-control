@@ -1,6 +1,5 @@
-import type { KnowledgePermission, KnowledgeRoleBinding } from "@/shared/contracts/authorization";
 import type { KnowledgeProject } from "@/shared/contracts/knowledge";
-import type { RuntimeAction, RuntimeCredentialScope, RuntimeDelegation } from "@/shared/contracts/runtime-access";
+import type { RuntimeAction } from "@/shared/contracts/runtime-access";
 import type { OperatorPrincipalKind, OperatorProvenanceMethod } from "@/shared/contracts/operator-provenance";
 export {
   OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND, OPERATOR_PROVENANCE_METHODS,
@@ -104,12 +103,6 @@ export interface HumanRuntimeAuthority extends ProviderRuntimeSession {
 export type { KnowledgePermission } from "@/shared/contracts/authorization";
 
 export type { KnowledgeProject } from "@/shared/contracts/knowledge";
-export interface KnowledgeProjectGrant {
-  principalId: string;
-  projectId: string;
-  permissions: KnowledgePermission[];
-  revokedAt: string | null;
-}
 
 export interface KnowledgeProjectRuntimeLink {
   projectId: string;
@@ -128,23 +121,4 @@ export interface IdentityStore {
   revokeCredential(id: string, revokedAt: string, actor: string): boolean;
   getKnowledgeProject(id: string): KnowledgeProject | null;
   saveKnowledgeProject(project: KnowledgeProject, actor: string): void;
-  getKnowledgeProjectGrant(principalId: string, projectId: string): KnowledgeProjectGrant | null;
-  listKnowledgeProjectGrants(principalId: string): KnowledgeProjectGrant[];
-  /**
-   * A stored role binding of an earlier release. No decision reads it or the
-   * Knowledge grants: `role.grant` writes account grants, and the operation
-   * runner decides on those.
-   */
-  getKnowledgeRoleBinding(principalId: string, projectId: string): KnowledgeRoleBinding | null;
-  getKnowledgeProjectRuntimeLink(projectId: string): KnowledgeProjectRuntimeLink | null;
-}
-
-/**
- * Runtime delegations and credential ceilings on the controller-owned
- * connection, read only. The rows come from earlier releases or test
- * fixtures; no decision reads them.
- */
-export interface RuntimeAccessStore {
-  getRuntimeDelegation(principalId: string, projectId: string): RuntimeDelegation | null;
-  listRuntimeCredentialScopes(credentialId: string): RuntimeCredentialScope[];
 }

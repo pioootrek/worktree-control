@@ -511,24 +511,6 @@ describe("claims over the real store", () => {
     expect(world.slotRow(regA.id)).toMatchObject({ claim_id: null });
   });
 
-  it("refuses the retired provider-bound lease with nothing written, and a session acquisition succeeds (cutover)", async () => {
-    const world = installation();
-    const { alice, regA, store } = world;
-    // The one legacy writer the store still has. Rows a pre-upgrade database still holds are the store's cutover migration's, covered with the store.
-    const authority = {
-      principalId: "alice", sessionKey: "1".repeat(64), evidenceKey: "2".repeat(64), generation: 1,
-      deadline: new Date(Date.now() + 86_400_000).toISOString(), membershipRevision: 1, permissions: ["projects:read"] as const,
-    };
-    const issue = () => store.humanRuntime().claim(authority,
-      { projectId: regA.id, worktreePath: regA.main, reason: "fixture", key: "provider-key", fingerprint: "3".repeat(64), ttlSeconds: 600 });
-    await world.writesNothing([regA.id], async () => { expect(issue).toThrow(); });
-    const claimId = await acquire(world, world.as(alice), regA, {}, "k-after-cutover");
-    expect(world.slotRow(regA.id)).toMatchObject({ claim_id: claimId, holder_session_id: alice.session.id });
-    // With a live session claim it still refuses and the claim stays as it was.
-    await world.writesNothing([regA.id], async () => { expect(issue).toThrow(); });
-    expect(world.slotRow(regA.id)).toMatchObject({ claim_id: claimId });
-  });
-
   it("refuses a resolution whose clock runs backward before any effect, never as a success or an absence, and writes nothing", async () => {
     const world = installation();
     const { alice, regA } = world;

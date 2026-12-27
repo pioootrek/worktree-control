@@ -1,7 +1,7 @@
 import type { DatabaseAdmission } from "@/server/database-admission";
 import type { SqliteStateStore } from "@/server/infrastructure/sqlite";
-import { HumanAccountError } from "@/server/modules/identity";
-import { humanKnowledgeRevokeSchema, humanKnowledgeSetSchema, humanMembershipPageSchema } from "@/shared/contracts/human-accounts";
+import { HumanAccountError } from "@/server/infrastructure/sqlite/fixtures/human-account-queries";
+import { humanKnowledgeRevokeSchema, humanKnowledgeSetSchema, humanMembershipPageSchema } from "@/server/infrastructure/sqlite/fixtures/human-memberships";
 import { runtimeMembershipPageSchema, runtimeMembershipRevokeSchema, runtimeMembershipSetSchema } from "@/shared/contracts/runtime-memberships";
 import { humanAccounts, runtimeMemberships } from "../../../tests/support/stored-state";
 
@@ -17,7 +17,7 @@ import { humanAccounts, runtimeMemberships } from "../../../tests/support/stored
  * Each call does what the retired action did, minus the provider command
  * surface: the same strict contract schema (a refusal is
  * `HumanAccountError("invalid_input")`, as the facade answered), then the
- * store's own compare-and-set writer or page reader inside one admitted
+ * fixture class's compare-and-set writer or page reader inside one admitted
  * phase of `admission`, which is the store owner's admission (the retired
  * action ran in the same `admission.run` phase). Nothing here inserts a row
  * directly or grants anything implicitly, and every authority recheck of the

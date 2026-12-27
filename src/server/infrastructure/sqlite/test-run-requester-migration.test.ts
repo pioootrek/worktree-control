@@ -13,7 +13,7 @@ import { createControllerBackup, restoreControllerBackup } from "@/server/contro
 import { syntheticRuntimeAuthority } from "@/server/scoped-runtime-authority-fixture";
 import { legacySourceEvidence } from "@/server/test-source-attribution";
 import type { TestRun } from "@/shared/contracts";
-import { RuntimeAccessQueries } from "./runtime-access-queries";
+import { RuntimeAccessQueries } from "./fixtures/runtime-access-queries";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";

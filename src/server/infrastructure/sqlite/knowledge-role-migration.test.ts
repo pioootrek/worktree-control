@@ -14,7 +14,7 @@ import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
 import { knowledgeRoleChecksum, knowledgeRoleMigration } from "./knowledge-role-migration";
 import { WITHOUT_AUTHENTICATION_PROVIDER_STORAGE, rewindProviderSessionHistory } from "./fixtures/schema-rewind";
-import { addKnowledgeProject } from "../../../../tests/support/stored-state";
+import { addKnowledgeProject, knowledgeAuthority } from "../../../../tests/support/stored-state";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -59,7 +59,7 @@ describe("Knowledge role migration and persistence", () => {
     } finally { db.close(); }
     // The owner's grant still reads as write access (owner sessions, which once exercised it, are retired at step 57).
     const reopened = openStoreAt49(f.path);
-    try { expect(reopened.getKnowledgeProjectGrant(f.owner, f.project.id)).toMatchObject({ permissions: expect.arrayContaining(["knowledge:write"]), revokedAt: null }); }
+    try { expect(knowledgeAuthority(reopened).getKnowledgeProjectGrant(f.owner, f.project.id)).toMatchObject({ permissions: expect.arrayContaining(["knowledge:write"]), revokedAt: null }); }
     finally { reopened.close(); }
   });
   it("rejects tampered migration provenance before writes", () => {
@@ -78,8 +78,8 @@ describe("Knowledge role migration and persistence", () => {
       // The owner's role as the owner session wrote it; its revocation by the installation actor through the store writer:
       // the legacy row is the one the upgrade then resets.
       const reader = { ...target, role: "reader" as const, revision: 1, updatedAt: new Date().toISOString(), revokedAt: null };
-      expect(f.store.saveKnowledgeRoleBinding(reader, 0, f.owner)).toBe(true);
-      expect(f.store.saveKnowledgeRoleBinding({ ...reader, role: "manager", revision: 1 }, 0, f.owner)).toBe(false);
+      expect(knowledgeAuthority(f.store).saveKnowledgeRoleBinding(reader, 0, f.owner)).toBe(true);
+      expect(knowledgeAuthority(f.store).saveKnowledgeRoleBinding({ ...reader, role: "manager", revision: 1 }, 0, f.owner)).toBe(false);
       const installation = legacyKnowledgeAccess(f.store, LEGACY_INSTALLATION_ACTOR);
       expect(() => installation.revokeRole(target.principalId, target.projectId, 0)).toThrow("Stale");
       expect(installation.revokeRole(target.principalId, target.projectId, 1)).toMatchObject({ role: "reader", revision: 2, revokedAt: expect.any(String) });
@@ -91,12 +91,12 @@ describe("Knowledge role migration and persistence", () => {
     const restored = new SqliteStateStore(path);
     try {
       // The upgrade's authority reset keeps the revocation time and advances every binding's revision (3 -> 4).
-      expect(restored.getKnowledgeRoleBinding(target.principalId, target.projectId)).toMatchObject({ role: "reader", revision: 4, revokedAt: expect.any(String) });
+      expect(knowledgeAuthority(restored).getKnowledgeRoleBinding(target.principalId, target.projectId)).toMatchObject({ role: "reader", revision: 4, revokedAt: expect.any(String) });
       // The former owner is a human account now; the reset revoked its grant and nothing revived it.
       // (Its recovery by owner authority, which an earlier version showed here, is retired with owner sessions: a human's
       // Knowledge access is a membership of the account families, not a legacy grant or role.)
       expect(restored.getPrincipal(target.principalId)).toMatchObject({ kind: "human", status: "active" });
-      expect(restored.getKnowledgeProjectGrant(target.principalId, target.projectId)).toMatchObject({ revokedAt: expect.any(String) });
+      expect(knowledgeAuthority(restored).getKnowledgeProjectGrant(target.principalId, target.projectId)).toMatchObject({ revokedAt: expect.any(String) });
       expect(restored.getCredentialForAuthentication(f.token.split("_")[1]!)).toMatchObject({ kind: "owner_session", status: "revoked", revokedAt: expect.any(String) });
     } finally { restored.close(); }
     const db = unmanagedFixtureDatabase(path, { readonly: true });

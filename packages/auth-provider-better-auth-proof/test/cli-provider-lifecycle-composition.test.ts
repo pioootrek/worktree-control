@@ -20,6 +20,7 @@ import { ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD, PROVIDER_ENTRY, count, readCommitt
 import { gate } from "./strict-fixture";
 import type { ProofFaultInjection } from "../src/index";
 import { disableSeededAccount, seedAgentKnowledgeGrant, seedAgentWithToken, seedHuman, seedHumanKnowledge, seedKnowledgeProject, seedProjectRole } from "./account-seeds";
+import { knowledgeAuthority } from "../../../tests/support/stored-state";
 
 const EXISTING_HUMAN = "69849424-2aba-4fdd-b4fa-a394a77a193c";
 let peerSequence = 1;
@@ -156,12 +157,12 @@ describe("production shared provider composition", () => {
   it("enrolls the existing human without changing identity/grants/history, then login and recovery use the shared authority", async () => {
     const f = await compositionFixture(); let http: Awaited<ReturnType<Fixture["listen"]>> | undefined;
     try {
-      const before = await f.run(() => ({ principal: f.store.getPrincipal(EXISTING_HUMAN), grants: f.store.listKnowledgeProjectGrants(EXISTING_HUMAN), credentials: f.store.listPrincipalCredentials(EXISTING_HUMAN) }));
+      const before = await f.run(() => ({ principal: f.store.getPrincipal(EXISTING_HUMAN), grants: knowledgeAuthority(f.store).listKnowledgeProjectGrants(EXISTING_HUMAN), credentials: f.store.listPrincipalCredentials(EXISTING_HUMAN) }));
       const history = readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM knowledge_history").all());
       expect(history).toMatchObject([{ record_kind: "project", principal_id: f.legacyBearer.principalId }]);
       const mode = await f.run(() => f.authentication.status());
       const enrolled = await f.enroll(); expect(enrolled).toMatchObject(f.receipt());
-      expect(await f.run(() => ({ principal: f.store.getPrincipal(EXISTING_HUMAN), grants: f.store.listKnowledgeProjectGrants(EXISTING_HUMAN), credentials: f.store.listPrincipalCredentials(EXISTING_HUMAN) }))).toEqual(before);
+      expect(await f.run(() => ({ principal: f.store.getPrincipal(EXISTING_HUMAN), grants: knowledgeAuthority(f.store).listKnowledgeProjectGrants(EXISTING_HUMAN), credentials: f.store.listPrincipalCredentials(EXISTING_HUMAN) }))).toEqual(before);
       expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM knowledge_history").all())).toEqual(history);
       expect(await f.run(() => f.store.listPrincipals("owner"))).toEqual([]);
       expect(await f.run(() => f.store.listPrincipals("human"))).toEqual([before.principal]);

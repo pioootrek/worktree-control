@@ -6,7 +6,7 @@ import { legacyKnowledgeAccess } from "../../src/server/infrastructure/sqlite/fi
 import type { AuthenticatedPrincipal, KnowledgePermission } from "../../src/server/modules/identity";
 import { resolveAppPaths } from "../../src/server/paths";
 import { SqliteStateStore } from "../../src/server/sqlite-store";
-import { holdsInstallationToken, installationActor } from "./stored-state";
+import { holdsInstallationToken, installationActor, knowledgeAuthority } from "./stored-state";
 
 /**
  * The temporary directory prefixes of the fixtures whose stores the offline
@@ -23,7 +23,7 @@ export interface FixtureDirectories { data: string; state: string }
 /**
  * Test-only legacy Knowledge grants for the built-controller integration
  * fixture: the grant rows an earlier release stored, written offline, while
- * the fixture's controller is stopped, through the store's own writers
+ * the fixture's controller is stopped, through the fixture writers
  * ({@link legacyKnowledgeAccess}: their transactions and audit events), never
  * raw SQL.
  *
@@ -53,7 +53,7 @@ export function revokeLegacyKnowledgeGrant(directories: FixtureDirectories, inst
 
 /** The stored legacy grant rows of one principal, active and revoked, read under the same lock. */
 export function readLegacyKnowledgeGrants(directories: FixtureDirectories, principalId: string): LegacyKnowledgeGrant[] {
-  return withFixtureStore(directories, "integration", store => store.listKnowledgeProjectGrants(principalId));
+  return withFixtureStore(directories, "integration", store => knowledgeAuthority(store).listKnowledgeProjectGrants(principalId));
 }
 
 /**

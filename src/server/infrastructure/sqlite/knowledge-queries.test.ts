@@ -15,7 +15,7 @@ import type { KnowledgeError } from "@/server/modules/knowledge";
 import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import type { KnowledgeHistoryEntry, KnowledgePage, KnowledgeRelation, KnowledgeRelationView, KnowledgeReply, KnowledgeReplyPage, KnowledgeTask, KnowledgeThread } from "@/shared/contracts/knowledge";
 import { parseKnowledgeContent, type KnowledgeContentName } from "@/shared/contracts/knowledge-content";
-import { addRegistration, agentActor, installationActor } from "../../../../tests/support/stored-state";
+import { addRegistration, agentActor, installationActor, knowledgeAuthority } from "../../../../tests/support/stored-state";
 
 /**
  * Knowledge records over the real SQLite store. Content runs on the active
@@ -59,7 +59,7 @@ function setup(ids: string[] = []) {
   };
   store.saveCredential(credential, "test");
   store.saveKnowledgeProject({ id: "project-1", name: "Knowledge", status: "active", revision: 1, createdAt: NOW, updatedAt: NOW }, "test");
-  store.saveKnowledgeProjectGrant({ principalId: "agent-1", projectId: "project-1", permissions: ["knowledge:read", "knowledge:write"], revokedAt: null }, "test");
+  knowledgeAuthority(store).saveKnowledgeProjectGrant({ principalId: "agent-1", projectId: "project-1", permissions: ["knowledge:read", "knowledge:write"], revokedAt: null }, "test");
   const actor = agentActor("agent-1", AGENT_CREDENTIAL_ID);
   /** Test-only historical seeding of the released project archive, restore and runtime link. */
   const seed = new LegacyKnowledgeContentService(store, () => NOW, id);
@@ -186,7 +186,7 @@ describe("knowledge service SQLite flow", () => {
 
     store.removeProject(runtime.id, "test");
 
-    expect(store.getKnowledgeProjectRuntimeLink("project-1")).toMatchObject({ runtimeProjectId: null, unlinkedAt: expect.any(String) });
+    expect(knowledgeAuthority(store).getKnowledgeProjectRuntimeLink("project-1")).toMatchObject({ runtimeProjectId: null, unlinkedAt: expect.any(String) });
     expect(store.listThreads("project-1", 25, 0).items).toHaveLength(1);
     store.close();
   });
@@ -222,7 +222,7 @@ describe("knowledge service SQLite flow", () => {
     store.close();
 
     const reopened = new SqliteStateStore(path);
-    expect(reopened.getKnowledgeProjectRuntimeLink("project-1")).toMatchObject({ runtimeProjectId: first.id, unlinkedAt: null });
+    expect(knowledgeAuthority(reopened).getKnowledgeProjectRuntimeLink("project-1")).toMatchObject({ runtimeProjectId: first.id, unlinkedAt: null });
     expect(reopened.getKnowledgeProject("project-1")).toMatchObject({ status: "active", revision: 5 });
     const history = reopened.listHistory("project-1", "project", "project-1", 25, 0).items;
     expect(history.map(({ operation, revision, principalId, authenticationMethod }) => ({ operation, revision, principalId, authenticationMethod }))

@@ -1,10 +1,7 @@
-import type { KnowledgeRoleBinding } from "@/shared/contracts/authorization";
 import type {
   CredentialAuthenticationRecord,
   IdentityStore,
   KnowledgeProject,
-  KnowledgeProjectGrant,
-  KnowledgeProjectRuntimeLink,
   Principal,
   PrincipalCredential,
 } from "@/server/modules/identity";
@@ -31,18 +28,6 @@ type KnowledgeProjectRow = {
   revision: number;
   created_at: string;
   updated_at: string;
-};
-type KnowledgeGrantRow = {
-  principal_id: string;
-  project_id: string;
-  permissions_json: string;
-  revoked_at: string | null;
-};
-type RuntimeLinkRow = {
-  knowledge_project_id: string;
-  runtime_project_id: string | null;
-  linked_at: string;
-  unlinked_at: string | null;
 };
 
 function mapCredential(row: CredentialRow): CredentialAuthenticationRecord {
@@ -195,90 +180,6 @@ export class IdentityQueries implements IdentityStore {
       `).run(project.id, project.name, project.status, project.revision, project.createdAt, project.updatedAt);
       this.audit("knowledge.project_saved", actor, { projectId: project.id, revision: project.revision, status: project.status });
     }).immediate();
-  }
-
-  getKnowledgeProjectGrant(principalId: string, projectId: string): KnowledgeProjectGrant | null {
-    const row = this.database.prepare(`
-      SELECT principal_id, project_id, permissions_json, revoked_at
-      FROM knowledge_project_grants WHERE principal_id = ? AND project_id = ?
-    `).get(principalId, projectId) as KnowledgeGrantRow | undefined;
-    return row ? {
-      principalId: row.principal_id,
-      projectId: row.project_id,
-      permissions: JSON.parse(row.permissions_json) as KnowledgeProjectGrant["permissions"],
-      revokedAt: row.revoked_at,
-    } : null;
-  }
-
-  listKnowledgeProjectGrants(principalId: string): KnowledgeProjectGrant[] {
-    return (this.database.prepare(`
-      SELECT principal_id, project_id, permissions_json, revoked_at
-      FROM knowledge_project_grants WHERE principal_id = ? ORDER BY project_id
-    `).all(principalId) as KnowledgeGrantRow[]).map((row) => ({
-      principalId: row.principal_id,
-      projectId: row.project_id,
-      permissions: JSON.parse(row.permissions_json) as KnowledgeProjectGrant["permissions"],
-      revokedAt: row.revoked_at,
-    }));
-  }
-
-  saveKnowledgeProjectGrant(grant: KnowledgeProjectGrant, actor: string): void {
-    assertNotReservedOperatorId(grant.principalId);
-    if (this.getPrincipal(grant.principalId)?.kind === "human") throw new Error("Use atomic human membership operations.");
-    this.database.transaction(() => {
-      this.database.prepare(`
-        INSERT INTO knowledge_project_grants(principal_id, project_id, permissions_json, revoked_at)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(principal_id, project_id) DO UPDATE SET
-          permissions_json = excluded.permissions_json, revoked_at = excluded.revoked_at
-      `).run(grant.principalId, grant.projectId, JSON.stringify([...new Set(grant.permissions)].sort()), grant.revokedAt);
-      this.audit("knowledge.grant_saved", actor, {
-        principalId: grant.principalId,
-        projectId: grant.projectId,
-        permissions: [...new Set(grant.permissions)].sort(),
-        revokedAt: grant.revokedAt,
-      });
-    })();
-  }
-
-  getKnowledgeRoleBinding(principalId: string, projectId: string): KnowledgeRoleBinding | null {
-    return (this.database.prepare(`SELECT principal_id AS principalId, project_id AS projectId, role, revision,
-      updated_at AS updatedAt, revoked_at AS revokedAt FROM knowledge_role_bindings WHERE principal_id=? AND project_id=?`)
-      .get(principalId, projectId) as KnowledgeRoleBinding | undefined) ?? null;
-  }
-
-  listKnowledgeRoleBindings(principalId: string): KnowledgeRoleBinding[] {
-    return this.database.prepare(`SELECT principal_id AS principalId, project_id AS projectId, role, revision,
-      updated_at AS updatedAt, revoked_at AS revokedAt FROM knowledge_role_bindings WHERE principal_id=? ORDER BY project_id`)
-      .all(principalId) as KnowledgeRoleBinding[];
-  }
-
-  saveKnowledgeRoleBinding(binding: KnowledgeRoleBinding, expectedRevision: number, actor: string): boolean {
-    assertNotReservedOperatorId(binding.principalId);
-    if (this.getPrincipal(binding.principalId)?.kind === "human") throw new Error("Use atomic human membership operations.");
-    return this.database.transaction(() => {
-      const current = this.getKnowledgeRoleBinding(binding.principalId, binding.projectId);
-      if ((current?.revision ?? 0) !== expectedRevision || binding.revision !== expectedRevision + 1) return false;
-      this.database.prepare(`INSERT INTO knowledge_role_bindings(principal_id,project_id,role,revision,updated_at,revoked_at)
-        VALUES (?,?,?,?,?,?) ON CONFLICT(principal_id,project_id) DO UPDATE SET
-        role=excluded.role, revision=excluded.revision, updated_at=excluded.updated_at, revoked_at=excluded.revoked_at`)
-        .run(binding.principalId, binding.projectId, binding.role, binding.revision, binding.updatedAt, binding.revokedAt);
-      this.audit("knowledge.role_saved", actor, binding);
-      return true;
-    }).immediate();
-  }
-
-  getKnowledgeProjectRuntimeLink(projectId: string): KnowledgeProjectRuntimeLink | null {
-    const row = this.database.prepare(`
-      SELECT knowledge_project_id, runtime_project_id, linked_at, unlinked_at
-      FROM knowledge_project_runtime_links WHERE knowledge_project_id = ?
-    `).get(projectId) as RuntimeLinkRow | undefined;
-    return row ? {
-      projectId: row.knowledge_project_id,
-      runtimeProjectId: row.runtime_project_id,
-      linkedAt: row.linked_at,
-      unlinkedAt: row.unlinked_at,
-    } : null;
   }
 
   private audit(eventType: string, actor: string, details: unknown): void {

@@ -15,7 +15,7 @@ import { parseKnowledgeContent, type KnowledgeContentName } from "@/shared/contr
 import { OPERATOR_PROVENANCE_METHODS, type KnowledgeProvenanceMethod } from "@/shared/contracts/operator-provenance";
 import { KNOWLEDGE_EXPORT_FORMAT_MINIMUM_SCHEMA } from "@/server/modules/knowledge/project-transfer-schema";
 import { OPERATOR_PRINCIPAL_VERSION } from "./operator-principal-migration";
-import { addKnowledgeProject, humanAccounts } from "../../../../tests/support/stored-state";
+import { addKnowledgeProject, humanAccounts, knowledgeAuthority } from "../../../../tests/support/stored-state";
 
 const roots:string[]=[]; afterEach(()=>roots.splice(0).forEach(root=>rmSync(root,{recursive:true,force:true})));
 type MutableSnapshot={memories:Array<Record<string,unknown>>;attachments:Array<Record<string,unknown>>;requiredPrincipals:string[]};
@@ -69,7 +69,7 @@ describe("logical knowledge project transfer",()=>{
     targetStore.createThread({id:"existing-thread",projectId:"existing-project",title:"Keep",body:"Untouched",revision:1,createdBy:targetInstallation.principalId,createdAt:"2026-09-14T09:00:00.000Z",updatedAt:"2026-09-14T09:00:00.000Z"},{actor:targetInstallation,projectId:"existing-project",idempotencyKey:"existing",requestHash:"0".repeat(64)});
     const existing=targetStore.exportKnowledgeProject("existing-project"); await importKnowledgeProject(targetStore, destination, join(targetRoot,"knowledge-attachments"), { author: targetInstallation });
     expect(imported(targetStore,source.project.id)).toEqual(sourceSnapshot); expect(targetStore.exportKnowledgeProject("existing-project")).toEqual(existing);
-    expect(targetStore.listProjects()).toEqual([]); expect(targetStore.listKnowledgeProjectGrants(WRITER)).toEqual([]); expect(targetStore.listPrincipalCredentials(WRITER)).toEqual([]);
+    expect(targetStore.listProjects()).toEqual([]); expect(knowledgeAuthority(targetStore).listKnowledgeProjectGrants(WRITER)).toEqual([]); expect(targetStore.listPrincipalCredentials(WRITER)).toEqual([]);
     const importedObject=join(targetRoot,"knowledge-attachments",createHash("sha256").update("evidence").digest("hex").slice(0,2),createHash("sha256").update("evidence").digest("hex"));
     expect(readFileSync(importedObject,"utf8")).toBe("evidence"); expect(statSync(importedObject).mode&0o777).toBe(0o600);
     targetStore.close();
@@ -171,7 +171,7 @@ describe("operator provenance in project transfer",()=>{
   /** A target that knows the source writer; `refused` asserts a refusal with no project, attachment or principal change. */
   const world=(root:string)=>{
     const t=target(root), attachments=join(root,"knowledge-attachments");
-    const principals=()=>({accounts:t.store.listPrincipals(),operator:t.store.knowledgeThreadWriter().principal(OPERATOR),credentials:t.store.listPrincipalCredentials(OPERATOR),grants:t.store.listKnowledgeProjectGrants(OPERATOR)});
+    const principals=()=>({accounts:t.store.listPrincipals(),operator:t.store.knowledgeThreadWriter().principal(OPERATOR),credentials:t.store.listPrincipalCredentials(OPERATOR),grants:knowledgeAuthority(t.store).listKnowledgeProjectGrants(OPERATOR)});
     const before=principals();
     const run=(destination:string,options?:{clock?:()=>string})=>importKnowledgeProject(t.store, destination, attachments, { author: t.installation, ...options });
     const refused=async(destination:string,message:string,options?:{clock?:()=>string})=>{

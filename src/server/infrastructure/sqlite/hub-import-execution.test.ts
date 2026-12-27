@@ -21,7 +21,7 @@ import { SqliteStateStore } from "./sqlite-state-store";
 import { tokenModeIdentity } from "./fixtures/token-mode-identity";
 import { KnowledgeQueries, replyReadSql } from "./knowledge-queries";
 import { importedRecordId, importedTaskTopic, verifiedThreadSourceSql } from "./knowledge-thread-presentation";
-import { addKnowledgeProject, installationActor } from "../../../../tests/support/stored-state";
+import { addKnowledgeProject, installationActor, knowledgeAuthority } from "../../../../tests/support/stored-state";
 
 const roots:string[]=[];
 afterEach(()=>roots.splice(0).forEach(root=>rmSync(root,{recursive:true,force:true})));
@@ -936,7 +936,7 @@ describe("the target project ID grammar of the Hub import", () => {
     const f=fixture(),legacy="legacy project";
     // Legacy data as an earlier release could store it, written through the store, not a creation path.
     f.store.saveKnowledgeProject({id:legacy,name:"Legacy",status:"active",revision:1,createdAt:NOW,updatedAt:NOW},"fixture");
-    f.store.saveKnowledgeProjectGrant({principalId:f.installation.principalId,projectId:legacy,permissions:["knowledge:read"],revokedAt:null},"fixture");
+    knowledgeAuthority(f.store).saveKnowledgeProjectGrant({principalId:f.installation.principalId,projectId:legacy,permissions:["knowledge:read"],revokedAt:null},"fixture");
     const before=rows(f);
     for(const expectedTargetRevision of [1,undefined]) expect(()=>execute(f.store,f.installation,{plan:source(),targetProjectId:legacy,targetProjectName:"Legacy",expectedTargetRevision})).toThrowError(expect.objectContaining({code:"invalid_request"}));
     expect(rows(f)).toEqual(before);expect(f.store.getKnowledgeProject(legacy)).toMatchObject({id:legacy,name:"Legacy",revision:1});f.store.close();

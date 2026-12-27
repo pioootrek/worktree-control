@@ -3,13 +3,11 @@ import { SecurityFence, type FenceObserver } from "./security-fence";
 import { ConfigurationQueries } from "./configuration-queries";
 import type { ConfigurationRequest } from "@/shared/contracts/configuration-operations";
 import type { ProjectLaunchUpdate } from "@/server/state-store";
-import { HumanRuntimeQueries } from "./human-runtime-queries";
 import type { TestRunOrigin, StoredTestIntent, TestRunRequester, HumanTestRunRequester, VerificationRequester } from "@/server/state-store";
 import { AccountAdministrationQueries, type AccountAuditAuthor, type AccountDisableChange, type AccountTokenIssue, type AccountTokenRevocation } from "./account-administration-queries";
 import { RoleAdministrationQueries, type RoleChange } from "./role-administration-queries";
 import { CoordinationSessionQueries, type CoordinationRow, type CoordinationSessionPort } from "./coordination-session-queries";
 import { ClaimSlotQueries, type ClaimCheckInput, type ClaimSwitchInput, type ClaimAcquireInput, type ClaimForceReleaseInput, type ClaimReleaseInput, type ClaimRenewInput, type ClaimSlotPort } from "./claim-slot-queries";
-import type { KnowledgeRoleBinding, KnowledgePermission } from "@/shared/contracts/authorization";
 import { DevVaultQueries } from "./dev-vault-queries";
 import type { DevVaultStore } from "@/server/modules/dev-vault";
 import { RemoteConnectionQueries } from "./remote-connection-queries";
@@ -19,7 +17,7 @@ import { snapshotAttachments } from "./schema-inspection";
 import type { KnowledgeTaskPage, KnowledgeReplyPage, KnowledgeRelationDestination } from "@/shared/contracts/knowledge";
 import type { KnowledgeMemory, KnowledgeSearchHit, KnowledgeSearchOptions } from "@/shared/contracts/knowledge-memory";
 import type { KnowledgeAttachmentLimits, KnowledgeAttachment } from "@/shared/contracts/knowledge-attachments";
-import type { KnowledgeFilters, KnowledgeProjectSummary } from "@/shared/contracts/knowledge";
+import type { KnowledgeFilters } from "@/shared/contracts/knowledge";
 import { ReservationError, type PendingTestRun, type ProjectGodotWebUpdate, type ReservationBinding, type StateStore, type TestRunStatusRecord, type WorktreeStorageSample } from "@/server/state-store";
 import type { Project, Reservation, ServerCapacitySettings, TestQueueSettings, TestRun, TestRunPhase, WorktreeStorageSnapshot } from "@/shared/contracts";
 import type {
@@ -33,15 +31,11 @@ import type {
   CredentialAuthenticationRecord,
   IdentityStore,
   KnowledgeProject,
-  KnowledgeProjectGrant,
   KnowledgeProjectRuntimeLink,
   Principal,
   PrincipalCredential,
-  RuntimeAccessStore,
 } from "@/server/modules/identity";
 import { isKnowledgeProjectId, OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND } from "@/server/modules/identity";
-import type { RuntimeCredentialScope, RuntimeDelegation } from "@/shared/contracts/runtime-access";
-import { RuntimeAccessQueries } from "./runtime-access-queries";
 import { AccountProtection, recoverIssuedSessions, validateSessionRowPolicy, type AuthenticationPolicy, type AuthenticationProviderStorage, type AuthenticationStore, type SessionRowPolicy } from "@/server/modules/authentication";
 import { ExclusiveSqliteConnection, type AdmissionSnapshot, type ExclusiveConnectionOptions } from "./exclusive-connection";
 import type { DatabaseAdmission } from "@/server/database-admission";
@@ -78,7 +72,7 @@ import { RemoteVerificationQueries } from "./remote-verification-queries";
 import { StorageQueries } from "./storage-queries";
 import { TestRunQueries } from "./test-run-queries";
 
-export class SqliteStateStore implements StateStore, AuthenticationStore, IdentityStore, RuntimeAccessStore, KnowledgeStore, HubImportExecutionStore, RemoteVerificationStore {
+export class SqliteStateStore implements StateStore, AuthenticationStore, IdentityStore, KnowledgeStore, HubImportExecutionStore, RemoteVerificationStore {
   private readonly database: Database.Database;
   private readonly testRuns: TestRunQueries;
   private readonly storage: StorageQueries;
@@ -86,7 +80,6 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
   readonly remoteConnection: RemoteConnectionStore;
   readonly devVault: DevVaultStore;
   private readonly identity: IdentityQueries;
-  private readonly runtimeAccess: RuntimeAccessQueries;
   private readonly authentication: AuthenticationQueries;
   private readonly knowledge: KnowledgeQueries;
 
@@ -131,7 +124,6 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       this.remoteConnection = new RemoteConnectionQueries(this.database);
       this.devVault = new DevVaultQueries(this.database);
       this.identity = new IdentityQueries(this.database);
-      this.runtimeAccess = new RuntimeAccessQueries(this.database);
       this.authentication = new AuthenticationQueries(this.database);
       this.knowledge = new KnowledgeQueries(this.database);
       if (connectionOptions?.admission === "strict") this.connection.requireAdmission();
@@ -712,8 +704,6 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     return this.testRuns.listTestRunAdministration(runId, limit);
   }
 
-  humanRuntime(): HumanRuntimeQueries { return new HumanRuntimeQueries(this.database, projectId => this.expireReservations(projectId)); }
-
   /** Synchronous stored credential facts. Call within an admitted core phase in strict mode; never records usage. */
   machineCredentialReader(): MachineCredentialQueries { return new MachineCredentialQueries(this.database); }
 
@@ -977,45 +967,6 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     this.identity.saveKnowledgeProject(project, actor);
   }
 
-  getKnowledgeProjectGrant(principalId: string, projectId: string): KnowledgeProjectGrant | null {
-    return this.identity.getKnowledgeProjectGrant(principalId, projectId);
-  }
-
-  listKnowledgeProjectGrants(principalId: string): KnowledgeProjectGrant[] {
-    return this.identity.listKnowledgeProjectGrants(principalId);
-  }
-
-  saveKnowledgeProjectGrant(grant: KnowledgeProjectGrant, actor: string): void {
-    this.identity.saveKnowledgeProjectGrant(grant, actor);
-  }
-
-  getRuntimeDelegation(principalId: string, projectId: string): RuntimeDelegation | null { return this.runtimeAccess.getRuntimeDelegation(principalId, projectId); }
-  listRuntimeDelegations(principalId: string): RuntimeDelegation[] { return this.runtimeAccess.listRuntimeDelegations(principalId); }
-  saveRuntimeDelegation(delegation: RuntimeDelegation, expectedRevision: number, actor: string): boolean {
-    return this.runtimeAccess.saveRuntimeDelegation(delegation, expectedRevision, actor);
-  }
-  listRuntimeCredentialScopes(credentialId: string): RuntimeCredentialScope[] { return this.runtimeAccess.listRuntimeCredentialScopes(credentialId); }
-  issueScopedCredential(credential: CredentialAuthenticationRecord, scopes: RuntimeCredentialScope[], actor: string): void {
-    this.runtimeAccess.issueScopedCredential(credential, scopes, actor);
-  }
-  rotateScopedCredential(replacedId: string, revokedAt: string, credential: CredentialAuthenticationRecord, scopes: RuntimeCredentialScope[], actor: string): boolean {
-    return this.runtimeAccess.rotateScopedCredential(replacedId, revokedAt, credential, scopes, actor);
-  }
-
-  getKnowledgeRoleBinding(principalId: string, projectId: string): KnowledgeRoleBinding | null {
-    return this.identity.getKnowledgeRoleBinding(principalId, projectId);
-  }
-  listKnowledgeRoleBindings(principalId: string): KnowledgeRoleBinding[] {
-    return this.identity.listKnowledgeRoleBindings(principalId);
-  }
-  saveKnowledgeRoleBinding(binding: KnowledgeRoleBinding, expectedRevision: number, actor: string): boolean {
-    return this.identity.saveKnowledgeRoleBinding(binding, expectedRevision, actor);
-  }
-
-  getKnowledgeProjectRuntimeLink(projectId: string): KnowledgeProjectRuntimeLink | null {
-    return this.identity.getKnowledgeProjectRuntimeLink(projectId);
-  }
-
   findIdempotentResult<T>(operation: string, context: KnowledgeMutationContext): KnowledgeMutationResult<T> | null {
     return this.knowledge.findIdempotentResult<T>(operation, context);
   }
@@ -1050,10 +1001,6 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
   attachmentCountForProject(projectId: string): number { return this.knowledge.attachmentCountForProject(projectId); }
   attachmentLargestFileForProject(projectId: string): number { return this.knowledge.attachmentLargestFileForProject(projectId); }
   attachmentTargetExists(projectId: string, kind: KnowledgeAttachment["recordKind"], id: string): boolean { return this.knowledge.attachmentTargetExists(projectId,kind,id); }
-
-  listKnowledgeProjects(grants: Array<{ projectId: string; permissions: KnowledgePermission[] }> | null, limit: number, offset: number): KnowledgePage<KnowledgeProjectSummary> {
-    return this.knowledge.listKnowledgeProjects(grants, limit, offset);
-  }
 
   createTask(task: KnowledgeTask, context: KnowledgeMutationContext): KnowledgeMutationResult<KnowledgeTask> {
     return this.knowledge.createTask(task, context);
@@ -1243,8 +1190,11 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
   }
 
   private projectReservation(row: ReservationRow): Reservation {
-    const human = this.humanRuntime().lease(row.id);
-    return human ? human.reservation : this.providerBound(row.id) ? { ...mapReservation(row), expiresAt: "1970-01-01T00:00:00.000Z", maximumExpiresAt: "1970-01-01T00:00:00.000Z" } : mapReservation(row);
+    // The lease of a provider session kept its own deadlines.
+    const lease = this.database.prepare(`SELECT h.expires_at, h.maximum_expires_at FROM reservations r JOIN human_runtime_leases h ON h.reservation_id=r.id
+      WHERE r.id=? AND r.provider_bound=1 AND r.kind='human' AND h.fingerprint=r.request_fingerprint AND r.owner=('human:'||h.principal_id)`)
+      .get(row.id) as { expires_at: string; maximum_expires_at: string } | undefined;
+    return lease ? { ...mapReservation(row), expiresAt: lease.expires_at, maximumExpiresAt: lease.maximum_expires_at } : this.providerBound(row.id) ? { ...mapReservation(row), expiresAt: "1970-01-01T00:00:00.000Z", maximumExpiresAt: "1970-01-01T00:00:00.000Z" } : mapReservation(row);
   }
   private providerBound(id: string): boolean {
     return !!this.database.prepare("SELECT 1 FROM reservations WHERE id=? AND provider_bound=1").get(id);

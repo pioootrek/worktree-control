@@ -40,9 +40,9 @@ import { emptyTelemetry } from "../../modules/verification";
 import { legacySourceEvidence } from "../../test-source-attribution";
 import { validateDatabase } from "./database-validation";
 import type { TestRun } from "@/shared/contracts";
-import type { RuntimeDelegation } from "@/shared/contracts/runtime-access";
-import type { KnowledgeRole, KnowledgeRoleBinding } from "@/shared/contracts/authorization";
-import { addLegacyReservation, addRegistration, humanAccounts, releaseLegacyReservation, runtimeMemberships } from "../../../../tests/support/stored-state";
+import type { KnowledgeRole, KnowledgeRoleBinding } from "./fixtures/knowledge-authority-queries";
+import type { RuntimeDelegation } from "./fixtures/runtime-access-queries";
+import { addLegacyReservation, addRegistration, humanAccounts, knowledgeAuthority, providerLeases, releaseLegacyReservation, runtimeAccess, runtimeMemberships } from "../../../../tests/support/stored-state";
 
 const TARGET = 52;
 const roots: string[] = [];
@@ -163,13 +163,13 @@ function legacyKnowledgeRole(store: SqliteStateStore, actor: AuthenticatedPrinci
   input: { principalId: string; projectId: string; role: KnowledgeRole; expectedRevision: number }): KnowledgeRoleBinding {
   const parsed = setKnowledgeRoleSchema.parse(input);
   const principal = store.getPrincipal(parsed.principalId), project = store.getKnowledgeProject(parsed.projectId);
-  const grant = store.getKnowledgeProjectGrant(parsed.principalId, parsed.projectId);
+  const grant = knowledgeAuthority(store).getKnowledgeProjectGrant(parsed.principalId, parsed.projectId);
   if (parsed.role === "manager") throw new Error("A synthetic role is never manager.");
   if (principal?.kind !== "agent" || principal.status !== "active" || project?.status !== "active" || !grant || grant.revokedAt !== null) {
     throw new Error("A synthetic role needs an active agent with an active grant on an active project.");
   }
   const binding: KnowledgeRoleBinding = { principalId: parsed.principalId, projectId: parsed.projectId, role: parsed.role, revision: parsed.expectedRevision + 1, updatedAt: clock(), revokedAt: null };
-  if (!store.saveKnowledgeRoleBinding(binding, parsed.expectedRevision, actor.principalId)) throw new Error("Stale synthetic role revision.");
+  if (!knowledgeAuthority(store).saveKnowledgeRoleBinding(binding, parsed.expectedRevision, actor.principalId)) throw new Error("Stale synthetic role revision.");
   return binding;
 }
 
@@ -189,11 +189,11 @@ interface Ids {
  * times. The agents' tokens, whose issue and revocation D3-1c moved to the
  * account operations, are the store's own writers through the test-only
  * {@link legacyAgentTokens}, with the installation actor as author. What only the retired owner session wrote comes from the
- * test-only legacy seed (the owner, its session, agents) or the store's own
+ * test-only legacy seed (the owner, its session, agents) or the fixture
  * writers with the owner as author (its Knowledge grant and manager role; the
  * owner-sponsored runtime delegations and the scoped credential). The agents'
  * Knowledge grants and role bindings, whose administration D3-1b retired, are
- * the store's own writers through the test-only {@link legacyKnowledgeAccess}
+ * fixture writers through the test-only {@link legacyKnowledgeAccess}
  * and {@link legacyKnowledgeRole}, with the installation actor as author and
  * the removed writers' checks. Raw rows only where no product path
  * writes them: remote attempts in arbitrary phases, test runs with their
@@ -233,7 +233,7 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
     const legacy = legacyKnowledgeAccess(store, owner, () => PAST);
     const role = (input: Parameters<typeof legacyKnowledgeRole>[3]) => legacyKnowledgeRole(store, owner, () => PAST, input);
     for (const principalId of [agent, agentB]) legacy.grant(principalId, knowledge, ["knowledge:read", "knowledge:write"]);
-    expect(store.saveKnowledgeRoleBinding({ principalId: bootstrapped.principalId, projectId: knowledge, role: "manager", revision: 1, updatedAt: PAST, revokedAt: null }, 0, bootstrapped.principalId)).toBe(true);
+    expect(knowledgeAuthority(store).saveKnowledgeRoleBinding({ principalId: bootstrapped.principalId, projectId: knowledge, role: "manager", revision: 1, updatedAt: PAST, revokedAt: null }, 0, bootstrapped.principalId)).toBe(true);
     // The removed writers' refusals, before any write: manager for an agent, a stale revision, a role without an active grant.
     expect(() => role({ principalId: agentB, projectId: knowledge, role: "manager", expectedRevision: 0 })).toThrow("A synthetic role is never manager.");
     role({ principalId: agentB, projectId: knowledge, role: "reader", expectedRevision: 0 });
@@ -247,13 +247,13 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
     // sponsored and wrote the delegations and the scoped credential; no product path issues them since D3-1a (the runtime
     // administration refuses every caller, the installation included), so they are the store's own compare-and-swap and
     // scoped issuance writers with the owner as sponsor and author, at the historical time, as the old builds wrote them.
-    const delegate = (projectId: string, actions: RuntimeDelegation["actions"], revision: number, revokedAt: string | null = null) => expect(store.saveRuntimeDelegation(
+    const delegate = (projectId: string, actions: RuntimeDelegation["actions"], revision: number, revokedAt: string | null = null) => expect(runtimeAccess(store).saveRuntimeDelegation(
       { principalId: agent, projectId, sponsorId: bootstrapped.principalId, actions, revision, expiresAt: null, updatedAt: PAST, revokedAt }, revision - 1, bootstrapped.principalId)).toBe(true);
     delegate(registrationA, ["projects:read", "claims:manage"], 1);
     delegate(registrationB, ["projects:read"], 1);
     delegate(registrationB, ["projects:read"], 2, PAST);
     const scopedToken = randomUUID(), scopedBearer = `wts_${scopedToken}_${randomBytes(32).toString("hex")}`;
-    store.issueScopedCredential({ id: scopedToken, principalId: agent, kind: "agent_token", label: "scoped", tokenPrefix: `wts_${scopedToken}`, verifierHash: sha(scopedBearer),
+    runtimeAccess(store).issueScopedCredential({ id: scopedToken, principalId: agent, kind: "agent_token", label: "scoped", tokenPrefix: `wts_${scopedToken}`, verifierHash: sha(scopedBearer),
       status: "active", expiresAt: null, createdAt: PAST, revokedAt: null, lastUsedAt: null }, [{ credentialId: scopedToken, projectId: registrationA, actions: ["projects:read"], createdAt: PAST }], bootstrapped.principalId);
     runtimeMemberships(store).saveRuntimeMembership({ principalId: "human-a", scope: { kind: "runtime-project", id: registrationA }, role: "reader", permissions: ["projects:read"], expectedRevision: 0 }, "fixture", PAST);
     runtimeMemberships(store).saveRuntimeMembership({ principalId: "human-a", scope: { kind: "runtime-project", id: registrationB }, role: "reader", permissions: ["projects:read"], expectedRevision: 0 }, "fixture", EARLIER);
@@ -273,7 +273,7 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
     releaseLegacyReservation(store, registrationB, "fixture");
     addLegacyReservation(store, { projectId: registrationB, worktreePath: "/code/beta", kind: "agent", owner: "agent:mcp:lease", ttlSeconds: 600, maximumLifetimeSeconds: 3600,
       leaseTokenHash: "b".repeat(64), idempotencyKey: "lease-key", binding: { principalId: agent, credentialId: activeAgentToken } });
-    store.humanRuntime().claim({ ...humanSession(), membershipRevision: 1, permissions: ["projects:read"] as const },
+    providerLeases(store).claim({ ...humanSession(), membershipRevision: 1, permissions: ["projects:read"] as const },
       { projectId: registrationC, worktreePath: "/code/gamma", reason: "fixture", key: "claim-key", fingerprint: "3".repeat(64), ttlSeconds: 600 });
     // A real installation token and a mode other than the default.
     store.saveAuthenticationPolicy({ mode: "open", token: { id: "installation-token", prefix: "wtc_fixture", verifierHash: "9".repeat(64), createdAt: PAST }, generation: 3 }, "authentication.fixture", "fixture");

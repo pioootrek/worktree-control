@@ -31,7 +31,7 @@ import { knowledgeSchemas, type KnowledgeOperation } from "@/shared/contracts/kn
 import type { KnowledgeAttachmentLimits } from "@/shared/contracts/knowledge-attachments";
 import { knowledgeContentNames } from "@/shared/contracts/knowledge-content";
 import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
-import { addKnowledgeProject } from "../../tests/support/stored-state";
+import { addKnowledgeProject, knowledgeAuthority, storedKnowledgeProjects } from "../../tests/support/stored-state";
 
 /**
  * Real Knowledge transports after D3-3b.
@@ -160,7 +160,7 @@ describe("retired legacy Knowledge HTTP and CLI (D3-3b)", () => {
           attachments: db.prepare("SELECT count(*) AS count FROM knowledge_attachments").get(),
           tasks: f.store.listTasks(projectId, 100, 0, {}).items, threads: f.store.listThreads(projectId, 100, 0, {}).items,
           replies: f.store.listReplies(projectId, thread.id, 100, 0).items, project: f.store.getKnowledgeProject(projectId),
-          projects: f.store.listKnowledgeProjects(null, 100, 0).items,
+          projects: storedKnowledgeProjects(f.store),
         };
       } finally { db.close(); }
     };
@@ -196,7 +196,7 @@ describe("retired legacy Knowledge HTTP and CLI (D3-3b)", () => {
       }
     }
     fetches.mockRestore();
-    expect(f.store.getKnowledgeRoleBinding(principalId, projectId)).toBeNull();
+    expect(knowledgeAuthority(f.store).getKnowledgeRoleBinding(principalId, projectId)).toBeNull();
     expect(snapshot()).toEqual(before);
     expect(f.store.listProjects()).toEqual([]);
     // The agents' sessions stay open and authenticated, with nothing registered for them on this listener.

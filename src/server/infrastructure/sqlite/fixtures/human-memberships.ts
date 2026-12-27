@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+/** The shapes of a human's Knowledge membership in earlier releases, for the tests that seed one. */
 const id = z.string().min(1).max(160);
 const humanPageSchema = z.object({ limit: z.number().int().min(1).max(20).default(20), after: id.optional() }).strict();
 export const humanMembershipPageSchema = humanPageSchema.extend({ principalId: id }).strict();
@@ -25,5 +26,4 @@ export interface HumanKnowledgeMembership {
   updatedAt: string;
   revokedAt: string | null;
   grant: { permissions: string[]; revokedAt: string | null } | null;
-  effectivePermissions: Array<"knowledge:read" | "knowledge:write">;
 }

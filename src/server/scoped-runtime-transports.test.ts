@@ -15,7 +15,7 @@ import { AuthenticationService } from "./modules/authentication";
 import { resolveAppPaths } from "./paths";
 import { syntheticRuntimeAuthority } from "./scoped-runtime-authority-fixture";
 import { SqliteStateStore } from "./sqlite-store";
-import { addRegistration, watchCredentialUse } from "../../tests/support/stored-state";
+import { addRegistration, runtimeAccess, watchCredentialUse, storedKnowledgeProjects } from "../../tests/support/stored-state";
 
 const all: RuntimeAction[] = ["projects:read", "claims:manage", "runtime:control"];
 const configurationActions: RuntimeAction[] = [...all, "profiles:select", "config:write"];
@@ -94,11 +94,11 @@ describe("scoped runtime HTTP and CLI boundaries", () => {
     f.store.savePrincipal({ id: worker.id, kind: "worker", status: "active" }, "fixture");
     f.store.saveCredential({ id: workerCredentialId, principalId: worker.id, kind: "worker_token", label: "worker", tokenPrefix: `wts_${workerCredentialId}`,
       verifierHash: createHash("sha256").update(workerToken).digest("hex"), status: "active", expiresAt: null, createdAt: new Date().toISOString(), revokedAt: null, lastUsedAt: null }, "fixture");
-    const delegation = f.store.getRuntimeDelegation(target.principalId, target.projectId);
+    const delegation = runtimeAccess(f.store).getRuntimeDelegation(target.principalId, target.projectId);
     const credentials = f.store.listPrincipalCredentials(target.principalId);
     const workerCredentials = f.store.listPrincipalCredentials(worker.id);
-    const scopes = f.store.listRuntimeCredentialScopes(f.issued[0].credential.id);
-    const knowledgeProjects = () => f.store.listKnowledgeProjects(null, 100, 0).items.map(project => project.name).sort();
+    const scopes = runtimeAccess(f.store).listRuntimeCredentialScopes(f.issued[0].credential.id);
+    const knowledgeProjects = () => storedKnowledgeProjects(f.store).map(project => project.name).sort();
     const projects = knowledgeProjects();
     const used = watchCredentialUse(f.store);
     // The delegation actions (D3-1b, rows 11.18 to 11.20), the scoped credential issue and rotation
@@ -134,20 +134,20 @@ describe("scoped runtime HTTP and CLI boundaries", () => {
     // exception of docs/auth-phase-p-delivery-plan.md), no lastUsedAt moves.
     expect(used()).toEqual([]);
     expect(knowledgeProjects()).toEqual(projects);
-    expect(f.store.getRuntimeDelegation(target.principalId, target.projectId)).toEqual(delegation);
+    expect(runtimeAccess(f.store).getRuntimeDelegation(target.principalId, target.projectId)).toEqual(delegation);
     expect(f.store.listPrincipalCredentials(target.principalId)).toEqual(credentials);
     expect(f.store.listPrincipalCredentials(worker.id)).toEqual(workerCredentials);
     expect(f.store.getCredentialForAuthentication(f.issued[1].credential.id)).toMatchObject({ status: "active", revokedAt: null });
-    expect(f.store.listRuntimeCredentialScopes(f.issued[0].credential.id)).toEqual(scopes);
+    expect(runtimeAccess(f.store).listRuntimeCredentialScopes(f.issued[0].credential.id)).toEqual(scopes);
   });
 
   it("refuses every removed identity command, the last action included, before any request or store, and keeps no CLI module for it (D3-3b)", async () => {
     const f = await fixture();
     const target = { principalId: f.agents[0].id, projectId: f.projects[0].id };
-    const delegation = f.store.getRuntimeDelegation(target.principalId, target.projectId);
-    const scopes = f.store.listRuntimeCredentialScopes(f.issued[0].credential.id);
+    const delegation = runtimeAccess(f.store).getRuntimeDelegation(target.principalId, target.projectId);
+    const scopes = runtimeAccess(f.store).listRuntimeCredentialScopes(f.issued[0].credential.id);
     const credentials = f.store.listPrincipalCredentials(target.principalId);
-    const knowledgeProjects = () => f.store.listKnowledgeProjects(null, 100, 0).items.map(project => project.name).sort();
+    const knowledgeProjects = () => storedKnowledgeProjects(f.store).map(project => project.name).sort();
     const projects = knowledgeProjects();
     const fetches = vi.spyOn(globalThis, "fetch");
     try {
@@ -172,8 +172,8 @@ describe("scoped runtime HTTP and CLI boundaries", () => {
       expect(fetches).not.toHaveBeenCalled();
     } finally { fetches.mockRestore(); }
     expect(knowledgeProjects()).toEqual(projects);
-    expect(f.store.getRuntimeDelegation(target.principalId, target.projectId)).toEqual(delegation);
-    expect(f.store.listRuntimeCredentialScopes(f.issued[0].credential.id)).toEqual(scopes);
+    expect(runtimeAccess(f.store).getRuntimeDelegation(target.principalId, target.projectId)).toEqual(delegation);
+    expect(runtimeAccess(f.store).listRuntimeCredentialScopes(f.issued[0].credential.id)).toEqual(scopes);
     expect(f.store.listPrincipalCredentials(target.principalId)).toEqual(credentials);
     const db = unmanagedFixtureDatabase(f.paths.databasePath, { readonly: true });
     try {

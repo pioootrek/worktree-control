@@ -158,7 +158,6 @@ export interface KnowledgeTaskCounts { active: number; now: number; next: number
 export interface KnowledgeTaskPage<T = KnowledgeTaskSummary> extends KnowledgePage<T> { counts: KnowledgeTaskCounts; total: number }
 export type KnowledgeThreadSummary = Omit<KnowledgeThread, "body">;
 export type KnowledgeTaskSummary = Omit<KnowledgeTask, "description">;
-export interface KnowledgeProjectSummary extends KnowledgeProject { writable: boolean }
 
 const id = z.string().trim().min(1).max(160);
 const page = { limit: z.number().int().min(1).max(100).optional(), offset: z.number().int().min(0).max(1000000).optional() };

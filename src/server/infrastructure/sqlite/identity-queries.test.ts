@@ -12,7 +12,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import type { CredentialAuthenticationRecord } from "@/server/modules/identity";
 import { SqliteStateStore } from "./index";
-import { addRegistration } from "../../../../tests/support/stored-state";
+import { addRegistration, knowledgeAuthority } from "../../../../tests/support/stored-state";
 
 const directories: string[] = [];
 const NOW = "2026-09-13T12:00:00.000Z";
@@ -101,16 +101,16 @@ describe("identity and knowledge access SQLite persistence", () => {
     store.saveKnowledgeProject({
       id: "knowledge-a", name: "Knowledge A", status: "active", revision: 1, createdAt: NOW, updatedAt: NOW,
     }, "installation");
-    store.saveKnowledgeProjectGrant({
+    knowledgeAuthority(store).saveKnowledgeProjectGrant({
       principalId: "agent-1", projectId: "knowledge-a", permissions: ["knowledge:write", "knowledge:read"], revokedAt: null,
     }, "installation");
 
     expect(store.getPrincipal("agent-1")).toEqual({ id: "agent-1", kind: "agent", status: "active" });
     expect(store.listPrincipals("agent")).toEqual([{ id: "agent-1", kind: "agent", status: "active" }]);
     expect(store.listPrincipalCredentials("agent-1")).toEqual([expect.not.objectContaining({ verifierHash: expect.anything() })]);
-    expect(store.getKnowledgeProjectGrant("agent-1", "knowledge-a")?.permissions)
+    expect(knowledgeAuthority(store).getKnowledgeProjectGrant("agent-1", "knowledge-a")?.permissions)
       .toEqual(["knowledge:read", "knowledge:write"]);
-    expect(store.listKnowledgeProjectGrants("agent-1")).toEqual([{
+    expect(knowledgeAuthority(store).listKnowledgeProjectGrants("agent-1")).toEqual([{
       principalId: "agent-1",
       projectId: "knowledge-a",
       permissions: ["knowledge:read", "knowledge:write"],
@@ -176,7 +176,7 @@ describe("identity and knowledge access SQLite persistence", () => {
 
     store.removeProject(runtime.id, "owner-1");
     expect(store.getKnowledgeProject("knowledge-a")).toMatchObject({ id: "knowledge-a", revision: 2 });
-    expect(store.getKnowledgeProjectRuntimeLink("knowledge-a")).toEqual({
+    expect(knowledgeAuthority(store).getKnowledgeProjectRuntimeLink("knowledge-a")).toEqual({
       projectId: "knowledge-a", runtimeProjectId: null, linkedAt: NOW, unlinkedAt: expect.any(String),
     });
     store.close();

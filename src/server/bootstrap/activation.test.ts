@@ -16,7 +16,7 @@ import { seedLegacyAgent, seedLegacyOwner } from "../infrastructure/sqlite/fixtu
 import { ownedFixtureDatabase } from "../unmanaged-sqlite-fixture";
 import { maintainSecurityFence } from "./security-maintenance";
 import { applyUpgrade, inspectUpgrade } from "./upgrade-maintenance";
-import { addKnowledgeProject, addLegacyReservation, addRegistration, holdsInstallationToken, installationActor } from "../../../tests/support/stored-state";
+import { addKnowledgeProject, addLegacyReservation, addRegistration, holdsInstallationToken, installationActor, knowledgeAuthority, runtimeAccess } from "../../../tests/support/stored-state";
 
 /*
  * The activation seen through the product, at the default (supported) target
@@ -105,7 +105,7 @@ function legacyKnowledgeGrant(store: SqliteStateStore, actor: CredentialAuthenti
   expect(store.getKnowledgeProject(projectId)).toMatchObject({ status: "active" });
   expect(permissions.length).toBeGreaterThan(0);
   expect(permissions).not.toContain("knowledge:approve");
-  store.saveKnowledgeProjectGrant({ principalId, projectId, permissions: [...new Set(permissions)].sort(), revokedAt: null }, actor.principalId);
+  knowledgeAuthority(store).saveKnowledgeProjectGrant({ principalId, projectId, permissions: [...new Set(permissions)].sort(), revokedAt: null }, actor.principalId);
 }
 /** A historical agent bearer in the stored `wts_<id>_<secret>` shape, with the plain verifier every released build wrote. */
 function releasedAgentCredential(principalId: string, label: string, at: string): { token: string; record: CredentialAuthenticationRecord } {
@@ -132,16 +132,16 @@ describe("the authority reset as the product sees it, at the last schema with ow
       store.saveCredential(old.record, installer.principalId);
       const runtime = addRegistration(store, { name: "Kept runtime", repositoryPath: "/code/kept-runtime", port: 3702, executable: "node", args: [] });
       // The owner-sponsored delegation and its scoped credential, through the store's runtime writers.
-      expect(store.saveRuntimeDelegation({ principalId: agent.id, projectId: runtime.id, sponsorId: owner.principalId, actions: ["projects:read"], revision: 1, expiresAt: null, updatedAt: at, revokedAt: null }, 0, owner.principalId)).toBe(true);
+      expect(runtimeAccess(store).saveRuntimeDelegation({ principalId: agent.id, projectId: runtime.id, sponsorId: owner.principalId, actions: ["projects:read"], revision: 1, expiresAt: null, updatedAt: at, revokedAt: null }, 0, owner.principalId)).toBe(true);
       const scoped = releasedAgentCredential(agent.id, "scoped", at), scopedId = scoped.record.id;
-      store.issueScopedCredential(scoped.record, [{ credentialId: scopedId, projectId: runtime.id, actions: ["projects:read"], createdAt: at }], owner.principalId);
+      runtimeAccess(store).issueScopedCredential(scoped.record, [{ credentialId: scopedId, projectId: runtime.id, actions: ["projects:read"], createdAt: at }], owner.principalId);
       // A worker's token as a released build stored it; nothing issues or accepts one any more (D3-12).
       const worker = { id: randomUUID() }, releasedWorker = releasedAgentCredential(worker.id, "worker", at);
       store.savePrincipal({ id: worker.id, kind: "worker", status: "active" }, installer.principalId);
       store.saveCredential({ ...releasedWorker.record, kind: "worker_token" }, installer.principalId);
       // Before the reset: every seeded credential and the grant are active.
       expect([old.record.id, scopedId, releasedWorker.record.id].map(id => store.getCredentialForAuthentication(id)?.status)).toEqual(["active", "active", "active"]);
-      expect(store.listKnowledgeProjectGrants(agent.id)).toMatchObject([{ projectId: project.id, revokedAt: null }]);
+      expect(knowledgeAuthority(store).listKnowledgeProjectGrants(agent.id)).toMatchObject([{ projectId: project.id, revokedAt: null }]);
       addLegacyReservation(store, { projectId: runtime.id, worktreePath: "/code/kept-runtime", kind: "agent", owner: "agent:mcp:old", reason: "old claim",
         ttlSeconds: 600, maximumLifetimeSeconds: 1200, leaseTokenHash: leaseTokenHash("old-claim"), idempotencyKey: "old-claim" });
       // A provider account with a password and a TOTP factor, written on the store's own guarded handle.
@@ -179,9 +179,9 @@ describe("the authority reset as the product sees it, at the last schema with ow
       // The grant reset is separate from the token reset: a new grant is a new active row.
       const installer = installationActor(store2);
       expect(installer).toMatchObject({ principalKind: "installation", authenticationMethod: "installation_token" });
-      expect(store2.listKnowledgeProjectGrants(seeded.agentId).filter(grant => grant.revokedAt === null)).toEqual([]);
+      expect(knowledgeAuthority(store2).listKnowledgeProjectGrants(seeded.agentId).filter(grant => grant.revokedAt === null)).toEqual([]);
       legacyKnowledgeGrant(store2, installer, seeded.agentId, seeded.projectId, ["knowledge:read"]);
-      expect(store2.listKnowledgeProjectGrants(seeded.agentId)).toMatchObject([{ projectId: seeded.projectId, revokedAt: null }]);
+      expect(knowledgeAuthority(store2).listKnowledgeProjectGrants(seeded.agentId)).toMatchObject([{ projectId: seeded.projectId, revokedAt: null }]);
     } finally { store2.close(); }
   }, CYCLE);
 });

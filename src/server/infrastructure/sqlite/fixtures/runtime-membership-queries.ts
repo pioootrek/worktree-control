@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { HumanAccountError, type RuntimeMembershipStore } from "@/server/modules/identity";
+import { HumanAccountError } from "./human-account-queries";
 import {
   runtimeMembershipPageSchema, runtimeMembershipSetSchema, runtimeMembershipRevokeSchema, humanRuntimePermissionsSchema,
   type RuntimeMembership, type RuntimeMembershipPage, type RuntimeMembershipSet, type RuntimeMembershipRevoke,
@@ -18,8 +18,12 @@ function membership(row: Row): RuntimeMembership {
     permissions, revision: row.revision, updatedAt: row.updated_at, revokedAt: row.revoked_at };
 }
 
-/** Uses the sole controller connection. Validation also applies to direct store calls. */
-export class RuntimeMembershipQueries implements RuntimeMembershipStore {
+/**
+ * Test-only: the runtime memberships of human accounts as earlier releases
+ * stored them. The product reads these rows only in the explicit upgrade and
+ * in its database validation.
+ */
+export class RuntimeMembershipQueries {
   constructor(private readonly database: Database.Database) {}
   getRuntimeMembership(principalId: string, projectId: string): RuntimeMembership | null {
     const row = this.database.prepare("SELECT * FROM runtime_human_memberships WHERE principal_id=? AND project_id=?").get(principalId, projectId) as Row | undefined;

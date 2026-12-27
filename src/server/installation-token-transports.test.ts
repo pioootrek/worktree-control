@@ -20,7 +20,7 @@ import { IDENTITY_REMOVED, removedCommandRefusal } from "../cli/help";
 import { writeServiceAccess } from "../cli/service-access";
 import { scopedAgent } from "./infrastructure/sqlite/fixtures/token-mode-identity";
 import { knowledgeContentNames } from "@/shared/contracts/knowledge-content";
-import { addKnowledgeProject, installationActor, watchCredentialUse } from "../../tests/support/stored-state";
+import { addKnowledgeProject, installationActor, knowledgeAuthority, runtimeAccess, watchCredentialUse, storedKnowledgeProjects } from "../../tests/support/stored-state";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 /** The legacy claim and runtime routes, retired with the joint cutover (D3-4/D3-5): `/api/operations/claim.*`, `runtime.*` and `runtime.metrics` replace them. */
@@ -97,7 +97,7 @@ async function setup(mode: "token" | "open" = "token") {
       return database.prepare("SELECT operation, principal_id, authentication_method FROM knowledge_history WHERE record_kind = 'project' AND operation IN ('archived', 'updated', 'linked', 'unlinked') ORDER BY id").all();
     } finally { database.close(); }
   };
-  const knowledgeProjects = () => store.listKnowledgeProjects(null, 100, 0).items;
+  const knowledgeProjects = () => storedKnowledgeProjects(store);
   return { store, web, databasePath, directory, authentication, project, agent, agentToken, agentCredential, installationToken, base, knowledgeCall, admin, cli, cliPaths, lifecycle, lifecycleHistory, knowledgeProjects };
 }
 
@@ -159,7 +159,7 @@ describe("installation token mode across transports", () => {
     expect(new Set(RETIRED_KNOWLEDGE).size).toBe(37);
     const before = f.store.getKnowledgeProject(f.project.id);
     const projects = f.knowledgeProjects();
-    const grants = f.store.listKnowledgeProjectGrants(f.agent.id);
+    const grants = knowledgeAuthority(f.store).listKnowledgeProjectGrants(f.agent.id);
     expect(grants).toEqual([expect.objectContaining({ projectId: f.project.id })]);
     expect([...grants[0]!.permissions].sort()).toEqual(["attachments:read", "knowledge:read"]);
     const credentials = f.store.listPrincipalCredentials(f.agent.id);
@@ -192,10 +192,10 @@ describe("installation token mode across transports", () => {
     expect(used()).toEqual([]);
     expect(f.store.getKnowledgeProject(f.project.id)).toEqual(before);
     expect(f.knowledgeProjects()).toEqual(projects);
-    expect(f.store.listKnowledgeProjectGrants(f.agent.id)).toEqual(grants);
-    expect(f.store.listKnowledgeRoleBindings(f.agent.id)).toEqual([]);
+    expect(knowledgeAuthority(f.store).listKnowledgeProjectGrants(f.agent.id)).toEqual(grants);
+    expect(knowledgeAuthority(f.store).listKnowledgeRoleBindings(f.agent.id)).toEqual([]);
     expect(f.store.listPrincipalCredentials(f.agent.id)).toEqual(credentials);
-    expect(f.store.listRuntimeCredentialScopes(f.agentCredential.id)).toEqual([]);
+    expect(runtimeAccess(f.store).listRuntimeCredentialScopes(f.agentCredential.id)).toEqual([]);
     expect(f.lifecycleHistory()).toEqual([]);
     // Positive control: the same token still signs in on this listener.
     expect(await describeSession(f.base, { Authorization: `Bearer ${f.installationToken}` })).toEqual(INSTALLATION);
@@ -207,7 +207,7 @@ describe("installation token mode across transports", () => {
     // of the whole token, the same store writer, active and unexpired, with a read grant on the project.
     const accountAgent = randomUUID(), tokenId = randomUUID(), accountToken = `wts_${tokenId}_${randomBytes(32).toString("hex")}`;
     f.store.savePrincipal({ id: accountAgent, kind: "agent", status: "active" }, "fixture");
-    f.store.saveKnowledgeProjectGrant({ principalId: accountAgent, projectId: f.project.id, permissions: ["knowledge:read"], revokedAt: null }, "fixture");
+    knowledgeAuthority(f.store).saveKnowledgeProjectGrant({ principalId: accountAgent, projectId: f.project.id, permissions: ["knowledge:read"], revokedAt: null }, "fixture");
     f.store.accountAdministration().issueToken({
       accountId: accountAgent, tokenId, label: "account", verifierHash: createHash("sha256").update(accountToken, "utf8").digest("hex"),
       expiresAt: "2999-01-01T00:00:00.000Z", at: new Date().toISOString(), author: { principalId: "installation", authenticationMethod: "installation_token" },
@@ -321,7 +321,7 @@ describe("installation token mode across transports", () => {
     expect(existsSync(f.cliPaths.databasePath)).toBe(false);
     expect(f.store.getKnowledgeProject(f.project.id)).toEqual(before);
     expect(f.knowledgeProjects()).toEqual(projects);
-    expect(f.store.listKnowledgeProjectGrants(f.agent.id)).toEqual([expect.objectContaining({ projectId: f.project.id })]);
+    expect(knowledgeAuthority(f.store).listKnowledgeProjectGrants(f.agent.id)).toEqual([expect.objectContaining({ projectId: f.project.id })]);
     expect(f.store.listPrincipalCredentials(f.agent.id)).toEqual([expect.objectContaining({ id: f.agentCredential.id, status: "active", revokedAt: null })]);
     expect(f.lifecycleHistory()).toEqual([]);
   });

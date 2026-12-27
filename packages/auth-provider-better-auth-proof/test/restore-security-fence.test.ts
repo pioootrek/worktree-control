@@ -16,6 +16,7 @@ import { AuthenticationService, loadAuthenticationProvider, type AuthenticationP
 import { disableSeededAccount, revokeAgentKnowledgeGrant, seedAgentKnowledgeGrant, seedAgentWithToken, seedHuman, seedKnowledgeProject } from "./account-seeds";
 import { cliFixture } from "./cli-provider-fixture";
 import { Client, loadProof, HUMAN_EMAIL, HUMAN_PASSWORD, readCommitted } from "./fixture";
+import { knowledgeAuthority } from "../../../tests/support/stored-state";
 
 let address=180;
 const ip=()=>`203.0.113.${address++}`;
@@ -114,7 +115,7 @@ describe("real protected provider restore quarantine",()=>{
     current=f.open();try{
       // This is the actual P1 lifetime and P3a protected recovery, after the durable receipt.
       expect(current.store.getCredentialForAuthentication(machine.credential.id)?.status).toBe("revoked");
-      expect(current.store.getKnowledgeProjectGrant(agent.id,project.id)?.revokedAt).not.toBeNull();
+      expect(knowledgeAuthority(current.store).getKnowledgeProjectGrant(agent.id,project.id)?.revokedAt).not.toBeNull();
       const recovered=await current.recover("fixture-post-restore-password-4"), old=new Client(recovered,ip());
       expect(await recovered.resolve(new Headers({cookie}))).toBeNull();
       expect((await old.signIn(HUMAN_PASSWORD)).status).toBe(401);

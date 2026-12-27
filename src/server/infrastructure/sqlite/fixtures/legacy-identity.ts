@@ -1,9 +1,8 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
-import type {
-  CredentialAuthenticatedPrincipal, IdentityStore, KnowledgePermission, KnowledgeProject,
-  KnowledgeProjectGrant,
-} from "../../../modules/identity";
+import type { CredentialAuthenticatedPrincipal, KnowledgePermission, KnowledgeProject } from "../../../modules/identity";
+import type { SqliteStateStore } from "../sqlite-state-store";
+import { knowledgeAuthority } from "../../../../../tests/support/stored-state";
 
 /**
  * Test-only seed of the retired owner model for database images below schema
@@ -131,17 +130,13 @@ export function legacyOwnerActor(owner: Pick<LegacyOwnerSession, "principalId" |
 
 /**
  * A Knowledge project and the owner's grant on it, as the owner-session
- * administration wrote them before step 57: the store's own writers, with the
- * owner as the audit actor. The grant writer is the concrete store's own; the
- * `IdentityStore` port exposes none.
+ * administration wrote them before step 57, with the owner as the audit actor.
  */
-export function seedLegacyOwnerKnowledge(store: Pick<IdentityStore, "saveKnowledgeProject"> & {
-  saveKnowledgeProjectGrant(grant: KnowledgeProjectGrant, actor: string): void;
-}, owner: string,
+export function seedLegacyOwnerKnowledge(store: SqliteStateStore, owner: string,
   input: { readonly name: string; readonly permissions: readonly KnowledgePermission[]; readonly at?: string; readonly id?: string }): KnowledgeProject {
   const at = input.at ?? new Date().toISOString();
   const project: KnowledgeProject = { id: input.id ?? randomUUID(), name: input.name, status: "active", revision: 1, createdAt: at, updatedAt: at };
   store.saveKnowledgeProject(project, owner);
-  store.saveKnowledgeProjectGrant({ principalId: owner, projectId: project.id, permissions: [...input.permissions], revokedAt: null }, owner);
+  knowledgeAuthority(store).saveKnowledgeProjectGrant({ principalId: owner, projectId: project.id, permissions: [...input.permissions], revokedAt: null }, owner);
   return project;
 }

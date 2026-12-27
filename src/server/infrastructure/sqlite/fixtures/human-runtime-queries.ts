@@ -1,13 +1,39 @@
 import type Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import type { HumanRuntimeAuthority } from "@/server/modules/identity";
-import { HUMAN_RUNTIME_LIMITS, type HumanRuntimeLease, type HumanRuntimeStore, type HumanRuntimeIntent } from "@/server/modules/runtime";
-import { ScopedRuntimeError } from "@/server/modules/runtime";
+import { HUMAN_RUNTIME_LIMITS } from "@/server/modules/runtime";
 import { ReservationError } from "@/server/state-store";
-import { mapReservation, type ReservationRow } from "./reservation-mapping";
+import type { Reservation } from "@/shared/contracts";
+import { mapReservation, type ReservationRow } from "../reservation-mapping";
 
-export class HumanRuntimeQueries implements HumanRuntimeStore {
-  constructor(private readonly db: Database.Database, private readonly expireReservations: (projectId: string) => void = () => undefined) {}
+export interface HumanRuntimeLease {
+  reservation: Reservation;
+  authority: HumanRuntimeAuthority;
+  fingerprint: string;
+  released: boolean;
+}
+export interface HumanRuntimeIntent {
+  fingerprint: string;
+  membershipRevision: number;
+  reservationId: string | null;
+  state: "pending" | "complete";
+  result: unknown;
+}
+/** Fixed failure; never carries foreign names, owners or capacity holders. */
+export class ScopedRuntimeError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+    this.name = "ScopedRuntimeError";
+  }
+}
+
+/**
+ * Test-only: the runtime leases and request receipts of provider sessions as
+ * releases before schema 61 stored them. A coordination session holds a claim
+ * now, and the product only reads such a lease.
+ */
+export class HumanRuntimeQueries {
+  constructor(private readonly db: Database.Database) {}
   begin(a: HumanRuntimeAuthority, projectId: string, key: string, fingerprint: string): HumanRuntimeIntent | null {
     return this.db.transaction(() => {
       const now = new Date().toISOString();
@@ -44,10 +70,9 @@ export class HumanRuntimeQueries implements HumanRuntimeStore {
     this.db.prepare("UPDATE human_runtime_intents SET state='complete',result_json=? WHERE session_key=? AND idempotency_key=? AND state='pending'")
       .run(json, a.sessionKey, key);
   }
-  claim(a: HumanRuntimeAuthority, input: Parameters<HumanRuntimeStore["claim"]>[1]) {
-    if (this.db.prepare("SELECT 1 FROM schema_migrations WHERE version=61").get()) {
-      throw new ReservationError("claim_stale", "Legacy reservations are retired.");
-    }
+  claim(a: HumanRuntimeAuthority, input: {
+    projectId: string; worktreePath: string; reason: string; key: string; fingerprint: string; ttlSeconds: number;
+  }) {
     return this.db.transaction(() => {
       const now = new Date().toISOString();
       const maximum = Math.min(Date.parse(a.deadline), Date.parse(now) + 8 * 3600_000);
@@ -57,8 +82,6 @@ export class HumanRuntimeQueries implements HumanRuntimeStore {
       if ((this.db.prepare("SELECT count(*) n FROM human_runtime_leases").get() as {n:number}).n >= HUMAN_RUNTIME_LIMITS.leases) {
         throw new ScopedRuntimeError("capacity", "Runtime lease capacity is exhausted.");
       }
-      // The store owns the existing expiry transition and audit for both lease kinds.
-      this.expireReservations(input.projectId);
       if (this.db.prepare("SELECT 1 FROM reservations WHERE project_id=? AND released_at IS NULL").get(input.projectId)) {
         throw new ReservationError("claim_conflict", "The project already has an active claim.");
       }
@@ -83,30 +106,6 @@ export class HumanRuntimeQueries implements HumanRuntimeStore {
       released: row.released_at != null, fingerprint: row.fingerprint,
       authority: { principalId: row.human_principal_id, sessionKey: row.session_key, evidenceKey: row.evidence_key, generation: row.generation,
         membershipRevision: row.membership_revision, permissions: JSON.parse(row.permissions_json), deadline: row.session_deadline } };
-  }
-  renew(id: string, expiresAt: string) {
-    if (this.db.prepare("SELECT 1 FROM schema_migrations WHERE version=61").get()) {
-      throw new ReservationError("claim_stale", "Legacy reservations are retired.");
-    }
-    return this.db.transaction(() => {
-      const changed = this.db.prepare("UPDATE human_runtime_leases SET expires_at=? WHERE reservation_id=? AND expires_at>? AND maximum_expires_at>=?")
-        .run(expiresAt, id, new Date().toISOString(), expiresAt);
-      if (changed.changes !== 1) throw new ScopedRuntimeError("claim_stale", "The claim is stale, expired, or no longer active.");
-      const reservation = this.lease(id)!.reservation;
-      this.audit(reservation.projectId, "human.claim_renewed", reservation.owner, {reservationId:id,expiresAt});
-      return reservation;
-    }).immediate();
-  }
-  release(id: string, actor: string): void {
-    if (this.db.prepare("SELECT 1 FROM schema_migrations WHERE version=61").get()) {
-      throw new ReservationError("claim_stale", "Legacy reservations are retired.");
-    }
-    this.db.transaction(() => {
-      const lease = this.lease(id);
-      this.db.prepare("UPDATE reservations SET released_at=?,released_by=? WHERE id=? AND provider_bound=1 AND released_at IS NULL")
-        .run(new Date().toISOString(), actor, id);
-      if (lease) this.audit(lease.reservation.projectId, "human.claim_released", actor, {reservationId:id});
-    }).immediate();
   }
   private audit(projectId: string, event: string, actor: string, details: unknown) {
     this.db.prepare("INSERT INTO audit_events(project_id,event_type,actor,details_json,created_at) VALUES(?,?,?,?,?)")

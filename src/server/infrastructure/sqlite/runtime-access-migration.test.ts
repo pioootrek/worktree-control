@@ -12,13 +12,13 @@ import { finishBackupHandoff } from "@/server/modules/backups";
 import { leaseTokenHash } from "@/server/modules/lifecycle";
 import { legacyAgentTokens } from "@/server/legacy-agent-token-fixture";
 import { syntheticRuntimeAuthority } from "@/server/scoped-runtime-authority-fixture";
-import type { RuntimeCredentialScope } from "@/shared/contracts/runtime-access";
+import type { RuntimeCredentialScope } from "./fixtures/runtime-access-queries";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
 import { runtimeAccessChecksum, runtimeAccessMigration } from "./runtime-access-migration";
 import { WITHOUT_AUTHENTICATION_PROVIDER_STORAGE, rewindProviderSessionHistory } from "./fixtures/schema-rewind";
-import { addLegacyReservation, addRegistration } from "../../../../tests/support/stored-state";
+import { addLegacyReservation, addRegistration, runtimeAccess } from "../../../../tests/support/stored-state";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -105,6 +105,21 @@ describe("runtime access migration 36", () => {
     expect(() => new SqliteStateStore(f.path)).toThrow(/lease binding/);
   });
 
+  it("deletes delegations and scopes with the registration", () => {
+    const root = mkdtempSync(join(tmpdir(), "runtime-access-removal-")); roots.push(root);
+    const store = new SqliteStateStore(join(root, "state.sqlite3"));
+    try {
+      const project = addRegistration(store, { name: "Removed", repositoryPath: "/code/removed", port: 3502, executable: "node", args: [] });
+      const authority = syntheticRuntimeAuthority(store), agent = authority.agent();
+      authority.delegate({ principalId: agent.id, projectId: project.id, actions: ["projects:read"], expectedRevision: 0 });
+      const issued = authority.issue({ principalId: agent.id, label: "scoped", projects: [{ projectId: project.id, actions: ["projects:read"] }] });
+      expect(runtimeAccess(store).listRuntimeCredentialScopes(issued.credential.id)).toEqual(issued.scopes);
+      store.removeProject(project.id, "test");
+      expect(runtimeAccess(store).getRuntimeDelegation(agent.id, project.id)).toBeNull();
+      expect(runtimeAccess(store).listRuntimeCredentialScopes(issued.credential.id)).toEqual([]);
+    } finally { store.close(); }
+  });
+
   it("restores scope rows without reviving the credentials a full restore revokes", async () => {
     const f = fixture();
     const backup = join(f.root, "backup");
@@ -128,10 +143,10 @@ describe("runtime access migration 36", () => {
     const restored = new SqliteStateStore(path);
     try {
       expect(()=>finishBackupHandoff(path, { authentication: restored.getAuthenticationPolicy() } as unknown as Parameters<typeof finishBackupHandoff>[1], restored)).toThrow(/security_fence/);
-      expect(restored.getRuntimeDelegation(f.agent.id, f.project.id)).toMatchObject({ sponsorId, actions: ["projects:read"] });
+      expect(runtimeAccess(restored).getRuntimeDelegation(f.agent.id, f.project.id)).toMatchObject({ sponsorId, actions: ["projects:read"] });
       const credentialId = scopedToken.split("_")[1]!;
       expect(restored.getCredentialForAuthentication(credentialId)).toMatchObject({ status: "revoked", revokedAt: expect.any(String) });
-      expect(restored.listRuntimeCredentialScopes(credentialId)).toEqual(scopes);
+      expect(runtimeAccess(restored).listRuntimeCredentialScopes(credentialId)).toEqual(scopes);
     } finally { restored.close(); }
   });
 });

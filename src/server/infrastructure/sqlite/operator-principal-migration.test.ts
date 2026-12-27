@@ -4,11 +4,11 @@ import { readFileSync } from "node:fs";
 import type Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND, OPERATOR_PROVENANCE_METHODS } from "@/shared/contracts/operator-provenance";
-import type { KnowledgeRoleBinding } from "@/shared/contracts/authorization";
-import { ReservedOperatorPrincipalError, type CredentialAuthenticationRecord, type KnowledgeProjectGrant, type Principal } from "@/server/modules/identity";
+import { ReservedOperatorPrincipalError, type CredentialAuthenticationRecord, type Principal } from "@/server/modules/identity";
 import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { validateDatabase } from "./database-validation";
-import { HumanAccountQueries } from "./human-account-queries";
+import { HumanAccountQueries } from "./fixtures/human-account-queries";
+import { KnowledgeAuthorityQueries, type KnowledgeProjectGrant, type KnowledgeRoleBinding } from "./fixtures/knowledge-authority-queries";
 import { IdentityQueries } from "./identity-queries";
 import { SUPPORTED_SCHEMA_VERSION, schemaTarget } from "./migration-registry";
 import { initializeSchema } from "./migrations";
@@ -415,7 +415,7 @@ describe("schema step 56: the reserved operator author", () => {
   it("refuses the reserved author in every account writer before anything is written, and never returns it as an account", () => {
     const database = at();
     database.pragma("foreign_keys=ON");
-    const identity = new IdentityQueries(database), humans = new HumanAccountQueries(database);
+    const identity = new KnowledgeAuthorityQueries(database), humans = new HumanAccountQueries(database);
     const audit = () => database.prepare("SELECT count(*) FROM controller_audit_events").pluck().get();
     const before = { principals: principals(database), audit: audit() };
     expect(identity.getPrincipal("operator")).toBeNull();

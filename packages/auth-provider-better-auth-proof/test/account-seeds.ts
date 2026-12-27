@@ -4,11 +4,11 @@ import { openStoreAt49 } from "@/server/infrastructure/sqlite/fixtures/released-
 import { upgradeFixture } from "@/server/infrastructure/sqlite/fixtures/protected-security";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import { OPERATOR_PRINCIPAL_ID, type CredentialAuthenticatedPrincipal, type KnowledgeProject } from "@/server/modules/identity";
-import { humanAccounts } from "../../../tests/support/stored-state";
+import { humanAccounts, knowledgeAuthority } from "../../../tests/support/stored-state";
 
 /**
  * Synthetic schema-58 account seeds for the provider proofs (D3-1a). Test
- * only: they write rows through the store's own writers, never through an
+ * only: they write rows through store or fixture writers, never through an
  * owner session or an owner row, and they grant nothing implicitly. A human comes from the account.create
  * writer, attributed to the reserved local operator; machine credentials are
  * synthetic rows in the product's token format. Call them inside an admitted
@@ -77,7 +77,7 @@ export function seedProjectRole(store: SqliteStateStore, accountId: string, proj
 
 /** An agent's legacy Knowledge grant (agents keep the stored grant model until their cut). */
 export function seedAgentKnowledgeGrant(store: SqliteStateStore, principalId: string, projectId: string, permissions: string[], revoked = false): void {
-  store.saveKnowledgeProjectGrant({ principalId, projectId, permissions: permissions as never, revokedAt: revoked ? now() : null }, "fixture");
+  knowledgeAuthority(store).saveKnowledgeProjectGrant({ principalId, projectId, permissions: permissions as never, revokedAt: revoked ? now() : null }, "fixture");
 }
 
 /**
@@ -96,9 +96,9 @@ export function seedHumanKnowledge(store: SqliteStateStore, principalId: string,
 
 /** Tombstones an agent's legacy Knowledge grant, keeping its permissions as history. */
 export function revokeAgentKnowledgeGrant(store: SqliteStateStore, principalId: string, projectId: string): void {
-  const grant = store.getKnowledgeProjectGrant(principalId, projectId);
+  const grant = knowledgeAuthority(store).getKnowledgeProjectGrant(principalId, projectId);
   if (!grant || grant.revokedAt !== null) throw new Error("Seeded grant was not active.");
-  store.saveKnowledgeProjectGrant({ ...grant, revokedAt: now() }, "fixture");
+  knowledgeAuthority(store).saveKnowledgeProjectGrant({ ...grant, revokedAt: now() }, "fixture");
 }
 
 /**

@@ -1,6 +1,4 @@
-export { ScopedRuntimeError } from "./runtime-errors";
-
-export { HUMAN_RUNTIME_LIMITS, type HumanRuntimeStore, type HumanRuntimeLease, type HumanRuntimeIntent } from "./human-runtime-store";
+export { HUMAN_RUNTIME_LIMITS } from "./human-runtime-store";
 
 export {
   RuntimeEffects, RUNTIME_METRICS_ROW_LIMIT,
