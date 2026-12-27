@@ -162,8 +162,8 @@ export function createKnowledgeAcceptance(ctx) {
 
   /**
    * The legacy surfaces after the D3-3b cutover, for one authenticated caller. Each of the 37 operations is the fixed
-   * 404 of the retired /api/knowledge route and an unknown tool on the legacy /mcp session, which lists no Knowledge
-   * tool. The session's own tools/list is the positive control: the caller holds a working legacy session, so an
+   * 404 of the retired /api/knowledge route and an unknown tool on the legacy /mcp session, which lists no tool
+   * since D3-12. The session's ping and its tools/list are the positive control: the caller holds a working legacy session, so an
    * unknown tool is the retired name and not the credential. The three lifecycle names are sent with the project's
    * current revision and a key, the input that would have archived, restored or linked before D3-3b: the project
    * keeps its status and revision, no legacy idempotency record is retained, and nothing is written.
@@ -172,9 +172,8 @@ export function createKnowledgeAcceptance(ctx) {
   async function legacySurface(label, { client, call, authority, projectId }) {
     const before = knowledgeState(), project = projectRow(projectId);
     assert.equal(project?.status, "active", `${label}: the probes' project is active`);
-    const tools = (await client.listTools()).tools.map(tool => tool.name);
-    assert(tools.length > 0, `${label}: the legacy session lists its tools`);
-    assert.deepEqual(tools.filter(name => name.startsWith("knowledge_")), [], `${label}: the legacy session lists no Knowledge tool`);
+    assert.deepEqual(await client.ping(), {}, `${label}: the legacy session answers`);
+    assert.deepEqual((await client.listTools()).tools, [], `${label}: the legacy session lists no tool`);
     const key = "installed-legacy-retired-lifecycle";
     for (const name of RETIRED_LEGACY_KNOWLEDGE) {
       const input = LEGACY_PROJECT_LIFECYCLE.includes(name) ? { projectId, idempotencyKey: key, expectedRevision: project.revision,
@@ -188,7 +187,7 @@ export function createKnowledgeAcceptance(ctx) {
     assert.equal(legacyRecords(key), 0, `${label}: no legacy idempotency record was retained`);
     assert.deepEqual(knowledgeState(), before, `${label}: the legacy probes wrote nothing`);
     evidence.legacy.push({ label, authority, retired: RETIRED_LEGACY_KNOWLEDGE.length, http: "404 not_found (retired route)", mcp: "unknown tool (-32602)",
-      listed: 0, positiveControl: "the legacy session's tools/list; the lifecycle names with the current revision left the project unchanged", written: false });
+      listed: 0, positiveControl: "the legacy session's ping and tools/list; the lifecycle names with the current revision left the project unchanged", written: false });
   }
 
   // D3-2c attachments ------------------------------------------------------------------------------------------------

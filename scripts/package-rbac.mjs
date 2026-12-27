@@ -1882,7 +1882,8 @@ const REMOVED_LEGACY_TOOLS = ["get_identity", "list_projects", "get_project_stat
   "claim_force_release", "runtime_force_stop",
   "run_test", "get_test_run", "get_test_run_status", "get_test_run_summary", "get_test_run_logs", "cancel_test_run", "list_test_runs", "get_test_metrics",
   "compare_test_runs", "get_test_queue", "wait_for_status_change",
-  "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export", "dev_vault"];
+  "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export", "dev_vault",
+  "submit_remote_verification", "get_remote_verification", "get_remote_verification_logs", "cancel_remote_verification"];
 async function legacyProjectReadsRemoved(label, client, { installation }) {
   const names = (await client.listTools()).tools.map(tool => tool.name);
   const registrationId = observe(db => db.prepare("SELECT id FROM projects ORDER BY id LIMIT 1").get())?.id ?? MISSING_TOKEN;

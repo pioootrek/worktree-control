@@ -887,8 +887,8 @@ async function main() {
     check(error?.category === "invalid_request" && error.reason === "invalid_project_wait", "Installed projects wait did not refuse a timeout over 20 s as invalid_project_wait.");
   });
   // The legacy /mcp session no longer serves identity, project reads, claims, runtime operations, test runs, their
-  // wait and the test queue, storage, logs, capacity and Godot Web (D3-8a) or the DEV Vault (D3-9). This installation
-  // configures no remote verification, so no tool and no resource is left.
+  // wait and the test queue, storage, logs, capacity and Godot Web (D3-8a), the DEV Vault (D3-9)
+  // or remote verification (D3-12): no tool and no resource is left.
   await step("legacy-mcp-project-reads-removed", async () => {
     const { McpError } = await import(pathToFileURL(join(packageRoot, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm", "types.js")));
     const removed = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees",
@@ -898,7 +898,8 @@ async function main() {
       "list_test_environment_profiles", "save_test_environment_profile", "delete_test_environment_profile", "assign_test_preset_profile", "set_test_preset_timeout",
       "run_test", "get_test_run", "get_test_run_status", "get_test_run_summary", "get_test_run_logs", "cancel_test_run", "list_test_runs", "get_test_metrics",
       "compare_test_runs", "get_test_queue", "wait_for_status_change",
-      "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export", "dev_vault"];
+      "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export", "dev_vault",
+      "submit_remote_verification", "get_remote_verification", "get_remote_verification_logs", "cancel_remote_verification"];
     const tools = (await client.listTools()).tools.map(({ name }) => name);
     for (const name of removed) {
       check(!tools.includes(name), `Removed legacy MCP tool is still listed: ${name}`);
