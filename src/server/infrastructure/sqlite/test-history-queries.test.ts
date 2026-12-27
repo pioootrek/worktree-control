@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { createControllerServer } from "@/server/http-server";
 import type { IdentityService } from "@/server/modules/identity";
 import { emptyRunResources, emptyTelemetry, VerificationHistoryService } from "@/server/modules/verification";

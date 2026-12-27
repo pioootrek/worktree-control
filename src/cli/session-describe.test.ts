@@ -9,7 +9,6 @@ import { createServer } from "node:http";
 import { createBoundaryDriver } from "../server/modules/operations/http-boundary-driver";
 import { createRemoteVerificationServer } from "../server/transports/remote-verification-http";
 import { createMcpControllerServer } from "../server/mcp-http-server";
-import { IdentityService } from "../server/modules/identity";
 import type { AddressInfo } from "node:net";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";

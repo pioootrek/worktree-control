@@ -9,7 +9,7 @@ import { ProcessManager } from "@/server/process-manager";
 import { createOperationsMcp } from "@/server/transports/operations-mcp";
 import { AuthenticationService } from "@/server/modules/authentication";
 import type { ProofFaultInjection } from "../src/index";
-import { cleanupStrictRoots, closeStrictProof, gate, pauseProvisioning, sleep, strictProof, type StrictProof } from "./strict-fixture";
+import { cleanupStrictRoots, closeStrictProof, gate, pauseProvisioning, strictProof, type StrictProof } from "./strict-fixture";
 import { exchange } from "./server-request";
 
 afterEach(cleanupStrictRoots);

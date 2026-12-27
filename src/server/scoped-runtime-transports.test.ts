@@ -9,18 +9,14 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { RuntimeSnapshot, Worktree } from "@/shared/contracts";
 import type { RuntimeAction } from "@/shared/contracts/runtime-access";
 import { IDENTITY_REMOVED, removedCommandRefusal } from "../cli/help";
-import { ControlService } from "./control-service";
-import type { GitWorktreeReader } from "./git-worktrees";
 import { createControllerServer } from "./http-server";
 import { AuthenticationService } from "./modules/authentication";
 import { IdentityService } from "./modules/identity";
 import { legacyAgentTokens } from "./legacy-agent-token-fixture";
 import { RuntimeAccessDenied, ScopedRuntimeError } from "./modules/runtime";
 import { resolveAppPaths } from "./paths";
-import type { ProcessManager } from "./process-manager";
 import { syntheticRuntimeAuthority } from "./scoped-runtime-authority-fixture";
 import { SqliteStateStore } from "./sqlite-store";
 

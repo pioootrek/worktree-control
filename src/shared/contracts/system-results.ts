@@ -19,8 +19,6 @@ import {
 
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 const code = z.string().regex(/^[a-z][a-z0-9_]{0,63}$/);
-/** Closed enumerations that the producer spells with hyphens. */
-const label = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const amount = z.number().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const instant = z.string().max(32).regex(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/)
