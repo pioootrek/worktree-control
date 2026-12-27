@@ -482,7 +482,29 @@ Worktree Control is already running (PID ...)
 
 Stop the foreground controller before starting the service, or stop the service
 before using foreground mode. Do not delete the lock while the reported PID is
-alive.
+alive and belongs to Worktree Control. `ps -p PID -o command` shows whose it is.
+
+### The controller does not start after a loss of power
+
+```text
+Ownership lock is incomplete or unrecognized. Inspect it before removal.
+```
+
+Version 0.2.0 and earlier can leave an empty lock when the power fails shortly
+after a start. They can also take an unrelated process that got the old PID for
+a running controller: `Worktree Control is already running (PID …)`. Later
+versions start over an empty lock, and over one that names their own PID, when
+it is from before the last boot. On Linux their own locks cannot be mistaken for
+another process. A lock of 0.2.0, or any lock on macOS, whose PID belongs to an
+unrelated process still needs you once. Make sure that no controller
+runs, stop the service, and remove `controller.lock` from the state directory
+and `state.sqlite3.owner.lock` from the data directory. Leave the database and
+all other files in place, and start again.
+
+A crash in the short moment of taking a lock can leave an empty directory
+`controller.lock.acquiring` or `state.sqlite3.owner.lock.acquiring`. The message
+`Ownership acquisition is in progress or was interrupted` then names it. When no
+controller and no offline command runs, remove that directory with `rmdir`.
 
 ### The service is installed but does not start
 
