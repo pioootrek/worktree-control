@@ -234,6 +234,11 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 - On a narrow screen, pressing the browser's Back button before a Knowledge
   record has finished loading returns keyboard focus to the record's link in
   the list, instead of losing it.
+- **The controller starts again after a loss of power.** Power lost shortly after
+  a start could leave an empty ownership lock, and every later start refused
+  until somebody removed it by hand. On Linux, an unrelated process that got the
+  controller's old PID after a reboot no longer counts as a running controller.
+  See [troubleshooting](docs/user-service.md#the-controller-does-not-start-after-a-loss-of-power).
 
 ### Known issues
 
