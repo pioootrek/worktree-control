@@ -1,12 +1,24 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync, lstatSync, rmdirSync } from "node:fs";
-import { privateDirectory, privateFile } from "./private-storage";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, readlinkSync, renameSync, rmSync, unlinkSync, writeFileSync, lstatSync, rmdirSync } from "node:fs";
+import { uptime } from "node:os";
+import { privateDirectory, privateFile, syncDirectory } from "./private-storage";
+import { parseProcessStat } from "./resource-monitor";
 import { dirname } from "node:path";
+
+/** Which process a PID named when it was recorded. Linux only; a PID alone is handed out again, above all after a reboot. */
+interface ProcessIdentity {
+  bootId: string;
+  /** A PID and its start time mean something only inside this namespace. */
+  pidNamespace: string;
+  startTicks: number;
+}
 
 interface LockRecord {
   pid: number;
   token: string;
   startedAt: string;
+  /** Absent in the record of an earlier release and outside Linux. */
+  process?: ProcessIdentity;
 }
 
 export interface ControllerLock {
@@ -22,7 +34,25 @@ export class ControllerAlreadyRunningError extends Error {
 
 export function acquireControllerLock(path: string): ControllerLock {
   privateDirectory(dirname(path));
-  return withAcquisition(path, () => acquireLock(path));
+  const identity = ownIdentity();
+  const record: LockRecord = { pid: process.pid, token: randomUUID(), startedAt: new Date().toISOString(), ...(identity ? { process: identity } : {}) };
+  // Durable before it gets the lock's name, so a loss of power leaves a complete lock or none.
+  // Written outside the guard: a synchronization in there would make the guard itself durable.
+  const prepared = `${path}.${record.token}.new`;
+  try {
+    const descriptor = openSync(prepared, "wx", 0o600);
+    try { writeFileSync(descriptor, `${JSON.stringify(record)}\n`, "utf8"); fsyncSync(descriptor); } finally { closeSync(descriptor); }
+    withAcquisition(path, () => {
+      refuseLiveOwner(path);
+      renameSync(prepared, path);
+    });
+  } catch (error) {
+    try { rmSync(prepared, { force: true }); } catch { /* Preserve the original failure. */ }
+    throw error;
+  }
+  const lock = issue(path, record.token);
+  try { syncDirectory(dirname(path)); } catch (error) { lock.release(); throw error; }
+  return lock;
 }
 
 /** Serializes publication and stale replacement; an abandoned guard requires operator inspection. */
@@ -35,53 +65,65 @@ function withAcquisition<T>(path: string, operation: () => T): T {
   try { return operation(); } finally { rmdirSync(guard); }
 }
 
-function acquireLock(path: string): ControllerLock {
-  privateDirectory(dirname(path));
-  const record: LockRecord = {
-    pid: process.pid,
-    token: randomUUID(),
-    startedAt: new Date().toISOString(),
-  };
-
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      const descriptor = openSync(path, "wx", 0o600);
+function issue(path: string, token: string): ControllerLock {
+  let released = false;
+  return {
+    release() {
+      if (released) return;
+      released = true;
       try {
-        writeFileSync(descriptor, `${JSON.stringify(record)}\n`, "utf8");
+        if (readLock(path)?.token === token) unlinkSync(path);
       } catch (error) {
-        unlinkSync(path);
-        throw error;
-      } finally {
-        closeSync(descriptor);
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
-      let released = false;
-      return {
-        release() {
-          if (released) return;
-          released = true;
-          try {
-            const current = readLock(path);
-            if (current?.token === record.token) unlinkSync(path);
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-          }
-        },
-      };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const current = readLock(path);
-      if (!current) throw new Error("Ownership lock is incomplete or unrecognized. Inspect it before removal.");
-      if (processExists(current.pid)) {
-        throw new ControllerAlreadyRunningError(current.pid);
-      }
-      try {
-        unlinkSync(path);
-      } catch (unlinkError) {
-        if ((unlinkError as NodeJS.ErrnoException).code !== "ENOENT") throw unlinkError;
-      }
+    },
+  };
+}
+
+/** Under the guard: returns when `path` is free or its lock is certainly left over, and throws otherwise. */
+function refuseLiveOwner(path: string): void {
+  let stat;
+  try { stat = lstatSync(path); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  const current = readLock(path);
+  if (current) {
+    if (ownerAlive(current)) throw new ControllerAlreadyRunningError(current.pid);
+    return;
+  }
+  // Earlier releases did not synchronize the lock: after a loss of power it can be there without its content.
+  // Nothing that ran before this boot still owns anything.
+  if (/^\0*$/.test(readFileSync(path, "utf8")) && stat.mtimeMs < Date.now() - uptime() * 1000) return;
+  throw new Error("Ownership lock is incomplete or unrecognized. Inspect it before removal.");
+}
+
+function ownerAlive(record: LockRecord): boolean {
+  const here = ownIdentity(), there = record.process;
+  if (here && there) {
+    if (there.bootId !== here.bootId) return false;
+    if (there.pidNamespace === here.pidNamespace) {
+      const startTicks = processStartTicks(record.pid);
+      if (startTicks !== null) return startTicks === there.startTicks;
     }
   }
-  throw new Error("Could not acquire the Worktree Control controller lock.");
+  // Outside Linux, a record with this PID from before this process is the lock of its dead predecessor.
+  if (!here && record.pid === process.pid && Date.parse(record.startedAt) < performance.timeOrigin) return false;
+  return processExists(record.pid);
+}
+
+function ownIdentity(): ProcessIdentity | null {
+  if (process.platform !== "linux") return null;
+  try {
+    const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    const pidNamespace = readlinkSync("/proc/self/ns/pid");
+    const startTicks = processStartTicks(process.pid);
+    return bootId && pidNamespace && startTicks !== null ? { bootId, pidNamespace, startTicks } : null;
+  } catch { return null; }
+}
+
+function processStartTicks(pid: number): number | null {
+  try { return parseProcessStat(readFileSync(`/proc/${pid}/stat`, "utf8"))?.startTicks ?? null; } catch { return null; }
 }
 
 function readLock(path: string): LockRecord | null {
@@ -100,11 +142,16 @@ function parseLock(value: string): LockRecord | null {
   try {
     const parsed = JSON.parse(value) as Partial<LockRecord>;
     return typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0 && typeof parsed.token === "string" && parsed.token.length > 0 && typeof parsed.startedAt === "string"
-      ? parsed as LockRecord
+      ? { pid: parsed.pid, token: parsed.token, startedAt: parsed.startedAt, ...(isIdentity(parsed.process) ? { process: parsed.process } : {}) }
       : null;
   } catch {
     return null;
   }
+}
+
+function isIdentity(value: unknown): value is ProcessIdentity {
+  const identity = value as Partial<ProcessIdentity> | null | undefined;
+  return typeof identity?.bootId === "string" && typeof identity.pidNamespace === "string" && Number.isSafeInteger(identity.startTicks);
 }
 
 function processExists(pid: number): boolean {
