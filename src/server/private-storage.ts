@@ -3,8 +3,13 @@ import { accessSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fs
 import { dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
 
 function owned(uid: number): boolean { return !process.getuid || uid === process.getuid(); }
-function unsafe(): never {
-  throw new Error("Unsafe data path or permissions. Use a private directory owned by the current user; inspect aliases and ownership before retrying.");
+/** `at` names the directory to correct. */
+function unsafe(at?: string): never {
+  throw new Error(`Unsafe data path or permissions${at ? ` at ${at}` : ""}. Use a private directory owned by the current user; inspect aliases and ownership before retrying.`);
+}
+/** Whoever can write to an ancestor can replace everything below it. */
+function writableAncestor(at: string): never {
+  throw new Error(`Unsafe data path or permissions: group or others can write to ${at}. Remove that permission (chmod go-w) before retrying.`);
 }
 
 /** Validate a CLI destination before opening SQLite or changing a service definition. No writes. */
@@ -20,7 +25,7 @@ export function validatePrivateDirectory(input: string): void {
   const canonical = realpathSync(ancestor);
   assertAncestors(canonical);
   const stat = lstatSync(canonical);
-  if (!stat.isDirectory() || (ancestor === absolute && (!owned(stat.uid) || (stat.mode & 0o077)))) unsafe();
+  if (!stat.isDirectory() || (ancestor === absolute && (!owned(stat.uid) || (stat.mode & 0o077)))) unsafe(canonical);
   accessSync(canonical, constants.W_OK | constants.X_OK);
 }
 
@@ -50,16 +55,16 @@ export function privateDirectory(input: string): string {
   const canonical = realpathSync(absolute);
   assertAncestors(canonical);
   const stat = lstatSync(canonical);
-  if (!stat.isDirectory() || !owned(stat.uid) || (stat.mode & 0o077)) unsafe();
+  if (!stat.isDirectory() || !owned(stat.uid) || (stat.mode & 0o077)) unsafe(canonical);
   return canonical;
 }
 
 function assertAncestors(path: string): void {
   for (let current = path; ; current = dirname(current)) {
     const stat = lstatSync(current);
-    if (!stat.isDirectory()) unsafe();
+    if (!stat.isDirectory()) unsafe(current);
     // System temporary directories are sticky; their individual data directories must be private.
-    if ((stat.mode & 0o022) && !(stat.mode & 0o1000)) unsafe();
+    if ((stat.mode & 0o022) && !(stat.mode & 0o1000)) writableAncestor(current);
     if (current === parse(current).root) break;
   }
 }
