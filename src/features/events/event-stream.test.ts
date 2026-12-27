@@ -157,6 +157,81 @@ describe("event stream", () => {
     events.close();
   });
 
+  const refused = (reason: string, retry: string) => new Response(
+    JSON.stringify({ error: { category: "unavailable", status: 503, reason, retry, effect: null } }),
+    { status: 503, headers: { "Content-Type": "application/json; charset=utf-8" } });
+
+  it("asks a controller that cannot use its data for now again every few seconds, and says why nothing is live", async () => {
+    vi.useFakeTimers();
+    for (let attempt = 0; attempt < 6; attempt++) fetcher.mockResolvedValueOnce(refused("database_unavailable", "retry"));
+    fetcher.mockResolvedValue(held(READY).response);
+    const events = subscribe();
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(fetcher).toHaveBeenCalledTimes(6);
+    expect(events.onLost.mock.calls).toEqual(Array(6).fill(["data"]));
+    expect(events.onReady).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(events.onReady).toHaveBeenCalledOnce();
+    events.close();
+  });
+
+  it.each([["database_unavailable", "none"], ["temporarily_unavailable", "retry"]])("asks slowly after %s with retry %s", async (reason, retry) => {
+    vi.useFakeTimers();
+    fetcher.mockResolvedValueOnce(refused(reason, retry)).mockResolvedValue(held(READY).response);
+    const events = subscribe();
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(events.onLost.mock.calls).toEqual([["connection"]]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(events.onReady).toHaveBeenCalledOnce();
+    events.close();
+  });
+
+  it("does not wait for a refusal whose body never ends", async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn();
+    fetcher.mockResolvedValue(new Response(new ReadableStream({ cancel }), { status: 503, headers: { "Content-Type": "application/json" } }));
+    const events = subscribe();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(events.onLost.mock.calls).toEqual([["connection"]]);
+    expect(cancel).toHaveBeenCalledOnce();
+    events.close();
+  });
+
+  it("gives up a request that is never answered, reports it and sends another", async () => {
+    vi.useFakeTimers();
+    fetcher.mockImplementationOnce((_input, init) => new Promise((_resolve, reject) => {
+      init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason as Error), { once: true });
+    })).mockResolvedValue(held(READY).response);
+    const events = subscribe();
+    await vi.advanceTimersByTimeAsync(SILENT_STREAM_LIMIT_MS - 1);
+    expect(fetcher).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(events.onLost.mock.calls).toEqual([["connection"]]);
+    expect(events.onReady).toHaveBeenCalledOnce();
+    events.close();
+  });
+
+  it("keeps the next stream when an abandoned request is answered late", async () => {
+    vi.useFakeTimers();
+    const late = deferred<Response>();
+    const next = held(READY);
+    fetcher.mockImplementationOnce(() => late.promise).mockResolvedValue(next.response);
+    const { page, show } = fakePage();
+    const events = subscribe({ page });
+    show(true);
+    await vi.advanceTimersByTimeAsync(HIDDEN_STREAM_LIMIT_MS);
+    show(false);
+    late.resolve(held(READY).response);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(events.onReady).toHaveBeenCalledOnce();
+    // The first request's limit passes; the stream that replaced it goes on.
+    await vi.advanceTimersByTimeAsync(SILENT_STREAM_LIMIT_MS - 1);
+    expect(next.cancel).not.toHaveBeenCalled();
+    expect(events.onLost).not.toHaveBeenCalled();
+    events.close();
+  });
+
   it("gives up a stream without a heartbeat, reports it and opens another", async () => {
     vi.useFakeTimers();
     const first = held(READY);

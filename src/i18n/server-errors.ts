@@ -1,6 +1,10 @@
 import type { Locale } from "./messages";
 
 const exactEnglish = new Map<string, string>([
+  ["Token instalacji już istnieje. Użyj auth token rotate, aby go wymienić.", "An installation token already exists. Use auth token rotate to replace it."],
+  ["Brak tokena instalacji. Użyj auth token generate.", "There is no installation token. Use auth token generate."],
+  ["Tryb token wymaga tokena instalacji. Użyj auth token generate.", "Token mode requires an installation token. Use auth token generate."],
+  ["Dostępne tryby: open, token, better-auth.", "Available modes: open, token, better-auth."],
   ["Nazwa projektu jest wymagana.", "Project name is required."],
   ["Właściciel został już zainicjalizowany.", "The owner has already been initialized."],
   ["Port musi być liczbą od 1024 do 65535.", "Port must be an integer between 1024 and 65535."],
@@ -94,6 +98,8 @@ export function localizeServerMessage(message: string, locale: Locale): string {
   if (match) return `Cannot load scripts/worktree-control-presets.json (${match[1]}).`;
   match = message.match(/^Argumenty presetu testowego są niedozwolone \((not_allowed|too_many|unknown_flag|repeated_flag|missing_value|invalid_value|unsupported_package_manager)\)\.$/);
   if (match) return `Test preset arguments are not allowed (${match[1]}).`;
+  match = message.match(/^Tryb (open|token|better-auth) nie jest jeszcze egzekwowany przez ten kontroler\.$/);
+  if (match) return `This controller does not enforce ${match[1]} mode yet.`;
   match = message.match(/^Nieprawidłowe pole (.+)\.$/);
   if (match) return `Invalid ${match[1]} field.`;
   match = message.match(/^Wskaż plik: (.+)\.$/);

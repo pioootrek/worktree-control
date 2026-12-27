@@ -56,5 +56,7 @@ describe("server error localization", () => {
       .toBe("The worktrees of the repository could not be listed.");
     expect(localizeServerMessage("Nie udało się potwierdzić stanu co najmniej jednego worktree. Przyjęto bezpiecznie, że zawiera zmiany.", "en"))
       .toBe("The status of at least one worktree could not be confirmed. It is conservatively treated as having changes.");
+    expect(localizeServerMessage("Tryb better-auth nie jest jeszcze egzekwowany przez ten kontroler.", "en"))
+      .toBe("This controller does not enforce better-auth mode yet.");
   });
 });

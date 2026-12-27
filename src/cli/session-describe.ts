@@ -11,7 +11,7 @@ import { closeSync, openSync, readSync, writeSync } from "node:fs";
 import type { Readable } from "node:stream";
 import { z } from "zod";
 import { assertPrivateAdminSocket, COORDINATION_OPERATOR_HEADER, COORDINATION_SESSION_HEADER, requestAdminSocket, type AdminReplyHeaders, type AdminSocketReply } from "../server/admin-socket";
-import { acquireControllerLock, ControllerAlreadyRunningError, type ControllerLock } from "../server/controller-lock";
+import { ControllerAlreadyRunningError, type ControllerLock } from "../server/controller-lock";
 import { resolveAppPaths, type AppPaths } from "../server/paths";
 import { SecurityFenceError, UpgradeError } from "../server/infrastructure/sqlite";
 import { SqliteStateStore } from "../server/sqlite-store";
@@ -31,6 +31,8 @@ import { accountId as releasedAccountIdOf, authenticationModes, effectStates, er
   projectPermissions, retryDispositions, ROLE_LIST_LIMIT, type ProjectListResult, type ProjectStatusResult, type ProjectWorktreesResult,
   type PublicOperationError, type RegistrationFailure, type SessionDescription } from "../shared/contracts/operations";
 import { AUTH_CLI_ACTOR } from "./auth-management";
+import { acquireCommandLock } from "./command-lock";
+import { outOfSpace } from "./storage-space";
 import { AccountProviderInputError, isAccountProviderVerb, parseAccountProviderArguments, readAccountProviderInput, type AccountProviderSource } from "./account-provider-input";
 import { OperatorSessionFileError, readOperatorSession, type OperatorSessionFile } from "./coordination-file";
 import type { KnowledgeContentName } from "../shared/contracts/knowledge-content";
@@ -63,6 +65,9 @@ export class SessionDescribeError extends Error {
   constructor(readonly error: PublicOperationError) { super(`${error.category}: ${error.reason} (${error.retry})`); }
 }
 const localFailure = (reason: string) => new SessionDescribeError(publicError(new OperationError("unavailable", reason)));
+/** A command without a controller that could not start. A full disk has the reason and the retry the controller gives for it. */
+const unstarted = (error: unknown, reason: string, effect: "not_started" | null = null) => new SessionDescribeError(publicError(outOfSpace(error)
+  ? new OperationError("unavailable", "database_unavailable", { effect, retry: "retry" }) : new OperationError("unavailable", reason, { effect })));
 
 type OutputStream = {
   readonly destroyed: boolean;
@@ -573,9 +578,9 @@ async function refuseOffline(lock: ControllerLock, write: boolean): Promise<neve
 export async function runOnlineRead(read: Pick<LockFirstRead, "path" | "input" | "success" | "maxResponseBytes">, paths: AppPaths,
   write: (line: string) => void, timeoutMs = 15_000): Promise<void> {
   let lock: ControllerLock;
-  try { lock = acquireControllerLock(paths.controllerLockPath); }
+  try { lock = await acquireCommandLock(paths); }
   catch (error) {
-    if (!(error instanceof ControllerAlreadyRunningError)) throw localFailure("offline_lock_unavailable");
+    if (!(error instanceof ControllerAlreadyRunningError)) throw unstarted(error, "offline_lock_unavailable");
     // An operator inspecting cleanup or backups must still be able to act with a stale session file.
     const bound = read.path === "/api/operations/test_run.admin_inspect" || read.path.startsWith("/api/operations/backup.") ? undefined : true;
     const result = await requestLockOwner({ ...read, bound }, paths, timeoutMs);
@@ -628,9 +633,9 @@ async function runLockFirstRead(read: LockFirstRead, paths: AppPaths, write: (li
     catch { outputFailed = true; throw localFailure("output_unavailable"); }
   };
   let lock;
-  try { lock = acquireControllerLock(paths.controllerLockPath); }
+  try { lock = await acquireCommandLock(paths); }
   catch (error) {
-    if (!(error instanceof ControllerAlreadyRunningError)) throw localFailure("offline_lock_unavailable");
+    if (!(error instanceof ControllerAlreadyRunningError)) throw unstarted(error, "offline_lock_unavailable");
     emit(await requestLockOwner(read, paths, 15_000)); return;
   }
   await withOfflineRuntime(lock, paths, async runtime => {
@@ -681,7 +686,7 @@ export async function withOfflineRuntime<T>(lock: ControllerLock, paths: AppPath
   } catch (error) {
     if (error instanceof SessionDescribeError || error instanceof BackupHandoffPendingError
       || error instanceof SecurityFenceError || error instanceof UpgradeError) throw error;
-    throw localFailure("offline_unavailable");
+    throw unstarted(error, "offline_unavailable");
   } finally {
     git?.close?.();
     try { await closeOfflineStore(store, lock); }
@@ -1002,9 +1007,9 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
   if (key !== undefined && !/^[\x21-\x7e]*$/.test(key)) throw notSubmitted("invalid_request", "invalid_idempotency_key");
   const emit = (value: unknown) => { output.write(JSON.stringify(value, null, 2)); };
   let lock;
-  try { lock = acquireControllerLock(paths.controllerLockPath); }
+  try { lock = await acquireCommandLock(paths); }
   catch (error) {
-    if (!(error instanceof ControllerAlreadyRunningError)) throw notSubmitted("unavailable", "offline_lock_unavailable");
+    if (!(error instanceof ControllerAlreadyRunningError)) throw unstarted(error, "offline_lock_unavailable", "not_started");
     // The one operation that needs the lock itself: no controller serves it.
     if (operation === "backup.remote_rebind") throw notSubmitted("conflict", "backup_offline_required");
     let presented: OperatorSessionFile | null = null;
@@ -1084,7 +1089,8 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
   } catch (error) {
     if (error instanceof SessionDescribeError || error instanceof BackupHandoffPendingError
       || error instanceof SecurityFenceError || error instanceof UpgradeError) throw error;
-    throw localFailure("offline_unavailable");
+    // Only a store that did not open proves that nothing began.
+    throw store === null ? unstarted(error, "offline_unavailable") : localFailure("offline_unavailable");
   } finally {
     // The runner released every hold. A committed detach's targeted preview cleanup is awaited here; it never rejects.
     await projects?.settle();
@@ -1101,10 +1107,11 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
 export async function runLockOnlyOperation(operation: { write: boolean; offlineRequired: string; run: NonNullable<LockFirstMutation["offline"]> },
   paths: AppPaths, output: ThreadsCreateOutput): Promise<void> {
   let lock: ControllerLock;
-  try { lock = acquireControllerLock(paths.controllerLockPath); }
+  try { lock = await acquireCommandLock(paths); }
   catch (error) {
-    const [category, reason] = error instanceof ControllerAlreadyRunningError ? ["conflict", operation.offlineRequired] as const : ["unavailable", "offline_lock_unavailable"] as const;
-    throw new SessionDescribeError(publicError(new OperationError(category, reason, { effect: operation.write ? "not_started" : null })));
+    const effect = operation.write ? "not_started" : null;
+    if (!(error instanceof ControllerAlreadyRunningError)) throw unstarted(error, "offline_lock_unavailable", effect);
+    throw new SessionDescribeError(publicError(new OperationError("conflict", operation.offlineRequired, { effect })));
   }
   return runStorelessMutation(operation.run, paths, lock, output);
 }
@@ -1203,7 +1210,8 @@ async function runOfflineProviderMutation(mutation: LockFirstMutation, seams: Ac
     if (released.status !== "committed") throw new SessionDescribeError(released.error);
   } catch (error) {
     failure = { error: error instanceof SessionDescribeError || error instanceof BackupHandoffPendingError
-      || error instanceof SecurityFenceError || error instanceof UpgradeError ? error : localFailure("offline_unavailable") };
+      || error instanceof SecurityFenceError || error instanceof UpgradeError ? error
+      : store === null ? unstarted(error, "offline_unavailable") : localFailure("offline_unavailable") };
   }
   try {
     // The provider lifetime ends before the store it borrows from is closed.

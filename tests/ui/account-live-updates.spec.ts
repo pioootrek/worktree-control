@@ -134,6 +134,24 @@ test("a denied stream shows the authority that is left and keeps the session", a
   expect(fixture.errors).toEqual([]);
 });
 
+test("a stream refused because the controller cannot use its data keeps the view, says why and is back within seconds", async ({ page }) => {
+  const { fixture } = await mountTwoProjects(page, { clock: true });
+  fixture.events.refusal = publicError("unavailable", 503, "database_unavailable", "retry", null);
+  await endStreams(page);
+  await page.clock.runFor(1_000);
+  const notice = page.locator("[data-refresh-failure]");
+  await expect(notice).toHaveAttribute("data-refresh-failure", "dataUnavailable");
+  await expect(notice).toContainText(en("dashboard.refresh.dataUnavailable"));
+  await expect(strip(page)).toBeVisible();
+  await expect(accountSignIn(page)).toHaveCount(0);
+  await quiet(page);
+  fixture.events.refusal = null;
+  await page.clock.runFor(5_000);
+  await expect.poll(() => openStreams(page)).toBe(1);
+  await expect(notice).toHaveCount(0);
+  expect(fixture.errors).toEqual([]);
+});
+
 test("the open view goes when a changed role no longer allows it, within a minute and without an event", async ({ page }) => {
   const { fixture, reads } = await mountTwoProjects(page, { clock: true });
   await openView(page, "dashboard.navTests");
