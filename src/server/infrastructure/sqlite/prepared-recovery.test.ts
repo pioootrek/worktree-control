@@ -477,7 +477,10 @@ describe("a storage that ran out of space while its owner lives", () => {
     fillWitnessStorage(f, 2);
     expect(() => f.db.prepare(principal("tx-a")).run()).toThrowError(latched);
     vi.restoreAllMocks();
-    expect(() => read(f)).toThrowError(latched);
+    const started = performance.now();
+    for (let attempt = 0; attempt < 3; attempt += 1) expect(() => read(f)).toThrowError(latched);
+    // One wait for the reader alone would take the busy timeout of 3 s and hold up the whole controller.
+    expect(performance.now() - started).toBeLessThan(1_500);
     reading.return?.();
     other.close();
     regained(f, e0, "reader");

@@ -807,13 +807,15 @@ export class SecurityFence implements SqliteExecutionBoundary {
       if (!sameFile() || imageStamp(this.path) !== this.images || !visible.has(hash(this.readCurrent()))) throw new Error();
       let emptied = false;
       try {
+        // Every admission comes here while it is latched, so a reader that holds the WAL must not cost it the busy timeout.
+        this.database.pragma("busy_timeout = 0");
         const [result] = this.database.pragma("wal_checkpoint(TRUNCATE)") as { busy: number; log: number }[];
         emptied = result?.busy === 0 && result.log === 0;
       } catch (error) {
         // The driver's TypeError: a cursor of this connection is still open.
         const code = (error as { code?: unknown }).code;
         if (!(error instanceof TypeError) && !["SQLITE_FULL", "SQLITE_BUSY", "SQLITE_LOCKED"].includes(String(code))) throw error;
-      }
+      } finally { this.database.pragma("busy_timeout = 3000"); }
       // Only what the checkpoint itself may have changed is accounted for.
       this.images = imageStamp(this.path);
       if (!emptied) return false;
