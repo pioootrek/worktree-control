@@ -158,7 +158,7 @@ export function createKnowledgeAcceptance(ctx) {
 
   /**
    * The two former addresses of the Knowledge operations, for one authenticated caller. Each of the 37 operations is the
-   * fixed 404 of the retired /api/knowledge route and, as a tool call, the fixed 410 of the removed MCP address. The
+   * fixed 404 of the retired /api/knowledge route; a former tool call is the fixed 410 of the removed MCP address. The
    * same credential reads its session on /mcp/operations, so neither answer is about the credential. The three lifecycle
    * names are sent with the project's current revision and a key, the input that would have archived, restored or linked
    * before D3-3b: the project keeps its status and revision, no legacy idempotency record is retained, and nothing is
