@@ -3,14 +3,14 @@ import { mkdirSync, mkdtempSync, rmdirSync, rmSync, writeFileSync } from "node:f
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { acquireControllerLock, ControllerAlreadyRunningError } from "../server/controller-lock";
 import { resolveAppPaths } from "../server/paths";
 import { runAuthCommand } from "./auth-management";
 import { acquireCommandLock } from "./command-lock";
-import { runOnlineRead, runRoleCommand, SessionDescribeError } from "./session-describe";
-import * as space from "./storage-space";
+import { runAccountCommand, runOnlineRead, runRoleCommand, SessionDescribeError } from "./session-describe";
 
 vi.mock("node:fs", async original => ({ ...await original<typeof import("node:fs")>() }));
 
@@ -42,11 +42,11 @@ async function listen(paths: Paths, status = 200, body: unknown = {}): Promise<{
 /** The record of a lock another live process holds. */
 const heldElsewhere = (paths: Paths) => writeFileSync(paths.controllerLockPath,
   `${JSON.stringify({ pid: process.ppid, token: "another-owner", startedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
-/** From now on no lock record can be written. */
-function fillDisk() {
+/** From now on no lock record can be written, or only not the database's own, so that the store cannot open under the controller lock. */
+function fillDisk(from: "command" | "store" = "command") {
   const open = fs.openSync;
   vi.spyOn(fs, "openSync").mockImplementation((path, ...rest) => {
-    if (String(path).endsWith(".new")) throw Object.assign(new Error(`ENOSPC: no space left on device, open '${String(path)}'`), { code: "ENOSPC" });
+    if (String(path).endsWith(".new") && (from === "command" || String(path).includes(".owner.lock."))) throw Object.assign(new Error(`ENOSPC: no space left on device, open '${String(path)}'`), { code: "ENOSPC" });
     return open(path, ...rest);
   });
 }
@@ -129,15 +129,25 @@ describe("a command while the disk is full", () => {
     }
   });
 
-  it("`auth fence inspect` names the disk also when the failure lost its cause, and keeps the refusals that explain themselves", async () => {
+  it("says that a write did not begin when only the store found no room", async () => {
+    const paths = fixture(), directories = ["--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory], output = { write() {}, reportError() {} };
+    fillDisk("store");
+    expect(await refusal(runRoleCommand("admin-role", ["grant", "acc-1", "--expected-revision", "0", ...directories], output))).toEqual({ ...FULL, effect: "not_started" });
+    const input = new PassThrough();
+    input.end(JSON.stringify({ email: "owner@example.test", name: "Owner", password: "a long enough password" }));
+    expect(await refusal(runAccountCommand(["enroll", "acc-1", "--input-stdin", ...directories], output, 2_000, { input }))).toEqual({ ...FULL, effect: "not_started" });
+    expect(fs.existsSync(paths.controllerLockPath)).toBe(false);
+  });
+
+  it("`auth fence inspect` names the disk only when it caused the failure, and keeps every other refusal", async () => {
     const paths = fixture();
     writeFileSync(paths.databasePath, "not a database", { mode: 0o600 });
-    const inspect = async () => (await failure(runAuthCommand(["fence", "inspect"], paths, { write() {} }))) as Error & { code: string };
-    const full = vi.spyOn(space, "installationFull").mockReturnValue(false);
-    expect((await inspect()).code).toBe("security_fence_pending");
-    full.mockReturnValue(true);
-    expect((await inspect()).code).toBe("database_unavailable");
+    const inspect = async () => ((await failure(runAuthCommand(["fence", "inspect"], paths, { write() {} }))) as Error & { code: string }).code;
+    expect(await inspect()).toBe("security_fence_pending");
     const lock = acquireControllerLock(paths.controllerLockPath);
-    try { expect((await inspect()).code).toBe("security_fence_owner_running"); } finally { lock.release(); }
+    try { expect(await inspect()).toBe("security_fence_owner_running"); } finally { lock.release(); }
+    // After the controller lock the failure arrives as `security_fence_pending`, with the disk as its cause.
+    fillDisk("store");
+    expect(await inspect()).toBe("database_unavailable");
   });
 });

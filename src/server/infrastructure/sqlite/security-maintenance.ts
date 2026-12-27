@@ -298,7 +298,7 @@ function* maintenance(paths: AppPaths, command: SecurityMaintenanceCommand, hand
     }
     if (error instanceof SecurityFenceError) throw committed && !error.committed ? new SecurityFenceError(error.code as ConstructorParameters<typeof SecurityFenceError>[0],true) : error;
     if(error instanceof ControllerAlreadyRunningError)throw new SecurityFenceError("security_fence_owner_running");
-    throw new SecurityFenceError("security_fence_pending", committed ? true : undefined);
+    throw new SecurityFenceError("security_fence_pending", committed ? true : undefined, undefined, error);
   } finally {
     // Do not release controller ownership if closing SQLite failed.
     if (owner) owner.close();

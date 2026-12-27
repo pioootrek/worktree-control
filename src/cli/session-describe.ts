@@ -1090,7 +1090,7 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
     if (error instanceof SessionDescribeError || error instanceof BackupHandoffPendingError
       || error instanceof SecurityFenceError || error instanceof UpgradeError) throw error;
     // Only a store that did not open proves that nothing began.
-    throw store === null ? unstarted(error, "offline_unavailable") : localFailure("offline_unavailable");
+    throw store === null ? unstarted(error, "offline_unavailable", "not_started") : localFailure("offline_unavailable");
   } finally {
     // The runner released every hold. A committed detach's targeted preview cleanup is awaited here; it never rejects.
     await projects?.settle();
@@ -1211,7 +1211,7 @@ async function runOfflineProviderMutation(mutation: LockFirstMutation, seams: Ac
   } catch (error) {
     failure = { error: error instanceof SessionDescribeError || error instanceof BackupHandoffPendingError
       || error instanceof SecurityFenceError || error instanceof UpgradeError ? error
-      : store === null ? unstarted(error, "offline_unavailable") : localFailure("offline_unavailable") };
+      : store === null ? unstarted(error, "offline_unavailable", "not_started") : localFailure("offline_unavailable") };
   }
   try {
     // The provider lifetime ends before the store it borrows from is closed.

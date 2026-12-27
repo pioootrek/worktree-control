@@ -1,10 +1,10 @@
 import { resolve } from "node:path";
 import packageJson from "../../package.json";
-import { AuthenticationProviderError, ProviderAdminError } from "../server/modules/authentication";
+import { ProviderAdminError } from "../server/modules/authentication";
 import type { AppPaths } from "../server/paths";
-import { diskFullRefusal, installationFull, outOfSpace } from "./storage-space";
+import { diskFullRefusal } from "./storage-space";
 import { establishSecurityFenceWithBackup, maintainSecurityFence, type SecurityMaintenanceCommand } from "../server/bootstrap/security-maintenance";
-import { OPERATOR_COLLISION_NEXT_STEP, OWNER_CONTINUITY_GUIDANCE, OWNER_CONTINUITY_NEXT_STEP, OWNER_CONTINUITY_OPENING_GUIDANCE, SecurityFenceError, SecurityFenceOwnerContinuityError,
+import { OPERATOR_COLLISION_NEXT_STEP, OWNER_CONTINUITY_GUIDANCE, OWNER_CONTINUITY_NEXT_STEP, OWNER_CONTINUITY_OPENING_GUIDANCE, SecurityFenceOwnerContinuityError,
   SecurityFenceOwnerContinuityOpeningError } from "../server/infrastructure/sqlite";
 
 /**
@@ -50,18 +50,6 @@ function fenceFailure(error: unknown): unknown {
 }
 
 /**
- * An inspection that a full disk stopped names the disk. It changes nothing, so this holds wherever it stopped: before
- * the lock with the system's own error, or later, where `security_fence_pending` stands for any unexpected failure.
- * Every refusal with a finding of its own keeps it, whatever the disk.
- */
-function inspectionFailure(error: unknown, paths: AppPaths): ProviderAdminError | null {
-  if (error instanceof SecurityFenceOwnerContinuityOpeningError) return null;
-  const unexplained = !(error instanceof AuthenticationProviderError || error instanceof ProviderAdminError)
-    || (error instanceof SecurityFenceError && error.code === "security_fence_pending");
-  return diskFullRefusal(error, outOfSpace(error) || (unexplained && installationFull(paths)));
-}
-
-/**
  * `auth fence inspect`, `auth fence establish --expect <hash> --backup-dir <dir>`
  * and `auth fence resume --expect <hash> --mode <mode>`. No secret arguments,
  * no online fallback and no caller-supplied trust flag. `--backup-dir` is
@@ -95,6 +83,9 @@ export async function runSecurityFenceCommand(args: readonly string[], paths: Ap
   else if (action==="resume" && expect && /^[0-9a-f]{64}$/.test(expect) && (mode==="token"||mode==="open"||mode==="better-auth")) command={action,expect,mode};
   else throw new ProviderAdminError("invalid_input");
   let result: ReturnType<typeof maintainSecurityFence>;
-  try { result=maintainSecurityFence(paths,command); } catch (error) { throw (command.action==="inspect" ? inspectionFailure(error,paths) : null) ?? fenceFailure(error); }
+  try { result=maintainSecurityFence(paths,command); } catch (error) {
+    // An inspection changes nothing, so one that found no space names the disk. Any other failure keeps its own refusal, however full the disk is.
+    throw (command.action==="inspect" ? diskFullRefusal(error) : null) ?? fenceFailure(error);
+  }
   write(JSON.stringify({...result,nextStep:nextStep(result)},null,2));
 }
