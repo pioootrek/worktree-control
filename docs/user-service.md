@@ -501,6 +501,11 @@ runs, stop the service, and remove `controller.lock` from the state directory
 and `state.sqlite3.owner.lock` from the data directory. Leave the database and
 all other files in place, and start again.
 
+A crash in the short moment of taking a lock can leave an empty directory
+`controller.lock.acquiring` or `state.sqlite3.owner.lock.acquiring`. The message
+`Ownership acquisition is in progress or was interrupted` then names it. When no
+controller and no offline command runs, remove that directory with `rmdir`.
+
 ### The service is installed but does not start
 
 On Linux:

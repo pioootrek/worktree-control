@@ -55,11 +55,14 @@ export function acquireControllerLock(path: string): ControllerLock {
   return lock;
 }
 
-/** Serializes publication and stale replacement; an abandoned guard requires operator inspection. */
+/**
+ * Serializes publication and stale replacement. It is held for a moment and never synchronized. One left behind by a
+ * crash in that moment needs a person: two starts that both removed it as stale could remove each other's.
+ */
 function withAcquisition<T>(path: string, operation: () => T): T {
   const guard = `${path}.acquiring`;
   try { mkdirSync(guard, { mode: 0o700 }); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("Ownership acquisition is in progress or interrupted. Inspect the lock before retrying.");
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error(`Ownership acquisition is in progress or was interrupted. Retry; if no controller or offline command runs, remove the empty directory ${guard}.`);
     throw error;
   }
   try { return operation(); } finally { rmdirSync(guard); }

@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -60,6 +60,13 @@ describe("acquireControllerLock", () => {
     writeFileSync(path, "not-json");
     utimesSync(path, new Date(0), new Date(0));
     expect(() => acquireControllerLock(path)).toThrow("incomplete");
+  });
+
+  it("names the guard that a crash left behind and never takes it over", () => {
+    const { directory, path } = place();
+    mkdirSync(`${path}.acquiring`);
+    expect(() => acquireControllerLock(path)).toThrow(`remove the empty directory ${path}.acquiring.`);
+    expect(readdirSync(directory)).toEqual(["controller.lock.acquiring"]);
   });
 
   it("leaves nothing of its own behind when it is refused", () => {
