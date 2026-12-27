@@ -180,13 +180,13 @@ describe("a worker whose machine is not ready", () => {
   it("still sends the results it has saved, and asks for no test", async () => {
     const root = directory(), report = vi.fn(), controller = vi.fn(), bodies: Array<{ report?: { sequence: number } }> = [];
     const assignment = { requestId: "request", attemptId: "attempt", projectId: "one", workerId: "builder", presetId: "node:test", commitSha: "a".repeat(40) };
-    const evidence = { attemptId: "attempt", localRunId: "run" };
+    const evidence = { attemptId: "attempt", localRunId: "run", logs: [] };
     let saved: WorkerReceipt = { assignment, localRunId: "run", mayHaveStarted: false, cancellationRequested: false, acknowledgedSequence: 1,
       reports: [{ ...evidence, sequence: 1, phase: "preparing" }, { ...evidence, sequence: 2, phase: "failed", failureKind: "setup", errorCode: "preparation_failed" }] };
     const compose = (workerId: string) => createRemoteVerificationRuntime(remoteVerificationConfigSchema.parse({ version: 1, worker: {
       workerId, origin: "http://127.0.0.1:9", allowLoopbackHttpFixture: true, workspaceRoot: root,
       mappings: [{ projectId: "one", localProjectId: "local", sourceCachePath: root, sourceRemote: "origin", presetIds: ["node:test"] }],
-    } }), { mode: "token", logs: { controller }, jobs: { configurePathAdmission() {}, blockAdmission() {} }, recovery: {}, report, inspect: () => [unsafe],
+    } }), { mode: "token", logs: { controller }, jobs: { configurePathAdmission() {}, blockAdmission() {} }, recovery: { isReconciled: () => false }, report, inspect: () => [unsafe],
       store: { markRemoteVerificationAttemptsUncertain() {}, remoteConnection: { receipts: () => [summarizeReceipt(saved)], receipt: () => structuredClone(saved), saveReceipt: (next: WorkerReceipt) => { saved = structuredClone(next); } } },
     } as unknown as Parameters<typeof createRemoteVerificationRuntime>[1])!;
     vi.stubEnv("LC_ALL", "C");

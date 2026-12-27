@@ -148,7 +148,7 @@ export class RemoteVerificationWorker {
       }
     });
     if (this.now() < this.pausedUntil) return;
-    const poll = this.deliversOnly ? { cancellations: [], assignments: [] } : await this.transport.poll().catch((error: unknown) => {
+    const poll: Pick<RemotePollResult, "cancellations" | "assignments"> = this.deliversOnly ? { cancellations: [], assignments: [] } : await this.transport.poll().catch((error: unknown) => {
       this.follow(exchangeFailure(error));
       const seconds = refusalOf(error)?.retryAfterSeconds;
       if (seconds) this.pausedUntil = this.now() + Math.min(seconds * 1000, MAX_BACKOFF_MS);
