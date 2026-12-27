@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 const id = z.string().min(1).max(160);
-export const humanPageSchema = z.object({ limit: z.number().int().min(1).max(20).default(20), after: id.optional() }).strict();
+const humanPageSchema = z.object({ limit: z.number().int().min(1).max(20).default(20), after: id.optional() }).strict();
 export const humanMembershipPageSchema = humanPageSchema.extend({ principalId: id }).strict();
 const target = {
   principalId: id,
@@ -16,7 +16,6 @@ export const humanKnowledgeSetSchema = z.object({
 export const humanKnowledgeRevokeSchema = z.object(target).strict();
 export type HumanKnowledgeSet = z.infer<typeof humanKnowledgeSetSchema>;
 export type HumanKnowledgeRevoke = z.infer<typeof humanKnowledgeRevokeSchema>;
-export type HumanPage = z.infer<typeof humanPageSchema>;
 export type HumanMembershipPage = z.infer<typeof humanMembershipPageSchema>;
 export interface HumanKnowledgeMembership {
   principalId: string;

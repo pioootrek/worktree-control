@@ -173,10 +173,6 @@ export class IdentityQueries implements IdentityStore {
     })();
   }
 
-  recordCredentialUsed(id: string, usedAt: string): void {
-    this.database.prepare("UPDATE principal_credentials SET last_used_at = ? WHERE id = ?").run(usedAt, id);
-  }
-
   getKnowledgeProject(id: string): KnowledgeProject | null {
     const row = this.database.prepare("SELECT * FROM knowledge_projects WHERE id = ?").get(id) as KnowledgeProjectRow | undefined;
     return row ? {

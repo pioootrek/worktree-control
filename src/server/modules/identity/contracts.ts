@@ -126,17 +126,14 @@ export interface IdentityStore {
   saveCredential(credential: CredentialAuthenticationRecord, actor: string): void;
   listPrincipalCredentials(principalId: string): PrincipalCredential[];
   revokeCredential(id: string, revokedAt: string, actor: string): boolean;
-  recordCredentialUsed(id: string, usedAt: string): void;
   getKnowledgeProject(id: string): KnowledgeProject | null;
   saveKnowledgeProject(project: KnowledgeProject, actor: string): void;
   getKnowledgeProjectGrant(principalId: string, projectId: string): KnowledgeProjectGrant | null;
   listKnowledgeProjectGrants(principalId: string): KnowledgeProjectGrant[];
   /**
-   * Read by the remaining legacy Knowledge consumers. The legacy role and
-   * grant administration was removed (D3-1b): the identity service writes
-   * neither grants nor role bindings, and `role.grant` writes account grants
-   * instead. The concrete store keeps its grant writer for the fresh sandbox
-   * setup and test fixtures; this port does not expose it.
+   * A stored role binding of an earlier release. No decision reads it or the
+   * Knowledge grants: `role.grant` writes account grants, and the operation
+   * runner decides on those.
    */
   getKnowledgeRoleBinding(principalId: string, projectId: string): KnowledgeRoleBinding | null;
   getKnowledgeProjectRuntimeLink(projectId: string): KnowledgeProjectRuntimeLink | null;
@@ -144,14 +141,10 @@ export interface IdentityStore {
 
 /**
  * Runtime delegations and credential ceilings on the controller-owned
- * connection, read only. The delegation administration was removed (D3-1b)
- * and the scoped runtime credential issue and rotation (D3-1c, rows 11.21 and
- * 11.22), so the identity service writes neither; stored rows come from
- * earlier releases or test fixtures.
+ * connection, read only. The rows come from earlier releases or test
+ * fixtures; no decision reads them.
  */
 export interface RuntimeAccessStore {
-  hasRuntimeProject(projectId: string): boolean;
   getRuntimeDelegation(principalId: string, projectId: string): RuntimeDelegation | null;
-  getRuntimeCredentialScope(credentialId: string, projectId: string): RuntimeCredentialScope | null;
   listRuntimeCredentialScopes(credentialId: string): RuntimeCredentialScope[];
 }

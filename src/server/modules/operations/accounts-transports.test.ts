@@ -23,6 +23,7 @@ import { iso, NOW } from "./adapters/credential-verifier-fixture";
 import { ACCOUNT_OPERATION_IDS, isReleasedAccountResult } from "./accounts";
 import { knowledgeFixture, type GrantRows, type KnowledgeFixture, type Mode } from "./knowledge-writes-fixture";
 import { checkKnowledgeExpectations, EXPECTED_KNOWLEDGE_AGENT_TOOLS, EXPECTED_KNOWLEDGE_TOOLS } from "./knowledge-expectations-fixture";
+import { watchCredentialUse } from "../../../../tests/support/stored-state";
 
 /**
  * D3-1a on every authenticated transport: `account.list`, `account.get`,
@@ -177,7 +178,7 @@ async function world(mode: Mode, setup: { retention?: boolean } = {}) {
   const all = (statement: string, ...values: unknown[]) => f.admitted(() => f.database.prepare(statement).all(...values) as Row[]);
   const principals = () => all("SELECT id,kind,status FROM remote_principals WHERE kind IN ('human','agent') ORDER BY id");
   const usage = () => all("SELECT id,last_used_at FROM principal_credentials ORDER BY id");
-  const used = vi.spyOn(f.store, "recordCredentialUsed");
+  const used = watchCredentialUse(f.store);
   return { f, composed, runtime, hooks, counts, servers, legacy, socketPath, post, rpc, call, client, person, all, principals, usage, used, sessions };
 }
 type World = Awaited<ReturnType<typeof world>>;
@@ -194,7 +195,7 @@ async function unchanged(w: World, before: { principals: Row[]; usage: Row[] }) 
   expect(await w.principals()).toEqual(before.principals);
   expect(await w.usage()).toEqual(before.usage);
   expect(await w.f.records()).toEqual([]);
-  expect(w.used).not.toHaveBeenCalled(); expect(w.legacy).not.toHaveBeenCalled();
+  expect(w.used()).toEqual([]); expect(w.legacy).not.toHaveBeenCalled();
 }
 
 describe("account operations: routing and the MCP catalogue", () => {
@@ -312,7 +313,7 @@ describe("account operations in better-auth mode", () => {
     // Post-disable: the agent's token is refused on every transport that accepts agents.
     expect(await w.post("api", "session.describe", {}, { secret: botSecret }).reply).toMatchObject({ status: 401, body: { error: { reason: "invalid_credential" } } });
     expect((await w.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }, botSecret).reply)).toMatchObject({ status: 401, body: { error: { reason: "invalid_credential" } } });
-    expect(w.used).not.toHaveBeenCalled();
+    expect(w.used()).toEqual([]);
   });
 
   it("a stale admin may read but not create or disable; the unix operator is exempt", async () => {

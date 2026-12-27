@@ -33,10 +33,6 @@ function mapScope(row: ScopeRow): RuntimeCredentialScope {
 export class RuntimeAccessQueries implements RuntimeAccessStore {
   constructor(private readonly database: Database.Database) {}
 
-  hasRuntimeProject(projectId: string): boolean {
-    return Boolean(this.database.prepare("SELECT 1 FROM projects WHERE id = ?").get(projectId));
-  }
-
   getRuntimeDelegation(principalId: string, projectId: string): RuntimeDelegation | null {
     const row = this.database.prepare("SELECT * FROM runtime_delegations WHERE principal_id = ? AND project_id = ?")
       .get(principalId, projectId) as DelegationRow | undefined;
@@ -64,12 +60,6 @@ export class RuntimeAccessQueries implements RuntimeAccessStore {
       });
       return true;
     }).immediate();
-  }
-
-  getRuntimeCredentialScope(credentialId: string, projectId: string): RuntimeCredentialScope | null {
-    const row = this.database.prepare("SELECT * FROM runtime_credential_scopes WHERE credential_id = ? AND project_id = ?")
-      .get(credentialId, projectId) as ScopeRow | undefined;
-    return row ? mapScope(row) : null;
   }
 
   listRuntimeCredentialScopes(credentialId: string): RuntimeCredentialScope[] {

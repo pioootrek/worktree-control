@@ -25,6 +25,7 @@ import { ACCOUNT_PROVIDER_OPERATION_IDS, isReleasedAccountProviderResult, type A
 import { OperationError } from "./errors";
 import { knowledgeFixture, type GrantRows, type KnowledgeFixture, type Mode } from "./knowledge-writes-fixture";
 import { EXPECTED_KNOWLEDGE_AGENT_TOOLS, EXPECTED_KNOWLEDGE_TOOLS } from "./knowledge-expectations-fixture";
+import { watchCredentialUse } from "../../../../tests/support/stored-state";
 
 /**
  * D3-1d on every authenticated transport: `account.enroll` and
@@ -239,7 +240,7 @@ async function world(mode: Mode, setup: { provider?: null } = {}) {
     records: await f.records(),
     audit: await all("SELECT id,event_type FROM controller_audit_events ORDER BY id"),
   });
-  const used = vi.spyOn(f.store, "recordCredentialUsed");
+  const used = watchCredentialUse(f.store);
   const next = (b: Behaviour) => { behaviour = b; };
   return { f, composed, runtime, counts, adapters, legacy, post, rpcRaw, call, client, person, admin: grantAdmin, all, durable, used, sessions, ledger, calls, next };
 }
@@ -257,7 +258,7 @@ async function untouched(w: World, snapshot: Awaited<ReturnType<World["durable"]
   expect(w.calls).toEqual([]);
   expect(w.ledger).toEqual([]);
   expect(await w.durable()).toEqual(snapshot);
-  expect(w.used).not.toHaveBeenCalled(); expect(w.legacy).not.toHaveBeenCalled();
+  expect(w.used()).toEqual([]); expect(w.legacy).not.toHaveBeenCalled();
 }
 
 /** Every byte the database holds on disk, main file and write-ahead log. */
@@ -419,7 +420,7 @@ describe("provider account operations in better-auth mode", () => {
     expect(w.ledger.map(entry => [entry.operation, entry.accountId, entry.factors])).toEqual([["enroll", "hana", undefined], ["recover", "hana", "preserve"], ["recover", "ada", "reset"]]);
     expect(await w.f.records()).toEqual(["e-1 account:ada completed", "r-1 account:ada completed"]);
     for (const reply of [first, replay, recovered, self]) secretFree(reply);
-    expect(w.used).not.toHaveBeenCalled(); expect(w.legacy).not.toHaveBeenCalled();
+    expect(w.used()).toEqual([]); expect(w.legacy).not.toHaveBeenCalled();
   });
 
   it("the unix operator needs no fresh login, keyed or not, and is attributed as the local socket", async () => {

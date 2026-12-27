@@ -20,7 +20,7 @@ import { IDENTITY_REMOVED, removedCommandRefusal } from "../cli/help";
 import { writeServiceAccess } from "../cli/service-access";
 import { scopedAgent } from "./infrastructure/sqlite/fixtures/token-mode-identity";
 import { knowledgeContentNames } from "@/shared/contracts/knowledge-content";
-import { addKnowledgeProject, installationActor } from "../../tests/support/stored-state";
+import { addKnowledgeProject, installationActor, watchCredentialUse } from "../../tests/support/stored-state";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 /** The legacy claim and runtime routes, retired with the joint cutover (D3-4/D3-5): `/api/operations/claim.*`, `runtime.*` and `runtime.metrics` replace them. */
@@ -164,8 +164,7 @@ describe("installation token mode across transports", () => {
     expect([...grants[0]!.permissions].sort()).toEqual(["attachments:read", "knowledge:read"]);
     const credentials = f.store.listPrincipalCredentials(f.agent.id);
     expect(credentials).toEqual([expect.objectContaining({ id: f.agentCredential.id, kind: "agent_token", status: "active" })]);
-    // Observe the usage writer without replacing it.
-    const usage = vi.spyOn(f.store, "recordCredentialUsed");
+    const used = watchCredentialUse(f.store);
     // Every Knowledge name, the lifecycle writes with the current revision: one answer for the installation, the reader and no credential.
     for (const operation of RETIRED_KNOWLEDGE) for (const token of [f.installationToken, f.agentToken, null]) {
       const input = (RETIRED_LIFECYCLE as readonly string[]).includes(operation) ? { ...f.lifecycle(), runtimeProjectId: null } : { projectId: f.project.id };
@@ -190,8 +189,7 @@ describe("installation token mode across transports", () => {
       expect(retired.status, `${method} ${path}`).toBe(404);
       expect(await retired.json(), `${method} ${path}`).toEqual({ code: "not_found" });
     }
-    expect(usage).not.toHaveBeenCalled();
-    usage.mockRestore();
+    expect(used()).toEqual([]);
     expect(f.store.getKnowledgeProject(f.project.id)).toEqual(before);
     expect(f.knowledgeProjects()).toEqual(projects);
     expect(f.store.listKnowledgeProjectGrants(f.agent.id)).toEqual(grants);

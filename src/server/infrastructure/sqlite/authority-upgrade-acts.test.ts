@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { resolveAppPaths, type AppPaths } from "../../paths";
 import { createControllerBackup } from "../../controller-backup";
@@ -40,7 +41,7 @@ import { legacySourceEvidence } from "../../test-source-attribution";
 import { validateDatabase } from "./database-validation";
 import type { TestRun } from "@/shared/contracts";
 import type { RuntimeDelegation } from "@/shared/contracts/runtime-access";
-import { setKnowledgeRoleSchema, type KnowledgeRole, type KnowledgeRoleBinding } from "@/shared/contracts/authorization";
+import type { KnowledgeRole, KnowledgeRoleBinding } from "@/shared/contracts/authorization";
 import { addLegacyReservation, addRegistration, humanAccounts, releaseLegacyReservation, runtimeMemberships } from "../../../../tests/support/stored-state";
 
 const TARGET = 52;
@@ -145,10 +146,15 @@ const PROVIDER_TABLES = ["authentication_account_policies", "authentication_ba_a
   "authentication_passkey_trust", "authentication_provider_subjects", "authentication_session_evidence", "authentication_session_issuance"];
 /** A provider session's keys and deadline, for the human lease and the human test requester. */
 const humanSession = () => ({ principalId: "human-a", sessionKey: "1".repeat(64), evidenceKey: "2".repeat(64), generation: 1, deadline: new Date(Date.now() + 86_400_000).toISOString() });
+/** The input an earlier release took for a Knowledge role binding. */
+const setKnowledgeRoleSchema = z.object({
+  principalId: z.string().min(1).max(160), projectId: z.string().min(1).max(160),
+  expectedRevision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER - 1), role: z.enum(["reader", "operator", "manager"]),
+}).strict();
 /**
  * A legacy Knowledge role binding as an earlier release stored it, through the
  * store's own compare-and-swap writer (its transaction and audit event, no raw
- * SQL): the input has the contract's shape; the role goes only to an active
+ * SQL): the input has that release's shape; the role goes only to an active
  * agent holding an active grant on an active project, and never `manager`; a
  * stale revision writes nothing. The actor is the recorded author and the
  * binding's time is the given clock's.

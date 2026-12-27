@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import type Database from "better-sqlite3";
+import Database from "better-sqlite3";
 import type { GodotWebConfig } from "../../src/shared/contracts/godot-web";
 import type { LaunchPreset, Project, Reservation } from "../../src/shared/contracts";
 import { HumanAccountQueries } from "../../src/server/infrastructure/sqlite/human-account-queries";
@@ -105,6 +105,21 @@ export function addKnowledgeProject(store: Pick<SqliteStateStore, "saveKnowledge
   const project: KnowledgeProject = { id, name, status: "active", revision: 1, createdAt: at, updatedAt: at };
   store.saveKnowledgeProject(project, actor.principalId);
   return project;
+}
+
+/**
+ * The credentials whose recorded use changed since this call, read on a
+ * connection of its own: the committed rows, whoever holds the store's
+ * admission. No request records a use, so a caller expects none.
+ */
+export function watchCredentialUse(store: SqliteStateStore): () => string[] {
+  const path = databaseOf(store).name;
+  const read = () => {
+    const database = new Database(path, { readonly: true, fileMustExist: true });
+    try { return new Map(database.prepare("SELECT id, last_used_at FROM principal_credentials").raw().all() as [string, string | null][]); } finally { database.close(); }
+  };
+  const before = read();
+  return () => [...read()].filter(([id, used]) => used !== (before.get(id) ?? null)).map(([id]) => id);
 }
 
 /** Whether `token` is the installation token the store holds now. */

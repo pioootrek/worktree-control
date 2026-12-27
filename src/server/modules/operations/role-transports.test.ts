@@ -23,6 +23,7 @@ import { iso, NOW } from "./adapters/credential-verifier-fixture";
 import { isReleasedRoleResult, ROLE_OPERATION_IDS } from "./index";
 import { knowledgeFixture, type GrantRows, type KnowledgeFixture, type Mode } from "./knowledge-writes-fixture";
 import { EXPECTED_KNOWLEDGE_AGENT_TOOLS } from "./knowledge-expectations-fixture";
+import { watchCredentialUse } from "../../../../tests/support/stored-state";
 
 /**
  * D3-1b on every authenticated transport: `role.list`, `role.grant`,
@@ -172,7 +173,7 @@ async function world(mode: Mode) {
     audit: await all("SELECT id,event_type FROM controller_audit_events ORDER BY id"),
     usage: await all("SELECT id,last_used_at FROM principal_credentials ORDER BY id"),
   });
-  const used = vi.spyOn(f.store, "recordCredentialUsed");
+  const used = watchCredentialUse(f.store);
   /** The project's current revision, as `role.list` releases it to the unix operator. */
   const revision = async (projectId = "project-a") => {
     const listed = await post("unix", "role.list", { projectId });
@@ -197,7 +198,7 @@ function mcpError(reply: Reply): unknown {
 /** No role-shaped write, no credential use and no legacy path. */
 async function unchanged(w: World, before: Awaited<ReturnType<World["durable"]>>) {
   expect(await w.durable()).toEqual(before);
-  expect(w.used).not.toHaveBeenCalled(); expect(w.legacy).not.toHaveBeenCalled();
+  expect(w.used()).toEqual([]); expect(w.legacy).not.toHaveBeenCalled();
 }
 
 describe("role operations: routing and the MCP catalogue", () => {
@@ -332,7 +333,7 @@ describe("role operations in better-auth mode", () => {
     expect(await w.all("SELECT role FROM account_grants WHERE account_id='bot'")).toEqual([]);
     expect(JSON.stringify([listed.body, granted.body, revoked.body])).not.toContain(bot.slice(4));
     expect(JSON.stringify([listed.body, granted.body, revoked.body])).not.toMatch(/verifier|tokenPrefix|lastUsed|sessionId|subject|grantedAt|granted_at/);
-    expect(w.used).not.toHaveBeenCalled();
+    expect(w.used()).toEqual([]);
   });
 
   it("the admin role: granted to a human at account.get's revision, refused for an agent, and the last admin is protected except for the operator", async () => {

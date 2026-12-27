@@ -50,7 +50,7 @@ import {
 } from "./knowledge-expectations-fixture";
 import { openStoreAt49 } from "@/server/infrastructure/sqlite/fixtures/released-schema";
 import { upgradeFixture } from "@/server/infrastructure/sqlite/fixtures/protected-security";
-import { humanAccounts } from "../../../../tests/support/stored-state";
+import { humanAccounts, watchCredentialUse } from "../../../../tests/support/stored-state";
 
 /** Neighbour checklist from PR #161 (source lines at its mounting review).
  * Each row names an executable test below; controlled seams are labelled there.
@@ -487,7 +487,7 @@ describe("real API and unix acceptance", () => {
     for (const result of mint.mock.results) expect(await result.value).not.toHaveProperty("context");
     // An MCP client cannot open a session with it either.
     await expect(m.client(secret)).rejects.toThrow();
-    expect(m.usage).not.toHaveBeenCalled(); expect(w.usage).not.toHaveBeenCalled();
+    expect(m.usage()).toEqual([]); expect(w.usage()).toEqual([]);
     expect(await stored()).toEqual(before);
   }, 60_000);
 
@@ -1384,7 +1384,7 @@ async function workerFixture(mode = "open", plain = false, fault?: "early_releas
   execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", key, "-out", cert,
     "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"], { stdio: "ignore", timeout: 15_000 });
   const tls = { key: readFileSync(key), cert: readFileSync(cert) };
-  const usage = vi.spyOn(f.store, "recordCredentialUsed");
+  const usage = watchCredentialUse(f.store);
   const worker = createRemoteVerificationServer({ ...(plain ? { allowLoopbackHttpFixture: true } : { tls }), operations: f.runtime });
   await new Promise<void>(r => worker.server.listen(0, "127.0.0.1", r));
   f.state.workerOpen = true;
@@ -1480,7 +1480,7 @@ describe("worker HTTPS boundary conformance", () => {
     }
     const cookie = await f.driver.send({ slow: true, headers: { "Content-Type": "application/json", Cookie: "wtc.session=x" } }).reply;
     expect(cookie.status).toBe(401); expect(cookie.body).toEqual(refusal("provider_cookie_not_supported"));
-    expect(f.usage).not.toHaveBeenCalled(); expect(f.provider.resolveRequest).not.toHaveBeenCalled();
+    expect(f.usage()).toEqual([]); expect(f.provider.resolveRequest).not.toHaveBeenCalled();
     await f.store.admission.run(() => {
       expect(f.store.getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull();
       for (const row of f.storedLegacy) expect(f.store.getCredentialForAuthentication(row.secret.slice(4, 40))?.lastUsedAt).toBe(iso(NOW - 1000));
@@ -1489,7 +1489,7 @@ describe("worker HTTPS boundary conformance", () => {
       const retired = await f.driver.send({ path, headers: auth(f.storedLegacy[0].secret), body: '{"version":1,"workerId":"worker"}' }).reply;
       expect({ status: retired.status, body: retired.body }).toEqual({ status: 404, body: { error: "not_found" } });
     }
-    expect(f.usage).not.toHaveBeenCalled();
+    expect(f.usage()).toEqual([]);
   });
 
   it.each(["open", "token", "better-auth"])("preserves mixed and duplicate credentials and refuses cookies before any work in %s", async mode => {
@@ -1511,7 +1511,7 @@ describe("worker HTTPS boundary conformance", () => {
       const reply = await f.driver.send({ path, headers: { "Content-Type": "application/json", Origin: "https://controller.test" } }).reply;
       if (path === route) workerGuard(reply, "origin_forbidden"); else expect(reply.body).toEqual({ error: "origin_forbidden" });
     }
-    expect(mint).not.toHaveBeenCalled(); expect(f.usage).not.toHaveBeenCalled();
+    expect(mint).not.toHaveBeenCalled(); expect(f.usage()).toEqual([]);
     expect((await f.driver.send({ headers: { "Content-Type": "application/json", "Sec-Fetch-Site": "cross-site" } }).reply).status).toBe(200);
     const plain = await workerFixture("open", true);
     plain.worker.server.prependListener("request", req => { Object.defineProperty(req.socket, "remoteAddress", { configurable: true, value: "192.0.2.1" }); });
@@ -1556,7 +1556,7 @@ describe("worker HTTPS boundary conformance", () => {
       expect(reply.status).toBe(400);
     }
     expect((await f.driver.send({ headers: { "Content-Type": "application/json", "X-Actor": "operator", "X-Session": "spoof", "X-Listener": "unix" } }).reply).body.actor.kind).toBe("installation");
-    expect(f.usage).not.toHaveBeenCalled();
+    expect(f.usage()).toEqual([]);
   });
 
   it("Node CONNECT closes without dispatch; Upgrade uses the shared raw parser and legacy routing", async () => {
@@ -1574,14 +1574,14 @@ describe("worker HTTPS boundary conformance", () => {
         socket.on("close", () => resolve(Buffer.concat(chunks).toString()));
         socket.once("secureConnect", () => socket.write(`CONNECT ${route} HTTP/1.1\r\nHost: localhost\r\n\r\n`));
       });
-      expect(bytes).toBe(""); expect(f.usage).not.toHaveBeenCalled();
+      expect(bytes).toBe(""); expect(f.usage()).toEqual([]);
     } finally { socket.destroy(); }
   });
 
   it("real admission contention keeps its retryable public reason", async () => {
     const f = await workerFixture(), entered = pause(), release = pause();
     const borrowed = f.store.authenticationProviderStorage().borrow(async () => { entered.done(); await release.promise; }); await entered.promise;
-    try { const reply = await f.driver.send().reply; expect(reply.body).toEqual(refusal("admission_refused", "busy", 503, "retry")); expect(reply.headers["retry-after"]).toBe("1"); expect(f.usage).not.toHaveBeenCalled(); }
+    try { const reply = await f.driver.send().reply; expect(reply.body).toEqual(refusal("admission_refused", "busy", 503, "retry")); expect(reply.headers["retry-after"]).toBe("1"); expect(f.usage()).toEqual([]); }
     finally { release.done(); await borrowed; }
   });
 
@@ -1695,7 +1695,7 @@ const jsonRpcRefusal = (reason: string) => ({ jsonrpc: "2.0", id: 7, error: { co
 const notificationConflict = (reason: string) => refusal(reason, "conflict", 409, "none");
 
 async function mcpFixture(mode = "open", fault?: "early_release", base?: Fixture) {
-  const f = base ?? await fixture(mode), usage = vi.spyOn(f.store, "recordCredentialUsed");
+  const f = base ?? await fixture(mode), usage = watchCredentialUse(f.store);
   const mcpOptions = { port: 0, operations: f.runtime };
   const mcp = createMcpControllerServer(mcpOptions);
   await new Promise<void>(r => mcp.server.listen(0, "127.0.0.1", r));
@@ -1875,7 +1875,7 @@ describe("MCP listener boundary conformance", () => {
         }
       }
     }
-    expect(f.usage).not.toHaveBeenCalled();
+    expect(f.usage()).toEqual([]);
     expect(f.provider.resolveRequest).not.toHaveBeenCalled();
     await f.store.admission.run(() => {
       expect(f.store.getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull();
@@ -1914,7 +1914,7 @@ describe("MCP listener boundary conformance", () => {
         const reply = await f.driver.send({ headers: mcpHeaders(secret), body: JSON.stringify(mcpList) }).reply;
         expect(reply.status).toBe(401); expect(reply.body).toEqual(refusal("credential_not_accepted_here"));
       }
-      expect(f.usage).not.toHaveBeenCalled();
+      expect(f.usage()).toEqual([]);
     }
   });
 
@@ -1952,7 +1952,7 @@ describe("MCP listener boundary conformance", () => {
     // Without a handle the same client is unbound again.
     expect((await client.callTool({ name: "session_describe", arguments: {} })).structuredContent).toMatchObject({ listener: "mcp", mode });
     expect(mint.mock.calls.at(-1)).toHaveLength(4);
-    expect(f.usage).not.toHaveBeenCalled();
+    expect(f.usage()).toEqual([]);
   });
 
   it.each(["open", "token", "better-auth", "legacy"])("%s mixed and duplicate raw credentials, cookie preflight and no provider/budget work", async mode => {
@@ -2259,7 +2259,7 @@ describe("MCP listener boundary conformance", () => {
     expect(new Set(mint.mock.calls.map(args => args[4]?.kind))).toEqual(new Set(["active", "close"]));
     expect(connect).not.toHaveBeenCalled(); expect(ticket).not.toHaveBeenCalled(); expect(sessions).not.toHaveBeenCalled();
     expect(await sessionRows(f)).toEqual([]);
-    expect(f.usage).not.toHaveBeenCalled();
+    expect(f.usage()).toEqual([]);
     await f.store.admission.run(() => expect(f.store.getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull());
     // Header-level faults stay before the body and mint whatever the credential: the presentation refusal, never a credential one.
     mint.mockClear();
@@ -2504,7 +2504,7 @@ it.each(["open", "token", "better-auth", "legacy"])("MCP %s legacy secret header
       }
     }
   }
-  expect(f.usage).not.toHaveBeenCalled();
+  expect(f.usage()).toEqual([]);
 });
 
 /**
@@ -2904,13 +2904,12 @@ describe("D1c-3 MCP capacity diagnostics", () => {
     expect(aged.oldestUnusedSeconds).toBeGreaterThanOrEqual(30); expect(aged.oldestUnusedSeconds).toBeLessThan(aged.firstUseSeconds);
     // Reads are side-effect free: equal observations, no row, usage, revocation read or limiter change.
     const rows = await sessionRows(f), reader = credentialReads(f);
-    f.usage.mockClear();
     const reads = [await coordination(f), await coordination(f), await coordination(f)];
     for (const read of reads) {
       expect(stable(read)).toEqual(stable(aged));
       expect(read.oldestUnusedSeconds).toBeGreaterThanOrEqual(aged.oldestUnusedSeconds!); expect(read.oldestUnusedSeconds).toBeLessThan(read.firstUseSeconds);
     }
-    expect(reader).not.toHaveBeenCalled(); expect(f.usage).not.toHaveBeenCalled();
+    expect(reader).not.toHaveBeenCalled(); expect(f.usage()).toEqual([]);
     expect(await sessionRows(f)).toEqual(rows);
     // Maintenance: the read is unavailable, not zero, and records nothing.
     f.state.maintenance = true;
@@ -3173,7 +3172,7 @@ it.each(["token", "better-auth"])("worker %s recognized tokens in legacy header 
     const reply = await f.driver.send({ headers: { "Content-Type": "application/json", [name]: mode === "token" ? f.installation : f.agent } }).reply;
     expect(reply.status).toBe(200); expect(reply.body.actor.kind).toBe(mode === "token" ? "installation" : "agent");
   }
-  expect(f.usage).not.toHaveBeenCalled();
+  expect(f.usage()).toEqual([]);
 });
 
 /** Include non-enumerable Error fields and keys (notably HTTP header names). */
@@ -3512,7 +3511,7 @@ const refusalSites: Record<string, () => Promise<RefusalSite>> = {
     const f = await workerFixture(), mint = vi.spyOn(f.runtime, "mint"), admission = vi.spyOn(f.store.admission, "run");
     return { status: 403, listener: "worker", server: f.worker.server,
       refused: () => f.driver.send({ headers: { "Content-Type": "application/json", Origin: "https://controller.test" } }),
-      work: () => ({ mint: mint.mock.calls.length, admission: admission.mock.calls.length, usage: f.usage.mock.calls.length }),
+      work: () => ({ mint: mint.mock.calls.length, admission: admission.mock.calls.length, usage: f.usage().length }),
       release: async () => undefined, control: () => f.driver.send().reply };
   },
   "worker non-loopback peer (remote-verification-http)": async () => {
@@ -3523,7 +3522,7 @@ const refusalSites: Record<string, () => Promise<RefusalSite>> = {
         f.worker.server.prependOnceListener("request", (request: IncomingMessage) => { Object.defineProperty(request.socket, "remoteAddress", { configurable: true, value: "192.0.2.1" }); });
         return f.driver.send();
       },
-      work: () => ({ mint: mint.mock.calls.length, admission: admission.mock.calls.length, usage: f.usage.mock.calls.length }),
+      work: () => ({ mint: mint.mock.calls.length, admission: admission.mock.calls.length, usage: f.usage().length }),
       release: async () => undefined, control: () => f.driver.send().reply };
   },
 };

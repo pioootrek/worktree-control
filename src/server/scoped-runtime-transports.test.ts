@@ -15,7 +15,7 @@ import { AuthenticationService } from "./modules/authentication";
 import { resolveAppPaths } from "./paths";
 import { syntheticRuntimeAuthority } from "./scoped-runtime-authority-fixture";
 import { SqliteStateStore } from "./sqlite-store";
-import { addRegistration } from "../../tests/support/stored-state";
+import { addRegistration, watchCredentialUse } from "../../tests/support/stored-state";
 
 const all: RuntimeAction[] = ["projects:read", "claims:manage", "runtime:control"];
 const configurationActions: RuntimeAction[] = [...all, "profiles:select", "config:write"];
@@ -100,8 +100,7 @@ describe("scoped runtime HTTP and CLI boundaries", () => {
     const scopes = f.store.listRuntimeCredentialScopes(f.issued[0].credential.id);
     const knowledgeProjects = () => f.store.listKnowledgeProjects(null, 100, 0).items.map(project => project.name).sort();
     const projects = knowledgeProjects();
-    // Observe the usage writer without replacing it.
-    const usage = vi.spyOn(f.store, "recordCredentialUsed");
+    const used = watchCredentialUse(f.store);
     // The delegation actions (D3-1b, rows 11.18 to 11.20), the scoped credential issue and rotation
     // (D3-1c, rows 11.21 and 11.22), the agent token issue and revocation (D3-1c, rows 11.8 and
     // 11.10) and the last action of the route, create-knowledge-project (D3-3b).
@@ -133,8 +132,7 @@ describe("scoped runtime HTTP and CLI boundaries", () => {
     }
     // The route answers before authentication: unlike the removed handler's refusals (the documented D3-1
     // exception of docs/auth-phase-p-delivery-plan.md), no lastUsedAt moves.
-    expect(usage.mock.calls.length).toBe(0);
-    usage.mockRestore();
+    expect(used()).toEqual([]);
     expect(knowledgeProjects()).toEqual(projects);
     expect(f.store.getRuntimeDelegation(target.principalId, target.projectId)).toEqual(delegation);
     expect(f.store.listPrincipalCredentials(target.principalId)).toEqual(credentials);

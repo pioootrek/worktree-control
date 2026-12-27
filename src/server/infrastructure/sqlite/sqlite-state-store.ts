@@ -969,10 +969,6 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     return this.identity.revokeCredential(id, revokedAt, actor);
   }
 
-  recordCredentialUsed(id: string, usedAt: string): void {
-    this.identity.recordCredentialUsed(id, usedAt);
-  }
-
   getKnowledgeProject(id: string): KnowledgeProject | null {
     return this.identity.getKnowledgeProject(id);
   }
@@ -998,7 +994,6 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
   saveRuntimeDelegation(delegation: RuntimeDelegation, expectedRevision: number, actor: string): boolean {
     return this.runtimeAccess.saveRuntimeDelegation(delegation, expectedRevision, actor);
   }
-  getRuntimeCredentialScope(credentialId: string, projectId: string): RuntimeCredentialScope | null { return this.runtimeAccess.getRuntimeCredentialScope(credentialId, projectId); }
   listRuntimeCredentialScopes(credentialId: string): RuntimeCredentialScope[] { return this.runtimeAccess.listRuntimeCredentialScopes(credentialId); }
   issueScopedCredential(credential: CredentialAuthenticationRecord, scopes: RuntimeCredentialScope[], actor: string): void {
     this.runtimeAccess.issueScopedCredential(credential, scopes, actor);
