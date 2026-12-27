@@ -25,9 +25,11 @@ scan only the selected registration while one of these views is open, once in
 60 seconds. Focus, timers and log events never scan. Where no scan starts by
 itself, `projects/find-worktrees.tsx` offers it.
 
-`operations/operation-client.ts` sends every operation: it alone turns a
-credential into headers and an answer into JSON or an `OperationError`. The
-clients that use it keep what an operation takes and what its answer must say.
+`operations/operation-client.ts` sends the operations: it turns a credential
+into headers and an answer into JSON or an `OperationError`. The clients that
+use it keep what an operation takes and what its answer must say. Beside it,
+`tab-coordination.ts` sends the closing request of a tab and `event-stream.ts`
+reads the stream.
 
 `dashboard/session-access.ts` answers what the session may do. A denied control
 is left out and a denied read is not sent; "unknown" offers the control, because

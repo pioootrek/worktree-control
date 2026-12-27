@@ -16,6 +16,6 @@ export function RestoreElsewhere({ workspace: { access, knowledge }, onRestoring
   if (!knowledge) return null;
   return (
     <RestoreWatch credential={knowledge.credential} coordination={knowledge.coordination} onSessionLost={knowledge.onSessionLost}
-      mode={knowledge.mode} accountId={access.accountId} onRestoring={onRestoring} />
+      accountId={access.accountId} onRestoring={onRestoring} />
   );
 }

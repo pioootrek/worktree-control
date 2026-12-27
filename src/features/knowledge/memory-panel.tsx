@@ -22,7 +22,6 @@ type MemoryPanelProps = {
   token: KnowledgeCredential; principalId: string; projectId: string; recordId: string; writable: boolean; changeVersion: number;
   /** Which approval control to offer, from the session description, or `unavailable` outside an active project; the controller decides each approval. */
   approval: KnowledgeApprovalHint | "unavailable";
-  /** Selects the editors' draft storage: account principal keys, or the installation dashboard's draft session. */
   onSelect: (tab: KnowledgeTab, id: string, replyId?: string, fromSearch?: boolean) => void;
   /** True once after the view was opened to search. */
   takeSearchFocus: () => boolean;

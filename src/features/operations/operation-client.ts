@@ -5,8 +5,9 @@ import {
 import { EVENTS_SUBSCRIBE } from "@/shared/contracts/event-operations";
 
 /**
- * How the dashboard sends one operation: one same-origin `POST /api/operations/{id}`. This is the only place of the
- * browser that turns a credential into headers and an answer into JSON or an error. The families that use it (the
+ * How the dashboard sends one operation: one same-origin `POST /api/operations/{id}`. The credential rules, the reading
+ * of an answer and the errors of every family are here. Only the end of a tab's coordination session
+ * (`coordination/tab-coordination.ts`) and the frames of the event stream (`events/event-stream.ts`) are handled beside it. The families that use it (the
  * project reads client, the account administration client, the Knowledge client) keep what an operation takes and
  * what its answer must say. It imports the operations contract only, never a controller module.
  *

@@ -46,7 +46,7 @@ export function VaultView({ credential, coordination, onSessionLost, registratio
   onSessionLost: () => void;
   registration: VaultRegistration | null;
   /** Null without `vault:recover`. */
-  recovery: { onReauthenticate: () => void } | null;
+  recovery: { onReauthenticate: (() => void) | null } | null;
   notify: (message: string) => void;
   children?: ReactNode;
 }) {

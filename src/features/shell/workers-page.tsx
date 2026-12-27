@@ -47,7 +47,7 @@ function ProjectWorkers({ session, workspace: { access, knowledge, notify }, sel
   const places = {
     roles: accountId !== null && offered(access.onProject(projectId, "roles:manage")) ? () => openView("roles", { rolesProject: projectId }) : null,
     accounts: accountId !== null && offered(access.installation("accounts:manage")) ? () => openView("accounts") : null,
-    reauthenticate: () => session.end("signOut"),
+    reauthenticate: accountId !== null ? () => session.end("signOut") : null,
   };
   if (!knowledge) return null;
   return (

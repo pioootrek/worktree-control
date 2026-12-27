@@ -25,7 +25,7 @@ export function KeyRecovery({ session, needed, onReauthenticate, onRecovered }: 
   /** The Vault on screen does not open with the current key. */
   needed: boolean;
   /** Null for a session that has no login to renew. */
-  onReauthenticate: () => void;
+  onReauthenticate: (() => void) | null;
   onRecovered: () => void;
 }) {
   const { t } = useI18n();
@@ -54,7 +54,7 @@ export function KeyRecovery({ session, needed, onReauthenticate, onRecovered }: 
       setPending(false);
     }
   };
-  const loginStale = failure?.write === "freshLogin";
+  const loginStale = failure?.write === "freshLogin" && onReauthenticate !== null;
   return (
     <Disclosure key={String(open)} defaultOpen={open} title={t("vault.recovery.title")} data-vault-recovery className="border-b">
       <p className="max-w-prose text-sm text-muted-foreground">{t("vault.recovery.explain")}</p>

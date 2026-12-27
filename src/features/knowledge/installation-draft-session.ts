@@ -78,8 +78,8 @@ function createScope(store: Storage): string | null {
  * discarded, editors opened during it can no longer write storage or deliver
  * late results, and the next editor starts a new scope. Call it on a refused
  * credential, on an explicit sign-in (including a sign-in link) and on sign-out.
- * Entries of any access mode under the session prefix are removed, including
- * ones no current mode writes.
+ * Entries of any kind of credential under the session prefix are removed,
+ * including ones no current kind writes.
  */
 export function endInstallationDraftSession(): void {
   epoch += 1;
@@ -117,7 +117,7 @@ function recordSegment(recordId: string | undefined): string {
 
 /**
  * The identity of one editor's draft: its editor key and, under a prefix
- * of the access mode, its storage key. Every value is percent-encoded and
+ * of the credential's kind, its storage key. Every value is percent-encoded and
  * the kind fixes the number of segments, so distinct targets never share an
  * identity, whatever `:` or `%` their values contain. Installation entries
  * whose earlier key named a record other than `new` keep that key.

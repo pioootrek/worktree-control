@@ -51,7 +51,7 @@ interface SignedIn {
 }
 
 /** The restore this tab asked for, and what the shell is told of it. */
-function useRestoration({ credential, coordination, onSessionLost, accountId, onRestoring }: SignedIn) {
+function useRestoration({ credential, coordination, onSessionLost, accountId, onRestoring }: Omit<SignedIn, "mode">) {
   const session = useBackupsSession({ credential, tab: coordination, onSessionLost });
   const owner = accountId === null ? "installation" : `account:${accountId}`;
   const restoration = useTracked(session, "restore", owner);
@@ -72,7 +72,7 @@ function useRestoration({ credential, coordination, onSessionLost, accountId, on
  * of its end.
  * It is part of this file because the controller that would serve another one is about to stop.
  */
-export function RestoreWatch(signedIn: SignedIn) {
+export function RestoreWatch(signedIn: Omit<SignedIn, "mode">) {
   useRestoration(signedIn);
   return null;
 }
