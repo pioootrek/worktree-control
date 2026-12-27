@@ -1190,7 +1190,11 @@ separate feature.
 The controller acquires an atomic state-directory lock before opening SQLite,
 binding listeners, or creating a process manager. A live lock rejects a second
 foreground or service instance that uses the same state directory. A stale
-lock is replaced only after its PID no longer exists.
+lock is replaced only after its owner no longer exists. The lock is written
+durably before it gets its name. On Linux it records the boot and the start time
+of its process, so a PID that was handed out again does not count as the owner. A
+lock without content counts as stale only when it is older than the current
+boot. The database's `state.sqlite3.owner.lock` works in the same way.
 
 On normal `SIGINT` or `SIGTERM`, the controller closes listeners and gracefully
 stops every process tree it owns. systemd's `KillMode=control-group` and the
