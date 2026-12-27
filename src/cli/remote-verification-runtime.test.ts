@@ -5,7 +5,8 @@ import { createConnection, createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { WorkerSetupProblem } from "../server/infrastructure/git";
 import type { AuthenticationMode } from "../server/modules/authentication";
 import { remoteVerificationConfigSchema } from "./remote-verification";
 import { createRemoteVerificationRuntime } from "./remote-verification-runtime";
@@ -64,7 +65,7 @@ it("reads the worker credential again for every request and refuses to start wit
   const compose = (extra: object) => createRemoteVerificationRuntime(remoteVerificationConfigSchema.parse({ version: 1, worker: {
     workerId: "worker", origin: "http://127.0.0.1:9", allowLoopbackHttpFixture: true, workspaceRoot: root, ...extra,
     mappings: [{ projectId: "project", localProjectId: "local", sourceCachePath: root, sourceRemote: "origin", presetIds: ["node:test"] }],
-  } }), { mode: "token", logs: { controller }, jobs: { configurePathAdmission() {}, blockAdmission() {} }, store: { remoteConnection: { receipts: () => [] }, markRemoteVerificationAttemptsUncertain() {} }, recovery: {} } as unknown as Parameters<typeof createRemoteVerificationRuntime>[1])!;
+  } }), { mode: "token", logs: { controller }, jobs: { configurePathAdmission() {}, blockAdmission() {} }, store: { remoteConnection: { receipts: () => [] }, markRemoteVerificationAttemptsUncertain() {} }, recovery: {}, inspect: () => [] } as unknown as Parameters<typeof createRemoteVerificationRuntime>[1])!;
   expect(() => compose({ tokenFile })).toThrow("Worker token file could not be opened as a regular file.");
   writeFileSync(tokenFile, "first-credential-value\n", { mode: 0o600 });
   vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
@@ -95,7 +96,7 @@ it("writes one controller log line per changed state of the worker's exchange, w
   const runtime = createRemoteVerificationRuntime(remoteVerificationConfigSchema.parse({ version: 1, worker: {
     workerId: "worker", origin: "http://127.0.0.1:9", allowLoopbackHttpFixture: true, workspaceRoot: root, tokenFile,
     mappings: [{ projectId: "project", localProjectId: "local", sourceCachePath: root, sourceRemote: "origin", presetIds: ["node:test"] }],
-  } }), { mode: "token", logs: { controller }, jobs: { configurePathAdmission() {}, blockAdmission() {} }, store: { remoteConnection: { receipts: () => [] }, markRemoteVerificationAttemptsUncertain() {} }, recovery: {} } as unknown as Parameters<typeof createRemoteVerificationRuntime>[1])!;
+  } }), { mode: "token", logs: { controller }, jobs: { configurePathAdmission() {}, blockAdmission() {} }, store: { remoteConnection: { receipts: () => [] }, markRemoteVerificationAttemptsUncertain() {} }, recovery: {}, inspect: () => [] } as unknown as Parameters<typeof createRemoteVerificationRuntime>[1])!;
   const refusal = (status: number, category: string, reason: string) => () => new Response(JSON.stringify({ error: { category, status, reason, retry: "none", effect: null } }), { status });
   let answer: (url: string) => Response = refusal(401, "unauthenticated", "invalid_credential");
   const request = vi.fn(async (url: string) => answer(url));
@@ -122,6 +123,44 @@ it("writes one controller log line per changed state of the worker's exchange, w
     ["remote_verification.worker_assignment_not_accepted", { attemptId: "attempt", reason: "receipt_not_stored" }],
   ]);
   for (const text of [token, "127.0.0.1", root]) expect(JSON.stringify(controller.mock.calls)).not.toContain(text);
+});
+
+describe("a worker whose machine is not ready", () => {
+  const unsafe: WorkerSetupProblem = { code: "worker_clone_unsafe", projectId: "one", path: "/srv/clone", correction: { command: "chmod go-w /srv/clone" } };
+  const start = (problems: WorkerSetupProblem[], withListener = false) => {
+    const controller = vi.fn(), report = vi.fn(), root = directory();
+    const mapping = (projectId: string) => ({ projectId, localProjectId: "local", sourceCachePath: root, sourceRemote: "origin", presetIds: ["node:test"] });
+    const config = remoteVerificationConfigSchema.parse({ version: 1, ...(withListener ? { listener: { host: "127.0.0.1", port: 18_000, allowLoopbackHttpFixture: true } } : {}),
+      worker: { workerId: "builder", origin: "http://127.0.0.1:9", allowLoopbackHttpFixture: true, workspaceRoot: `${root}/w/`, mappings: [mapping("one"), mapping("two")] } });
+    let error: Error | null = null;
+    try {
+      createRemoteVerificationRuntime(config, { mode: "token", logs: { controller }, jobs: { configurePathAdmission() {}, blockAdmission() {} }, store: { remoteConnection: { receipts: () => [] }, markRemoteVerificationAttemptsUncertain() {} },
+        recovery: {}, report, inspect: () => problems } as unknown as Parameters<typeof createRemoteVerificationRuntime>[1]);
+    } catch (cause) { error = cause as Error; }
+    return { error, controller, report, workspace: config.worker!.workspaceRoot, root };
+  };
+
+  it("starts for the projects that work, and names the others on the terminal and in its own log", () => {
+    const f = start([unsafe]);
+    expect(f.error).toBeNull();
+    expect(f.controller.mock.calls).toEqual([["remote_verification.worker_setup_problem", unsafe]]);
+    expect(f.report).toHaveBeenCalledOnce();
+    for (const text of ["builder", "[worker_clone_unsafe]", "one", "/srv/clone", "chmod go-w /srv/clone"]) expect(f.report.mock.calls[0]![0]).toContain(text);
+    // The recovery records compare this path by its text.
+    expect(f.workspace).toBe(join(f.root, "w"));
+  });
+
+  it("does not start when no project could be tested, unless it is the broker of others too", () => {
+    const every = [unsafe, { ...unsafe, projectId: "two" }], shared: WorkerSetupProblem = { code: "worker_workspace_unsafe", projectId: null, path: "/srv/\u001b[2Jw", correction: null };
+    for (const problems of [every, [shared]]) {
+      const f = start(problems);
+      expect(f.error?.message).toContain(`[${problems[0]!.code}]`);
+      expect(f.error?.message).not.toContain("\u001b");
+      expect(f.controller).toHaveBeenCalledTimes(problems.length);
+      expect(start(problems, true)).toMatchObject({ error: null });
+    }
+    expect(start([]).report).not.toHaveBeenCalled();
+  });
 });
 
 it("refuses a start in open mode with an exposed worker listener and leaves no listener", async () => {

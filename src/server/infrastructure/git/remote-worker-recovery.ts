@@ -50,21 +50,45 @@ export function linuxRecoveryIdentity(): LinuxRecoveryIdentity {
 function slots(root: string, cache: string, attemptId: string): string[] {
   return [join(root, attemptId), join(root, `.home-${attemptId}`), join(root, `.tmp-${attemptId}`), cache];
 }
-function overlap(a: string, b: string): boolean {
-  const within = (parent: string, child: string) => { const p = relative(parent, child); return !p || !isAbsolute(p) && p !== ".." && !p.startsWith(`..${sep}`); };
-  return within(a, b) || within(b, a);
+/** Whether `child` is `parent` or lies below it, by the text of the two absolute paths. */
+export function within(parent: string, child: string): boolean {
+  const path = relative(parent, child);
+  return !path || !isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`);
+}
+export function overlap(a: string, b: string): boolean { return within(a, b) || within(b, a); }
+
+export interface DirectoryFault {
+  path: string;
+  /** `form`: not absolute, or written with `..` or a slash at the end. `owner`: the last part belongs to another account. */
+  kind: "form" | "unreadable" | "not_directory" | "link" | "writable" | "owner";
+  owned: boolean;
+  error?: NodeJS.ErrnoException;
+}
+/**
+ * Every reason to refuse a directory, from the directory itself up to the root, without traversing symlink targets.
+ * `safePath` refuses on the first one; the start check of a worker names them all.
+ */
+export function* directoryFaults(input: string, optional = false): Generator<DirectoryFault, void, undefined> {
+  if (!isAbsolute(input) || resolve(input) !== input) { yield { path: input, kind: "form", owned: false }; return; }
+  for (let current = input; ; current = dirname(current)) {
+    const top = current === dirname(current);
+    try {
+      const stat = lstatSync(current), fault = { path: current, owned: stat.uid === process.getuid?.() };
+      if (stat.isSymbolicLink()) yield { ...fault, kind: "link" };
+      else if (!stat.isDirectory()) yield { ...fault, kind: "not_directory" };
+      else if ((stat.mode & 0o022) && !(stat.mode & 0o1000)) yield { ...fault, kind: "writable" };
+      if (current === input && !fault.owned) yield { ...fault, kind: "owner" };
+    } catch (cause) {
+      const error = cause as NodeJS.ErrnoException;
+      if (!optional || error.code !== "ENOENT" || top) yield { path: current, kind: "unreadable", owned: false, error };
+    }
+    if (top) return;
+  }
 }
 /** Check every existing component without traversing symlink targets. Never creates or repairs paths. */
 function safePath(input: string, optional = false): void {
-  if (!isAbsolute(input) || resolve(input) !== input) fail("recovery_path_invalid");
-  for (let current = input; ; current = dirname(current)) {
-    let stat;
-    try { stat = lstatSync(current); }
-    catch (error) { if (optional && (error as NodeJS.ErrnoException).code === "ENOENT") { if (current === dirname(current)) throw error; continue; } throw error; }
-    if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o022) && !(stat.mode & 0o1000)) fail("recovery_path_invalid");
-    if (current === input && stat.uid !== process.getuid?.()) fail("recovery_path_invalid");
-    if (current === dirname(current)) break;
-  }
+  const [fault] = directoryFaults(input, optional);
+  if (fault) throw fault.error ?? new Error("recovery_path_invalid");
 }
 function directoryIdentity(path: string): RecoveryPathIdentity {
   safePath(path);

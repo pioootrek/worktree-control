@@ -42,6 +42,14 @@ const pl = {
   "cli.doctor.healthy": "Worktree Control jest gotowy do pracy.",
   "cli.doctor.unhealthy": "Worktree Control wymaga naprawy wskazanych problemów.",
   "cli.project.godotWebConfigRequiresPreset": "Opcja --godot-web-config wymaga --preset godot-web.",
+  "cli.workerSetupRefused": "Worker {worker} nie wystartował, bo na tej maszynie coś trzeba poprawić:",
+  "cli.workerSetupPartial": "Worker {worker} wystartował, ale na tej maszynie coś trzeba poprawić:",
+  "cli.workerSetupProject": "Projekt: {project}",
+  "cli.workerSetupPath": "Ścieżka: {path}",
+  "cli.workerSetupCommand": "Uruchom: {command}",
+  "cli.workerSetupUse": "Wpisz w konfiguracji: {value}",
+  "cli.workerSetupRestart": "Popraw to i uruchom to samo polecenie ponownie. Te same powody są w logs/controller.log.",
+  "cli.workerSetupContinues": "Do tego czasu testy, których to dotyczy, kończą się błędem. Po poprawce uruchom Worktree Control ponownie.",
 } as const;
 
 const en: Record<keyof typeof pl, string> = {
@@ -88,6 +96,14 @@ const en: Record<keyof typeof pl, string> = {
   "cli.doctor.healthy": "Worktree Control is ready.",
   "cli.doctor.unhealthy": "Worktree Control needs the reported problems fixed.",
   "cli.project.godotWebConfigRequiresPreset": "--godot-web-config requires --preset godot-web.",
+  "cli.workerSetupRefused": "Worker {worker} did not start, because something on this machine has to be corrected:",
+  "cli.workerSetupPartial": "Worker {worker} started, but something on this machine has to be corrected:",
+  "cli.workerSetupProject": "Project: {project}",
+  "cli.workerSetupPath": "Path: {path}",
+  "cli.workerSetupCommand": "Run: {command}",
+  "cli.workerSetupUse": "Write in the configuration: {value}",
+  "cli.workerSetupRestart": "Correct this and run the same command again. The same reasons are in logs/controller.log.",
+  "cli.workerSetupContinues": "Until then the tests concerned fail. Restart Worktree Control after the correction.",
 };
 
 export const cli = { pl, en };

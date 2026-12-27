@@ -1,5 +1,5 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { z } from "zod";
 import { WORKER_CREDENTIAL_PATTERN } from "@/server/transports/remote-worker-http";
 import { remoteIdentifier as identifier, remoteProjectId } from "@/shared/contracts/remote-verification";
@@ -25,7 +25,8 @@ export const remoteVerificationConfigSchema = z.object({
     workerId: identifier, origin: z.string().url(),
     /** The installation token or an agent account's token; omitted for a broker in open mode. */
     tokenFile: absolutePath.optional(),
-    workspaceRoot: absolutePath, allowLoopbackHttpFixture: z.boolean().default(false), mappings: z.array(mapping).min(1).max(16),
+    /** Without a slash at the end or `..`: the recovery records compare this path by its text. */
+    workspaceRoot: absolutePath.transform(path => resolve(path)), allowLoopbackHttpFixture: z.boolean().default(false), mappings: z.array(mapping).min(1).max(16),
   }).strict().optional(),
 }).strict().refine(value => value.listener || value.worker, "A listener or outbound worker is required");
 export type RemoteVerificationConfig = z.infer<typeof remoteVerificationConfigSchema>;

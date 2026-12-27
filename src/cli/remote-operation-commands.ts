@@ -5,6 +5,9 @@ import {
 import { decodeRemoteResult, REMOTE_LOGS_BYTES, type RemoteResult } from "../shared/contracts/remote-results";
 import { knowledgeInputRefusal, runLifecycleMutation, runOnlineRead, type RemoteMutationId, type ThreadsCreateOutput } from "./session-describe";
 import { verbFirst } from "./verb-first";
+import { visible } from "./visible-text";
+import { isRemoteFailureCode } from "../shared/contracts/remote-setup-failures";
+import { systemLocale, translate } from "../i18n/messages";
 
 export const REMOTE_VERIFICATION_USAGE = "Usage: remote-verification submit PROJECT_ID --worker ID --commit SHA --preset ID [--idempotency-key KEY]"
   + " | status REQUEST_ID | logs REQUEST_ID | cancel REQUEST_ID [--idempotency-key KEY]"
@@ -113,9 +116,6 @@ function sameMembers(expected: readonly unknown[], actual: unknown): boolean {
   return Array.isArray(actual) && actual.length === expected.length && expected.every(member => actual.includes(member));
 }
 
-/** Output of a remote test is untrusted: a control character must not reach the terminal. */
-const visible = (value: string) => value.replace(/[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, character =>
-  `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
 const table = (rows: readonly (readonly [string, string | number | null | undefined])[]) => rows
   .filter((row): row is readonly [string, string | number] => row[1] !== null && row[1] !== undefined)
   .map(([label, value]) => `${`${label}:`.padEnd(14)}${visible(String(value))}`).join("\n");
@@ -151,7 +151,9 @@ function statusText(result: RemoteResult<"remote_verification.get">): string {
     ["Request", result.requestId], ["State", result.phase], ["Project", result.projectId], ["Worker", result.workerId], ["Commit", result.commitSha],
     ["Preset", result.presetId], ["Submitted", result.createdAt], ["Worker seen", result.workerLastContactAt ?? "never"],
     ["Attempt", attempt && `${attempt.phase} (${attempt.attemptId})`], ["Exit code", report?.exitCode], ["Signal", report?.signal],
-    ["Error", attempt?.errorCode && `${attempt.failureKind}: ${attempt.errorCode}`], ["Finished", attempt?.finishedAt],
+    ["Error", attempt?.errorCode && `${attempt.failureKind}: ${attempt.errorCode}`],
+    // A code from another version of the worker has no sentence here and stands alone.
+    ["Reason", isRemoteFailureCode(attempt?.errorCode) ? translate(systemLocale(process.env), `workers.failure.${attempt.errorCode}`) : null], ["Finished", attempt?.finishedAt],
     ["Cancellation", result.cancellationRequested ? "requested" : null],
     ["Warning", result.executionUncertain ? "the end of this execution is not confirmed; it is never repeated automatically" : null],
   ]);

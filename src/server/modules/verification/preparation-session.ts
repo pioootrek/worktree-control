@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { OwnedProcessGroup } from "@/server/owned-process-group";
 
 export class PreparationError extends Error {
-  constructor(readonly code: string, readonly cleanupUnconfirmed = false, readonly exitCode: number | null = null) { super(code); }
+  constructor(readonly code: string, readonly cleanupUnconfirmed = false, readonly exitCode: number | null = null, options?: ErrorOptions) { super(code, options); }
 }
 
 export interface PreparationCommand {
@@ -14,6 +14,28 @@ export interface PreparationCommand {
   timeoutMs?: number;
   maxOutputBytes?: number;
   errorCode: string;
+  /**
+   * Texts of the command's standard output that name a better code for its failure. The last one printed decides.
+   * Only the code leaves this session, never the output.
+   */
+  outputCodes?: readonly (readonly [text: string, code: string])[];
+}
+/** Finds the last known text in a stream and keeps no more of it than one text can span over two chunks. */
+function outputCode(known: PreparationCommand["outputCodes"]): { read(chunk: string): void; code: string | null } {
+  const longest = Math.max(0, ...(known ?? []).map(([text]) => text.length));
+  let tail = "";
+  return {
+    code: null,
+    read(chunk) {
+      const text = tail + chunk;
+      let last = -1;
+      for (const [marker, code] of known ?? []) {
+        const at = text.lastIndexOf(marker);
+        if (at > last) { last = at; this.code = code; }
+      }
+      tail = longest > 1 ? text.slice(-(longest - 1)) : "";
+    },
+  };
 }
 export interface VerificationPreparationContext {
   readonly signal: AbortSignal;
@@ -58,8 +80,9 @@ export class PreparationSession implements VerificationPreparationContext {
     const group = new OwnedProcessGroup(child);
     this.groups.add(group);
     let output = "", bytes = 0, overflow = false;
-    const limit = input.maxOutputBytes ?? 2 * 1024 * 1024;
+    const limit = input.maxOutputBytes ?? 2 * 1024 * 1024, reason = outputCode(input.outputCodes);
     child.stdout!.on("data", (chunk: Buffer) => {
+      if (input.outputCodes) reason.read(chunk.toString("latin1"));
       if (limit === 0) return; // Drain without retaining or publishing setup output.
       bytes += chunk.length;
       if (bytes <= limit) output += chunk.toString("utf8");
@@ -95,7 +118,7 @@ export class PreparationSession implements VerificationPreparationContext {
       child.stdout?.destroy();
     }
     this.throwIfAborted();
-    if (signal.aborted || failed || overflow || child.exitCode !== 0) throw new PreparationError(input.errorCode, false, child.exitCode);
+    if (signal.aborted || failed || overflow || child.exitCode !== 0) throw new PreparationError(signal.aborted ? input.errorCode : reason.code ?? input.errorCode, false, child.exitCode);
     return output;
   }
 }

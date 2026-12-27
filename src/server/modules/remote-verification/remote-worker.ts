@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { TestRun } from "@/shared/contracts";
 import { REMOTE_REPORT_MAX_ENVELOPE_BYTES, REMOTE_VERIFICATION_PROTOCOL, remoteAssignmentSchema, remoteReportSchema, type RemoteAssignment, type RemotePollResult, type RemoteWorkerReport } from "@/shared/contracts/remote-verification";
+import type { RemoteFailureCode } from "@/shared/contracts/remote-setup-failures";
 import type { EnqueueTestInput, VerificationJobs } from "@/server/modules/verification";
 import { admitWithRetry, directAdmission, type DatabaseAdmission } from "@/server/database-admission";
 import { summarizeReceipt, type RemoteConnectionStore, type WorkerReceipt, type WorkerReceiptSummary } from "./connection-contracts";
@@ -24,18 +25,20 @@ interface PublicRefusal { status: number; category: string | null; reason: strin
  * `unreachable` (no valid answer), `credential_unusable` and `restored` are
  * told once per change of state; `report_refused` once per attempt, and
  * `assignment_not_accepted` once per attempt and reason: the broker offers such
- * an assignment again on every poll.
+ * an assignment again on every poll. `setup_failed` names the reason of a test
+ * that did not run, with the code that its report carries.
  */
 export type RemoteWorkerExchangeEvent =
   | { state: "refused" } & PublicRefusal
   | { state: "unreachable" } | { state: "credential_unusable" } | { state: "restored" }
   | { state: "report_refused"; attemptId: string } & PublicRefusal
-  | { state: "assignment_not_accepted"; attemptId: string; reason: string };
+  | { state: "assignment_not_accepted"; attemptId: string; reason: string }
+  | { state: "setup_failed"; attemptId: string; reason: string };
 /** Why this worker stored no receipt. The text of any other error stays here. */
 const ACCEPTANCE_REFUSALS: ReadonlySet<string> = new Set(["worker_receipt_capacity_exhausted", "assignment_conflict", "assignment_forbidden"]);
 const MAX_ACCEPTANCES_TOLD = 1000;
 /** What a report may name of a failure before the queue took the run; any other is `admission_failed`. */
-const ADMISSION_FAILURES: ReadonlySet<string> = new Set(["local_mapping_forbidden"]);
+const ADMISSION_FAILURES: ReadonlySet<string> = new Set<RemoteFailureCode>(["local_mapping_forbidden", "worker_project_unknown", "dependency_policy_invalid"]);
 /** What the loop reads of a transport's error when the broker answered and refused. Anything else is a lost answer. */
 interface BrokerRefusal extends PublicRefusal { retry: string | null; retryAfterSeconds: number | null }
 function refusalOf(error: unknown): BrokerRefusal | null {
@@ -336,6 +339,7 @@ export class RemoteVerificationWorker {
     const report = boundReport(this.workerId, remoteReportSchema.parse({ ...wellFormed(evidence), attemptId: receipt.assignment.attemptId, localRunId: receipt.localRunId, sequence: receipt.reports.length + 1 }));
     this.save({ ...receipt, reports: [...receipt.reports, report] });
     receipt.reports.push(report);
+    if (report.failureKind === "setup") this.tell({ state: "setup_failed", attemptId: report.attemptId, reason: report.errorCode ?? "preparation_failed" });
   }
   private save(receipt: WorkerReceipt): void {
     this.connection.saveReceipt(receipt);

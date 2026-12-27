@@ -546,14 +546,15 @@ it("names an assignment it could not store by a fixed code, once and never by th
 it.each([
   ["local_mapping_forbidden", "local_mapping_forbidden"],
   ["ENOENT: no such file or directory, open '/home/someone/private'", "admission_failed"],
-  ["some_other_code", "admission_failed"],
+  ["some_other_code", "admission_failed"], ["worker_project_unknown", "worker_project_unknown"], ["dependency_policy_invalid", "dependency_policy_invalid"],
 ])("reports a failure before the queue by a known code only: %s", async (message, errorCode) => {
-  const f = fixture(), store = new SqliteStateStore(f.workerPath), enqueue = vi.fn();
+  const f = fixture(), store = new SqliteStateStore(f.workerPath), enqueue = vi.fn(), observe = vi.fn();
   const worker = new RemoteVerificationWorker("worker", store.remoteConnection, { enqueue, cancel: vi.fn(), blockAdmission: vi.fn() }, () => null,
-    { resolve: async () => { throw new Error(message); } }, f.transport);
+    { resolve: async () => { throw new Error(message); } }, f.transport, undefined, undefined, undefined, observe);
   try {
     await worker.tick();
     expect(f.broker.reports).toMatchObject([{ phase: "preparing" }, { phase: "failed", failureKind: "setup", errorCode }]);
+    expect(observe.mock.calls).toEqual([[{ state: "setup_failed", attemptId: "attempt", reason: errorCode }]]);
     expect(store.remoteConnection.receipt("attempt")).toMatchObject({ mayHaveStarted: false, acknowledgedSequence: 2 });
     expect(enqueue).not.toHaveBeenCalled();
   } finally { await worker.close(); store.close(); }

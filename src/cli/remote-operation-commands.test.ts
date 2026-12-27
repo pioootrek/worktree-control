@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { acquireControllerLock } from "../server/controller-lock";
 import { resolveAppPaths } from "../server/paths";
 import { REMOTE_INVALID_INPUT, remoteOperationIds, workerProtocolIds } from "../shared/contracts/remote-operations";
@@ -186,11 +186,23 @@ describe("remote verification and worker commands on the private socket", () => 
 });
 
 describe("readable output", () => {
+  it("adds the sentence of a known failure code, and shows a code of another version as it came", () => {
+    const text = (errorCode: string) => remoteResultText("remote_verification.get", { ...status, attempt: { ...status.attempt, failureKind: "setup", errorCode } });
+    vi.stubEnv("LC_ALL", "pl_PL.UTF-8");
+    expect(text("dependency_lockfile_outdated")).toContain("Error:        setup: dependency_lockfile_outdated\nReason:       pnpm-lock.yaml nie zgadza się");
+    vi.stubEnv("LC_ALL", "C");
+    expect(text("dependency_lockfile_outdated")).toContain("Reason:       pnpm-lock.yaml does not match package.json.");
+    expect(text("a_newer_code")).toContain("Error:        setup: a_newer_code");
+    expect(text("a_newer_code")).not.toContain("Reason:");
+    vi.unstubAllEnvs();
+  });
+
   it("prints a summary instead of JSON with --text", async () => {
     const f = fixture(); await answerAll(f);
     for (const { args } of cases) await f.run(...args, "--text");
     expect(f.lines[0]).toBe(["Request:      request-1", "State:        pending", "Project:      project-1", "Worker:       worker-1", `Commit:       ${SHA}`, "Preset:       node:test"].join("\n"));
     for (const text of ["Attempt:      failed (attempt-1)", "Exit code:    1", "Error:        execution: test_failed", `Finished:     ${AT}`]) expect(f.lines[1]).toContain(text);
+    expect(f.lines[1]).toMatch(/^Reason: {7}(The test ran and failed|Test ruszył)/m);
     expect(f.lines[1]).not.toMatch(/Warning|Cancellation|Signal/);
     expect(f.lines[3]).toContain("Cancellation: requested");
     expect(f.lines[4]).toContain("Presets:      node:build, node:test");
