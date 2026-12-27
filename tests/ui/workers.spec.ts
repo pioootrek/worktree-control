@@ -358,7 +358,7 @@ test.describe("a new worker", () => {
     await expect(hint).toHaveCount(0);
     await save(page).click();
     await expect(guide(page)).toBeVisible();
-    await expect(page.locator("[data-worker-no-token]")).toContainText(en("workers.setup.tokenMissing", { account: "agent-new" }));
+    await expect(page.locator('[data-worker-token-note="none"]')).toContainText(en("workers.setup.tokenMissing", { account: "agent-new" }));
     expect(sent(workers)).toMatchObject([{ accountId: "agent-new" }]);
     expect(errors).toEqual([]);
   });
@@ -456,7 +456,7 @@ test.describe("a new worker", () => {
     await expect(form(page)).toBeVisible();
     expect(workers.calls).toEqual([]);
     await page.getByLabel(en("workers.presetsFilter"), { exact: true }).fill("extra:15");
-    await preset(page, "extra:15").uncheck();
+    await preset(page, "extra:15").click();
     await save(page).click();
     await expect(guide(page)).toBeVisible();
   });
