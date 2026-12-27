@@ -531,6 +531,23 @@ describe("authority acts: apply at target 52 from schema 49", () => {
   });
 });
 
+describe("authority acts: apply to the version this release supports", () => {
+  it("applies the plan of an installation with active claims, releases them and counts them as planned", async () => {
+    // Step 61 releases what is active between the two computations of the plan, which must still agree.
+    const { paths, ids } = authorityWorld();
+    const inspection = inspectSqliteUpgrade(paths, SUPPORTED_SCHEMA_VERSION);
+    expect(review(inspection).reservations).toEqual({ active: 3, released: 1, releases: 3 });
+    const mapping = inspection.review!.mapping as { registrations: Array<{ id: string; inventory: { reservations: number; activeReservations: number } }> };
+    const inventory = (id: string) => mapping.registrations.find(entry => entry.id === id)!.inventory;
+    expect(inventory(ids.registrationA)).toMatchObject({ reservations: 1, activeReservations: 1 });
+    expect(inventory(ids.registrationB)).toMatchObject({ reservations: 2, activeReservations: 1 });
+    await expect(applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths), SUPPORTED_SCHEMA_VERSION))
+      .resolves.toMatchObject({ state: "current", alreadyApplied: false, schemaVersion: SUPPORTED_SCHEMA_VERSION });
+    expect(read(paths, database => database.prepare("SELECT released_by,count(*) AS n FROM reservations GROUP BY released_by ORDER BY released_by").all()))
+      .toEqual([{ released_by: "fixture", n: 1 }, { released_by: "system:claim-cutover", n: 3 }]);
+  }, 30_000);
+});
+
 describe("authority acts: the admin rule", () => {
   it.each([
     ["no owner", "no_owner", () => authorityWorld({ owner: false }).paths],
