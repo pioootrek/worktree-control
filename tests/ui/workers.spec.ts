@@ -617,9 +617,9 @@ test.describe("a registration that does not go through", () => {
 });
 
 test("on a phone the notice of the last change does not keep the end of a form out of reach", async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
   const { errors } = await mountAdministrator(page);
   await openWorkers(page);
+  await page.setViewportSize({ width: 390, height: 844 });
   await fill(page);
   await save(page).click();
   await expect(guide(page)).toBeVisible();
@@ -647,8 +647,11 @@ for (const locale of ["en", "pl"] as const) test(`every part fits any width in b
   if (locale === "pl") await selectLanguage(page);
   await openWorkers(page, { locale });
   const fits = async (width: number, what: string) => {
-    expect(await page.evaluate(() => document.documentElement.scrollWidth), `${what} at ${width}`).toBeLessThanOrEqual(width);
-    expect(await accessibilityFaults(view(page)), what).toEqual([]);
+    // What reaches past the page is named, and every part is looked at in one run.
+    const wide = await page.evaluate(most => (document.documentElement.scrollWidth <= most ? [] : [...document.querySelectorAll("body *")]
+      .filter(element => element.getBoundingClientRect().right > most + 1).map(element => `${element.tagName} ${Math.round(element.getBoundingClientRect().right)} ${element.textContent?.slice(0, 40)}`)), width);
+    expect.soft(wide, `${what} at ${width}`).toEqual([]);
+    expect.soft(await accessibilityFaults(view(page)), `${what} at ${width}`).toEqual([]);
   };
   for (const [width, height, theme, size] of [[1440, 1000, "dark", 100], [1366, 768, "light", 100], [768, 1000, "light", 200], [390, 844, "dark", 100], [390, 844, "light", 200], [320, 480, "light", 100]] as const) {
     await page.setViewportSize({ width, height });
