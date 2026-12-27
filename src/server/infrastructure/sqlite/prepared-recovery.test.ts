@@ -404,13 +404,21 @@ describe("a storage that ran out of space while its owner lives", () => {
   });
 
   it("latches for good when another fault meets the attempt to regain", () => {
-    for (const fault of ["publication", "checkpoint"] as const) {
-      const f = installation();
+    for (const fault of ["publication", "directory", "checkpoint"] as const) {
+      const f = installation(), rename = fs.renameSync, sync = fs.fsyncSync;
       fillWitnessStorage(f, 2);
       expect(() => f.db.prepare(principal("tx-a")).run(), fault).toThrowError(latched);
       vi.restoreAllMocks();
       if (fault === "publication") fillWitnessStorage(f, 1, "EIO");
-      else vi.spyOn(Database.prototype, "pragma").mockImplementation(() => { throw Object.assign(new Error("fixture"), { code: "SQLITE_IOERR_WRITE" }); });
+      else if (fault === "directory") {
+        // The confirmation is already visible when its directory cannot be synchronized.
+        let renamed = false;
+        vi.spyOn(fs, "renameSync").mockImplementation((from, to) => { rename(from, to); if (String(to) === witnessFile(f.path)) renamed = true; });
+        vi.spyOn(fs, "fsyncSync").mockImplementation(fd => {
+          if (renamed && fs.realpathSync(`/proc/self/fd/${fd}`) === securityFenceRoot(f.path)) { renamed = false; throw Object.assign(new Error("fixture"), { code: "EIO" }); }
+          sync(fd);
+        });
+      } else vi.spyOn(Database.prototype, "pragma").mockImplementation(() => { throw Object.assign(new Error("fixture"), { code: "SQLITE_IOERR_WRITE" }); });
       expect(() => read(f), fault).toThrowError(latched);
       vi.restoreAllMocks();
       expect(() => read(f), fault).toThrowError(latched);

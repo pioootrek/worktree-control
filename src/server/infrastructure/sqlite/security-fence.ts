@@ -824,7 +824,13 @@ export class SecurityFence implements SqliteExecutionBoundary {
       if (point.epoch !== target.epoch || point.installation !== target.installation || hash(policy(this.database)) !== hash(target.policy) || ownerIdentity(this.database) !== target.owner
         || hash(fileIdentity(this.path)) !== hash(target.file) || restore(this.path) !== target.restore) throw new Error();
       assertDurability(this.database);
-      try { this.#publish(target); } catch (error) { if (this.#spaceFault) return false; throw error; }
+      try { this.#publish(target); }
+      catch (error) {
+        if (this.#spaceFault) return false;
+        // As after any failed confirmation, a later process finds what this fence published before, not a record of this attempt.
+        try { publish(this.path, this.#published); } catch { /* Stays latched either way. */ }
+        throw error;
+      }
     } catch { this.#settlement = null; return false; }
     this.#base = target; this.#published = target; this.pending = false;
     this.failed = false; this.#settlement = null; this.#latch = undefined;
