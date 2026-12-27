@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { BrowserSession } from "@/shared/contracts/authentication";
 import { beginTabCoordination, endTabCoordination, type TabCoordination } from "@/features/coordination/tab-coordination";
+import { START_RETRY_MS } from "@/lib/retry";
 import { AccountApiError, getSession, signOut as signOutRequest } from "./account-client";
 
 export type AccountSession = Extract<BrowserSession, { authenticated: true }>;
@@ -87,7 +88,7 @@ async function requestConfirmedSignOut(signal?: AbortSignal): Promise<boolean> {
  * blocking unconfirmed phase (plus the intent marker) keeps account data
  * hidden instead of faking an anonymous state. A failed session probe is
  * not an answer either: it never renders a sign-in form that would imply
- * the browser holds no session.
+ * the browser holds no session, and it is repeated by itself until it answers.
  *
  * The tab's coordination session is begun only after `get-session` proved the
  * account and is kept with that authenticated state, so each session
@@ -203,8 +204,21 @@ export function useAccountSession() {
     void probe();
   }, [probe]);
 
+  // Every failed probe sets a new state, so each one starts the next wait. The failure stays on screen meanwhile.
+  const automatic = useRef<AbortController | null>(null);
+  useEffect(() => {
+    if (state.phase !== "unavailable") return;
+    const timer = window.setTimeout(() => {
+      automatic.current = new AbortController();
+      void probe(automatic.current.signal);
+    }, START_RETRY_MS);
+    return () => window.clearTimeout(timer);
+  }, [probe, state]);
+
   /** Re-run a session probe that failed; any pending sign-out marker is still honored. */
   const retry = useCallback(() => {
+    // One probe at a time: a late answer of the automatic one must not replace the answer asked for here.
+    automatic.current?.abort();
     setState({ phase: "loading" });
     void probe();
   }, [probe]);

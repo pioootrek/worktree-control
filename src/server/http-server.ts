@@ -173,7 +173,11 @@ export function createControllerServer(options: {
       // After the fixed cookie, credential and boundary refusals above, and before legacy
       // authentication, admission and any handler: the same answer for every method and credential.
       if (retiredApiPath(request)) { authenticationJson(response, 404, { code: "not_found" }); return; }
-      await admission.run(() => handleRequest(request, response));
+      const url = new URL(request.url ?? "/", request.headers.host ? `http://${request.headers.host}` : fallbackOrigin);
+      // The dashboard's files come from the package alone. They need no database, so they are served without
+      // admission: the page opens, and says what is wrong, also while the installation cannot use its data.
+      if (!url.pathname.startsWith("/api/")) { answerFile(request, response, url); return; }
+      await admission.run(() => answerApi(request, response));
     })().catch((error: unknown) => {
       // Admission refused before the handler ran, or a fault after it already answered.
       const failure = databaseAdmissionFailure(error);
@@ -182,34 +186,34 @@ export function createControllerServer(options: {
       json(response, failure?.status ?? 500, { code: failure?.code ?? "request_failed", error: failure?.code ?? "request_failed" });
     });
   });
-  const handleRequest = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
-    const url = new URL(request.url ?? "/", request.headers.host ? `http://${request.headers.host}` : fallbackOrigin);
+  const answerFile = (request: IncomingMessage, response: ServerResponse, url: URL): void => {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      response.writeHead(405).end();
+      return;
+    }
+    try { serveStatic(options.webRoot, url.pathname, response, request.method === "HEAD"); }
+    catch (error) {
+      json(response, 400, { error: localizeServerMessage(error instanceof Error ? error.message : String(error), localeFrom(request.headers["accept-language"])) });
+    }
+  };
+  const answerApi = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const locale = localeFrom(request.headers["accept-language"]);
     try {
-      if (url.pathname.startsWith("/api/")) {
-        response.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
-        if (options.maintenance?.()) { json(response, 503, { code: "backup_busy", error: "backup_busy" }); return; }
-        // `/api/knowledge` and `/api/identity/admin` were retired (D3-3b) and
-        // `/api/identity/bootstrap` with owner sessions (D3-1a); the first two
-        // never reach this router, the last is an unknown endpoint behind
-        // runtime authentication below.
-        if (!authenticateRuntime(request)) {
-          json(response, 401, { error: localizeServerMessage("Brak prawidłowego klucza dostępu.", locale) });
-          return;
-        }
-        if (request.headers.origin && !hasValidOrigin(request, options.publicOrigin)) {
-          json(response, 403, { error: localizeServerMessage("Odrzucono żądanie z obcego originu.", locale) });
-          return;
-        }
-        json(response, 404, { error: localizeServerMessage("Nie znaleziono endpointu.", locale) });
+      response.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
+      if (options.maintenance?.()) { json(response, 503, { code: "backup_busy", error: "backup_busy" }); return; }
+      // `/api/knowledge` and `/api/identity/admin` were retired (D3-3b) and
+      // `/api/identity/bootstrap` with owner sessions (D3-1a); the first two
+      // never reach this router, the last is an unknown endpoint behind
+      // runtime authentication below.
+      if (!authenticateRuntime(request)) {
+        json(response, 401, { error: localizeServerMessage("Brak prawidłowego klucza dostępu.", locale) });
         return;
       }
-
-      if (request.method !== "GET" && request.method !== "HEAD") {
-        response.writeHead(405).end();
+      if (request.headers.origin && !hasValidOrigin(request, options.publicOrigin)) {
+        json(response, 403, { error: localizeServerMessage("Odrzucono żądanie z obcego originu.", locale) });
         return;
       }
-      serveStatic(options.webRoot, url.pathname, response, request.method === "HEAD");
+      json(response, 404, { error: localizeServerMessage("Nie znaleziono endpointu.", locale) });
     } catch (error) {
       if (error instanceof IdentityError && error.code === "invalid_credential") { json(response, 401, { code: error.code, error: error.code }); return; }
       const admissionFailure = databaseAdmissionFailure(error);

@@ -276,6 +276,17 @@ test("a failed session probe hides account data and the sign-in form until a ret
   expect(fixture.requests.filter(request => request.path === "/api/auth/get-session")).toHaveLength(2);
 });
 
+test("a page opened while the installation cannot answer goes on by itself, through the mode probe and the session probe", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, authStatusFails: true, getSessionFailures: 1 });
+  await expect(page.getByText("Could not determine the sign-in mode")).toBeVisible();
+  await expect(page.getByText("This page tries again by itself every few seconds")).toBeVisible();
+  fixture.authStatusFails = false;
+  // Nothing is clicked: each probe is repeated after five seconds.
+  await expect(page.getByText("Could not check the session")).toBeVisible({ timeout: 15_000 });
+  await expect(workspace(page)).toBeVisible({ timeout: 15_000 });
+  expect(fixture.requests.filter(request => request.path === "/api/auth/get-session")).toHaveLength(2);
+});
+
 test("sign-out retries once after a failure and then confirms", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true, signOutFailures: 1 });
   await expect(workspace(page)).toBeVisible();

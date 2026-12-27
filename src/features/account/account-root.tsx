@@ -8,6 +8,7 @@ import { Dashboard } from "@/features/dashboard/dashboard";
 import { removeAccountSelection } from "@/features/dashboard/project-selection";
 import { forgetAddressedProject } from "@/features/shell/use-view-address";
 import { AlertTriangle, LoaderCircle } from "lucide-react";
+import { START_RETRY_MS } from "@/lib/retry";
 import type { BrowserAuthenticationStatus } from "@/shared/contracts/authentication";
 import { authStatus } from "./account-client";
 import { AccountWorkspace } from "./account-workspace";
@@ -21,7 +22,8 @@ import { useAccountSession } from "./use-account-session";
  * the account flow, open/token modes render the dashboard of the installation.
  * Only a definitive, well-formed 200 answer selects a surface. Account mode
  * with an unavailable provider and every probe error or malformed answer
- * render a retriable state instead of a misleading token form.
+ * render a retriable state instead of a misleading token form; that state asks
+ * again by itself every few seconds, so the page opens once the controller can answer.
  */
 type ProbeOutcome = "legacy" | "account" | "unavailable" | "error";
 
@@ -42,10 +44,16 @@ export function AccountRoot() {
 
   useEffect(() => {
     const abort = new AbortController();
+    let timer: number | undefined;
+    const settle = (outcome: ProbeOutcome) => {
+      setMode(outcome);
+      // The failure stays on screen while the next probe runs.
+      if (outcome === "error" || outcome === "unavailable") timer = window.setTimeout(() => setAttempt(current => current + 1), START_RETRY_MS);
+    };
     authStatus(abort.signal)
-      .then(status => { if (!abort.signal.aborted) setMode(classifyAuthStatus(status)); })
-      .catch(() => { if (!abort.signal.aborted) setMode("error"); });
-    return () => abort.abort();
+      .then(status => { if (!abort.signal.aborted) settle(classifyAuthStatus(status)); })
+      .catch(() => { if (!abort.signal.aborted) settle("error"); });
+    return () => { abort.abort(); window.clearTimeout(timer); };
   }, [attempt]);
 
   if (mode === "loading") {
