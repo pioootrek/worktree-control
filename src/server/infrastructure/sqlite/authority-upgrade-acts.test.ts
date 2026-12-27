@@ -20,6 +20,7 @@ import { inspectSchema } from "./schema-inspection";
 import { hashFile } from "./backup-validation";
 import { schemaTarget, SUPPORTED_SCHEMA_VERSION } from "./migration-registry";
 import { applyMappingQuarantine, planMappingQuarantine } from "./mapping-structure-migration";
+import { MAPPING_STORED_COLUMNS } from "./mapping-upgrade-acts";
 import { TestRunQueries } from "./test-run-queries";
 import { predictRecovery } from "./test-run-recovery-prediction";
 import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup, type UpgradeBackupSource } from "./upgrade-maintenance";
@@ -545,6 +546,64 @@ describe("authority acts: apply to the version this release supports", () => {
       .resolves.toMatchObject({ state: "current", alreadyApplied: false, schemaVersion: SUPPORTED_SCHEMA_VERSION });
     expect(read(paths, database => database.prepare("SELECT released_by,count(*) AS n FROM reservations GROUP BY released_by ORDER BY released_by").all()))
       .toEqual([{ released_by: "fixture", n: 1 }, { released_by: "system:claim-cutover", n: 3 }]);
+  }, 30_000);
+
+  it("names the refusal behind an uncertain outcome, by its code and findings", async () => {
+    const { paths, ids } = authorityWorld();
+    const inspection = inspectSqliteUpgrade(paths, SUPPORTED_SCHEMA_VERSION);
+    const exec = Database.prototype.exec;
+    let released = 0;
+    vi.spyOn(Database.prototype, "exec").mockImplementation(function (this: Database.Database, source: string) {
+      const result = exec.call(this, source);
+      // A claim that ends between the two computations of the plan, for another reason than step 61.
+      if (released === 0 && source.includes("CREATE TABLE account_grants")) {
+        released = this.prepare("UPDATE reservations SET released_at=?,released_by='fixture' WHERE project_id=? AND released_at IS NULL").run(PAST, ids.registrationA).changes;
+      }
+      return result;
+    } as typeof exec);
+    expect(await failure(() => applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths), SUPPORTED_SCHEMA_VERSION))).toMatchObject({
+      code: "upgrade_outcome_uncertain", nextStep: "auth fence resume", committed: false, state: "fenced",
+      details: { count: 2, truncated: false, findings: [{ table: "upgrade", id: "upgrade_plan_unproposed" }, { table: "plan", id: "review" }] },
+    });
+    expect(released).toBe(1);
+  }, 30_000);
+
+  it("changes no stored value the plan reads between its two computations, except the claims it counts as planned", () => {
+    // A step that changes another of these columns needs the same care as step 61, or no installation holding such rows can upgrade.
+    const { paths, ids } = authorityWorld();
+    const listed = new Map<string, Set<string>>();
+    for (const { table, columns, ...entry } of [...AUTHORITY_STORED_COLUMNS, ...MAPPING_STORED_COLUMNS]) {
+      const { since, mapped } = entry as { since?: number; mapped?: boolean };
+      if (since !== undefined || mapped) continue;
+      const names = listed.get(table) ?? new Set<string>();
+      for (const [column, , added] of columns as ReadonlyArray<readonly [string, string, boolean?]>) if (!added) names.add(column);
+      listed.set(table, names);
+    }
+    const database = unmanagedFixtureDatabase(copy(paths));
+    database.prepare("INSERT INTO knowledge_project_runtime_links(knowledge_project_id,runtime_project_id,linked_at,unlinked_at) VALUES(?,?,?,NULL)").run(ids.knowledge, ids.registrationA, PAST);
+    database.prepare("INSERT INTO dev_environment_vaults VALUES(?,1,?)").run(ids.registrationA, "FAKE_CIPHERTEXT_".repeat(4));
+    database.prepare("INSERT INTO knowledge_threads VALUES('thread',?,'T','B',1,?,?,?)").run(ids.knowledge, ids.owner, PAST, PAST);
+    database.prepare("INSERT INTO knowledge_replies VALUES('reply',?,'thread','B',1,?,?,?)").run(ids.knowledge, ids.owner, PAST, PAST);
+    database.prepare("INSERT INTO knowledge_tasks(id,project_id,title,description,status,priority,revision,created_by,created_at,updated_at) VALUES('task',?,'t','d','open','later',1,?,?,?)").run(ids.knowledge, ids.owner, PAST, PAST);
+    database.prepare("INSERT INTO knowledge_history(project_id,record_kind,record_id,operation,previous_json,principal_id,authentication_method,revision,created_at) VALUES(?,'project',?,'updated',NULL,?,'owner_session',2,?)")
+      .run(ids.knowledge, ids.knowledge, ids.owner, PAST);
+    const values = (table: string, column: string) => database.prepare(`SELECT "${column}" FROM "${table}"`).pluck().all().map(value => JSON.stringify(value)).sort();
+    const dump = () => new Map([...listed].flatMap(([table, columns]) => {
+      const present = new Set(database.prepare("SELECT name FROM pragma_table_info(?)").pluck().all(table) as string[]);
+      return [...columns].filter(column => present.has(column)).map(column => [`${table}.${column}`, values(table, column)] as const);
+    }));
+    try {
+      const before = dump();
+      let after: ReturnType<typeof dump> | undefined;
+      expect(() => initializeSchema(database, false, at(SUPPORTED_SCHEMA_VERSION), { target: SUPPORTED_SCHEMA_VERSION, acts: () => { after = dump(); throw new Error("rollback"); } })).toThrow("rollback");
+      expect(after).toBeDefined();
+      expect([...before].filter(([column, stored]) => canonicalJson(after!.get(column) ?? null) !== canonicalJson(stored)).map(([column]) => column).sort())
+        // Step 63 moves a request's project; the plan reads it from the new column from then on.
+        .toEqual(["remote_verification_requests.project_id", "reservations.released_at"]);
+      // Empty here, so not covered; the plan counts them by their project alone.
+      expect([...listed.keys()].filter(table => values(table, [...listed.get(table)!][0]).length === 0).sort())
+        .toEqual(["knowledge_attachments", "knowledge_import_batches", "knowledge_memories"]);
+    } finally { database.close(); }
   }, 30_000);
 });
 

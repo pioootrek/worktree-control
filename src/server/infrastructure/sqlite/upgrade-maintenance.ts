@@ -16,7 +16,7 @@ import {
   UPGRADE_PLAN_FORMAT, UPGRADE_PLAN_KIND, UPGRADE_PLAN_LIMITS, UpgradeError, upgradePlanPath, upgradeTarget, validateUpgradeProposal, writeUpgradePlan,
   type UpgradeAct, type UpgradeNextStep, type UpgradePlan, type UpgradeState,
 } from "./upgrade-plan";
-import { OWNER_CONTINUITY_NEXT_STEP, UpgradeOwnerContinuityOpeningError } from "./upgrade-contract";
+import { boundedFindings, OWNER_CONTINUITY_NEXT_STEP, UpgradeOwnerContinuityOpeningError, type UpgradeFindings } from "./upgrade-contract";
 import { readUpgradeMarker, UPGRADE_NEXT_STEP, upgradeState, type UpgradeMarkerState } from "./upgrade-state";
 import { inspectProjectIds, type ProjectIdReport } from "./upgrade-project-ids";
 import { SECURITY_FENCE_SCHEMA_VERSION } from "./migration-registry";
@@ -285,6 +285,16 @@ function upgradeActs(database: Database.Database, plan: UpgradePlan, receipt: st
   database.prepare("INSERT INTO controller_audit_events(event_type,actor,details_json,created_at) VALUES('authentication.upgrade_applied','local-cli',?,?)")
     .run(JSON.stringify({ receipt, plan: planHash, source: plan.source, target: plan.target }), now);
 }
+/**
+ * The refusal behind an uncertain outcome, as its first finding and then its
+ * own. Only an `UpgradeError` is named: any other error's text may carry a
+ * path or a library message.
+ */
+function refusalCause(error: unknown): UpgradeFindings | undefined {
+  if (!(error instanceof UpgradeError)) return undefined;
+  const cause = { table: "upgrade", id: error.code, problem: "the refusal that stopped the upgrade" };
+  return boundedFindings([cause, ...error.details?.findings ?? []], 1 + (error.details?.count ?? 0));
+}
 /** True only when this run's upgrade committed: its audit event carries the receipt.
  * Only text values are parsed, as in the quarantine's lookup. */
 function upgradeCommitted(database: Database.Database, receipt: string): boolean {
@@ -410,6 +420,6 @@ async function applyUpgrade(paths: AppPaths, expect: string, backup: UpgradeBack
       try { committed = (owner.database.prepare("SELECT max(version) AS version FROM schema_migrations").get() as { version: number }).version > source; } catch { /* Keep the original uncertainty. */ }
       if (!committed && receipt) { try { committed = upgradeCommitted(owner.database, receipt); } catch { /* As above. */ } }
     }
-    throw new UpgradeError("upgrade_outcome_uncertain", "auth fence resume", committed, "fenced");
+    throw new UpgradeError("upgrade_outcome_uncertain", "auth fence resume", committed, "fenced", refusalCause(error));
   } finally { release(lock, owner); }
 }
