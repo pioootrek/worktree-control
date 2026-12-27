@@ -64,9 +64,7 @@ async function setup(mode: "token" | "open" = "token") {
   const authentication = new AuthenticationService(store);
   const identity = new IdentityService(store, undefined, undefined, undefined, authentication);
 
-  const web = createControllerServer({
-    identity, authentication, operations: operationsOf(store, authentication), webRoot: directory,
-    host: "127.0.0.1", port: 0, accessToken: "pairing",
+  const web = createControllerServer({ authentication, operations: operationsOf(store, authentication), webRoot: directory,
   });
   await new Promise<void>((resolve) => web.server.listen(0, "127.0.0.1", resolve));
   cleanups.push(() => web.close());
@@ -133,6 +131,9 @@ const retiredAdministration = (f: Awaited<ReturnType<typeof setup>>) => [
 describe("installation token mode across transports", () => {
   it("accepts only the installation token on the API and rejects legacy secrets with the exact reason", async () => {
     const f = await setup();
+    // The path that once bootstrapped an owner from the pairing token.
+    const bootstrap = await fetch(`${f.base}/api/identity/bootstrap`, { method: "POST", headers: { "X-Worktree-Control-Token": "pairing", "Content-Type": "application/json" }, body: "{}" });
+    expect([bootstrap.status, await bootstrap.json()]).toEqual([404, { code: "not_found" }]);
     const probe = (headers: Record<string, string>) => describeSession(f.base, headers);
     const other = `${f.installationToken.slice(0, -1)}${f.installationToken.endsWith("0") ? "1" : "0"}`;
 
@@ -275,8 +276,7 @@ describe("installation token mode across transports", () => {
     expect(f.knowledgeProjects()).toEqual(projects);
     // Owner bootstrap was removed (D3-1a): open mode serves no such endpoint, and never issues an owner session.
     const bootstrap = await fetch(`${f.base}/api/identity/bootstrap`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-    expect(bootstrap.status).toBe(404);
-    expect(JSON.stringify(await bootstrap.json())).not.toContain("token");
+    expect([bootstrap.status, await bootstrap.json()]).toEqual([404, { code: "not_found" }]);
     // Open mode once described the anonymous installation on `GET /api/identity`. Both retired routes
     // are now the same terminal 404 for an anonymous caller and for any ignored credential.
     const describeIdentity = vi.spyOn(f.identity, "describeIdentity");
@@ -302,8 +302,8 @@ describe("installation token mode across transports", () => {
     const nextIdentity = new IdentityService(nextStore, undefined, undefined, undefined, nextAuth);
     expect(nextAuth.anonymousInstallation()).toBeNull();
     expect(() => nextIdentity.authorizeKnowledge(anonymous, f.project.id, "knowledge:read")).toThrow("Nieprawidłowe lub nieaktywne poświadczenie.");
-    const nextWeb = createControllerServer({ authentication: nextAuth, identity: nextIdentity, operations: operationsOf(nextStore, nextAuth),
-      webRoot: ".", host: "127.0.0.1", port: 0, accessToken: "pairing" });
+    const nextWeb = createControllerServer({ authentication: nextAuth, operations: operationsOf(nextStore, nextAuth),
+      webRoot: "." });
     await new Promise<void>(resolve => nextWeb.server.listen(0, "127.0.0.1", resolve));
     cleanups.push(() => nextWeb.close());
     expect(await describeSession(`http://127.0.0.1:${(nextWeb.server.address() as AddressInfo).port}`)).toEqual(refused("credential_required"));

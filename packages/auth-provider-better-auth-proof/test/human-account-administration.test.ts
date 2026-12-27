@@ -91,8 +91,7 @@ async function setup(options: Parameters<typeof onlineCliFixture>[0] = {}) {
   const composed = composeIsolatedBrowser({ store: f.store, authentication: f.authentication,
     runtime: f.runtime(), origin: ORIGIN, maxInFlight: 8,
     trustedFixturePeer: `198.18.10.${peer++}`, limits: TRANSPORT_LIMITS });
-  const http = createControllerServer({ identity: composed.identity, authentication: f.authentication, browserAuthentication: composed.browserAuthentication,
-    admission: f.store.admission, webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture" });
+  const http = createControllerServer({ authentication: f.authentication, browserAuthentication: composed.browserAuthentication, webRoot: f.root });
   cleanupHttp = http;
   const path = join(f.root, "human-browser.sock");
   await new Promise<void>((resolve, reject) => { http.server.once("error", reject); http.server.listen(path, resolve); });

@@ -57,7 +57,7 @@ import { upgradeFixture } from "@/server/infrastructure/sqlite/fixtures/protecte
  * :410 raw target                  | strict JSON, content type, path and all method refusals; normalized aliases
  * :418 mixed credentials           | preserves duplicate and mixed raw credentials
  * :423 browser/cookie hand-off     | cookie refusal precedes body, admission and even saturated unix capacity
- * :430 admission/safe failures     | matches legacy Retry-After during real provider-storage contention
+ * :430 admission/safe failures     | answers a retryable refusal during real provider-storage contention
  * :219 body ceiling                | %s enforces production byte ceilings before mint
  * :383/:445 maintenance after wait | %s keeps maintenance refusal; revalidates maintenance before releasing a buffered response
  * :337 origin                     | %s keeps maintenance refusal and origin policy without application work
@@ -198,8 +198,8 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
   const legacy = vi.fn((body: unknown) => { if (state.maintenance) throw new Error("Controller is in maintenance."); return hooks.legacy ? hooks.legacy(body) : { echo: body }; });
   writeFileSync(join(root, "index.html"), "fixture");
   const controller = createControllerServer({
-    webRoot: root, host: "127.0.0.1", port: 0, accessToken: "synthetic-pairing",
-    operationsCookieBoundary: cookieMount ? { origin: "https://controller.test", cookieBytes: 8192 } : undefined, authentication: oldAuthentication, operations: fault === "unmounted" ? undefined : runtime, maintenance: () => state.maintenance, admission: store.admission });
+    webRoot: root,
+    operationsCookieBoundary: cookieMount ? { origin: "https://controller.test", cookieBytes: 8192 } : undefined, authentication: oldAuthentication, operations: fault === "unmounted" ? undefined : runtime });
   await new Promise<void>(r => controller.server.listen(0, "127.0.0.1", r));
   cleanups.push(() => { apiOpen = false; return controller.close(); });
   const admin = await listenAdminSocket(socketPath, legacy, fault === "unmounted" ? undefined : runtime);
@@ -224,7 +224,7 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
   }
   const drivers = {
     api: createBoundaryDriver({ kind: "api", server: controller.server, close: () => controller.close(),
-      // The legacy router serves nothing since D3-11: this is an unknown endpoint, still behind its admission and authentication.
+      // An unknown endpoint: the API serves nothing beside its operations and the browser authentication.
       legacyPath: "/api/unlisted", acceptedCredentials: mode === "open" ? ["none"] : mode === "token" ? ["installation"] : mode === "better-auth" ? ["agent"] : [] }),
     unix: createBoundaryDriver({ kind: "unix", server: admin.server, socketPath, close: () => admin.close(),
       legacyPath: "/auth", acceptedCredentials: mode === "legacy" ? [] : ["none"] }),
@@ -768,7 +768,7 @@ describe("real API and unix acceptance", () => {
       const reply = await new Promise<number>((resolve, reject) => {
         const call = request({ hostname: "127.0.0.1", port: (f.controller.server.address() as AddressInfo).port, path }, res => { res.resume(); res.on("end", () => resolve(res.statusCode!)); }); call.on("error", reject); call.end();
       });
-      expect(reply).toBe(path === "/" || path === "/index.html" || path === "/api/auth/status" ? 200 : 401);
+      expect(reply).toBe(path === "/" || path === "/index.html" || path === "/api/auth/status" ? 200 : 404);
     }
   });
 });
@@ -779,12 +779,11 @@ describe("boundary conformance through real listeners", () => {
     const observation = await maintenanceObservation(f, driver);
     assertMaintenance(observation);
     const mint = vi.spyOn(f.runtime, "mint");
-    // Unix neighbour maintenance is a stubbed executor gate; API gate is real.
+    // Unix neighbour maintenance is a stubbed executor gate. An unknown API path does no work that maintenance could gate.
     const effect = vi.fn(); f.hooks.legacy = effect;
-    // Every API path that the legacy router still answers is gated.
     const old = await f.send(listener, { path: driver.legacyPath }).reply;
     assertRefused(old, effect.mock.calls.length);
-    if (listener === "api") { expect(old.status).toBe(503); expect(old.body).toEqual({ code: "backup_busy", error: "backup_busy" }); }
+    if (listener === "api") { expect(old.status).toBe(404); expect(old.body).toEqual({ code: "not_found" }); }
     f.state.maintenance = false;
     if (listener === "api") assertRefused(await f.send(listener, { headers: { "Content-Type": "application/json", Origin: "https://foreign.example" } }).reply, mint.mock.calls.length);
     // Configuration belongs to provider sessions. No provider call is permitted in 5a.
@@ -798,7 +797,7 @@ describe("boundary conformance through real listeners", () => {
     const driver = f.drivers[listener], reply = await driver.send({ body }).reply;
     expect(reply.status).toBe(413); expect(reply.body).toEqual(refusal("request_too_large", "payload_too_large", 413, "none"));
     assertRefused(reply, mint.mock.calls.length);
-    // The API's legacy router reads no body any more (D3-11).
+    // The API reads no body beside its operations and the browser authentication.
     if (listener === "api") return;
     const effect = vi.fn(); f.hooks.legacy = effect;
     assertRefused(await f.send(listener, { path: driver.legacyPath, body }).reply, effect.mock.calls.length);
@@ -863,26 +862,22 @@ describe("boundary conformance through real listeners", () => {
     } finally { for (const pending of held) pending.call.destroy(); }
   });
 
-  it("matches legacy Retry-After during real provider-storage contention on both operations listeners", async () => {
+  it("answers a retryable refusal during real provider-storage contention on both operations listeners, while an unknown API path answers its 404 at once", async () => {
     const f = await fixture(), entered = pause(), release = pause();
     const borrow = f.store.authenticationProviderStorage().borrow(async () => { entered.done(); await release.promise; });
     await entered.promise;
     try {
-      const legacy = await f.drivers.api.send({ path: f.drivers.api.legacyPath }).reply;
-      expect(legacy.status).toBe(503); expect(legacy.body.code).toBe("database_busy");
-      expect(legacy.headers["retry-after"]).toBe("1");
       for (const driver of Object.values(f.drivers)) {
         const reply = await driver.send().reply;
         expect(reply.body).toEqual(refusal("admission_refused", "busy", 503, "retry"));
-        expect(reply.status).toBe(legacy.status); expect(reply.headers["retry-after"]).toBe(legacy.headers["retry-after"]);
+        expect(reply.status).toBe(503); expect(reply.headers["retry-after"]).toBe("1");
       }
       expect(f.legacy).not.toHaveBeenCalled();
-      // D3-3b: each retired legacy path answers 404 not_found before admission, so contention never reaches it and it
-      // carries no Retry-After; the unknown endpoint above was refused by admission itself.
+      // No other API path asks for admission, so contention never reaches it and it carries no Retry-After.
       // Node's client sends a DELETE unchunked, so the driver's default `{}` body would arrive unframed after the
       // request and break the connection; the DELETE probe sends an empty body, as the other DELETE cases do.
       const admitted = vi.spyOn(f.store.admission, "run");
-      for (const [method, path, body] of [["POST", "/api/projects", "{}"], ["DELETE", "/api/projects/fixture", ""], ["POST", "/api/knowledge", "{}"], ["POST", "/api/identity/admin", "{}"],
+      for (const [method, path, body] of [["POST", f.drivers.api.legacyPath, "{}"], ["POST", "/api/projects", "{}"], ["DELETE", "/api/projects/fixture", ""], ["POST", "/api/knowledge", "{}"], ["POST", "/api/identity/admin", "{}"],
         ["POST", "/api/projects/fixture/metadata/refresh", "{}"], ["POST", "/api/dev-vault", "{}"], ["POST", "/api/user-backups", "{}"], ["POST", "/api/backups", "{}"], ["GET", "/api/backups", ""], ["GET", "/api/dashboard", ""], ["GET", "/api/events", ""]]) {
         const retired = await f.drivers.api.send({ method, path, body }).reply
           .catch((error: unknown) => { throw new Error(`${method} ${path}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }); });

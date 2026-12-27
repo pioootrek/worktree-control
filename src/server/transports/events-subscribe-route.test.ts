@@ -65,7 +65,7 @@ async function world(mode: Mode, limits: ConstructorParameters<typeof EventHub>[
   const mint = vi.fn(built.mint);
   const runtime = { ...built, mint };
   const controller = createControllerServer({
-    webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "synthetic-pairing", admission: f.store.admission, operations: runtime,
+    webRoot: f.root, operations: runtime,
     operationsCookieBoundary: { origin: ORIGIN, cookieBytes: 8_192 },
   });
   await new Promise<void>(resolve => { controller.server.listen(0, "127.0.0.1", resolve); });

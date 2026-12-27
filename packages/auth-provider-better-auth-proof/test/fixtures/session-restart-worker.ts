@@ -248,8 +248,8 @@ async function owner(): Promise<void> {
     }
     return lifetime;
   };
-  const http = createControllerServer({ identity: composed, authentication, admission: store.admission, browserAuthentication,
-    webRoot: boot.root, host: "127.0.0.1", port: 0, accessToken: "fixture" });
+  const http = createControllerServer({ authentication, browserAuthentication,
+    webRoot: boot.root });
   await new Promise<void>((resolve, reject) => { http.server.once("error", reject); http.server.listen(socketPath, resolve); });
   const shutdown = createControllerShutdown({ service: { closeAdmission: () => { maintenance = true; }, shutdown: () => store.closeAfterDrain() },
     stopping: () => undefined, userSchedules: undefined, backups: { close() {} }, remoteVerification: null, mcp: null, controller: http, adminSocket: { close() {} },

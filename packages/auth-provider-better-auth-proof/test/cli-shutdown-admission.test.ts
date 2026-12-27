@@ -45,9 +45,8 @@ async function fixture(options = {}) {
     eligibility: createControllerOperationEligibility({ maintenance: () => maintenance, stopping: () => false, configurationRestartRequired: () => false, runtime: () => undefined }),
     projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
     listeners: { api: () => true } });
-  const controller = createControllerServer({ operations, identity: f.identity, admission: f.store.admission,
-    maintenance: () => maintenance,
-    webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture" });
+  const controller = createControllerServer({ operations,
+    webRoot: f.root });
   const mcp = createMcpControllerServer({ port: 0 });
   const remote = createRemoteVerificationServer({ allowLoopbackHttpFixture: true });
   const adminProject = await f.run(() => f.store.addProject({ name: "Admin audit", repositoryPath: f.root, port: 3902, executable: "", args: [], launchPreset: "none" }));

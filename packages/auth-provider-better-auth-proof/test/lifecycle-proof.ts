@@ -50,8 +50,8 @@ export async function lifecycleProof(f: StrictProof, processes = new ProcessMana
   const socketPath = join(root, "lifecycle.sock");
   let http: ReturnType<typeof createControllerServer> | undefined;
   async function listen(operations: NonNullable<Parameters<typeof createControllerServer>[0]["operations"]>) {
-    http = createControllerServer({ authentication, identity: f.identity, admission: store.admission, operations, maintenance: () => maintenance,
-      webRoot: root, host: "127.0.0.1", port: 0, accessToken: "fixture" });
+    http = createControllerServer({ authentication, operations,
+      webRoot: root });
     const { server } = http;
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);

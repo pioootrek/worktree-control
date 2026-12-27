@@ -67,7 +67,7 @@ async function fixture() {
   for (const index of [0, 1]) grant(index);
   const issue = (index: number, actions = all, expiresAt?: string) => authority.issue({ principalId: agents[index].id, label: `client-${index}`, projects: [{ projectId: projects[index].id, actions }], expiresAt });
   const issued = [issue(0), issue(1)];
-  const web = createControllerServer({ identity, authentication, webRoot: directory, host: "127.0.0.1", port: 0, accessToken: "pairing" });
+  const web = createControllerServer({ authentication, webRoot: directory });
   await new Promise<void>((resolve, reject) => { web.server.once("error", reject); web.server.listen(0, "127.0.0.1", resolve); });
   cleanups.push(() => web.close());
   const base = `http://127.0.0.1:${(web.server.address() as AddressInfo).port}`;
@@ -139,10 +139,9 @@ describe("scoped runtime HTTP and CLI boundaries", () => {
       expect(denied.output).toMatch(/^project_access_denied:/);
       for (const path of [`/api/projects/${project.id}/worktrees`, `/api/projects/${project.id}/start`]) {
         const response = await fetch(`${f.base}${path}`, { headers: { Authorization: `Bearer ${token}` } });
-        expect(response.status).toBe(401);
-        expect(await response.text()).not.toContain(project.id);
+        expect(response.status).toBe(404);
+        expect(await response.json()).toEqual({ code: "not_found" });
       }
-      // The collection path left with project creation (D3-3b): a terminal 404 that names no project.
       const retired = await fetch(`${f.base}/api/projects`, { headers: { Authorization: `Bearer ${token}` } });
       expect(retired.status).toBe(404);
       expect(await retired.json()).toEqual({ code: "not_found" });

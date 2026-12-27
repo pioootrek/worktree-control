@@ -85,8 +85,8 @@ async function boot(root: string, paths: AppPaths) {
   const operations = buildOperationsRuntime({ store, activeMode: authentication.mode(), now: Date.now, logs: nullLogWriter, retention, listeners: { api: () => true, mcp: () => true },
     eligibility: { controllerEligible: () => !maintenance, providerSessionEligible: () => false }, provider: null, requestBudget: new AuthenticationRequestBudget(16, 4),
     projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } }, events });
-  const controller = createControllerServer({ identity, authentication, admission: store.admission, operations,
-    webRoot: root, host: "127.0.0.1", port: 0, accessToken: "legacy-pairing", maintenance: () => maintenance });
+  const controller = createControllerServer({ authentication, operations,
+    webRoot: root });
   const mcp = createMcpControllerServer({ port: 0, operations });
   const disconnect = vi.spyOn(events, "disconnectAll"), closeSessions = vi.spyOn(mcp, "closeSessions");
   const publish = vi.fn(() => writeServiceAccess(paths.serviceAccessPath, { pid: process.pid, startedAt: new Date().toISOString(), version: "fixture",

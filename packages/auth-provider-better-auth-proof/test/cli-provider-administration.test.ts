@@ -275,8 +275,7 @@ describe("protected CLI provider administration against actual SQLite/Better Aut
   it("keeps production public login unavailable after real account administration and rejects forged private fields and retired bodies", async () => {
     const f = await onlineCliFixture();
     const http = createControllerServer({ authentication: f.authentication,
-      identity: new IdentityService(f.store), admission: f.store.admission,
-      webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture" });
+      webRoot: f.root });
     try {
       for (const action of ["status", "owner-create", "human-create", "human-list", "human-disable", "enroll", "recover"]) {
         for (const extra of ["actor", "subject", "role", "faultInjection", "mode", "credentialId"]) {

@@ -98,8 +98,8 @@ async function fixture(admissionTimeoutMs?: number) {
   const operations = buildOperationsRuntime({ store, activeMode: authentication.mode(), now: () => Date.now() + clock.offset, logs: { controller() {} },
     eligibility: administration, provider: administration.operationSessionAuthority(), accountProvider: administration.accountProviderPort(), projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } }, requestBudget: administration.requestBudget, listeners: { api: () => server.server.listening } });
   const httpOptions: Parameters<typeof createControllerServer>[0] = {
-    webRoot: root, host: "127.0.0.1", port: 0, accessToken: "synthetic", authentication, admission: store.admission,
-    operations, publicOrigin: ORIGIN, maintenance: () => maintenance, operationsCookieBoundary: { origin: ORIGIN, cookieBytes: CONTROLLER_AUTHENTICATION_POLICY.limits.cookieBytes } };
+    webRoot: root, authentication,
+    operations, publicOrigin: ORIGIN, operationsCookieBoundary: { origin: ORIGIN, cookieBytes: CONTROLLER_AUTHENTICATION_POLICY.limits.cookieBytes } };
   const server = createControllerServer(httpOptions);
   await new Promise<void>(resolve => server.server.listen(0, "127.0.0.1", resolve));
   closes.push(async () => { administration.stop(); await server.close(); await administration.dispose(); await store.closeAfterDrain(); });

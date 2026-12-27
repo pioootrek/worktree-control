@@ -77,7 +77,7 @@ async function setup() {
   }
   /** Seeds content directly as a released build stored it; never mounted on a transport under test. */
   const seed = new LegacyKnowledgeContentService(store, identity);
-  const web = createControllerServer({ identity, authentication, webRoot: directory, host: "127.0.0.1", port: 0, accessToken: "pairing" });
+  const web = createControllerServer({ authentication, webRoot: directory });
   await new Promise<void>(resolve => web.server.listen(0, "127.0.0.1", resolve));
   cleanups.push(() => web.close());
   const base = `http://127.0.0.1:${(web.server.address() as AddressInfo).port}`;

@@ -36,8 +36,8 @@ async function web(f: StrictProof) {
     eligibility: createControllerOperationEligibility({ maintenance: () => false, stopping: () => false, configurationRestartRequired: () => false, runtime: () => undefined }),
     projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
     listeners: { api: () => true }, backups: { ports, launchRestore: unused } });
-  const controller = createControllerServer({ identity: f.identity, authentication, admission: f.store.admission, operations,
-    webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture-pairing" });
+  const controller = createControllerServer({ authentication, operations,
+    webRoot: f.root });
   return { ...controller, authentication, token, created };
 }
 

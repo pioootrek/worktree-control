@@ -567,15 +567,9 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   mcp?.mountOperations(operations);
   const controller = createControllerServer({
     webRoot,
-    host,
-    port,
-    accessToken,
-    identity,
     authentication,
     browserAuthentication,
     publicOrigin,
-    maintenance: () => maintenance,
-    admission: store.admission,
     operations,
     operationsCookieBoundary: publicOrigin ? { origin: publicOrigin, cookieBytes: CONTROLLER_AUTHENTICATION_POLICY.limits.cookieBytes } : undefined,
   });

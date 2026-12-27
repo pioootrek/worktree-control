@@ -7,7 +7,6 @@ import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { createControllerServer } from "@/server/http-server";
-import type { IdentityService } from "@/server/modules/identity";
 import { emptyRunResources, emptyTelemetry, VerificationHistoryService } from "@/server/modules/verification";
 import { legacySourceEvidence } from "@/server/test-source-attribution";
 import type { TestRun } from "@/shared/contracts";
@@ -320,12 +319,7 @@ describe("verification history on the existing SQLite owner", () => {
 
 async function transports() {
   const f = fixture();
-  const actor = { principalId: "scoped-agent", principalKind: "agent" as const, credentialId: "credential", authenticationMethod: "agent_token" as const };
-  const identity = { authenticateBearer: (token: string) => { if (token !== "scoped") throw Error("invalid credential"); return actor; } } as IdentityService;
-  const http = createControllerServer({
-    webRoot: f.root,
-    host: "127.0.0.1", port: 0, accessToken: "runtime-token", identity,
-  });
+  const http = createControllerServer({ webRoot: f.root });
   cleanup.push(() => http.close());
   await new Promise<void>(resolve => http.server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${(http.server.address() as AddressInfo).port}`;

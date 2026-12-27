@@ -55,8 +55,7 @@ describe("installed restore HTTP completion to owning launch", () => {
       eligibility: createControllerOperationEligibility({ maintenance: () => maintenance, stopping: () => false, configurationRestartRequired: () => false, runtime: () => undefined }),
       projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
       listeners: { api: () => true }, backups: { ports: backupPorts(backups, restores), launchRestore: () => restores.launch() } });
-    const controller = createControllerServer({ identity: f.identity, authentication, admission: f.store.admission, operations,
-      maintenance: () => maintenance, webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture" });
+    const controller = createControllerServer({ authentication, operations, webRoot: f.root });
     const shutdown = createControllerShutdown({ service, stopping: () => undefined, userSchedules: undefined, backups,
       remoteVerification: null, mcp: null, controller, adminSocket: { close: async () => undefined }, removeServiceAccess: () => undefined, controllerLock });
     if (mode === "cleanup-unconfirmed") vi.spyOn(service, "shutdown").mockRejectedValueOnce(new Error("cleanup_unconfirmed"));

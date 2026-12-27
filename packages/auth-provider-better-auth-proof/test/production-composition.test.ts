@@ -75,8 +75,7 @@ async function fixture(enrolled = true) {
   const browserAuthentication = await composition.prepareBrowserAuthentication({ origin: "https://controller.test" });
   const { operations } = await lifetimeOperations({ store, activeMode: authentication.mode(), listening: () => true, lifetime: composition });
   const server = createControllerServer({ operations, operationsCookieBoundary: { origin: "https://controller.test", cookieBytes: 8192 },
-    webRoot: root, host: "127.0.0.1", port: 47831, accessToken: "old-pairing-secret",
-    identity: composition.identity, authentication, publicOrigin: "https://controller.test", browserAuthentication, admission: store.admission });
+    webRoot: root, authentication, publicOrigin: "https://controller.test", browserAuthentication });
   closes.push(async () => { await server.close(); await composition.dispose(); await store.closeAfterDrain(); });
   // The operator enrolls the human on this better-auth lifetime: account.enroll through the runner over its
   // accountProviderPort(), with the same load the controller's readiness and browser authentication use.

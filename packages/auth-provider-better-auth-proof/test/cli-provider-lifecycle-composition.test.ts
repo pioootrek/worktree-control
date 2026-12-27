@@ -112,8 +112,8 @@ async function compositionFixture(options: { beforeLoad?(): Promise<void>; after
   const listen = async () => {
     const socket = join(files.root, "composition.sock");
     const unixAdapter = await composition.prepareBrowserAuthentication({ origin: ORIGIN, trustedFixturePeer: peer });
-    const server = createControllerServer({ identity: composition.identity, authentication, admission: store.admission, browserAuthentication: unixAdapter,
-      webRoot: files.root, host: "127.0.0.1", port: 0, accessToken: "fixture", maintenance: () => maintenance,
+    const server = createControllerServer({ authentication, browserAuthentication: unixAdapter,
+      webRoot: files.root,
       operations, publicOrigin: ORIGIN, operationsCookieBoundary: { origin: ORIGIN, cookieBytes: CONTROLLER_AUTHENTICATION_POLICY.limits.cookieBytes } });
     // The adapter's explicit peer, also for the operations cookie route on this Unix listener (see `trustFixturePeer`).
     trustFixturePeer(server.server, peer);

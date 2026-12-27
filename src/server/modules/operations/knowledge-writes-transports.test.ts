@@ -178,8 +178,8 @@ function countWrites(t: Transports): number[] {
 async function owners(t: Transports, setup: { drainAccepted?: boolean } = {}) {
   const runtime = t.mcpRuntime as OperationsHttpRuntime;
   writeFileSync(join(t.f.root, "index.html"), "fixture");
-  const controller = createControllerServer({ webRoot: t.f.root, host: "127.0.0.1", port: 0, accessToken: "synthetic-pairing",
-    operations: runtime, maintenance: () => false, admission: t.f.store.admission });
+  const controller = createControllerServer({ webRoot: t.f.root,
+    operations: runtime });
   await new Promise<void>(resolve => controller.server.listen(0, "127.0.0.1", resolve));
   cleanups.push(() => controller.close());
   const socketPath = join(t.f.root, "owner-admin.sock");

@@ -55,8 +55,8 @@ export async function browserFixture(faults: ProofFaultInjection = {}, options =
     // A Unix peer has no IP. Explicitly trusted ONLY for temporary isolated fixture transport.
     trustedFixturePeer: peer, maintenance: () => maintenance, limits: transport });
   const { operations, changes } = await isolatedOperations({ store: f.store, runtime: f.runtime, maintenance: () => maintenance, listening: () => http.server.listening });
-  const httpOptions = { identity, authentication, admission: f.store.admission, browserAuthentication: adapter,
-    webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture",
+  const httpOptions = { authentication, browserAuthentication: adapter,
+    webRoot: f.root,
     operations, publicOrigin: ORIGIN, operationsCookieBoundary: { origin: ORIGIN, cookieBytes: transport.cookieBytes } };
   const http = createControllerServer(httpOptions);
   // The same explicit peer for the operations cookie route on this Unix listener (see `trustFixturePeer`).
