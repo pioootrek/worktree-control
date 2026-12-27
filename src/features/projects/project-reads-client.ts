@@ -50,8 +50,8 @@ import {
   backupMutationIds, isBackupOperationId, parseBackupInput, type BackupInput, type BackupMutationId, type BackupOperationId,
 } from "@/shared/contracts/backup-operations";
 import { BACKUP_OVERVIEW_BYTES, decodeBackupResult, type BackupResult } from "@/shared/contracts/backup-results";
-import { PROJECT_MAX_WORKERS } from "@/shared/contracts/remote-operations";
-import { projectWorkerSchema, type ProjectWorker } from "@/shared/contracts/remote-results";
+import { parseRemoteInput, PROJECT_MAX_WORKERS, type RemoteInput } from "@/shared/contracts/remote-operations";
+import { decodeRemoteResult, projectWorkerSchema, type ProjectWorker, type RemoteResult } from "@/shared/contracts/remote-results";
 import { decodeUserBackupResult, USER_BACKUP_OVERVIEW_BYTES, USER_EXPORT_RESPONSE_BYTES, type UserBackupResult } from "@/shared/contracts/user-backup-results";
 import { pageLargeRequests, type LargeRequestPriority } from "@/features/projects/large-request-gate";
 import { knowledgeThreadContentConfirms, knowledgeWriteConfirmationFault } from "@/features/knowledge/knowledge-write-confirmation";
@@ -256,6 +256,9 @@ import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attach
  *
  * Installation backups (D3-11). `backupOperation` sends one of their nine operations a listener serves: the reads and
  * the preview under the read rules, the four writes under the single-send and key rules of a project mutation.
+ *
+ * Workers (D3-12). `projectWorkers` reads the workers of a project, which `project.status` names with `tests:run`;
+ * `registerWorker` sends `worker.register` under the single-send and key rules of a project mutation.
  *
  * Nothing here sends to the retired `/api/knowledge` route: every request is
  * `POST /api/operations/{id}`. `tabCoordinationEnd` gives the handle's end
@@ -543,7 +546,7 @@ export async function openEventStream(credential: ProjectReadCredential, signal:
  */
 async function post(prepared: Prepared,
   operation: ProjectReadOperationId | CoordinationOperationId | KnowledgeOperationId | ProjectMutationId | ClaimOperationId | RuntimeOperationId | ConfigurationOperationId
-    | TestRunOperationId | SystemOperationId | VaultOperationId | UserBackupOperationId | BackupClientOperationId,
+    | TestRunOperationId | SystemOperationId | VaultOperationId | UserBackupOperationId | BackupClientOperationId | "worker.register",
   input: object,
   signal: AbortSignal | undefined,
   options: { presentation?: string; mutation?: boolean; idempotencyKey?: string; serialized?: string; responseBytes?: number } = {}): Promise<unknown> {
@@ -1198,6 +1201,18 @@ export async function projectHeader(credential: ProjectReadCredential, projectId
       requested, false, prepared.expected.fullAuthority);
     return { projectId: page.projectId, name: page.name, status: page.status, revision: page.revision, writable: page.writable };
   });
+}
+
+/**
+ * The workers of one project from its first detailed `project.status` page alone; null when the session may not see
+ * them, which takes `tests:run` there.
+ */
+export async function projectWorkers(credential: ProjectReadCredential, projectId: string, signal?: AbortSignal, tab?: TabCoordination): Promise<ProjectWorker[] | null> {
+  const prepared = prepare(credential);
+  const requested = requestedProject(projectId);
+  return coordinated(prepared, tab, signal, async presentation => parseStatusPage(
+    await post(prepared, "project.status", firstStatusPage(requested, false), signal, presentation === undefined ? {} : { presentation }),
+    requested, false, prepared.expected.fullAuthority).workers ?? null);
 }
 
 // project.worktrees ----------------------------------------------------------
@@ -2109,6 +2124,38 @@ export async function backupOperation<N extends BackupClientOperationId>(credent
     }
   }, write);
   return responseBytes === undefined ? send() : pageLargeRequests.run(priority, signal, send);
+}
+
+// Workers of a project (D3-12) ------------------------------------------------------
+
+/**
+ * Registers a worker for a project, changes its name or presets there, or withdraws the project from it with no preset,
+ * as one `worker.register` under the same credential, bounds and tab coordination as every other request here. It is
+ * sent at most once under its key and reports an unclassified failure after sending with the effect `unknown`. The
+ * receipt must repeat what was sent.
+ */
+export async function registerWorker(credential: ProjectReadCredential, input: RemoteInput<"worker.register">,
+  options: { idempotencyKey: string; signal?: AbortSignal; tab?: TabCoordination }): Promise<RemoteResult<"worker.register">> {
+  const prepared = prepare(credential);
+  const raw = plainInput(input);
+  const { idempotencyKey, signal, tab } = options;
+  if (typeof idempotencyKey !== "string" || !IDEMPOTENCY_KEY.test(idempotencyKey)) throw localError("invalid_idempotency_key");
+  let serialized: string;
+  // The parsed body as sent: the receipt is confirmed against it, never against `raw`, which the caller may change.
+  let request: RemoteInput<"worker.register">;
+  try { serialized = JSON.stringify(raw); request = parseRemoteInput("worker.register", JSON.parse(serialized)); } catch { throw localError("invalid_input"); }
+  return coordinated(prepared, tab, signal, async presentation => {
+    try {
+      const answer = await post(prepared, "worker.register", raw, signal, { ...(presentation === undefined ? {} : { presentation }), mutation: true, idempotencyKey, serialized });
+      let result: RemoteResult<"worker.register">;
+      try { result = decodeRemoteResult("worker.register", answer); } catch { throw malformed(); }
+      const samePresets = result.presetIds.length === request.presetIds.length && request.presetIds.every(id => result.presetIds.includes(id));
+      if (result.projectId !== request.projectId || result.workerId !== request.workerId || result.name !== request.name || result.accountId !== (request.accountId ?? null) || !samePresets) throw mismatched();
+      return result;
+    } catch (error) {
+      throw sentWriteFailure(error);
+    }
+  }, true);
 }
 
 /**

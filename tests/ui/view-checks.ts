@@ -23,6 +23,8 @@ export const accessibilityFaults = (view: Locator): Promise<string[]> => view.ev
   const controls = "button, input:not([type=file]), textarea, [role=checkbox], [role=combobox], [role=menuitem], [role=tab]";
   const places = [root, ...document.querySelectorAll("[role=menu], [role=dialog], [role=alertdialog]")];
   for (const element of places.flatMap(place => [...place.querySelectorAll<HTMLElement>(`${controls}, [aria-labelledby]`)])) {
+    // Radix's copy of a checkbox for the form's data: neither read out nor reached.
+    if (element.matches('input[aria-hidden="true"][tabindex="-1"]')) continue;
     const labels = (element as HTMLInputElement).labels;
     const labelled = element.getAttribute("aria-labelledby")?.split(/\s+/).map(id => { const target = document.getElementById(id); return target?.getAttribute("aria-label") ?? target?.textContent ?? ""; }).join(" ");
     const name = labelled ?? element.getAttribute("aria-label") ?? (labels?.length ? labels[0]!.textContent : element.textContent);

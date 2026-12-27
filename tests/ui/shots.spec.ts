@@ -6,6 +6,7 @@ import { quiet } from "./event-fixture";
 import { systemRefusal } from "./system-fixture";
 import { executionId, scheduleId } from "./user-backup-fixture";
 import { FAILED_RUN, MEMORY, mountWorld, STOREFRONT, TASK, WEB, type SessionName } from "./shots-world";
+import { storedWorker } from "./worker-fixture";
 
 /**
  * Pictures of every view for a person to look at: both kinds of session, a wide and a narrow screen, both themes, and Polish once.
@@ -28,6 +29,7 @@ const VIEWS: readonly { name: string; search: string; title: TranslationKey; onl
   { name: "analysis", search: `?view=analysis&project=${WEB}`, title: "dashboard.navAnalysis" },
   { name: "resources", search: `?view=resources&project=${WEB}`, title: "dashboard.navResources" },
   { name: "logs", search: `?view=logs&project=${WEB}`, title: "project.logs" },
+  { name: "workers", search: `?view=workers&project=${WEB}`, title: "workers.title" },
   { name: "configuration", search: `?view=configuration&project=${WEB}`, title: "dashboard.navConfiguration" },
   { name: "tasks", search: `?view=knowledge&knowledgeProject=${STOREFRONT}&knowledgeTab=backlog`, title: "knowledge.title" },
   { name: "discussions", search: `?view=knowledge&knowledgeProject=${STOREFRONT}&knowledgeTab=discussions`, title: "knowledge.title" },
@@ -389,6 +391,156 @@ for (const session of ["installation", "manager"] as const) for (const width of 
     await visit(() => { Object.assign(backups, { policy: { ...policy, destinations: [] }, copies: [], jobs: [] }); });
     await shoot("setup");
     Object.assign(backups, { policy, copies });
+    expect.soft(errors, "requests the fixture refused").toEqual([]);
+  });
+}
+
+/** The workers of a project from the empty list to the first contact, with every refusal, in both dashboards. */
+for (const session of ["installation", "administrator"] as const) for (const width of [1440, 390]) for (const theme of ["light", "dark"] as const) for (const locale of ["en", "pl"] as const) {
+  const pass = `workers-${session}-${width}-${theme}-${locale}`;
+  test(`shows ${pass}`, { tag: "@shots" }, async ({ page }) => {
+    const t = (key: TranslationKey, values?: Record<string, string | number>) => translate(locale, key, values);
+    let taken = 0;
+    const shoot = async (name: string, fullPage = true) => {
+      taken += 1;
+      await settled(page);
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.screenshot({ path: resolve("test-results/shots", `${pass}-${String(taken).padStart(2, "0")}-${name}.png`), fullPage, animations: "disabled" });
+      expect.soft(await page.evaluate(() => document.documentElement.scrollWidth), `${name} fits the width`).toBeLessThanOrEqual(width);
+    };
+    await page.setViewportSize({ width, height: width > 700 ? 1000 : 844 });
+    await dress(page, theme, locale);
+    const { workers, errors, archive } = await mountWorld(page, session);
+    const visit = async (change: () => void = () => {}) => {
+      await open(page, `?view=logs&project=${WEB}`, t("project.logs"));
+      change();
+      await open(page, `?view=workers&project=${WEB}`, t("workers.title"));
+      await expect(page.locator("[data-workers-view]")).toBeVisible();
+    };
+    const save = page.locator("[data-worker-save]"), register = page.locator("[data-worker-register]"), guide = page.locator("[data-worker-guide]"), reached = page.locator("[data-worker-contact]");
+    const name = page.getByLabel(t("workers.name"), { exact: true });
+    const choose = (preset: string) => page.locator("[data-worker-presets]").getByRole("checkbox", { name: preset, exact: true }).check();
+    const account = async (accountId: string) => {
+      await page.locator("[data-worker-account]").getByRole("combobox").click();
+      await page.getByRole("option", { name: new RegExp(`^${accountId}`) }).click();
+    };
+    const all = workers.stored;
+
+    await visit();
+    await shoot("list");
+    await visit(() => { workers.stored = []; });
+    await shoot("empty");
+    await register.click();
+    await shoot("form-new");
+    await save.click();
+    await shoot("form-problems");
+    await name.fill(locale === "pl" ? "Komputer w biurze" : "Office computer");
+    await choose("node:test");
+    await choose("node:lint");
+    if (session === "administrator") { await account("agent-trial"); await shoot("form-lacks-role"); await account("agent-ci"); }
+    await shoot("form-filled");
+    workers.override = () => systemRefusal("conflict", 409, "installation_worker_limit");
+    await save.click();
+    await expect(page.locator("[data-worker-failure]")).toBeVisible();
+    await shoot("form-refused");
+    if (session === "administrator") {
+      workers.override = () => systemRefusal("login_stale", 403, "fresh_login_required", "not_started", "reauthenticate");
+      await save.click();
+      await expect(page.locator('[data-worker-failure="freshLogin"]')).toBeVisible();
+      await shoot("form-sign-in-again");
+    }
+    workers.override = () => "abort";
+    await save.click();
+    await expect(page.locator('[data-worker-failure="unknown"]')).toBeVisible();
+    await shoot("form-lost-answer");
+    await page.locator("[data-worker-cancel]").click();
+    await expect(page.getByRole("alertdialog")).toBeVisible();
+    await shoot("form-leave", false);
+    await page.keyboard.press("Escape");
+    workers.override = null;
+    await save.click();
+    await expect(guide).toBeVisible();
+    await expect(reached).toHaveAttribute("data-worker-contact", "waiting");
+    await shoot("setup-waiting");
+    await page.locator("[data-worker-help]").getByRole("button").click();
+    await shoot("setup-no-contact");
+    workers.stored[0]!.lastContactAt = new Date(Date.now() + 3_600_000).toISOString();
+    await expect(reached).toHaveAttribute("data-worker-contact", "working", { timeout: 10_000 });
+    await shoot("setup-connected");
+    await page.locator("[data-worker-done]").click();
+    await shoot("one-worker");
+    await page.locator("[data-worker-edit]").click();
+    await shoot("edit");
+    await choose("node:typecheck");
+    await save.click();
+    await expect(guide).toBeVisible();
+    await shoot("setup-presets");
+    await page.locator("[data-worker-every-step]").getByRole("button").first().click();
+    await shoot("setup-every-step");
+    await page.locator("[data-worker-dependencies]").getByRole("button").first().click();
+    await shoot("setup-dependencies");
+    await page.locator("[data-worker-done]").click();
+    await page.locator("[data-worker-setup]").click();
+    await expect(guide).toBeVisible();
+    await shoot("setup-known");
+    await page.locator("[data-worker-done]").click();
+
+    await visit(() => { workers.stored = all; });
+    await page.locator('[data-worker="office-rack"] [data-worker-withdraw]').click();
+    await expect(page.getByRole("alertdialog")).toBeVisible();
+    await shoot("withdraw", false);
+    workers.override = () => "abort";
+    await page.getByRole("button", { name: t("workers.withdraw.confirm"), exact: true }).click();
+    await expect(page.locator("[data-worker-withdraw-failure]")).toBeVisible();
+    await shoot("withdraw-lost-answer");
+    workers.override = null;
+    if (session === "installation") {
+      await page.locator('[data-worker="old-laptop"] [data-worker-withdraw]').click();
+      await expect(page.locator("[data-worker-withdraw-renews]")).toBeVisible();
+      await shoot("withdraw-renews", false);
+      await page.keyboard.press("Escape");
+      await expect(page.getByRole("alertdialog")).toHaveCount(0);
+    }
+    if (session === "administrator") {
+      await page.locator('[data-worker="office-rack"] [data-worker-edit]').click();
+      await account("agent-trial");
+      await save.click();
+    } else await page.locator('[data-worker="old-laptop"] [data-worker-why]').getByRole("button").click().then(() => save.click());
+    await expect(page.getByRole("alertdialog")).toBeVisible();
+    await shoot("replace-executor", false);
+    await page.getByRole("button", { name: t("workers.replace.confirm"), exact: true }).click();
+    await expect(guide).toBeVisible();
+    await shoot("setup-executor");
+    await page.locator("[data-worker-done]").click();
+    // A machine that already works for another project.
+    await register.click();
+    await name.fill("Render farm");
+    await page.getByLabel(t("workers.id"), { exact: true }).fill("render-farm");
+    await choose("node:test");
+    if (session === "administrator") await account("agent-ci");
+    await save.click();
+    await expect(guide).toBeVisible();
+    await shoot("setup-joined");
+    await page.locator("[data-worker-done]").click();
+    await shoot("list-of-many");
+    // An ID that somebody else's worker has: another one comes first.
+    workers.stored.push(storedWorker("build-box", "elsewhere", { name: "Build box", accountId: "agent-other" }));
+    await register.click();
+    await name.fill("Build box");
+    await page.getByLabel(t("workers.id"), { exact: true }).fill("build-box");
+    await choose("node:test");
+    if (session === "administrator") await account("agent-ci");
+    await save.click();
+    await expect(page.getByRole("alertdialog")).toBeVisible();
+    await shoot("id-taken", false);
+    await page.getByRole("button", { name: t("workers.exists.take"), exact: true }).click();
+    await expect(guide).toBeVisible();
+    await shoot("setup-taken");
+    await page.locator("[data-worker-done]").click();
+    archive(STOREFRONT);
+    await page.reload();
+    await expect(page.locator('[data-standing="archived"]').first()).toBeVisible();
+    await shoot("archived");
     expect.soft(errors, "requests the fixture refused").toEqual([]);
   });
 }

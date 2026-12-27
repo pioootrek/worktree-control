@@ -40,11 +40,17 @@ export function Elapsed({ since, className }: { since: number; className?: strin
 }
 
 /** A command for the operator of the host. Capitals in it stand for what the operator fills in. */
-export function Command({ value, label, className }: { value: string; label?: string; className?: string }) {
+export function Command({ value, label, className, children }: {
+  value: string;
+  label?: string;
+  className?: string;
+  /** Shown in place of the plain text, for a value with marked parts. */
+  children?: ReactNode;
+}) {
   const { t } = useI18n();
   return (
     <div className={cn("flex min-w-0 items-start gap-1 rounded-md bg-muted px-3 py-1.5", className)}>
-      <code className="min-w-0 flex-1 text-xs leading-6 wrap-anywhere">{value}</code>
+      <code className="min-w-0 flex-1 text-xs leading-6 wrap-anywhere">{children ?? value}</code>
       <CopyButton value={value} label={label ?? t("backups.copyCommand")} />
     </div>
   );

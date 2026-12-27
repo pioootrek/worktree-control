@@ -27,7 +27,7 @@ export function AppHeader({ title, titleRef, project, open, failure, restoring, 
   return (
     <header className="sticky top-0 z-30 flex min-h-14 min-w-0 flex-wrap items-center gap-x-2 border-b bg-background px-2 py-1.5 sm:px-4">
       <SidebarTrigger aria-label={t("dashboard.toggleNavigation")} />
-      <div className="flex min-w-0 flex-1 items-center gap-3">
+      <div className="@container flex min-w-0 flex-1 items-center gap-3">
         <h1 ref={titleRef} tabIndex={-1} className={cn("min-w-0 truncate text-sm font-semibold outline-none", project && "max-sm:sr-only")}>{title}</h1>
         {project}
       </div>

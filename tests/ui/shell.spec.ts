@@ -313,7 +313,7 @@ test("every view opens from the sidebar, by its shortcut and by its address", as
   const { errors } = await mountDashboard(page);
   const nav = mainNavigation(page);
   const views = [
-    ["t", "tests", "dashboard.navTests"], ["a", "analysis", "dashboard.navAnalysis"], ["r", "resources", "dashboard.navResources"], ["l", "logs", "project.logs"],
+    ["t", "tests", "dashboard.navTests"], ["a", "analysis", "dashboard.navAnalysis"], ["r", "resources", "dashboard.navResources"], ["l", "logs", "project.logs"], ["m", "workers", "workers.title"],
     ["c", "configuration", "dashboard.navConfiguration"], ["k", "knowledge", "knowledge.title"], ["v", "vault", "dashboard.navVault"], ["e", "exports", "dashboard.navExports"], ["b", "backups", "backups.title"], ["s", "system", "layout.system"],
     ["u", "accounts", "accountAdmin.title"], ["w", null, "dashboard.navWorktrees"],
   ] as const;

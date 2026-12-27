@@ -1,5 +1,5 @@
 import {
-  Archive, BookOpen, CalendarClock, ChartNoAxesGantt, FlaskConical, Gauge, GitBranch, HardDrive, KeyRound, ScrollText, ShieldCheck, SlidersHorizontal, UserCog, Users, type LucideIcon,
+  Archive, BookOpen, CalendarClock, ChartNoAxesGantt, FlaskConical, Gauge, GitBranch, HardDrive, KeyRound, ScrollText, ServerCog, ShieldCheck, SlidersHorizontal, UserCog, Users, type LucideIcon,
 } from "lucide-react";
 import type { ComponentType } from "react";
 
@@ -15,6 +15,7 @@ import { SystemPage } from "./system-page";
 import { VaultPage } from "./vault-page";
 import type { ViewId } from "./view-address";
 import type { ViewProps } from "./view-props";
+import { WorkersPage } from "./workers-page";
 import { AnalysisPage, KnowledgePage, LogsPage, ResourcesPage, TestsPage, WorktreesPage } from "./workspace-pages";
 
 type Kind = WorkspaceSession["kind"];
@@ -51,6 +52,11 @@ export const VIEWS: readonly ViewDef[] = [
   { id: "analysis", icon: ChartNoAxesGantt, label: "dashboard.navAnalysis", key: "a", ofProjects: true, offered: inAnyProject("tests:read"), permission: "tests:read", Page: AnalysisPage },
   { id: "resources", icon: HardDrive, label: "dashboard.navResources", key: "r", ofProjects: true, offered: inAnyProject("project:read"), permission: "project:read", Page: ResourcesPage },
   { id: "logs", icon: ScrollText, label: "project.logs", key: "l", ofProjects: true, offered: inAnyProject("logs:read"), permission: "logs:read", Page: LogsPage },
+  // Whoever holds `workers:manage` may run tests in every project, but there may be no project yet.
+  {
+    id: "workers", icon: ServerCog, label: "workers.title", key: "m", ofProjects: true, permission: "tests:run",
+    offered: either(inAnyProject("tests:run"), inInstallation("workers:manage")), Page: WorkersPage,
+  },
   // Values and the detaching of a registration have permissions of their own, and a role with values alone lists no project.
   { id: "configuration", icon: SlidersHorizontal, label: "dashboard.navConfiguration", key: "c", ofProjects: true, offered: always, permission: null, Page: ConfigurationPage },
   { id: "knowledge", icon: BookOpen, label: "knowledge.title", key: "k", ofProjects: false, offered: inAnyProject("knowledge:read"), permission: "knowledge:read", Page: KnowledgePage },

@@ -130,6 +130,7 @@ const VIEWS: ReadonlyArray<{ id: string; label: TranslationKey; allowed: Allowed
   { id: "analysis", label: "dashboard.navAnalysis", allowed: needs("tests:read"), denied: "tests:read" },
   { id: "resources", label: "dashboard.navResources", allowed: needs("project:read"), denied: "project:read" },
   { id: "logs", label: "project.logs", allowed: needs("logs:read"), denied: "logs:read" },
+  { id: "workers", label: "workers.title", allowed: held => needs("tests:run")(held) || needsAll("workers:manage")(held), denied: "tests:run" },
   { id: "configuration", label: "dashboard.navConfiguration", allowed: always },
   { id: "knowledge", label: "knowledge.title", allowed: needs("knowledge:read"), denied: "knowledge:read" },
   { id: "vault", label: "dashboard.navVault", allowed: usesVault, denied: "secrets:read" },
@@ -228,6 +229,10 @@ const CONTROLS: readonly ControlGroup[] = [
   {
     view: "logs", anchor: page => page.locator("[data-logs-dashboard]"),
     rows: [["the lines", needs("logs:read"), page => page.locator("[data-logs-dashboard]").getByText("fixture ready")]],
+  },
+  {
+    view: "workers", anchor: page => page.locator("[data-workers-view]"),
+    rows: [["register a worker", needsAll("workers:manage"), page => page.locator("[data-worker-register]:not(:disabled)")]],
   },
   {
     view: "knowledge", only: forKind("account"), anchor: page => page.locator("[data-knowledge-workspace]"),

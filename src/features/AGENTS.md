@@ -19,11 +19,11 @@ stays marked as unread until a view shows it.
 
 Worktree and preset discovery scan Git. Opening Worktrees scans what is not
 current; Tests and Resources do so for the selected registration
-(`SCANNING_VIEWS`). The user's refresh scans what it names, and a test form that
-opens reads the presets. An event or a reopened stream may scan only the
-selected registration while one of these views is open, once in 60 seconds.
-Focus, timers and log events never scan. Where no scan starts by itself,
-`projects/find-worktrees.tsx` offers it.
+(`SCANNING_VIEWS`). The user's refresh scans what it names, and a test form or
+a worker's form that opens reads the presets. An event or a reopened stream may
+scan only the selected registration while one of these views is open, once in
+60 seconds. Focus, timers and log events never scan. Where no scan starts by
+itself, `projects/find-worktrees.tsx` offers it.
 
 `dashboard/session-access.ts` answers what the session may do. A denied control
 is left out and a denied read is not sent; "unknown" offers the control, because
@@ -34,6 +34,12 @@ or switch is confirmed.
 A tab holds one event stream (`events/event-stream.ts`), opened by
 `useWorkspace`. A panel that reads its own data follows it through
 `events/live-changes.ts`; adding a panel must not open another stream.
+
+`workers/use-workers.ts` reads the workers of one project by itself while the
+view is open, because no event reports a worker's contact: every 15 seconds, and
+every 3 while the setup page waits for the first contact of its worker. A failed
+read is repeated more slowly, unless access was refused. A hidden tab reads
+nothing.
 
 A fact Git could not read is unknown, never "clean" or "not merged"
 (`projects/worktree-insights.ts`): such a worktree is not offered for cleanup.

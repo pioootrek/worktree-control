@@ -54,7 +54,7 @@ export function ProjectCombobox({ projects, groups: listed, views, value, onChoo
         { label: t("shell.refreshList"), icon: RefreshCw, run: onRefresh },
         ...(onManage ? [{ label: t("project.manage"), icon: FolderCog, run: onManage }] : []),
       ]}
-      // The label stays readable for assistive technology; a phone has no room for it.
-      className="h-8 min-w-0 shrink max-sm:[&>span:first-of-type]:sr-only" />
+      // The label stays readable for assistive technology; a phone and a narrow header have no room for it.
+      className="h-8 min-w-0 shrink max-sm:[&>span:first-of-type]:sr-only @max-md:[&>span:first-of-type]:sr-only" />
   );
 }
