@@ -4,7 +4,7 @@ import {
 } from "@/shared/contracts/knowledge-content";
 import { projectId as contractProjectId, type ListenerKind, type ProjectId, type ProjectPermission } from "@/shared/contracts/operations";
 import { trustedAuthor, verifyAuthorRow } from "./author";
-import { OperationError } from "./errors";
+import { OperationError, portFailure } from "./errors";
 import { KNOWLEDGE_RECORD_KINDS, knowledgeRecordRef, type KnowledgeRecordRefKind } from "./knowledge-record";
 import { memoryPublicKeys, projectMemoryResult } from "./knowledge-memory-projection";
 import { projectRecordResult, recordPublicKeys } from "./knowledge-record-projection";
@@ -159,7 +159,7 @@ const own = (source: unknown, key: string): unknown => {
 /** A synchronous port answer; a throw or thenable is `internal`/`reason`. */
 function port<T>(call: () => T, reason: string): T {
   let value: T;
-  try { value = call(); } catch { throw corrupt(reason); }
+  try { value = call(); } catch (error) { throw portFailure(error, reason); }
   if (isThenable(value)) { absorb(value); throw corrupt(reason); }
   return value;
 }

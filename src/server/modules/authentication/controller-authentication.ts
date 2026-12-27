@@ -1,5 +1,5 @@
 import type { CredentialAuthenticatedPrincipal, ControllerAuthentication, IdentityService } from "@/server/modules/identity";
-import { databaseAdmissionFailure } from "@/server/database-admission";
+import { databaseFailure } from "@/server/database-admission";
 import type { AuthenticationMode } from "./contracts";
 
 export interface ControllerCredentials {
@@ -44,8 +44,8 @@ export function resolveControllerAuthentication(
     if (mode === "better-auth" && (actor.principalKind !== "agent" || actor.authenticationMethod !== "agent_token")) return null;
     return { kind: "principal", actor };
   } catch (error) {
-    // Database contention is not an invalid credential; let the transport report it as such.
-    if (databaseAdmissionFailure(error)) throw error;
+    // A busy or unavailable database is not an invalid credential; let the transport report it as such.
+    if (databaseFailure(error)) throw error;
     return null;
   }
 }

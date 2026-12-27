@@ -6,7 +6,8 @@ import {
   type CoordinationKind, type CoordinationPresentation, type CoordinationStore,
 } from "./coordination-authority";
 import type { Actor, CredentialIdentity, CurrentAuthority, ProviderEvidence } from "./authority-types";
-import { OperationError } from "./errors";
+import { databaseUnavailable } from "@/server/database-admission";
+import { classify, OperationError } from "./errors";
 import { absorb, holds, isThenable } from "./synchronous";
 
 // Shared type definitions live in `authority-types.ts`, so this module and
@@ -30,9 +31,9 @@ export interface VerifiedCredential {
  * change a context's baseline.
  */
 export interface CredentialVerifier {
-  /** Checks a presented secret for an accepted path. `null` when invalid. */
+  /** Checks a presented secret for an accepted path. `null` when invalid; throws only what `databaseUnavailable` names. */
   verify(path: AcceptedPath, secret: string | null): VerifiedCredential | null;
-  /** Current state of a previously verified credential. `null` when revoked, rotated, expired or unknown. */
+  /** Current state of a previously verified credential. `null` when revoked, rotated, expired or unknown; throws as `verify`. */
   current(identity: CredentialIdentity): VerifiedCredential | null;
 }
 
@@ -247,10 +248,15 @@ interface Verified { identity: CredentialIdentity; actor: Actor; evidence: Provi
 /**
  * One verifier call and the copy of its answer. A throw, from the verifier or
  * from a getter on what it returned, is no answer: `null`, and the thrown
- * value goes nowhere.
+ * value goes nowhere. One exception: a database that cannot answer says
+ * nothing about the credential, so the call is refused as `unavailable` (or
+ * `busy`), never as an invalid credential, and nothing is granted.
  */
 function ask(path: AcceptedPath, call: () => VerifiedCredential | null): Verified | null {
-  try { return copyVerification(path, call()); } catch { return null; }
+  try { return copyVerification(path, call()); } catch (error) {
+    if (databaseUnavailable(error)) throw classify(error, null);
+    return null;
+  }
 }
 
 /**

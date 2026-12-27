@@ -4,7 +4,7 @@ import {
 } from "@/shared/contracts/operations";
 import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
 import { trustedAuthor, verifyAuthorRow } from "./author";
-import { OperationError } from "./errors";
+import { OperationError, portFailure } from "./errors";
 import type { AdmittedCommitScope, MutationOperation, Receipt } from "./operation";
 import { canonicalJson, pick } from "./release";
 import { installation, type OperationRequirement } from "./requirements";
@@ -116,7 +116,7 @@ function own(source: unknown, key: string): unknown {
 /** A synchronous port answer; a throw or thenable is `internal`/`reason`. */
 function port<T>(call: () => T, reason: string): T {
   let value: T;
-  try { value = call(); } catch { throw corrupt(reason); }
+  try { value = call(); } catch (error) { throw portFailure(error, reason); }
   if (isThenable(value)) { absorb(value); throw corrupt(reason); }
   return value;
 }

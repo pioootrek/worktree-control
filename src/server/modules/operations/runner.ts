@@ -1,5 +1,5 @@
 import { createHmac, randomUUID } from "node:crypto";
-import { idleWithCompletion, type DatabaseAdmission } from "@/server/database-admission";
+import { databaseUnavailable, idleWithCompletion, type DatabaseAdmission } from "@/server/database-admission";
 import { configurationMutationIds } from "@/shared/contracts/configuration-operations";
 import { projectTransferIds } from "@/shared/contracts/project-transfer";
 import type { EffectState, ListenerKind, ProjectId, PublicOperationError } from "@/shared/contracts/operations";
@@ -522,11 +522,11 @@ function readDelivery(options: object, eligible: () => boolean, connected: () =>
 /**
  * Whether a refusal is the operation's own, so it may be staged or written:
  * neither a refusal of this call's release policy (by identity) nor a refused
- * database admission. Never throws.
+ * database admission or an unavailable database. Never throws.
  */
 function operationRefusal(delivery: ReadDelivery, error: unknown): boolean {
   if (typeof error === "object" && error !== null && delivery.policy.has(error)) return false;
-  return !admissionFailureOf(error);
+  return !admissionFailureOf(error) && !databaseUnavailable(error);
 }
 
 /** Whether an admitted phase is still running synchronously; `authorizePrincipal` works only then. */

@@ -1,4 +1,4 @@
-import { admissionOf, databaseAdmissionFailure } from "../database-admission";
+import { admissionOf, databaseFailure } from "../database-admission";
 import {
   createClaimOperations, OperationError,
   type ClaimAcquireAnswer, type ClaimOperations, type ClaimPorts, type ClaimPreparation, type ClaimReleaseAnswer, type ClaimRenewAnswer,
@@ -219,7 +219,7 @@ export function claimPorts(store: SqliteStateStore, options: ClaimPortOptions): 
     let repositoryPath: string | null;
     try { repositoryPath = await repositoryOf(request.registrationId, signal); } catch (error) {
       // A connection-gate refusal keeps its own classification (busy, unavailable) in the runner.
-      if (error instanceof OperationError || databaseAdmissionFailure(error)) throw error;
+      if (error instanceof OperationError || databaseFailure(error)) throw error;
       throw internal("claim_preparation_failed");
     }
     // A removed registration resolves as not found in the admitted phase; its verdict is never reached.

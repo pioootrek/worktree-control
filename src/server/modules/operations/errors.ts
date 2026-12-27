@@ -1,4 +1,4 @@
-import { databaseAdmissionFailure } from "@/server/database-admission";
+import { databaseAdmissionFailure, databaseFailure, databaseUnavailable } from "@/server/database-admission";
 import {
   effectStates, errorCategoryStatus, retryDispositions,
   type EffectState, type ErrorCategory, type PublicOperationError, type RetryDisposition,
@@ -131,6 +131,9 @@ export function classify(error: unknown, observed: EffectState | null): Operatio
         : new OperationError("unavailable", "database_unavailable", { effect: seen, cause: error });
     }
     if (admission) return new OperationError("unavailable", "database_unavailable", { effect: seen, cause: error });
+    // The storage itself failed, or the security fence waits: the same refusal, and one that a later request may outlive.
+    const storage = databaseFailure(error);
+    if (storage) return new OperationError("unavailable", "database_unavailable", { effect: seen, cause: error, retry: storage.retryable && !began(seen) ? "retry" : undefined });
     return new OperationError("internal", "unexpected_failure", { effect: seen, cause: error });
   } catch {
     // Never let classification itself fail open or crash the envelope.
@@ -141,6 +144,14 @@ export function classify(error: unknown, observed: EffectState | null): Operatio
 /** `databaseAdmissionFailure` that never throws, whatever the thrown value does. */
 export function admissionFailureOf(error: unknown): ReturnType<typeof databaseAdmissionFailure> {
   try { return databaseAdmissionFailure(error); } catch { return null; }
+}
+
+/**
+ * What a port's throw becomes before the commit point: a database that cannot answer keeps its own classification
+ * (`busy` or `unavailable`); anything else is `internal`/`reason`.
+ */
+export function portFailure(error: unknown, reason: string): unknown {
+  return databaseUnavailable(error) ? error : new OperationError("internal", reason);
 }
 
 /**

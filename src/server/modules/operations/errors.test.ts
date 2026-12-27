@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { errorCategories, errorCategoryStatus } from "@/shared/contracts/operations";
 import { ExclusiveConnectionError } from "@/server/infrastructure/sqlite/exclusive-connection";
-import { classify, classifyBeforeCommit, OperationError, publicError } from "./errors";
+import { SecurityFenceError } from "@/server/infrastructure/sqlite/security-fence";
+import { classify, classifyBeforeCommit, OperationError, portFailure, publicError } from "./errors";
 import { releaseError } from "./release";
 
 describe("operation errors", () => {
@@ -44,6 +45,27 @@ describe("operation errors", () => {
   it("releases unexpected faults without details", () => {
     expect(publicError(new Error("SQLITE_CORRUPT at /secret/path"))).toEqual({ category: "internal", status: 500, reason: "unexpected_failure", retry: "none", effect: null });
     expect(publicError("boom", "unknown")).toMatchObject({ category: "outcome_unknown", effect: "unknown" });
+  });
+
+  it("reports a storage that cannot be used as unavailable, by the code of the failure alone", () => {
+    const fault = (code: string) => Object.assign(new Error("/secret/path"), { code });
+    const unavailable = { category: "unavailable", status: 503, reason: "database_unavailable", retry: "retry", effect: null };
+    for (const error of [new SecurityFenceError("security_fence_pending"), new SecurityFenceError("security_fence_recovery_required"),
+      ...["SQLITE_FULL", "SQLITE_IOERR", "SQLITE_IOERR_WRITE", "SQLITE_CANTOPEN", "SQLITE_READONLY", "SQLITE_CORRUPT", "SQLITE_NOTADB"].map(fault)]) {
+      expect(publicError(error)).toEqual(unavailable);
+      expect(classifyBeforeCommit(error).toPublic()).toEqual({ ...unavailable, effect: "not_started" });
+      // What began is never offered for a retry, and an unknown effect stays unknown.
+      expect(publicError(error, "committed")).toEqual({ ...unavailable, retry: "none", effect: "committed" });
+      expect(publicError(error, "unknown")).toMatchObject({ category: "outcome_unknown", retry: "inspect_first" });
+      expect(portFailure(error, "read_failed")).toBe(error);
+    }
+    // The fence says itself that this one had committed.
+    expect(publicError(new SecurityFenceError("security_fence_pending", true))).toEqual({ ...unavailable, retry: "none" });
+    // Faults of a statement, of its data or of another file are not the installation's storage.
+    for (const code of ["SQLITE_CONSTRAINT_UNIQUE", "SQLITE_ERROR", "SQLITE_FULLER", "ENOENT", "security_fence_preflight_changed"]) {
+      expect(publicError(fault(code)), code).toMatchObject({ category: "internal", reason: "unexpected_failure" });
+      expect(portFailure(fault(code), "read_failed"), code).toMatchObject({ category: "internal", reason: "read_failed" });
+    }
   });
 
   it("lets the observed effect state win over a typed error", () => {

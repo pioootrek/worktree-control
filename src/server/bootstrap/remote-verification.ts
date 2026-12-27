@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { AccountId, ErrorCategory, ProjectId } from "@/shared/contracts/operations";
 import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
 import { REMOTE_VERIFICATION_PROTOCOL } from "@/shared/contracts/remote-verification";
-import { databaseAdmissionFailure } from "../database-admission";
+import { databaseFailure } from "../database-admission";
 import { INSTALLATION_PRINCIPAL_ID } from "../modules/authentication";
 import { OperationError, type RemoteOperationPorts, type StoredPrincipal } from "../modules/operations";
 import {
@@ -28,7 +28,7 @@ const CATEGORY = {
 function answered<T>(action: () => T): T {
   try { return action(); } catch (error) {
     if (error instanceof RemoteVerificationError) throw new OperationError(CATEGORY[error.code], error.code);
-    if (error instanceof OperationError || databaseAdmissionFailure(error)) throw error;
+    if (error instanceof OperationError || databaseFailure(error)) throw error;
     throw new OperationError("internal", "remote_verification_failed");
   }
 }

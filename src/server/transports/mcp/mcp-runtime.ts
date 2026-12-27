@@ -1,7 +1,7 @@
 import type { McpDiagnosticsSnapshot, McpSessionDiagnostics } from "@/shared/contracts/mcp-diagnostics";
 import { McpDiagnostics, type McpSessionObservation, type McpCloseReason } from "../../mcp-diagnostics";
 import { randomUUID } from "node:crypto";
-import { admissionOf, databaseAdmissionFailure } from "../../database-admission";
+import { admissionOf, databaseFailure } from "../../database-admission";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -619,9 +619,9 @@ export class McpRuntime {
         }, { signal: extra.signal });
       }
       catch (error) {
-        const failure = databaseAdmissionFailure(error);
+        const failure = databaseFailure(error);
         if (!failure) throw error;
-        throw new McpError(ErrorCode.InternalError, failure.retryable
+        throw new McpError(ErrorCode.InternalError, failure.code === "database_busy"
           ? "The controller database is busy; retry the request."
           : "The controller database is unavailable.", { reason: failure.code, retryable: failure.retryable });
       }

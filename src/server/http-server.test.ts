@@ -66,10 +66,10 @@ describe("controller access boundary", () => {
     expect(run).not.toHaveBeenCalled();
     // The parsed path decides, so another spelling of an API path is still an API request behind admission.
     for (const path of [UNKNOWN, "/./api/unknown", "/x/../api/unknown"]) {
-      const status = await new Promise<number>((resolve, reject) => {
-        get(`${f.base}`, { path }, response => { response.resume(); resolve(response.statusCode ?? 0); }).once("error", reject);
+      const answer = await new Promise<unknown[]>((resolve, reject) => {
+        get(f.base, { path }, response => { response.resume(); resolve([response.statusCode, response.headers["retry-after"]]); }).once("error", reject);
       });
-      expect(status, path).toBeGreaterThanOrEqual(500);
+      expect(answer, path).toEqual([503, "1"]);
     }
     expect(run).toHaveBeenCalledTimes(3);
   });

@@ -3,7 +3,7 @@ import {
   type ProjectMutationId, type ProjectMutationInput, type ProjectMutationRequest, type ProjectMutationResults,
 } from "@/shared/contracts/project-mutations";
 import { trustedAuthor, verifyAuthorRow, type TrustedAuthor } from "./author";
-import { OperationError } from "./errors";
+import { OperationError, portFailure } from "./errors";
 import type { KnowledgeThreadWriter } from "./knowledge-writes";
 import type { AdmittedCommitScope, Lease, MutationOperation } from "./operation";
 import { projectMutationKeys, projectMutationResult } from "./project-mutation-projection";
@@ -164,7 +164,7 @@ const own = (source: unknown, key: string): unknown => {
 /** A synchronous port answer; a throw or thenable is `internal`/`reason`. */
 function port<T>(call: () => T, reason: string): T {
   let value: T;
-  try { value = call(); } catch { throw corrupt(reason); }
+  try { value = call(); } catch (error) { throw portFailure(error, reason); }
   if (isThenable(value)) { absorb(value); throw corrupt(reason); }
   return value;
 }

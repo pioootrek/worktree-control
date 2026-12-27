@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { authenticationModes, type AuthenticationMode } from "@/shared/contracts/operations";
 import { classifyBearer, type AcceptedPath } from "../acceptance";
 import type { CredentialIdentity, CredentialVerifier, VerifiedCredential } from "../authentication-context";
-import { isInstallationTokenId, isInstant, isVerifierHash, settled } from "./credential-values";
+import { isInstallationTokenId, isInstant, isVerifierHash, noAnswer, settled } from "./credential-values";
 
 /** Structural policy port on the store owner's admitted connection. No write or connection ownership. */
 export interface InstallationPolicy {
@@ -52,7 +52,7 @@ export class InstallationVerifier implements CredentialVerifier {
       const matches = expected.length === supplied.length && timingSafeEqual(expected, supplied);
       return this.#mode === "token" && policy.token && classifyBearer(secret) === "installation_token"
         && secret.slice(4, 40) === policy.token.id && matches ? this.#answer(path, policy) : null;
-    } catch { return null; }
+    } catch (error) { return noAnswer(error); }
   }
 
   current(identity: CredentialIdentity): VerifiedCredential | null {
@@ -64,7 +64,7 @@ export class InstallationVerifier implements CredentialVerifier {
       if (!policy) return null;
       if (path === "anonymous_installation") return this.#mode === "open" && credentialId === ANONYMOUS_CREDENTIAL_ID ? this.#answer(path, policy) : null;
       return this.#mode === "token" && policy.token?.id === credentialId ? this.#answer(path, policy) : null;
-    } catch { return null; }
+    } catch (error) { return noAnswer(error); }
   }
 
   #policy(): InstallationPolicy | null {

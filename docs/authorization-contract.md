@@ -3125,7 +3125,8 @@ admits only these keys.
   read port is `internal` (`claim_read_failed`, `claim_slot_read_failed` or
   `project_read_failed`) with effect `not_started`. This includes a clock
   reversal caught while resolving the slot or the claim. In that case the
-  write never starts. Acquire and renew build
+  write never starts. Storage that cannot be used is
+  `unavailable`/`database_unavailable` instead. Acquire and renew build
   and decode their receipt before the commit point. A receipt that the
   decoder refuses is `internal`/`invalid_claim_receipt`. Renew refuses a stored claim the contract cannot express as
   `internal`/`invalid_stored_claim`. The SQLite store repeats

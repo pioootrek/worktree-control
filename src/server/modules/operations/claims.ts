@@ -8,7 +8,7 @@ import type { ProjectId } from "@/shared/contracts/operations";
 import { claimInstanceRef, claimSlotRef } from "./claim-address";
 import { copySession, sameSession, type CoordinationSessionRef } from "./coordination-binding";
 import { durablePrincipal } from "./decide";
-import { OperationError } from "./errors";
+import { OperationError, portFailure } from "./errors";
 import type { AdmittedCommitScope, EffectScope, Lease, MutationOperation } from "./operation";
 import {
   allOf, claimHolder, claimHolderIfClaimed, onProject, sameProject,
@@ -268,7 +268,7 @@ const isStamp = (value: unknown): value is number => Number.isSafeInteger(value)
 /** A synchronous port answer before the commit point; a throw or thenable is `internal`/`reason`. */
 function port<T>(call: () => T, reason: string): T {
   let value: T;
-  try { value = call(); } catch { throw corrupt(reason); }
+  try { value = call(); } catch (error) { throw portFailure(error, reason); }
   if (isThenable(value)) { absorb(value); throw corrupt(reason); }
   return value;
 }

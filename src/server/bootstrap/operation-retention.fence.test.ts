@@ -276,7 +276,7 @@ describe("incomplete started evidence", () => {
     const stored = writes(first, published);
     armAt(first, "started", published, "confirmed");
     const { operation, counts } = admittedWrite(world);
-    expect(summary(await first.runner.run(operation, alice.context, { n: 1 }, key("k-1")))).toBe("internal/unexpected_failure/not_started");
+    expect(summary(await first.runner.run(operation, alice.context, { n: 1 }, key("k-1")))).toBe("unavailable/database_unavailable/not_started");
     // A declared commit point writes `started` from inside the handler: the handler ran, its commit() failed.
     expect(counts.runs).toBe(1);
     // The owner's release of its attempt meets the latch.

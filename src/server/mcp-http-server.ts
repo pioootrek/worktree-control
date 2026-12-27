@@ -9,7 +9,7 @@ import { createHttpServerCloser } from "./http-server-lifecycle";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 
 import type { ControlService } from "./control-service";
-import { admissionOf, databaseAdmissionFailure } from "./database-admission";
+import { admissionOf, databaseFailure } from "./database-admission";
 import { resolveControllerAuthentication, type ControllerAuthenticationDependencies } from "./modules/authentication";
 import type { ControllerAuthentication, IdentityService } from "./modules/identity";
 import { McpSessionGovernor, type McpSessionClock, type McpSessionLimits } from "./modules/mcp-sessions";
@@ -217,7 +217,7 @@ export function createMcpControllerServer(options: {
       let authentication;
       try { authentication = await admission.run(() => authenticate(request, options.accessToken, options)); }
       catch (error) {
-        const failure = databaseAdmissionFailure(error);
+        const failure = databaseFailure(error);
         if (!failure) return jsonError(response, 500, "MCP request failed.");
         if (failure.retryable) response.setHeader("Retry-After", "1");
         return jsonError(response, failure.status, "The controller database is unavailable; retry the request.");
@@ -237,7 +237,7 @@ export function createMcpControllerServer(options: {
         options.onDiagnostic?.("mcp.request_failed", {
           error: error instanceof Error ? error.message : String(error),
         });
-        const failure = databaseAdmissionFailure(error);
+        const failure = databaseFailure(error);
         if (!response.headersSent) {
           if (failure?.retryable) response.setHeader("Retry-After", "1");
           jsonError(response, failure?.status ?? 500, failure ? "The controller database is unavailable; retry the request." : "MCP request failed.");

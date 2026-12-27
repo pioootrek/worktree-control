@@ -10,7 +10,7 @@ import { extname, join, normalize, resolve, sep } from "node:path";
 import { localeFrom } from "../i18n/messages";
 import { localizeServerMessage } from "../i18n/server-errors";
 import { resolveControllerAuthentication, type ControllerAuthenticationDependencies } from "./modules/authentication";
-import { databaseAdmissionFailure, directAdmission, type DatabaseAdmission } from "./database-admission";
+import { databaseFailure, directAdmission, type DatabaseAdmission } from "./database-admission";
 import { IdentityError, type ControllerAuthentication, type IdentityService } from "./modules/identity";
 
 const MIME_TYPES: Record<string, string> = {
@@ -180,7 +180,7 @@ export function createControllerServer(options: {
       await admission.run(() => answerApi(request, response));
     })().catch((error: unknown) => {
       // Admission refused before the handler ran, or a fault after it already answered.
-      const failure = databaseAdmissionFailure(error);
+      const failure = databaseFailure(error);
       if (response.headersSent) { response.destroy(); return; }
       if (failure?.retryable) response.setHeader("Retry-After", "1");
       json(response, failure?.status ?? 500, { code: failure?.code ?? "request_failed", error: failure?.code ?? "request_failed" });
@@ -216,7 +216,7 @@ export function createControllerServer(options: {
       json(response, 404, { error: localizeServerMessage("Nie znaleziono endpointu.", locale) });
     } catch (error) {
       if (error instanceof IdentityError && error.code === "invalid_credential") { json(response, 401, { code: error.code, error: error.code }); return; }
-      const admissionFailure = databaseAdmissionFailure(error);
+      const admissionFailure = databaseFailure(error);
       if (admissionFailure) {
         if (admissionFailure.retryable) response.setHeader("Retry-After", "1");
         json(response, admissionFailure.status, { code: admissionFailure.code, error: admissionFailure.code });

@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import type { DatabaseAdmissionOptions } from "../database-admission";
+import { databaseUnavailable, type DatabaseAdmissionOptions } from "../database-admission";
 import type { SqliteStateStore } from "../sqlite-store";
 import type { LogWriter } from "../log-writer";
 import { AuthenticationProviderError, type VerifiedProviderSession } from "../modules/authentication";
@@ -212,7 +212,10 @@ function holds(call: () => unknown): boolean {
     if (value === true) return true;
     // Do not leave a rejected promise unhandled when a synchronous port errs.
     Promise.resolve(value).catch(() => undefined);
-  } catch { /* closed */ }
+  } catch (error) {
+    // Closed, unless the database could not answer: then nothing is granted either, and the caller is told why.
+    if (databaseUnavailable(error)) throw error;
+  }
   return false;
 }
 const refused = (reason: string): MintResult => Object.freeze({ ok: false, error: publicError(new OperationError("unauthenticated", reason)) });
@@ -223,7 +226,7 @@ const accountOf = (actor: Actor): string | null => actor.kind === "human" || act
 
 /** A failure of `activity`: an `OperationError` in every case. */
 function activityFailure(error: unknown, signal: AbortSignal | undefined): OperationError {
-  if (admissionFailureOf(error)) {
+  if (admissionFailureOf(error) || databaseUnavailable(error)) {
     return signal?.aborted ? new OperationError("unavailable", "request_cancelled", { retry: "retry" }) : classify(error, null);
   }
   if (error instanceof OperationError) return error;
@@ -278,14 +281,15 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
         return error.code === "cancelled" ? new OperationError("unavailable", "request_cancelled", { retry: "retry" })
           : new OperationError("busy", "admission_refused");
       }
-      if (error instanceof AuthenticationProviderError) {
+      // Before the provider's own errors: a security fence that waits is one of their kind.
+      if (error instanceof AuthenticationProviderError && !databaseUnavailable(error)) {
         // The provider reports an abort seen after its borrow was admitted with its own error.
         if (error.code === "cancelled") return new OperationError("unavailable", "request_cancelled", { retry: "retry" });
         // Resolution answers "no session" with null. Every other provider error
         // (failed plugin, unavailable, disposed) is the server's state, not a controller bug.
         return new OperationError("unavailable", "provider_session_unavailable", { retry: "retry" });
       }
-      if (!admissionFailureOf(error)) return error;
+      if (!admissionFailureOf(error) && !databaseUnavailable(error)) return error;
       return requestOptions?.signal?.aborted ? new OperationError("unavailable", "request_cancelled", { retry: "retry" })
         : classify(error, null);
     };
@@ -608,7 +612,7 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
     if ((at as number) < latest || row.closedAt !== null) throw notLive();
     if ((at as number) >= row.expiresAt) {
       let cleanup: unknown;
-      try { cleanup = facts.store.expire({ ...row }, at as number); } catch { throw new OperationError("unauthenticated", "coordination_unavailable"); }
+      try { cleanup = facts.store.expire({ ...row }, at as number); } catch (error) { throw databaseUnavailable(error) ? error : new OperationError("unauthenticated", "coordination_unavailable"); }
       if (cleanup !== undefined) {
         Promise.resolve(cleanup).catch(() => undefined);
         throw new OperationError("unauthenticated", "coordination_unavailable");
@@ -745,7 +749,8 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
         if (listener === "unix") {
           try {
             binding = operatorBindingOf(port.policy(), mode);
-          } catch {
+          } catch (error) {
+            if (databaseUnavailable(error)) throw error;
             return refused("coordination_unavailable");
           }
           if (kind === "open" ? supplied !== undefined : supplied !== binding) {

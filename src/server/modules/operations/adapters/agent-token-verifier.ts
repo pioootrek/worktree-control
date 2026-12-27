@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { accountId } from "@/shared/contracts/operations";
 import { classifyBearer, type AcceptedPath } from "../acceptance";
 import type { CredentialIdentity, CredentialVerifier, VerifiedCredential } from "../authentication-context";
-import { isInstant, isText, isTokenId, isVerifierHash, settled } from "./credential-values";
+import { isInstant, isText, isTokenId, isVerifierHash, noAnswer, settled } from "./credential-values";
 
 /** Stored facts only. Structurally satisfied by StoredMachineCredential, with no infrastructure import. */
 export interface AgentCredentialRecord {
@@ -63,7 +63,7 @@ export class AgentTokenVerifier implements CredentialVerifier {
       const now = settled(this.#now());
       const eligible = row ? this.#eligible(row, now) : false;
       return matches && row && eligible ? this.#answer(row) : null;
-    } catch { return null; }
+    } catch (error) { return noAnswer(error); }
   }
 
   current(identity: CredentialIdentity): VerifiedCredential | null {
@@ -75,7 +75,7 @@ export class AgentTokenVerifier implements CredentialVerifier {
       const verifierHash = typeof raw === "object" && raw !== null ? raw.verifierHash : null;
       const row = this.#row(credentialId, raw, verifierHash), now = settled(this.#now());
       return row && this.#eligible(row, now) ? this.#answer(row) : null;
-    } catch { return null; }
+    } catch (error) { return noAnswer(error); }
   }
 
   /** Copy once before checking: a getter or retained mutable row cannot change the checked facts afterwards. */

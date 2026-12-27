@@ -62,6 +62,13 @@ describe("controller credential resolution", () => {
     }
   });
 
+  it("passes on a database that cannot answer instead of calling the credential invalid", () => {
+    const fenced = Object.assign(new Error("fixture"), { code: "security_fence_pending" });
+    const resolving = () => resolveControllerAuthentication({ identity: { authenticateBearer: () => { throw fenced; } } },
+      { bearer: SCOPED, legacySecretValid: () => false });
+    expect(resolving).toThrow(fenced);
+  });
+
   it("treats a missing authentication service as legacy mode", () => {
     expect(resolveControllerAuthentication({}, { bearer: null, legacySecretValid: () => true })).toEqual({ kind: "legacy" });
     expect(resolveControllerAuthentication({}, { bearer: INSTALLATION, legacySecretValid: () => true })).toBeNull();

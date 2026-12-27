@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { admissionOf, databaseAdmissionFailure } from "../database-admission";
+import { admissionOf, databaseFailure } from "../database-admission";
 import { OperationError, type ProjectMutationPorts, type ProjectMutationScope, type ResolvedResources } from "../modules/operations";
 import {
   prepareProjectRegistration, RegistrationPreparationError,
@@ -252,7 +252,7 @@ function preparationRefusal(failure: unknown): unknown {
     return refusal ? refusal() : internal("registration_preparation_failed");
   }
   // A connection-gate refusal keeps its own classification (busy, unavailable) in the runner.
-  if (databaseAdmissionFailure(failure)) return failure;
+  if (databaseFailure(failure)) return failure;
   return internal("registration_preparation_failed");
 }
 

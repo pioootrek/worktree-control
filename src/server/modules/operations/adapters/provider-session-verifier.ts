@@ -7,6 +7,7 @@ import { accountId } from "@/shared/contracts/operations";
 import type { AcceptedPath } from "../acceptance";
 import type { CredentialIdentity, CredentialVerifier, VerifiedCredential } from "../authentication-context";
 import { absorb, holds, isThenable } from "../synchronous";
+import { noAnswer } from "./credential-values";
 
 /**
  * Committed provider session state, read synchronously on the controller's
@@ -75,9 +76,10 @@ interface Current { state: ProviderSessionState; authority: ProviderSessionAutho
  * `null`, and `current` answers `null`. Nothing is latched: once it answers
  * `true` again, `current` answers from committed state as before.
  *
- * `verify` and `current` are synchronous and never throw: a reader that
- * throws or returns a promise, a malformed state and a malformed clock all
- * answer `null`, without passing the thrown value on.
+ * `verify` and `current` are synchronous: a reader that throws or returns a
+ * promise, a malformed state and a malformed clock all answer `null`, without
+ * passing the thrown value on. They throw only for a database that cannot
+ * answer (`noAnswer`), as `stage` does.
  */
 export class ProviderSessionVerifier implements CredentialVerifier {
   readonly #providerId: string;
@@ -125,8 +127,8 @@ export class ProviderSessionVerifier implements CredentialVerifier {
       const handle = randomBytes(32).toString("base64url");
       this.#staged.set(handle, Object.freeze({ sessionId, subject, createdAt, method, expires: now + this.#ttl }));
       return handle;
-    } catch {
-      return null;
+    } catch (error) {
+      return noAnswer(error);
     }
   }
 
@@ -146,8 +148,8 @@ export class ProviderSessionVerifier implements CredentialVerifier {
       const { state, authority } = current;
       if (state.subject !== claim.subject || state.createdAt !== claim.createdAt || authority.authentication.method !== claim.method) return null;
       return this.#answer(claim.sessionId, current);
-    } catch {
-      return null;
+    } catch (error) {
+      return noAnswer(error);
     }
   }
 
@@ -162,14 +164,14 @@ export class ProviderSessionVerifier implements CredentialVerifier {
       const current = this.#current(credentialId, now);
       // A changed fingerprint is another credential, not a newer state of this one.
       return current && current.generation === generation ? this.#answer(credentialId, current) : null;
-    } catch {
-      return null;
+    } catch (error) {
+      return noAnswer(error);
     }
   }
 
-  /** Point in time, never cached. Only a synchronous `true`; a throw or a thenable (absorbed) is `false`. */
+  /** Point in time, never cached. Only a synchronous `true`; a throw or a thenable (absorbed) is `false`, as `noAnswer` decides. */
   #eligible(): boolean {
-    try { return holds(this.#eligibleCheck()); } catch { return false; }
+    try { return holds(this.#eligibleCheck()); } catch (error) { return noAnswer(error) ?? false; }
   }
 
   #clock(): number | null {

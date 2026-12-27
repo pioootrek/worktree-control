@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { accountId } from "@/shared/contracts/operations";
+import { SecurityFenceError } from "@/server/infrastructure/sqlite/security-fence";
+import { ExclusiveConnectionError } from "@/server/infrastructure/sqlite/exclusive-connection";
 import type { AcceptedPath } from "../acceptance";
 import { createListenerBoundary, type CredentialIdentity, type CredentialVerifier, type VerifiedCredential } from "../authentication-context";
 import { createWorld, presented } from "../operations-fixture";
 import { CompositeCredentialVerifier } from "./composite-credential-verifier";
-import { failure, INVALID } from "./credential-verifier-fixture";
+import { agentWorld, failure, installationWorld, INVALID } from "./credential-verifier-fixture";
 import { createProviderWorld } from "./provider-session-fixture";
 import { ProviderSessionVerifier } from "./provider-session-verifier";
 
@@ -63,6 +65,36 @@ describe("composite credential verifier", () => {
     const handle = human.stage(session)!;
     expect(boundary.mint(presented({ providerSession: { secret: handle } })).revalidate().actor.kind).toBe("human");
     expect(failure(() => boundary.mint(presented({ providerSession: { secret: handle } })))).toBe(INVALID);
+  });
+
+  it("does not call a credential invalid when the installation cannot be read, and grants nothing meanwhile", () => {
+    const agent = agentWorld(), installation = installationWorld();
+    const world = createWorld(), provider = createProviderWorld(world.clock), session = provider.passwordLogin(provider.account("test-human"));
+    let refuse: Error | null = null, ineligible: Error | null = null;
+    const human = new ProviderSessionVerifier({ providerId: session.providerId, now: () => world.clock.now, stagedCapacity: 8, stagedTtlMs: 1000,
+      reader: { currentSession: (...ids) => { if (refuse) throw refuse; return provider.store.currentSession(...ids); } },
+      eligible: () => { if (ineligible) throw ineligible; return true; } });
+    const boundary = createListenerBoundary({ mode: "better-auth", listener: "api", open: () => true,
+      verifier: new CompositeCredentialVerifier({ installation: null, agent: null, providerSession: human }) });
+    const mintHuman = () => boundary.mint(presented({ providerSession: { secret: human.stage(session)! } }));
+    const minted = [agent.mint(), installation.mint(), installation.anonymous(), mintHuman()];
+    const readRow = agent.reader.read, readPolicy = installation.reader.read;
+    for (const [error, expected] of [[new SecurityFenceError("security_fence_pending"), "unavailable:database_unavailable"],
+      [Object.assign(new Error("disk I/O error"), { code: "SQLITE_IOERR_READ" }), "unavailable:database_unavailable"],
+      [new ExclusiveConnectionError("closed", "fixture"), "unavailable:database_unavailable"],
+      [new ExclusiveConnectionError("busy", "fixture"), "busy:admission_refused"]] as const) {
+      refuse = error;
+      agent.reader.read = installation.reader.read = () => { throw error; };
+      for (const context of minted) expect(failure(() => context.revalidate())).toBe(expected);
+      for (const mint of [() => agent.mint(), () => installation.mint(), () => installation.anonymous(), mintHuman]) expect(failure(mint)).toBe(expected);
+      refuse = null; ineligible = error;
+      expect(failure(() => minted[3].revalidate())).toBe(expected);
+      ineligible = null;
+      // The storage answers again: the same credentials and contexts go on, and a wrong one is still invalid.
+      agent.reader.read = readRow; installation.reader.read = readPolicy;
+      for (const context of minted) expect(failure(() => context.revalidate())).toBe("succeeded");
+      expect(failure(() => agent.mint(installation.secret))).not.toBe("succeeded");
+    }
   });
 
   it("requires explicit options, including null for missing halves", () => {
