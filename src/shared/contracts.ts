@@ -358,7 +358,6 @@ export interface McpStatus {
   transport: "streamable-http";
   network: "loopback";
   authentication: "bearer" | "none";
-  activeSessions: number;
 }
 
 export interface DirectoryListing {

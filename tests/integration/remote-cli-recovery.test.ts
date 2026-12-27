@@ -44,12 +44,6 @@ async function active(f: RemoteCliRecoveryFixture, client: RecoveryMcp, requestI
     return current;
   }, 20_000, () => "fixture_remote_command_and_descendant_not_running");
 }
-/** The installation submits and reads on the operations endpoint; the legacy endpoint serves no remote verification. */
-async function submitter(f: RemoteCliRecoveryFixture) {
-  const legacy = await f.broker.mcp("/mcp");
-  expect(await legacy.refused("submit_remote_verification", {}, "Tool submit_remote_verification not found")).toBe(true);
-  return f.broker.mcp();
-}
 const submit = (client: RecoveryMcp, input: ReturnType<typeof submission>) => client.call<Request>("remote_verification_submit", input);
 
 /**
@@ -92,7 +86,7 @@ async function singleExecution(f: RemoteCliRecoveryFixture, attemptId: string) {
 
 it("recovers a full broker CLI SIGKILL, replays the exact request and receives the original command result", async () => {
   const f = await RemoteCliRecoveryFixture.create(value => { fixture = value; });
-  let client = await submitter(f);
+  let client = await f.broker.mcp();
   const input = submission(f, "broker-cli-crash");
   const request = await submit(client, input);
   await f.save(join(f.root, "submission.json"), { input, requestId: request.requestId });
@@ -102,7 +96,7 @@ it("recovers a full broker CLI SIGKILL, replays the exact request and receives t
   await f.broker.stop(true);
   // Worker command is still gated while the same broker installation reopens.
   expect((await f.events()).filter(event => event.event === "exit")).toEqual([]);
-  await f.broker.start(); client = await submitter(f);
+  await f.broker.start(); client = await f.broker.mcp();
   // The key is retained per caller: the replay answers with the durable request.
   expect((await submit(client, input)).requestId).toBe(request.requestId);
   const recovered = await status(client, request.requestId);
@@ -131,7 +125,7 @@ it("quarantines a full worker CLI SIGKILL, inspects it under the lock alone, ref
   const f = await RemoteCliRecoveryFixture.create(value => { fixture = value; });
   // Keep original signed installation, artifacts and private diagnostics for independent review.
   f.preserve = true;
-  const client = await submitter(f), input = submission(f, "worker-cli-crash");
+  const client = await f.broker.mcp(), input = submission(f, "worker-cli-crash");
   const request = await submit(client, input);
   await f.save(join(f.root, "submission.json"), { input, requestId: request.requestId });
   const running = await active(f, client, request.requestId), attemptId = running.attempt!.attemptId;
@@ -151,12 +145,7 @@ it("quarantines a full worker CLI SIGKILL, inspects it under the lock alone, ref
   const recoveryBefore = await recoveryInSameBoot(f, attemptId, operationId, before);
   await f.worker.start(false);
   const whileRunning = await recoveryWhileRunning(f, attemptId, operationId);
-  const local = await f.worker.mcp("/mcp");
-  expect(await local.refused("get_test_queue", {}, "Tool get_test_queue not found")).toBe(true);
-  // list_worktrees left /mcp with the project family (D3-1e). The fixture knows the human
-  // worktree's path; the preset discovery for that exact path proves it is discovered.
-  expect(await local.refused("list_worktrees", { projectId: f.worker.projectId }, "Tool list_worktrees not found")).toBe(true);
-  expect(await local.refused("list_test_presets", { projectId: f.worker.projectId }, "Tool list_test_presets not found")).toBe(true);
+  // The fixture knows the human worktree's path; the preset discovery for that exact path proves it is discovered.
   const operations = await f.worker.mcp();
   // The queue says that it admits nothing; the reason, the unconfirmed cleanup, stays internal (D3-7).
   expect(await operations.call<TestRunQueue>("test_queue_read")).toMatchObject({ admissionAvailable: false, running: 0, queued: 0 });

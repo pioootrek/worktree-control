@@ -527,12 +527,11 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   Object.freeze(boundaries);
   Object.freeze(listenerOpen);
   /**
-   * The one coordination budget of this online runtime (D1c-2), shared by the
-   * new presented sessions and the legacy MCP sessions. Taken on the first
-   * presented request or legacy call, never at composition: an offline
-   * runtime, a legacy-free boot and a fake store touch no session storage.
-   * Its revocation callbacks read persisted credentials inside the caller's
-   * admission and free a slot only for a proven permanent revocation.
+   * The one coordination budget of this online runtime (D1c-2). Taken on the
+   * first presented request, never at composition: an offline runtime and a
+   * fake store touch no session storage.
+   * Its revocation callback reads persisted credentials inside the caller's
+   * admission and frees a slot only for a proven permanent revocation.
    */
   let budget: CoordinationBudget | undefined;
   const coordinationBudget = (): CoordinationBudget => {
@@ -544,9 +543,7 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
       providerEligible: admittedProviderSessionEligible,
       now,
     });
-    budget = new CoordinationBudget(store.coordinationSessions(), now,
-      (row: CoordinationRow) => revocation.revoked(row),
-      (principalId: string, credentialId: string) => revocation.legacyRevoked(principalId, credentialId));
+    budget = new CoordinationBudget(store.coordinationSessions(), now, (row: CoordinationRow) => revocation.revoked(row));
     return budget;
   };
   /**
@@ -866,18 +863,6 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
       } catch (error) {
         return mintFailure(error, admissionOptions);
       }
-    },
-    /**
-     * The legacy MCP transport's account in the shared coordination budget
-     * (D1c-2): a synchronous forwarder to the budget's `legacy`, called inside
-     * core admission. `accountId` is the owner whose allowance the session
-     * uses; `principalId` is the verified machine principal whose credential
-     * is checked for revocation (the account when omitted, `null` without a
-     * machine credential). `onRevoked` runs when the budget finds that legacy
-     * session's credential permanently revoked.
-     */
-    legacyCoordination(accountId: string | null, credentialId: string, onRevoked: () => void, principalId?: string | null) {
-      return coordinationBudget().legacy(accountId, credentialId, onRevoked, principalId);
     },
     /**
      * The shared coordination budget's MCP observations (D1c-3) for the owner

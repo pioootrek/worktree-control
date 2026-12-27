@@ -9,8 +9,6 @@ import { createServer } from "node:http";
 import { createBoundaryDriver } from "../server/modules/operations/http-boundary-driver";
 import { createRemoteVerificationServer } from "../server/transports/remote-verification-http";
 import { createMcpControllerServer } from "../server/mcp-http-server";
-import { IdentityService } from "../server/modules/identity";
-import type { ControlService } from "../server/control-service";
 import type { AddressInfo } from "node:net";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -238,10 +236,8 @@ describe("session describe CLI mount", () => {
         installationPermissions: mode === "better-auth" ? [] : unixDto.installationPermissions,
         freshLogin: { state: mode === "better-auth" ? "unavailable" : "exempt", validUntil: null } });
     }
-    const identity = new IdentityService(store);
     const worker = createRemoteVerificationServer({ allowLoopbackHttpFixture: true, operations: runtime });
-    const mcpOptions = { service: { admission: store.admission } as unknown as ControlService,
-      port: 0, accessToken: "fixture", identity, authentication: { mode: () => mode as "open", authenticateInstallation: vi.fn(), anonymousInstallation: vi.fn() }, operations: runtime };
+    const mcpOptions = { port: 0, operations: runtime };
     const mcp = createMcpControllerServer(mcpOptions);
     cleanup.push(() => worker.close(), () => mcp.close());
     await new Promise<void>(resolve => worker.server.listen(0, "127.0.0.1", resolve));

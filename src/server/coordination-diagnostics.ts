@@ -33,7 +33,7 @@ export function projectCoordinationDiagnostics(value: unknown): McpCoordinationD
     const tracked = countOf(limiter.trackedOwners), rate = numbersOf(limiter, RATE, positiveOf), decided = numbersOf(attempts, ATTEMPTS, countOf);
     const age = top.oldestUnusedSeconds === null ? null : countOf(top.oldestUnusedSeconds);
     if (observedAt === null || !held || !bounds || tracked === null || !rate || !decided || (age === null && top.oldestUnusedSeconds !== null)) return null;
-    const sum = held.legacy + held.pending + held.live + held.draining;
+    const sum = held.pending + held.live + held.draining;
     if (!Number.isSafeInteger(sum) || sum !== held.slots) return null;
     if (held.largestOwnerSlots > held.slots || (held.slots === 0) !== (held.largestOwnerSlots === 0)) return null;
     if (held.unused > held.live || (held.unused === 0) !== (age === null)) return null;
@@ -41,7 +41,7 @@ export function projectCoordinationDiagnostics(value: unknown): McpCoordinationD
     return {
       observedAt,
       slots: held.slots, limit: bounds.limit, ownerLimit: bounds.ownerLimit, largestOwnerSlots: held.largestOwnerSlots,
-      legacy: held.legacy, pending: held.pending, live: held.live, unused: held.unused, draining: held.draining,
+      pending: held.pending, live: held.live, unused: held.unused, draining: held.draining,
       oldestUnusedSeconds: age, firstUseSeconds: bounds.firstUseSeconds,
       limiter: {
         trackedOwners: tracked, maxOwners: rate.maxOwners, ownerBurst: rate.ownerBurst, ownerRefillMs: rate.ownerRefillMs,
@@ -55,7 +55,7 @@ export function projectCoordinationDiagnostics(value: unknown): McpCoordinationD
 }
 
 type Reading = McpCoordinationDiagnostics;
-const HELD = ["slots", "largestOwnerSlots", "legacy", "pending", "live", "unused", "draining"] as const satisfies ReadonlyArray<keyof Reading>;
+const HELD = ["slots", "largestOwnerSlots", "pending", "live", "unused", "draining"] as const satisfies ReadonlyArray<keyof Reading>;
 const BOUNDS = ["limit", "ownerLimit", "firstUseSeconds"] as const satisfies ReadonlyArray<keyof Reading>;
 const TOP = [...HELD, ...BOUNDS, "observedAt", "oldestUnusedSeconds", "limiter", "attempts"] as const satisfies ReadonlyArray<keyof Reading>;
 const RATE = ["maxOwners", "ownerBurst", "ownerRefillMs", "globalBurst", "globalRefillMs"] as const satisfies ReadonlyArray<keyof Reading["limiter"]>;

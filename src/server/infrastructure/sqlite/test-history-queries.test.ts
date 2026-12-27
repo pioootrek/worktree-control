@@ -5,16 +5,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { McpError } from "@modelcontextprotocol/sdk/types.js";
-import { ControlService } from "@/server/control-service";
+import { afterEach, describe, expect, it } from "vitest";
 import { createControllerServer } from "@/server/http-server";
-import { createMcpControllerServer } from "@/server/mcp-http-server";
 import type { IdentityService } from "@/server/modules/identity";
 import { emptyRunResources, emptyTelemetry, VerificationHistoryService } from "@/server/modules/verification";
-import type { ProcessManager } from "@/server/process-manager";
 import { legacySourceEvidence } from "@/server/test-source-attribution";
 import type { TestRun } from "@/shared/contracts";
 import { OwnedSqliteDatabase, SqliteStateStore } from "./index";
@@ -326,28 +320,20 @@ describe("verification history on the existing SQLite owner", () => {
 
 async function transports() {
   const f = fixture();
-  const service = new ControlService(f.store, { list: vi.fn(async () => []) } as never, {} as ProcessManager);
   const actor = { principalId: "scoped-agent", principalKind: "agent" as const, credentialId: "credential", authenticationMethod: "agent_token" as const };
   const identity = { authenticateBearer: (token: string) => { if (token !== "scoped") throw Error("invalid credential"); return actor; } } as IdentityService;
   const http = createControllerServer({
     webRoot: f.root,
     host: "127.0.0.1", port: 0, accessToken: "runtime-token", identity,
   });
-  const mcp = createMcpControllerServer({ service, port: 0, accessToken: "runtime-token", identity });
-  for (const controller of [http, mcp]) {
-    cleanup.push(() => controller.close());
-    await new Promise<void>(resolve => controller.server.listen(0, "127.0.0.1", resolve));
-  }
+  cleanup.push(() => http.close());
+  await new Promise<void>(resolve => http.server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${(http.server.address() as AddressInfo).port}`;
-  const endpoint = new URL(`http://127.0.0.1:${(mcp.server.address() as AddressInfo).port}/mcp`);
-  const client = new Client({ name: "history-parity", version: "1" });
-  await client.connect(new StreamableHTTPClientTransport(endpoint, { requestInit: { headers: { Authorization: "Bearer runtime-token" } } }));
-  cleanup.push(() => client.close());
   const get = (operation: string, params: Record<string, unknown> = {}, headers: Record<string, string> = { "X-Worktree-Control-Token": "runtime-token" }, projectId = f.project.id) => {
     const query = new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)]));
     return fetch(`${base}/api/projects/${projectId}/${operation}?${query}`, { headers });
   };
-  return { ...f, endpoint, client, get };
+  return { ...f, get };
 }
 
 describe("verification history after registry cutover", () => {
@@ -365,7 +351,7 @@ describe("verification history after registry cutover", () => {
     expect(f.history.summary({ projectId: f.project.id, runId: a.id }).summary.telemetry.resources).toEqual(a.telemetry!.resources);
   });
 
-  it("retires every legacy history route and tool without distinguishing stored and guessed IDs", async () => {
+  it("retires every legacy history route without distinguishing stored and guessed IDs", async () => {
     const f = await transports(), run = f.run(); f.store.saveTestRun(run);
     const query = { from: f.filter.from, to: f.filter.to };
     const variants: (Record<string, string> | undefined)[] = [undefined, {}, { Authorization: "Bearer scoped" },
@@ -376,37 +362,6 @@ describe("verification history after registry cutover", () => {
         expect(response.status).toBe(404);
         expect(await response.json()).toEqual({ code: "not_found" });
       }
-    }
-    const tools = ["list_test_runs", "get_test_metrics", "get_test_run_summary", "compare_test_runs"];
-    const advertised = (await f.client.listTools()).tools.map(t => t.name);
-    for (const name of tools) {
-      expect(advertised).not.toContain(name);
-      expect((await f.client.callTool({ name, arguments: f.filter })).isError).toBe(true);
-    }
-    const scoped = new Client({ name: "scoped-history", version: "1" });
-    await scoped.connect(new StreamableHTTPClientTransport(f.endpoint, { requestInit: { headers: { Authorization: "Bearer scoped" } } })); cleanup.push(() => scoped.close());
-    // The scoped session is admitted and live: the refusals below come from it, not from transport authentication.
-    expect(await scoped.ping()).toEqual({});
-    // Since the legacy Knowledge tools were retired (D3-3b), a scoped agent session without the scoped runtime,
-    // remote verification or a dev vault registers no tool at all, so the SDK server (1.30.0) neither advertises
-    // tools nor installs tools/list or tools/call: each request is the protocol's -32601 refusal without data, and
-    // the SDK client rejects with that McpError. A result instead of the rejection leaves the value undefined.
-    expect(scoped.getServerCapabilities()?.tools).toBeUndefined();
-    const refusal = (request: Promise<unknown>) => request.then(() => undefined, (error: unknown) => error);
-    const expectMethodNotFound = (error: unknown) => {
-      expect(error).toBeInstanceOf(McpError);
-      expect(error).toMatchObject({ code: -32601, message: "MCP error -32601: Method not found" });
-      expect((error as McpError).data).toBeUndefined();
-    };
-    expectMethodNotFound(await refusal(scoped.listTools()));
-    for (const name of tools) {
-      const stored = await refusal(scoped.callTool({ name, arguments: { ...f.filter, runId: run.id, leftRunId: run.id, rightRunId: run.id } }));
-      const guessed = await refusal(scoped.callTool({ name, arguments: { ...f.filter, projectId: f.other.id, runId: randomUUID(), leftRunId: randomUUID(), rightRunId: randomUUID(), cursor: "guessed" } }));
-      expectMethodNotFound(stored);
-      expectMethodNotFound(guessed);
-      // A stored run and a guessed project, run or cursor are refused identically.
-      const shape = (error: unknown) => { const { code, message, data } = error as McpError; return { code, message, data }; };
-      expect(shape(stored)).toEqual(shape(guessed));
     }
   });
 });

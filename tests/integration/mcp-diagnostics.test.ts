@@ -13,19 +13,22 @@ afterEach(async () => {
 it("reads bounded MCP observations through the built local admin CLI and reports absence", async () => {
   fixture = await startControllerFixture(0);
   const before = await cliRead(fixture);
-  expect(before.mcp).toMatchObject({ logicalSessions: 0, operations: 0, lifetimeTimers: 0, controllerProcess: { cpuPercent: null } });
-  const { endpoint } = before.server;
-  if (!endpoint) throw new Error("The fixture controller serves no MCP endpoint.");
-  // One completed request on the legacy listener, which has no tool without remote verification (D3-9).
-  const { client } = await sdk(new URL(endpoint), fixture.installationToken);
-  expect((await client.listTools()).tools).toEqual([]);
+  expect(before.mcp).toMatchObject({ schemaVersion: 2, connections: 0, removedAddressRequests: 0, coordination: { slots: 0 }, controllerProcess: { cpuPercent: null } });
+  const url = operationsUrlOf(before);
+  const { client, transport } = await sdk(url, fixture.installationToken);
+  expect((await client.listTools()).tools.length).toBeGreaterThan(0);
+  // A client that still uses the removed address is told so, and the operator sees that there is one.
+  const removed = await fetch(new URL("/mcp", url), { method: "POST", body: INITIALIZE, headers: { "Content-Type": "application/json", Authorization: `Bearer ${fixture.installationToken}` } });
+  expect(removed.status).toBe(410);
+  expect(removed.headers.get("www-authenticate")).toBeNull();
+  expect(await removed.json()).toMatchObject({ id: null, error: { message: expect.stringContaining("/mcp/operations") } });
   const after = await cliRead(fixture);
-  expect(after.mcp).toMatchObject({ logicalSessions: 1, operations: 0, lifetimeTimers: 1, sessions: [{ agentState: "unknown", lastClientRequestAt: expect.any(String) }] });
+  expect(after.mcp).toMatchObject({ removedAddressRequests: 1, coordination: { slots: 1, live: 1, attempts: { admitted: 1 } } });
   expect(Buffer.byteLength(JSON.stringify(after))).toBeLessThan(64 * 1024);
   expect(JSON.stringify(after)).not.toContain(fixture.installationToken);
   for (const path of ["/api/mcp-diagnostics", "/api/mcp/diagnostics"]) expect((await fixture.requestResult(path)).status).toBe(404);
-  await client.close();
-  expect((await cliRead(fixture)).mcp!.logicalSessions).toBe(1);
+  await transport.terminateSession();
+  await settle(fixture, { slots: 0, live: 0 });
   await fixture.stop();
   await expect(fixture.cli(["mcp", "diagnostics"])).rejects.toThrow();
 });
@@ -51,9 +54,16 @@ async function httpRead(f: ControllerFixture): Promise<McpDiagnosticsDto> {
   expect(response.headers.get("Cache-Control")).toBe("no-store");
   return await response.json() as McpDiagnosticsDto;
 }
+/** The address the controller shows is the one its clients use. */
+function operationsUrlOf(read: McpDiagnosticsDto): URL {
+  const { endpoint } = read.server;
+  if (!endpoint) throw new Error("The fixture controller serves no MCP endpoint.");
+  expect(endpoint).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp\/operations$/);
+  return new URL(endpoint);
+}
 function coordinationOf(read: McpDiagnosticsDto): McpCoordinationDiagnostics {
   const coordination = read.mcp?.coordination;
-  if (!coordination) throw new Error("The diagnostics read carried no shared MCP budget.");
+  if (!coordination) throw new Error("The diagnostics read carried no MCP session budget.");
   return coordination;
 }
 /** Every count of one reading; the observation time and the growing age of the oldest unused row are left out. */
@@ -61,7 +71,7 @@ function counts(coordination: McpCoordinationDiagnostics) {
   const { observedAt, oldestUnusedSeconds, ...rest } = coordination;
   return { ...rest, observed: typeof observedAt === "string", anyUnused: oldestUnusedSeconds !== null };
 }
-/** Polls the CLI reading until its shared budget matches; returns that reading. */
+/** Polls the CLI reading until its session budget matches; returns that reading. */
 async function settle(f: ControllerFixture, expected: Record<string, unknown>): Promise<McpDiagnosticsDto> {
   let last: McpDiagnosticsDto | undefined;
   await expect.poll(async () => { last = await cliRead(f); return coordinationOf(last); }, SETTLE).toMatchObject(expected);
@@ -100,40 +110,32 @@ async function closeHandle(url: URL, token: string, handle: string) {
   expect(response.status).toBe(200);
 }
 
-it("observes legacy and durable MCP sessions in the shared budget through the built CLI and HTTP owner reads, across a same-policy restart", async () => {
+it("observes MCP sessions in the session budget through the built CLI and HTTP owner reads, across a same-policy restart", async () => {
   fixture = await startControllerFixture(0, [], { agents: 1, agentTokenLabels: ["diagnostics agent"] });
   const f = fixture, token = f.installationToken, agentToken = f.agentTokens[0]!.token;
-  const { server: { endpoint } } = await httpRead(f);
-  if (!endpoint) throw new Error("The fixture controller serves no MCP endpoint.");
-  const legacyUrl = new URL(endpoint), operationsUrl = new URL("/mcp/operations", legacyUrl);
+  const operationsUrl = operationsUrlOf(await httpRead(f));
   const secrets = [token, agentToken];
 
   // A fresh controller: the read takes the budget before any session or mint, and reports counts and limits only.
   const fresh = await cliRead(f);
-  expect(fresh.mcp).toMatchObject({ logicalSessions: 0, sessions: [] });
   const empty = {
     observedAt: expect.any(String), slots: 0, limit: 64, ownerLimit: 32, largestOwnerSlots: 0,
-    legacy: 0, pending: 0, live: 0, unused: 0, draining: 0, oldestUnusedSeconds: null, firstUseSeconds: 120,
+    pending: 0, live: 0, unused: 0, draining: 0, oldestUnusedSeconds: null, firstUseSeconds: 120,
     limiter: { trackedOwners: 0, maxOwners: 256, ownerBurst: 8, ownerRefillMs: 10_000, globalBurst: 16, globalRefillMs: 5_000 },
     attempts: { admitted: 0, rateRefused: 0, ownerRefused: 0, globalRefused: 0 },
   };
   expect(coordinationOf(fresh)).toEqual(empty);
 
-  // At once: one legacy /mcp session and one durable /mcp/operations binding, both the installation's in token mode.
-  const legacy = await sdk(legacyUrl, token);
-  await legacy.client.listTools();
+  // One binding, the installation's in token mode.
   const first = await sdk(operationsUrl, token);
   const durable = sessionIdOf(first.transport.sessionId);
   secrets.push(durable.handle, durable.sessionId);
   // Discovery is not first use.
   await first.client.listTools();
-  const both = await settle(f, { slots: 2, legacy: 1, pending: 0, live: 1, unused: 1, draining: 0, largestOwnerSlots: 2,
-    attempts: { admitted: 2, rateRefused: 0, ownerRefused: 0, globalRefused: 0 } });
-  // The legacy list still covers /mcp alone.
-  expect(both.mcp).toMatchObject({ logicalSessions: 1 });
-  expect(both.mcp!.sessions).toHaveLength(1);
-  expect(coordinationOf(both).oldestUnusedSeconds).toBeGreaterThanOrEqual(0);
-  expect(coordinationOf(both).oldestUnusedSeconds).toBeLessThanOrEqual(120);
+  const initial = await settle(f, { slots: 1, pending: 0, live: 1, unused: 1, draining: 0, largestOwnerSlots: 1,
+    attempts: { admitted: 1, rateRefused: 0, ownerRefused: 0, globalRefused: 0 } });
+  expect(coordinationOf(initial).oldestUnusedSeconds).toBeGreaterThanOrEqual(0);
+  expect(coordinationOf(initial).oldestUnusedSeconds).toBeLessThanOrEqual(120);
 
   // First use, then a second binding left unused.
   expect((await first.client.callTool({ name: "session_describe", arguments: {} })).isError).not.toBe(true);
@@ -141,8 +143,8 @@ it("observes legacy and durable MCP sessions in the shared budget through the bu
   expect(raw.status).toBe(200);
   const unused = sessionIdOf(raw.handle);
   secrets.push(unused.handle, unused.sessionId);
-  const opened = await settle(f, { slots: 3, legacy: 1, pending: 0, live: 2, unused: 1, draining: 0, largestOwnerSlots: 3,
-    attempts: { admitted: 3, rateRefused: 0, ownerRefused: 0, globalRefused: 0 } });
+  const opened = await settle(f, { slots: 2, pending: 0, live: 2, unused: 1, draining: 0, largestOwnerSlots: 2,
+    attempts: { admitted: 2, rateRefused: 0, ownerRefused: 0, globalRefused: 0 } });
   // The owner HTTP read is the same projection, and neither surface changes a count.
   const viaHttp = await httpRead(f);
   expect(counts(coordinationOf(viaHttp))).toEqual(counts(coordinationOf(opened)));
@@ -150,27 +152,22 @@ it("observes legacy and durable MCP sessions in the shared budget through the bu
 
   // A close releases the unused binding's place and is no admission attempt.
   await closeHandle(operationsUrl, token, unused.handle);
-  await settle(f, { slots: 2, legacy: 1, live: 1, unused: 0, draining: 0, oldestUnusedSeconds: null,
-    attempts: { admitted: 3, rateRefused: 0, ownerRefused: 0, globalRefused: 0 } });
+  await settle(f, { slots: 1, live: 1, unused: 0, draining: 0, oldestUnusedSeconds: null,
+    attempts: { admitted: 2, rateRefused: 0, ownerRefused: 0, globalRefused: 0 } });
 
-  // Neither client sends DELETE: the durable row stays live and the legacy lease open until the controller stops.
-  await legacy.client.close();
+  // The client sends no DELETE: the row stays live.
   await first.client.close();
   await f.restart();
 
-  // After a same-policy restart, before any /mcp request: no legacy session or lease, the live row still counted,
-  // and the attempts start again.
+  // After a same-policy restart, before any MCP request: the live row still counted, and the attempts start again.
   const restarted = await cliRead(f);
-  expect(restarted.mcp).toMatchObject({ logicalSessions: 0, initializingSessions: 0, sessions: [] });
   expect(coordinationOf(restarted)).toEqual({ ...empty, slots: 1, live: 1, largestOwnerSlots: 1 });
   expect(counts(coordinationOf(await httpRead(f)))).toEqual(counts(coordinationOf(restarted)));
 
-  // The live binding resumes without an initialize; a new legacy session is admitted beside it.
+  // The live binding resumes without an initialize.
   const resumed = await sdk(operationsUrl, token, durable.handle);
   expect((await resumed.client.callTool({ name: "session_describe", arguments: {} })).isError).not.toBe(true);
-  const legacyAgain = await sdk(legacyUrl, token);
-  await legacyAgain.client.listTools();
-  await settle(f, { slots: 2, legacy: 1, live: 1, unused: 0, attempts: { admitted: 1, rateRefused: 0, ownerRefused: 0, globalRefused: 0 } });
+  await settle(f, { slots: 1, live: 1, unused: 0, attempts: { admitted: 0, rateRefused: 0, ownerRefused: 0, globalRefused: 0 } });
 
   // Raw initializes until the installation's rate refuses one: refused before the SDK, without a handle or a row.
   const burst: string[] = [];
@@ -187,10 +184,10 @@ it("observes legacy and durable MCP sessions in the shared budget through the bu
   expect(Number(refused.retryAfter)).toBeGreaterThanOrEqual(1);
   expect(Number(refused.retryAfter)).toBeLessThanOrEqual(10);
   expect(JSON.parse(refused.text)).toEqual({ error: { category: "busy", status: 503, reason: "coordination_initialize_rate", retry: "retry", effect: null } });
-  // The installation bucket holds eight and the legacy initialize took one; a slow host can refill more, never fewer.
-  expect(burst.length).toBeGreaterThanOrEqual(7);
-  const limited = await settle(f, { slots: 2 + burst.length, legacy: 1, pending: 0, live: 1 + burst.length, unused: burst.length, draining: 0,
-    largestOwnerSlots: 2 + burst.length, attempts: { admitted: 1 + burst.length, rateRefused: 1, ownerRefused: 0, globalRefused: 0 } });
+  // The installation bucket holds eight; a slow host can refill more, never fewer.
+  expect(burst.length).toBeGreaterThanOrEqual(8);
+  const limited = await settle(f, { slots: 1 + burst.length, pending: 0, live: 1 + burst.length, unused: burst.length, draining: 0,
+    largestOwnerSlots: 1 + burst.length, attempts: { admitted: burst.length, rateRefused: 1, ownerRefused: 0, globalRefused: 0 } });
   expect(coordinationOf(limited).oldestUnusedSeconds).toBeGreaterThanOrEqual(0);
   expect(coordinationOf(limited).oldestUnusedSeconds).toBeLessThanOrEqual(120);
   // Repeated owner reads on both surfaces charge no attempt and use, expire or delete no row.
@@ -217,9 +214,7 @@ it("observes legacy and durable MCP sessions in the shared budget through the bu
   // Close everything: every place is released; the attempts stay as they were.
   for (const handle of burst) await closeHandle(operationsUrl, token, handle);
   await resumed.transport.terminateSession();
-  await legacyAgain.transport.terminateSession();
-  const closed = await settle(f, { slots: 0, legacy: 0, pending: 0, live: 0, unused: 0, draining: 0, largestOwnerSlots: 0, oldestUnusedSeconds: null,
-    attempts: { admitted: 1 + burst.length, rateRefused: 1, ownerRefused: 0, globalRefused: 0 } });
-  expect(closed.mcp).toMatchObject({ logicalSessions: 0 });
-  for (const read of [fresh, both, opened, viaHttp, restarted, limited, closed]) expectNoSecrets(read, secrets);
+  const closed = await settle(f, { slots: 0, pending: 0, live: 0, unused: 0, draining: 0, largestOwnerSlots: 0, oldestUnusedSeconds: null,
+    attempts: { admitted: burst.length, rateRefused: 1, ownerRefused: 0, globalRefused: 0 } });
+  for (const read of [fresh, initial, opened, viaHttp, restarted, limited, closed]) expectNoSecrets(read, secrets);
 }, 120_000);

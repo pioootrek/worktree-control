@@ -16,7 +16,6 @@ import { listenAdminSocket } from "@/server/admin-socket";
 import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import { createControllerShutdown } from "@/server/bootstrap/controller-shutdown";
 import { acquireControllerLock } from "@/server/controller-lock";
-import type { ControlService } from "@/server/control-service";
 import { createControllerServer } from "@/server/http-server";
 import { createHttpServerCloser } from "@/server/http-server-lifecycle";
 import { ExclusiveSqliteConnection } from "@/server/infrastructure/sqlite/exclusive-connection";
@@ -186,8 +185,7 @@ async function owners(t: Transports, setup: { drainAccepted?: boolean } = {}) {
   const socketPath = join(t.f.root, "owner-admin.sock");
   const admin = await listenAdminSocket(socketPath, vi.fn(), runtime);
   cleanups.push(() => admin.close());
-  const mcpOptions = { service: { admission: t.f.store.admission } as unknown as ControlService,
-    port: 0, accessToken: "synthetic-mcp-secret", operations: runtime };
+  const mcpOptions = { port: 0, operations: runtime };
   const mcp = createMcpControllerServer(mcpOptions);
   await new Promise<void>(resolve => mcp.server.listen(0, "127.0.0.1", resolve));
   mcpOptions.port = (mcp.server.address() as AddressInfo).port;

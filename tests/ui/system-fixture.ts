@@ -92,7 +92,7 @@ export function directoryListing(current: string, names: string[] = [], files: s
 }
 
 export const disabledDiagnostics = (): McpDiagnosticsDto => ({
-  server: { phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 },
+  server: { phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer" },
   listen: "127.0.0.1:47831", status: "disabled", mcp: null, statusWaits: { waiters: 0, waiterTimers: 0 },
 });
 

@@ -3,7 +3,7 @@ import type { GodotWebConfig, WebExportStatus } from "@/shared/contracts/godot-w
 import type { McpDiagnosticsResponse, McpDiagnosticsSnapshot, McpStatusWaitDiagnostics } from "@/shared/contracts/mcp-diagnostics";
 import { RUNTIME_LOGS_MAX_LIMIT } from "@/shared/contracts/system-operations";
 import {
-  CAPACITY_HOLDERS_MAX, decodeSystemResult, MCP_DIAGNOSTICS_SESSIONS_MAX, RUNTIME_LOGS_MAX_BYTES, STORAGE_HISTORY_MAX, STORAGE_TOP_DIRECTORIES_MAX,
+  CAPACITY_HOLDERS_MAX, decodeSystemResult, RUNTIME_LOGS_MAX_BYTES, STORAGE_HISTORY_MAX, STORAGE_TOP_DIRECTORIES_MAX,
   type SystemReleaseGrants, type SystemResult,
 } from "@/shared/contracts/system-results";
 import { boundedLogs } from "../modules/status";
@@ -75,52 +75,29 @@ export function runtimeLogsResult(registrationId: string, retained: readonly str
 const waits = (value: McpStatusWaitDiagnostics) => fields(value, ["waiters", "waiterTimers", "targets", "samplerTimers"]);
 
 function mcpSnapshot(value: McpDiagnosticsSnapshot) {
-  const sessions = value.sessions.slice(0, MCP_DIAGNOSTICS_SESSIONS_MAX);
-  const left = value.sessions.length - sessions.length;
   const { coordination } = value;
   return {
-    ...fields(value, [
-      "schemaVersion", "observedAt", "logicalSessions", "initializingSessions", "drainingSessions", "connections", "openResponses", "sseResponses",
-      "operations", "claims", "renewalTimers", "lifetimeTimers", "drainTimers", "runtimeRetryEntries", "resourceSubscriptions", "sdkInternalResources",
-      "clientProcesses", "proxyProcesses", "claimScope", "operationScope", "sessionOrder", "automaticRenewals", "automaticRenewalFailures",
-      "renewalsSkippedByPolicy",
-    ]),
-    closeReasons: { ...value.closeReasons },
-    recentClosures: value.recentClosures.slice(-100).map(closure => fields(closure, ["at", "reason", "operationsAtClose"])),
-    sessions: sessions.map(session => ({
-      ...fields(session, [
-        "label", "createdAt", "initialized", "closed", "lastClientMessageAt", "lastClientRequestAt", "lastQualifyingActivityAt",
-        "lastTransportEndedAt", "lastAutomaticRenewalAt", "closeReason", "openResponses", "sseResponses", "operations", "claims", "renewalTimers",
-        "lifetimeTimers", "drainTimers", "renewalsSkippedByPolicy", "agentState", "transportState", "state", "transportPhase", "renewalPolicyState",
-        "closeDueAt", "closeDueReason",
-      ]),
-      statusWaits: session.statusWaits && waits(session.statusWaits),
-    })),
-    truncated: value.truncated + left, omittedSessions: value.omittedSessions + left,
+    ...fields(value, ["schemaVersion", "observedAt", "connections", "removedAddressRequests"]),
     controllerProcess: {
       ...fields(value.controllerProcess, ["sampledAt", "rssBytes", "heapUsedBytes"]),
       cpuPercent: value.controllerProcess.cpuPercent === null ? null : nonNegative(value.controllerProcess.cpuPercent),
     },
     // The age compares two wall clock readings.
     processSampleAgeMs: nonNegative(value.processSampleAgeMs), processSampleIntervalMs: value.processSampleIntervalMs,
-    admission: fields(value.admission, ["admittedSessions", "credentials", "largestCredentialSessions", "limit", "perCredentialLimit"]),
-    policy: fields(value.policy, [
-      "claimRenewalIdleSeconds", "sessionIdleSeconds", "openSessionIdleSeconds", "reconnectGraceSeconds", "drainSeconds", "absoluteLifetimeSeconds",
-    ]),
-    ...(coordination === undefined ? {} : { coordination: coordination && {
+    coordination: coordination && {
       ...fields(coordination, [
-        "observedAt", "slots", "limit", "ownerLimit", "largestOwnerSlots", "legacy", "pending", "live", "unused", "draining", "oldestUnusedSeconds",
+        "observedAt", "slots", "limit", "ownerLimit", "largestOwnerSlots", "pending", "live", "unused", "draining", "oldestUnusedSeconds",
         "firstUseSeconds",
       ]),
       limiter: fields(coordination.limiter, ["trackedOwners", "maxOwners", "ownerBurst", "ownerRefillMs", "globalBurst", "globalRefillMs"]),
       attempts: fields(coordination.attempts, ["admitted", "rateRefused", "ownerRefused", "globalRefused"]),
-    } }),
+    },
   };
 }
 
 export function mcpDiagnosticsResult(value: McpDiagnosticsResponse, server: McpStatus, listen: string): SystemResult<"diagnostics.mcp"> {
   return decodeSystemResult("diagnostics.mcp", {
-    server: fields(server, ["phase", "endpoint", "transport", "network", "authentication", "activeSessions"]),
+    server: fields(server, ["phase", "endpoint", "transport", "network", "authentication"]),
     listen, status: value.status, mcp: value.mcp && mcpSnapshot(value.mcp), statusWaits: waits(value.statusWaits),
   });
 }

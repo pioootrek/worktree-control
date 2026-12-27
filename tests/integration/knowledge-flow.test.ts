@@ -155,24 +155,13 @@ describe("built knowledge controller and CLI", () => {
     expect(await f.writeLegacyKnowledgeGrants([{ principalId, projectId, permissions: ["knowledge:write", "knowledge:read", "attachments:write", "attachments:read"] }]))
       .toEqual([{ principalId, projectId, permissions: ["attachments:read", "attachments:write", "knowledge:read", "knowledge:write"], revokedAt: null }]);
     await f.restart();
-    // The token stays live under the stored grant, which still opens no project write on either route.
-    expect(await f.legacyMcpSession(agent.token)).toEqual({ status: 200, message: null });
+    // The stored grant opens no project write on either route.
     expect(await archiveAs(agent.token)).toMatchObject(notAcceptedHere);
     expect(await legacyArchive(agent.token)).toEqual(retiredRoute);
-    // The legacy `/mcp` catalogue lists no Knowledge tool at all any more: the lifecycle writes left it with D3-3b, after
-    // the content and attachment tools. The DEV Vault left it with D3-9, so an agent's session has no tool and answers none.
-    const scoped = await f.mcp(agent.token);
-    try {
-      for (const name of ["knowledge_archive_project", "knowledge_restore_project", "knowledge_link_runtime", "knowledge_create_thread", "knowledge_threads",
-        "knowledge_task", "knowledge_projects", "knowledge_attachments", "knowledge_attachment_policy", "knowledge_check_attachment_batch", "knowledge_attachment",
-        "knowledge_create_attachment"]) {
-        await expect(scoped.call(name, { ...staleChange(), idempotencyKey: "mcp-probe", runtimeProjectId: "retired" }), name).rejects.toMatchObject({ code: -32601 });
-      }
-    } finally { await scoped.close(); }
     expect(await revision()).toBe(initialRevision);
-    await expect(f.mcp(agent.token, "/mcp/operations")).rejects.toThrow("credential_not_accepted_here");
+    await expect(f.mcp(agent.token)).rejects.toThrow("credential_not_accepted_here");
     // Content through the installation token on /mcp/operations, where the key is the tool's own argument.
-    const operations = await f.mcp(owner.token, "/mcp/operations");
+    const operations = await f.mcp(owner.token);
     let thread: KnowledgeThread;
     try {
       const input = { projectId, title: "Finding", body: "Evidence", idempotencyKey: "finding" };
@@ -255,7 +244,7 @@ describe("built knowledge controller and CLI", () => {
       expect(result.status, name).toBe(200);
       return result.body;
     };
-    const first = await f.mcp(owner, "/mcp/operations");
+    const first = await f.mcp(owner);
     let task: KnowledgeTask; let decision: KnowledgeMemory;
     try {
       task = (await first.call<Written<KnowledgeTask>>("knowledge_create_task", { projectId, title: "Storage", description: "Preserve history and scoped access", idempotencyKey: "task" })).value;
@@ -263,12 +252,12 @@ describe("built knowledge controller and CLI", () => {
     } finally { await first.close(); }
     decision = (await http<Written<KnowledgeMemory>>("approve_memory", { projectId, memoryId: decision.id, expectedRevision: 1 }, "approve")).value;
     expect(decision.approval).toMatchObject({ revision: decision.revision });
-    const second = await f.mcp(owner, "/mcp/operations");
+    const second = await f.mcp(owner);
     try {
       await second.call("knowledge_create_memory", { projectId, title: "How long to retain history?", body: "Retention requires an owner decision", category: "question", tags: [], legacyId: null, sources: [{ kind: "task", id: task.id, revision: 1 }], idempotencyKey: "question" });
     } finally { await second.close(); }
     await f.restart();
-    const third = await f.mcp(owner, "/mcp/operations");
+    const third = await f.mcp(owner);
     try {
       const context = await third.call<KnowledgeTaskContext>("knowledge_task_context", { projectId, taskId: task.id });
       expect(context.scope).toBe(task.description);

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { McpClaimRenewals } from "../mcp-claim-renewals";
-import type { OperationsHttpRuntime } from "../operations-http";
+import { McpClaimRenewals } from "./mcp-claim-renewals";
+import type { OperationsHttpRuntime } from "./operations-http";
 
 const MINUTE = 60_000;
 const lease = { sessionId: "session-a", generation: 1 };

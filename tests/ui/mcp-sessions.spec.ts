@@ -14,7 +14,7 @@ async function mountStarted(page: Page, data: FixtureDashboard) {
   return f;
 }
 
-/** The System view holds the sessions; on a phone the sidebar opens first. */
+/** The System view holds the MCP state; on a phone the sidebar opens first. */
 async function openSystem(page: Page, width = 1280) {
   if (width < 768) await page.getByRole("button", { name: "Toggle navigation", exact: true }).click();
   await openView(page, "layout.system");
@@ -25,60 +25,47 @@ async function openSystem(page: Page, width = 1280) {
 const term = (scope: Locator, label: string) => scope.locator("dl > div").filter({ has: scope.page().getByText(label, { exact: true }) }).locator("dd").first();
 
 for (const width of [320, 390, 1366, 1440]) {
-  test(`MCP sessions observations and accessible sorting at ${width}px`, async ({ page }) => {
+  test(`System shows where agents connect and how many places they take at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 850 });
     const { requests, errors } = await mountDashboard(page);
     let reads = 0;
     await page.route("**/api/operations/diagnostics.mcp", route => { reads++; return route.fulfill({ json: mcpDiagnosticsFixture() }); });
     const panel = await openSystem(page, width);
-    await expect(panel).toContainText("5 / 128");
-    await expect(panel).toContainText("Details are incomplete");
+    const places = panel.locator("[data-mcp-places]");
+    const fits = async () => expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    await expect(page.locator("[data-system-view]")).toContainText("Agents can connect.");
+    await expect(panel).toContainText("Address for agents");
+    await expect(panel).toContainText("http://127.0.0.1:47832/mcp/operations");
+    // Nobody used the removed address, so nothing is said about it.
+    await expect(panel.locator("[data-mcp-removed-address]")).toHaveCount(0);
+    // The occupancy is readable without opening anything; the rest waits behind its title.
+    await expect(places).toHaveAttribute("data-mcp-places", "reported");
+    await expect(places).toContainText("14 / 64");
+    await expect(places.getByText("Being opened", { exact: true })).toHaveCount(0);
+    const title = places.getByRole("button", { name: "Places for agents", exact: true });
+    await title.focus();
+    await page.keyboard.press("Enter");
+    await expect(title).toHaveAttribute("aria-expanded", "true");
+    for (const [label, value] of [
+      ["Open sessions", "10"], ["Of these, not used yet", "2"], ["Being opened", "3"], ["Finishing their last requests", "1"], ["Most places of one account / limit", "9 / 32"],
+      ["Let in", "23"], ["Refused: no free place", "0"], ["Refused: account limit", "5"], ["Refused: attempts too frequent", "4"],
+      ["One account", "8 at once · then 1 every 10 s"], ["Everyone together", "16 at once · then 1 every 5 s"],
+    ] as const) await expect(term(places, label)).toHaveText(value);
+    await expect(places).toContainText("Oldest waiting 45 s; an unused one frees its place after 120 s");
     await expect(panel).toContainText("CPU Unknown");
-    await expect(panel).toContainText("No qualifying activity");
-    // One table at every width; the rest of the figures wait behind their titles.
-    await expect(panel.locator("table")).toHaveCount(1);
-    await expect(panel.getByText("History has no session labels.")).toHaveCount(0);
-    await panel.getByRole("button", { name: "Recent closures and refusals", exact: true }).click();
-    await expect(panel).toContainText("History has no session labels.");
-    const visibleRows = panel.locator("[data-session-label]");
-    await expect(visibleRows.first()).toHaveAttribute("data-session-label", "1");
-    const sort = panel.getByRole("button", { name: "Sort by idle time", exact: true });
-    await sort.focus();
-    await page.keyboard.press("Enter");
-    await expect(visibleRows.first()).toHaveAttribute("data-session-label", "4");
-    await expect(panel.locator('th[aria-sort="descending"]')).toContainText("Idle time");
-    await page.keyboard.press("Enter");
-    await expect(visibleRows.first()).toHaveAttribute("data-session-label", "1");
-    const details = panel.getByRole("button", { name: "Details of session #1", exact: true });
-    await details.click();
-    await expect(details).toHaveAttribute("aria-expanded", "true");
-    await expect(term(panel, "Lifetime remaining")).toHaveText(/^(7 h|6 h 59 min)$/);
-    await expect(term(panel, "Renewal policy / timers")).toHaveText("Renewing · 1");
-    await details.click();
-    await expect(panel.getByText("Lifetime remaining", { exact: true })).toHaveCount(0);
-    const search = panel.getByRole("searchbox", { name: "Search sessions", exact: true });
-    await search.fill("stopped: idle");
-    await expect(visibleRows).toHaveCount(1);
-    await expect(visibleRows).toHaveAttribute("data-session-label", "4");
-    await search.fill("#9");
-    await expect(panel).toContainText("No session matches.");
-    await panel.getByRole("button", { name: "Clear search", exact: true }).click();
-    await expect(visibleRows).toHaveCount(4);
-    await panel.getByRole("button", { name: "Effective policy", exact: true }).click();
-    await expect(term(panel, "Absolute lifetime")).toHaveText("8 h");
-    await expect(term(panel, "Idle after transport interruption")).toHaveText("15 min");
+    await panel.getByRole("button", { name: "Controller resources", exact: true }).click();
+    await expect(term(panel, "Open network connections to MCP")).toHaveText("6");
     const before = reads;
-    await panel.getByRole("button", { name: "Refresh sessions" }).click();
+    await panel.getByRole("button", { name: "Refresh the MCP state", exact: true }).click();
     await expect.poll(() => reads).toBeGreaterThan(before);
-    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
-    await page.screenshot({ path: test.info().outputPath("mcp-sessions.png"), fullPage: true, animations: "disabled" });
+    await fits();
+    await page.screenshot({ path: test.info().outputPath("mcp-places.png"), fullPage: true, animations: "disabled" });
     await selectLanguage(page);
     await expect(panel.getByRole("heading", { name: translate("pl", "mcpSessions.title"), exact: true })).toBeVisible();
-    await expect(panel).toContainText("Zasoby kontrolera");
-    // The number of claims has the product's word, and the page says what it counts without opening anything.
-    await expect(panel.getByRole("columnheader", { name: "Sortuj według liczby rezerwacji", exact: true })).toContainText("Rezerwacje");
-    await expect(panel.getByText(translate("pl", "mcpSessions.claimScope"), { exact: true })).toBeVisible();
-    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    await expect(places.getByRole("heading", { name: translate("pl", "mcpSessions.places.title"), exact: true })).toBeVisible();
+    await expect(places).toContainText("14 / 64");
+    await expect(term(places, translate("pl", "mcpSessions.places.ownerBurst"))).toHaveText(translate("pl", "mcpSessions.places.burst", { count: 8, seconds: 10 }));
+    await fits();
     expect(requests).toEqual([]);
     expect(errors).toEqual([]);
   });
@@ -95,7 +82,7 @@ test("MCP polling is active-only, non-overlapping, stale on error and clears den
   await page.clock.runFor(10_000);
   expect(reads).toBe(0);
   const panel = await openSystem(page);
-  await expect(panel).toContainText("5 / 128");
+  await expect(panel).toContainText("14 / 64");
   const visibleReads = reads;
   await page.evaluate(() => Object.defineProperty(document, "hidden", { configurable: true, value: true }));
   await page.clock.runFor(5000);
@@ -107,13 +94,13 @@ test("MCP polling is active-only, non-overlapping, stale on error and clears den
   await expect.poll(() => reads).toBeGreaterThan(visibleReads);
   outcome = "error";
   await page.clock.runFor(5000);
-  await expect(panel).toContainText("Could not refresh sessions");
+  await expect(panel).toContainText("The MCP state could not be read");
   await expect(panel).toContainText("Stale data");
-  await expect(panel).toContainText("5 / 128");
+  await expect(panel).toContainText("14 / 64");
   outcome = "denied";
-  await panel.getByRole("button", { name: "Refresh sessions" }).click();
+  await panel.getByRole("button", { name: "Refresh the MCP state" }).click();
   await expect(panel).toContainText("This view requires owner or installation authority");
-  await expect(panel).not.toContainText("5 / 128");
+  await expect(panel).not.toContainText("14 / 64");
   const deniedReads = reads;
   await page.clock.runFor(10_000);
   expect(reads).toBe(deniedReads);
@@ -138,7 +125,7 @@ test("MCP polling is active-only, non-overlapping, stale on error and clears den
   expect(reads).toBe(deniedReads);
   outcome = "ok";
   await panel.getByRole("button", { name: translate("pl", "mcpSessions.refresh") }).click();
-  await expect(panel).toContainText("5 / 128");
+  await expect(panel).toContainText("14 / 64");
   expect(reads).toBe(deniedReads + 1);
   expect(errors).toEqual([]);
 });
@@ -156,7 +143,7 @@ test("MCP loading read is cancelled when leaving System; empty and disabled rema
     await route.fulfill({ json: disabledDiagnostics() }).catch(() => {});
   });
   const panel = await openSystem(page);
-  await expect(panel).toContainText("Loading sessions");
+  await expect(panel).toContainText("Reading the MCP state");
   await expect.poll(() => reads).toBe(1);
   await page.clock.runFor(5000);
   expect(reads).toBe(1);
@@ -165,12 +152,12 @@ test("MCP loading read is cancelled when leaving System; empty and disabled rema
   release();
   await page.unroute("**/api/operations/diagnostics.mcp");
   const fixture = mcpDiagnosticsFixture();
-  fixture.mcp!.sessions = []; fixture.mcp!.truncated = 0; fixture.mcp!.omittedSessions = 0;
+  Object.assign(fixture.mcp!.coordination!, { slots: 0, pending: 0, live: 0, unused: 0, draining: 0, oldestUnusedSeconds: null });
   await page.route("**/api/operations/diagnostics.mcp", route => route.fulfill({ json: fixture }));
   await openSystem(page);
-  await expect(panel).toContainText("No retained sessions.");
+  await expect(panel).toContainText("0 / 64");
   await page.route("**/api/operations/diagnostics.mcp", route => route.fulfill({ json: { ...fixture, mcp: null, status: "disabled" } }));
-  await page.getByRole("button", { name: "Refresh sessions" }).click();
+  await page.getByRole("button", { name: "Refresh the MCP state" }).click();
   await expect(panel).toContainText("The MCP server is disabled.");
 });
 
@@ -203,12 +190,12 @@ test("held diagnostics time out in System, and Resources updates its runtime met
     await route.fulfill({ json: mcpDiagnosticsFixture() }).catch(() => {});
   });
   const panel = await openSystem(page);
-  await expect(panel).toContainText("Loading sessions");
+  await expect(panel).toContainText("Reading the MCP state");
   await expect.poll(() => diagnosticsReads).toBe(1);
   await page.clock.runFor(5000);
   expect(diagnosticsReads).toBe(1);
   await page.clock.runFor(5001);
-  await expect(panel).toContainText("Could not refresh sessions");
+  await expect(panel).toContainText("The MCP state could not be read");
   // Only Resources shows the servers' figures, so System polled none.
   expect(metricsReads).toBe(0);
   // The next diagnostics read is held again when the user leaves for Resources.
@@ -281,7 +268,7 @@ test("a new credential can read diagnostics after the previous credential was de
   await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
   await page.getByLabel("Access token", { exact: true }).fill(allowed);
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
-  await expect(panel).toContainText("5 / 128");
+  await expect(panel).toContainText("14 / 64");
   // The new session is described with the new bearer alone.
   const firstAllowed = operations.findIndex(call => call.authorization === `Bearer ${allowed}`);
   expect(firstAllowed).toBeGreaterThan(0);
@@ -299,7 +286,7 @@ for (const width of [320, 1440]) {
     await page.route("**/api/operations/diagnostics.mcp", route => route.fulfill({ json: mcpDiagnosticsFixture() }));
     await expect(page.getByRole("button", { name: "Add repository", exact: true })).toBeVisible();
     const panel = await openSystem(page, width);
-    await expect(panel).toContainText("5 / 128");
+    await expect(panel).toContainText("14 / 64");
     if (width < 768) await page.getByRole("button", { name: "Toggle navigation", exact: true }).click();
     await openView(page, "dashboard.navWorktrees");
     const add = page.getByRole("button", { name: "Add repository", exact: true });
@@ -314,126 +301,82 @@ for (const width of [320, 1440]) {
     await expect(dialog).toHaveCount(0);
     await expect(add).toBeFocused();
     await openSystem(page, width);
-    await expect(panel).toContainText("5 / 128");
+    await expect(panel).toContainText("14 / 64");
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
     expect(requests).toEqual([]);
     expect(errors).toEqual([]);
   });
 }
 
-async function openSessions(page: Page, width: number) {
-  const panel = await openSystem(page, width);
-  return { panel, shared: panel.locator("[data-mcp-coordination]"), legacy: panel.locator("[data-mcp-legacy]") };
-}
-
-for (const width of [320, 390, 1366, 1440]) {
-  test(`shared MCP capacity stays distinct from legacy /mcp counts at ${width}px`, async ({ page }) => {
-    await page.setViewportSize({ width, height: 850 });
-    const { requests, errors } = await mountDashboard(page);
-    await page.route("**/api/operations/diagnostics.mcp", route => route.fulfill({ json: mcpDiagnosticsFixture() }));
-    const { shared, legacy } = await openSessions(page, width);
-    await expect(shared).toHaveAttribute("data-mcp-coordination", "reported");
-    await expect(shared.getByRole("heading", { name: "Shared MCP capacity", exact: true })).toBeVisible();
-    // The occupancy is readable without opening anything; the rest is progressive disclosure.
-    await expect(shared).toContainText("14 / 64");
-    await expect(shared.getByText("Pending initializations", { exact: true })).toHaveCount(0);
-    await shared.getByRole("button", { name: "Shared MCP capacity", exact: true }).click();
-    await expect(term(shared, "Busiest owner / limit")).toHaveText("9 / 32");
-    await expect(term(shared, "Awaiting first use")).toHaveText("2");
-    await expect(shared).toContainText("Oldest waiting 45 s; first use due within 120 s");
-    await expect(shared).toContainText("Free places do not guarantee admission");
-    await expect(shared).not.toContainText("128");
-    await expect(shared).not.toContainText("Unknown");
-    await expect(legacy.getByRole("heading", { name: "Legacy /mcp sessions", exact: true })).toBeVisible();
-    await expect(legacy).toContainText("5 / 128");
-    await expect(legacy).not.toContainText("14 / 64");
-    for (const [label, value] of [["Legacy /mcp", "5"], ["Pending initializations", "1"], ["Live /mcp/operations sessions", "7"], ["Draining", "1"]] as const) {
-      await expect(term(shared, label)).toHaveText(value);
-    }
-    for (const [label, value] of [
-      ["Admitted by the budget", "23"], ["Refused: initialize rate", "2"], ["Refused: owner limit", "1"], ["Refused: pool full", "0"],
-      ["Per owner", "burst 8 · +1 every 10 s"], ["Global", "burst 16 · +1 every 5 s"], ["Tracked owner buckets / limit", "3 / 256"],
-    ] as const) await expect(term(shared, label)).toHaveText(value);
-    await expect(term(shared, "Refused: pool full")).toBeVisible();
-    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
-    await page.screenshot({ path: test.info().outputPath("mcp-shared-capacity.png"), fullPage: true, animations: "disabled" });
-    await selectLanguage(page);
-    await expect(shared.getByRole("heading", { name: translate("pl", "mcpSessions.shared.title"), exact: true })).toBeVisible();
-    await expect(legacy.getByRole("heading", { name: translate("pl", "mcpSessions.legacy.title"), exact: true })).toBeVisible();
-    await expect(shared).toContainText("14 / 64");
-    await expect(shared).toContainText(translate("pl", "mcpSessions.shared.caveat"));
-    await expect(term(shared, translate("pl", "mcpSessions.shared.ownerBurst"))).toHaveText(translate("pl", "mcpSessions.shared.burst", { count: 8, seconds: 10 }));
-    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
-    expect(requests).toEqual([]);
-    expect(errors).toEqual([]);
-  });
-}
-
-test("shared MCP capacity: absent and null stay unknown, zero is a reading, limits come from data, denial hides it", async ({ page }) => {
+test("places for agents: unread stays unknown, zero is a reading, limits come from data, denial hides it", async ({ page }) => {
   const { errors } = await mountDashboard(page);
-  let variant: "absent" | "null" | "zero" | "unknown-age" | "denied" = "absent";
+  let variant: "unread" | "zero" | "unknown-age" | "denied" = "unread";
   await page.route("**/api/operations/diagnostics.mcp", route => {
     if (variant === "denied") return route.fulfill(DENIED);
     const body = mcpDiagnosticsFixture();
     const mcp = body.mcp!;
-    if (variant === "absent") delete mcp.coordination;
-    else if (variant === "null") mcp.coordination = null;
+    if (variant === "unread") mcp.coordination = null;
     else if (variant === "unknown-age") mcp.coordination = { ...mcpCoordinationFixture(mcp.observedAt), oldestUnusedSeconds: null };
     else mcp.coordination = {
       ...mcpCoordinationFixture(mcp.observedAt), slots: 0, limit: 40, ownerLimit: 10, largestOwnerSlots: 0,
-      legacy: 0, pending: 0, live: 0, unused: 0, draining: 0, oldestUnusedSeconds: null, firstUseSeconds: 90,
+      pending: 0, live: 0, unused: 0, draining: 0, oldestUnusedSeconds: null,
       limiter: { trackedOwners: 0, maxOwners: 100, ownerBurst: 4, ownerRefillMs: 2500, globalBurst: 6, globalRefillMs: 1500 },
       attempts: { admitted: 0, rateRefused: 0, ownerRefused: 0, globalRefused: 0 },
     };
     return route.fulfill({ json: body });
   });
-  const { panel, shared, legacy } = await openSessions(page, 1280);
-  const refresh = panel.getByRole("button", { name: "Refresh sessions", exact: true });
-  const openShared = async () => {
-    const title = shared.getByRole("button", { name: "Shared MCP capacity", exact: true });
+  const panel = await openSystem(page);
+  const places = panel.locator("[data-mcp-places]");
+  const refresh = panel.getByRole("button", { name: "Refresh the MCP state", exact: true });
+  const openPlaces = async () => {
+    const title = places.getByRole("button", { name: "Places for agents", exact: true });
     if (await title.getAttribute("aria-expanded") === "false") await title.click();
   };
-  // An older controller: unknown, never a zero reading; the legacy view is unchanged.
-  await expect(shared).toHaveAttribute("data-mcp-coordination", "absent");
-  await openShared();
-  await expect(shared).toContainText("Unknown — this controller does not report the shared capacity.");
-  await expect(shared.locator("dl")).toHaveCount(0);
-  await expect(shared).not.toContainText(/\d/);
-  await expect(legacy).toContainText("5 / 128");
-  await expect(panel.locator("tbody tr")).toHaveCount(4);
-  await panel.getByRole("button", { name: "Recent closures and refusals", exact: true }).click();
-  await expect(panel).toContainText("Cumulative closure and refusal counters");
-  variant = "null";
-  await refresh.click();
-  await expect(shared).toHaveAttribute("data-mcp-coordination", "unavailable");
-  await expect(shared).toContainText("Unknown — the shared capacity could not be read");
-  await expect(shared).not.toContainText(/\d/);
-  await expect(legacy).toContainText("5 / 128");
-  // A known zero with limits other than the defaults.
+  await expect(places).toHaveAttribute("data-mcp-places", "unavailable");
+  await expect(places).toContainText("Unknown");
+  await openPlaces();
+  await expect(places).toContainText("The number of taken places could not be read");
+  await expect(places.locator("dl")).toHaveCount(0);
+  await expect(page.locator("[data-system-view]")).toContainText("its free places are unknown");
   variant = "zero";
   await refresh.click();
-  await expect(shared).toHaveAttribute("data-mcp-coordination", "reported");
-  await expect(shared).toContainText("0 / 40");
-  await openShared();
-  await expect(term(shared, "Busiest owner / limit")).toHaveText("0 / 10");
-  await expect(shared).toContainText("None waiting");
-  await expect(shared).not.toContainText("Unknown");
-  await expect(shared).not.toContainText("64");
-  await expect(term(shared, "Per owner")).toHaveText("burst 4 · +1 every 2.5 s");
-  await expect(term(shared, "Global")).toHaveText("burst 6 · +1 every 1.5 s");
-  await expect(term(shared, "Tracked owner buckets / limit")).toHaveText("0 / 100");
-  await expect(term(shared, "Refused: pool full")).toHaveText("0");
-  await expect(legacy).toContainText("5 / 128");
-  // Unused sessions whose age the controller did not report.
+  await expect(places).toHaveAttribute("data-mcp-places", "reported");
+  await expect(places).toContainText("0 / 40");
+  await openPlaces();
+  await expect(term(places, "Most places of one account / limit")).toHaveText("0 / 10");
+  await expect(term(places, "One account")).toHaveText("4 at once · then 1 every 2.5 s");
+  await expect(places).not.toContainText("The age of the oldest is unknown");
   variant = "unknown-age";
   await refresh.click();
-  await expect(shared).toContainText("Oldest age unknown");
-  await expect(shared).toContainText("14 / 64");
-  // Loss of authority clears both the shared and the legacy readings.
+  await expect(places).toContainText("The age of the oldest is unknown");
+  await expect(places).toContainText("14 / 64");
   variant = "denied";
   await refresh.click();
   await expect(panel).toContainText("This view requires owner or installation authority");
-  await expect(shared).toHaveCount(0);
-  await expect(legacy).toHaveCount(0);
+  await expect(places).toHaveCount(0);
+  await expect(panel).not.toContainText("/mcp/operations");
   expect(errors).toEqual([]);
 });
+
+for (const width of [320, 1440]) {
+  test(`System says what to do once a client used the removed address at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 850 });
+    const { errors } = await mountDashboard(page);
+    await page.route("**/api/operations/diagnostics.mcp", route => {
+      const body = mcpDiagnosticsFixture();
+      body.mcp!.removedAddressRequests = 1234;
+      return route.fulfill({ json: body });
+    });
+    const panel = await openSystem(page, width);
+    const notice = panel.locator("[data-mcp-removed-address]");
+    await expect(notice).toHaveText(translate("en", "mcpSessions.removedAddress", { count: "1,234" }));
+    await expect(panel).toContainText("http://127.0.0.1:47832/mcp/operations");
+    // A count since the start does not say that the client is still wrong, so the verdict stays.
+    await expect(page.locator("[data-system-view]")).toContainText("Agents can connect.");
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    await page.screenshot({ path: test.info().outputPath("mcp-removed-address.png"), fullPage: true, animations: "disabled" });
+    await selectLanguage(page);
+    await expect(notice).toContainText("Zmień go w konfiguracji tego klienta");
+    expect(errors).toEqual([]);
+  });
+}

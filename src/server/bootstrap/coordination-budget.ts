@@ -9,60 +9,42 @@ import { McpInitializeLimiter } from "../modules/mcp-sessions";
  * passes it to the transports; there is no module-level instance.
  *
  * Two pools, each with a global and a per-owner bound
- * ({@link COORDINATION_BUDGET_LIMITS}): the MCP pool (64/32) counts the legacy
- * `/mcp` SDK sessions and the durable `/mcp/operations` bindings together, so
- * two endpoints cannot double the intended protection; the other pool (64/16)
- * counts API and unix bindings. The owner is the account when there is one,
- * otherwise the shared installation; the unix operator is an owner of its own
- * in the other pool. A slot is counted, deduplicated by session ID, while any
- * of these holds it:
+ * ({@link COORDINATION_BUDGET_LIMITS}): the MCP pool (64/32) counts the durable
+ * `/mcp/operations` bindings; the other pool (64/16) counts API and unix
+ * bindings. The owner is the account when there is one, otherwise the shared
+ * installation; the unix operator is an owner of its own in the other pool. A
+ * slot is counted, deduplicated by session ID, while any of these holds it:
  *
  * - a live stored row of the current binding (`inventory`), so live rows
  *   survive a controller restart;
  * - a pending MCP initialize reservation of an unreleased ticket;
- * - a legacy lease, until its `release`;
  * - a pin of an unreleased ticket on a row that is no longer live (expired,
  *   closed or invalidated while accepted work still runs).
  *
- * Every method is synchronous. The caller invokes `initialize`, `legacy` and
- * the ticket store's `capacity` and `create` only inside the already held core
- * database admission: they read the inventory and may delete revoked rows.
- * `request`, `pin` and `release` touch no storage.
+ * Every method is synchronous. The caller invokes `initialize` and the ticket
+ * store's `capacity` and `create` only inside the already held core database
+ * admission: they read the inventory and may delete revoked rows. `request`,
+ * `pin` and `release` touch no storage.
  *
  * At each of those admissions, after the rate limit, the budget asks the
  * `revoked` callback about every live row and deletes exactly the rows it
- * names (`invalidate`); then it asks `legacyRevoked` about every lease not yet
- * signalled that carries a verified machine principal and calls that lease's
- * `onRevoked` once, so the legacy runtime drains it. A signalled lease keeps
- * its slot until its own release. A callback that throws or answers anything
- * but a boolean fails the admission closed: nothing is invalidated and
- * nothing is admitted.
+ * names (`invalidate`). A callback that throws or answers anything but a
+ * boolean fails the admission closed: nothing is invalidated and nothing is
+ * admitted.
  *
- * A legacy lease separates its owner from the identity checked for
- * revocation. The owner (`accountId`) decides which allowance it uses: a
- * scoped credential in token or legacy mode belongs to the installation
- * (`null`). The machine principal (`principalId`) and credential are the
- * verified facts `legacyRevoked` checks, so a revoked scoped credential is
- * drained even though it counts against the installation. A lease without a
- * machine principal (the pre-mode secret, an installation token, the open
- * mode's anonymous identity) is never asked about: those identities have no
- * machine credential to look up, and policy saves end them.
+ * MCP admission is rate-limited first by one {@link McpInitializeLimiter}: an
+ * admitted attempt is charged without refund, even when capacity then refuses
+ * it. The SQLite store keeps its own live, retained and physical bounds, which
+ * the ticket store checks after this budget.
  *
- * MCP admission (both paths) is rate-limited first by one
- * {@link McpInitializeLimiter}: an admitted attempt is charged without refund,
- * even when capacity then refuses it. The legacy governor keeps its own
- * per-credential limit; the SQLite store keeps its own live, retained and
- * physical bounds, which the ticket store checks after this budget.
- *
- * A refusal at a per-owner bound has the scope `credential`, the legacy
- * admission's name for its per-caller bound; `global` is the pool's bound and
- * `rate` the limiter's.
+ * A refusal at a per-owner bound has the scope `credential`; `global` is the
+ * pool's bound and `rate` the limiter's.
  *
  * `diagnostics` (D1c-3) observes the MCP pool without admitting: one clock
  * reading, one inventory read, no revocation callback, no invalidation, no
  * limiter charge. It counts slots with the same routine as admission. Each
- * initial MCP decision (`legacy` and a ticket's `initialize`, not the
- * `capacity` and `create` rechecks) increments one fixed saturating counter.
+ * initial MCP decision (a ticket's `initialize`, not the `capacity` and
+ * `create` rechecks) increments one fixed saturating counter.
  */
 
 type Port = ReturnType<SqliteStateStore["coordinationSessions"]>;
@@ -75,8 +57,6 @@ export type CoordinationBudgetDecision =
   | { allowed: true }
   | { allowed: false; scope: CoordinationBudgetScope; retryAfterSeconds: number };
 type Refusal = Extract<CoordinationBudgetDecision, { allowed: false }>;
-/** A legacy admission: on success, the idempotent release of its lease. */
-export type CoordinationLegacyDecision = { allowed: true; release: () => void } | Refusal;
 
 /**
  * One request's hold on the budget, from before its admission until its
@@ -98,7 +78,7 @@ export const COORDINATION_BUDGET_LIMITS = Object.freeze({
   mcp: Object.freeze({ global: 64, owner: 32 }),
   other: Object.freeze({ global: 64, owner: 16 }),
 });
-/** Retry guidance for a capacity refusal, as the legacy admission's 503 gives it. */
+/** Retry guidance for a capacity refusal. */
 export const COORDINATION_BUDGET_RETRY_SECONDS = 60;
 /** The store's deadline for the first use of a new session, in seconds, as diagnostics report it. */
 export const COORDINATION_BUDGET_FIRST_USE_SECONDS = 120;
@@ -123,8 +103,8 @@ export class CoordinationBudgetExhausted extends Error {
 
 type Pool = keyof typeof COORDINATION_BUDGET_LIMITS;
 type Owner = string;
-/** What holds a counted slot: a live stored row, a pin of a row no longer live, a pending reservation, a legacy lease. */
-type Holder = "live" | "draining" | "pending" | "legacy";
+/** What holds a counted slot: a live stored row, a pin of a row no longer live, a pending reservation. */
+type Holder = "live" | "draining" | "pending";
 type Attempts = McpCoordinationDiagnostics["attempts"];
 type AttemptOutcome = keyof Attempts;
 
@@ -139,15 +119,6 @@ interface TicketState {
 
 interface Pin { readonly pool: Pool; readonly owner: Owner; refs: number }
 
-interface Lease {
-  readonly owner: Owner;
-  /** The verified machine principal, or null when the session has no machine credential. */
-  readonly principalId: string | null;
-  readonly credentialId: string;
-  readonly onRevoked: () => void;
-  signaled: boolean;
-}
-
 const MAX_ACCOUNT_ID_LENGTH = 256;
 
 function poolOf(listener: unknown): Pool {
@@ -161,21 +132,6 @@ function accountOwner(accountId: string | null): Owner {
     throw new TypeError("Coordination budget requires a non-empty bounded account ID or null.");
   }
   return `account:${accountId}`;
-}
-/**
- * A legacy lease's verified machine principal: null, or a non-empty bounded
- * string that equals the account when the owner is one. An account's legacy
- * session is always its own principal's, so an account lease can never be
- * exempted from revocation by omitting it.
- */
-function machinePrincipal(accountId: string | null, principalId: unknown): string | null {
-  if (principalId === null) {
-    if (accountId === null) return null;
-  } else if (typeof principalId === "string" && principalId.length > 0 && principalId.length <= MAX_ACCOUNT_ID_LENGTH
-    && (accountId === null || principalId === accountId)) {
-    return principalId;
-  }
-  throw new TypeError("Coordination budget requires null or the verified bounded machine principal of the legacy owner.");
 }
 function ownerOf(row: Row): Owner {
   if (row.actorKind === "operator") return "operator";
@@ -197,15 +153,12 @@ const unverifiable = () => new Error("Coordination budget could not verify a ses
 export class CoordinationBudget {
   private readonly pending = new Map<TicketState, Owner>();
   private readonly pins = new Map<string, Pin>();
-  private readonly leases = new Set<Lease>();
   private readonly attempts: Attempts = { admitted: 0, rateRefused: 0, ownerRefused: 0, globalRefused: 0 };
 
   constructor(
     private readonly sessions: Port,
     private readonly now: () => number,
     private readonly revoked: (row: Row) => boolean,
-    /** Asked only for a lease with a verified machine principal; never for the installation or an anonymous identity. */
-    private readonly legacyRevoked: (principalId: string, credentialId: string) => boolean,
     private readonly limiter: McpInitializeLimiter = new McpInitializeLimiter(),
   ) {}
 
@@ -236,35 +189,6 @@ export class CoordinationBudget {
     });
   }
 
-  /**
-   * Admission of one legacy `/mcp` session for its owner: rate limit, then
-   * the shared MCP pool. `principalId` is the verified machine principal
-   * whose `credentialId` is checked for revocation; it defaults to the
-   * account and is `null` for a session without a machine credential.
-   * `onRevoked` is called at most once, at a later admission that finds the
-   * credential revoked; the lease keeps its slot until the returned
-   * `release`, which is idempotent.
-   */
-  legacy(accountId: string | null, credentialId: string, onRevoked: () => void, principalId: string | null = accountId): CoordinationLegacyDecision {
-    const owner = accountOwner(accountId);
-    const machine = machinePrincipal(accountId, principalId);
-    if (typeof credentialId !== "string" || credentialId.length === 0) throw new TypeError("Coordination budget requires a credential ID.");
-    if (typeof onRevoked !== "function") throw new TypeError("Coordination budget requires a revocation signal.");
-    const decision = this.attempt(accountId, owner);
-    if (!decision.allowed) return decision;
-    const lease: Lease = { owner, principalId: machine, credentialId, onRevoked, signaled: false };
-    this.leases.add(lease);
-    let released = false;
-    return {
-      allowed: true,
-      release: () => {
-        if (released) return;
-        released = true;
-        this.leases.delete(lease);
-      },
-    };
-  }
-
   private initialize(state: TicketState, accountId: string | null): CoordinationBudgetDecision {
     if (state.released) throw new Error("Coordination ticket was released.");
     if (state.initialized) throw new Error("Coordination ticket was already initialized.");
@@ -293,7 +217,7 @@ export class CoordinationBudget {
     try {
       const now = this.time();
       const live = this.sessions.inventory(now);
-      const held: Record<Holder, number> = { live: 0, draining: 0, pending: 0, legacy: 0 };
+      const held: Record<Holder, number> = { live: 0, draining: 0, pending: 0 };
       const owners = new Map<Owner, number>();
       let slots = 0, largestOwnerSlots = 0, unused = 0, oldestUnusedMs = -1;
       this.occupancy("mcp", live, null, (owner, holder, row) => {
@@ -310,7 +234,7 @@ export class CoordinationBudget {
       return {
         observedAt: new Date(now).toISOString(),
         slots, limit: limits.global, ownerLimit: limits.owner, largestOwnerSlots,
-        legacy: held.legacy, pending: held.pending, live: held.live, unused, draining: held.draining,
+        pending: held.pending, live: held.live, unused, draining: held.draining,
         oldestUnusedSeconds: oldestUnusedMs < 0 ? null : Math.floor(oldestUnusedMs / 1000),
         firstUseSeconds: COORDINATION_BUDGET_FIRST_USE_SECONDS,
         limiter: {
@@ -326,9 +250,9 @@ export class CoordinationBudget {
   }
 
   /**
-   * One initial MCP admission decision (legacy or a ticket's initialize):
-   * rate limit, then the shared pool. A decision increments exactly one
-   * attempt counter; an admission that throws records none.
+   * One initial MCP admission decision (a ticket's initialize): rate limit,
+   * then the pool. A decision increments exactly one attempt counter; an
+   * admission that throws records none.
    */
   private attempt(accountId: string | null, owner: Owner): CoordinationBudgetDecision {
     const now = this.time();
@@ -396,7 +320,7 @@ export class CoordinationBudget {
 
   /**
    * Admission work at `now`: the live inventory with revoked rows removed
-   * (and deleted), after signalling revoked legacy leases. Fails closed.
+   * (and deleted). Fails closed.
    */
   private admit(now: number): readonly Row[] {
     const live = this.sessions.inventory(now);
@@ -407,21 +331,7 @@ export class CoordinationBudget {
       if (verdict === true) revoked.push(row);
       else if (verdict !== false) throw unverifiable();
     }
-    const drained: Lease[] = [];
-    for (const lease of this.leases) {
-      if (lease.signaled || lease.principalId === null) continue;
-      let verdict: unknown;
-      try { verdict = this.legacyRevoked(lease.principalId, lease.credentialId); } catch { throw unverifiable(); }
-      if (verdict === true) drained.push(lease);
-      else if (verdict !== false) throw unverifiable();
-    }
     if (revoked.length > 0) this.sessions.invalidate(revoked);
-    let failed = false;
-    for (const lease of drained) {
-      lease.signaled = true;
-      try { lease.onRevoked(); } catch { failed = true; }
-    }
-    if (failed) throw new Error("Coordination budget could not signal a revoked legacy session.");
     if (revoked.length === 0) return live;
     const gone = new Set(revoked.map(row => row.id));
     return live.filter(row => !gone.has(row.id));
@@ -439,8 +349,8 @@ export class CoordinationBudget {
   /**
    * Every slot of `pool` once, for admission and diagnostics alike: each
    * live row of the pool, each pin of a row not among them (deduplicated by
-   * ID), and for the MCP pool each pending reservation but `exclude`'s and
-   * each legacy lease. `row` is the live row, or null for any other holder.
+   * ID), and for the MCP pool each pending reservation but `exclude`'s.
+   * `row` is the live row, or null for any other holder.
    */
   private occupancy(pool: Pool, live: readonly Row[], exclude: TicketState | null, count: (owner: Owner, holder: Holder, row: Row | null) => void): void {
     const counted = new Set<string>();
@@ -451,10 +361,7 @@ export class CoordinationBudget {
       count(held.owner, "live", row);
     }
     for (const [id, pin] of this.pins) if (pin.pool === pool && !counted.has(id)) count(pin.owner, "draining", null);
-    if (pool === "mcp") {
-      for (const [state, holder] of this.pending) if (state !== exclude) count(holder, "pending", null);
-      for (const lease of this.leases) count(lease.owner, "legacy", null);
-    }
+    if (pool === "mcp") for (const [state, holder] of this.pending) if (state !== exclude) count(holder, "pending", null);
   }
 
   private time(): number {

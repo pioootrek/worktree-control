@@ -37,8 +37,12 @@ describe("system state", () => {
     expect(keys(null, null)).toEqual(["unknown", "nothingReadable"]);
     expect(keys(capacity(), null)).toEqual(["good", "serversFree"]);
   });
-  it("counts the shared pool, and the legacy limit only for a controller that reports no pool", () => {
+  it("counts the places of the session budget, and none it could not read", () => {
     expect(mcpPlaces(mcp().body)).toEqual({ used: 14, limit: 64 });
+    expect(mcpPlaces(mcp(body => { body.mcp!.coordination = null; }).body)).toBeNull();
+    expect(mcpPlaces(mcp(body => { body.mcp = null; }).body)).toBeNull();
+    expect(mcpPlaces(null)).toBeNull();
+  });
     expect(mcpPlaces(mcp(body => { delete body.mcp!.coordination; }).body)).toEqual({ used: 5, limit: 128 });
     expect(mcpPlaces(mcp(body => { body.mcp!.coordination = null; }).body)).toBeNull();
   });

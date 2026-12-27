@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { RESTORE_CONFIRMATION } from "../../src/shared/contracts/backup-operations";
 import type { BackupJobDto, RestoreJobDto } from "../../src/shared/contracts/backup-results";
 import type { ProjectMutationResults, ProjectMutationSummary } from "../../src/shared/contracts/project-mutations";
@@ -35,8 +35,6 @@ export interface FixtureTestEvent { event: "start" | "finish" | "cancel"; identi
 export interface HttpResult<T> { status: number; ok: boolean; body: T & { error?: string } }
 export interface FixtureMcpClient { call<T>(name: string, args?: Record<string, unknown>): Promise<T>; close(): Promise<void> }
 export interface FixtureCliResult { code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }
-/** The answer to one legacy `/mcp` initialize: 200 once a session opened (the fixture closes it again), otherwise the listener's status and message. */
-export interface FixtureLegacyMcpSession { status: number; message: string | null }
 export interface ControllerFixture {
   endpoint: string; accessUrl: string; projects: FixtureProject[];
   paths: { base: string; data: string; state: string };
@@ -97,17 +95,10 @@ export interface ControllerFixture {
    */
   runtime(action: "start" | "restart" | "stop" | "switch", registrationId: string, worktreePath?: string): Promise<RuntimeReceipt>;
   /**
-   * Whether `token` opens a session on the legacy `/mcp` listener now: a credential check without any tool,
-   * read or write. A live scoped agent token opens one even with nothing registered (its tool methods are then
-   * unknown); a revoked or unknown one is refused before any session.
+   * An MCP session on the fixture's one MCP address, `/mcp/operations`. A tool refusal with a structured public
+   * error, as that address answers a read, throws with that error as JSON.
    */
-  legacyMcpSession(token: string): Promise<FixtureLegacyMcpSession>;
-  /**
-   * An MCP session on the fixture's MCP listener: the legacy `/mcp` catalogue by default, or the operations
-   * catalogue at `/mcp/operations` (D3-2b Knowledge content, project reads, D3-3b project mutations). A tool refusal with a structured
-   * public error, as `/mcp/operations` answers a read, throws with that error as JSON.
-   */
-  mcp(token?: string, path?: "/mcp" | "/mcp/operations"): Promise<FixtureMcpClient>;
+  mcp(token?: string): Promise<FixtureMcpClient>;
   cli(args: string[], environment?: Record<string, string>, pathMode?: "environment" | "flags", currentDirectory?: string): Promise<string>;
   setMode(project: FixtureProject, mode: ServerMode, worktreePath?: string): Promise<void>;
   releaseGate(project: FixtureProject, worktreePath?: string): Promise<void>;
@@ -371,10 +362,10 @@ export async function startControllerFixture(projectCount = 3, projectKinds: Fix
           command.stdin.end(input === undefined ? undefined : JSON.stringify(input));
         });
       },
-      async mcp(scopedToken?: string, path: "/mcp" | "/mcp/operations" = "/mcp") {
+      async mcp(scopedToken?: string) {
         const mcpToken = scopedToken ?? token; const client = new Client({ name: `capacity-${randomUUID()}`, version: "1" });
         // A refused initialize (for example a scoped token on /mcp/operations in token mode) rejects with the listener's answer.
-        try { await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}${path}`), { requestInit: { headers: { Authorization: `Bearer ${mcpToken}` } } })); }
+        try { await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}/mcp/operations`), { requestInit: { headers: { Authorization: `Bearer ${mcpToken}` } } })); }
         catch (error) { await client.close().catch(() => undefined); throw error; }
         return { async call<T>(name: string, args: Record<string, unknown> = {}) {
           const result = await client.callTool({ name, arguments: args });
@@ -395,25 +386,6 @@ export async function startControllerFixture(projectCount = 3, projectKinds: Fix
           const value = JSON.parse(part.text) as T & { error?: string };
           return value;
         }, close: () => client.close() };
-      },
-      async legacyMcpSession(probeToken) {
-        const client = new Client({ name: `credential-probe-${randomUUID()}`, version: "1" });
-        const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${probeToken}` } } });
-        try { await client.connect(transport); }
-        catch (error) {
-          await client.close().catch(() => undefined);
-          if (!(error instanceof StreamableHTTPError) || typeof error.code !== "number") throw error;
-          // The listener's JSON-RPC error body follows the transport's own prefix; only its message is kept.
-          let message: string | null = null;
-          try {
-            const parsed = JSON.parse(error.message.slice(error.message.indexOf("{"))) as { error?: { message?: unknown } };
-            message = typeof parsed.error?.message === "string" ? parsed.error.message : null;
-          } catch { /* A body that is no JSON carries no message. */ }
-          return { status: error.code, message };
-        }
-        // The probe leaves no session behind: the DELETE ends it on the listener before the client closes.
-        try { await transport.terminateSession(); } finally { await client.close(); }
-        return { status: 200, message: null };
       },
       async cli(args, environment = {}, pathMode = "environment", currentDirectory = repositoryRoot) {
         const pathArgs = pathMode === "flags" ? ["--data-dir", data, "--state-dir", state] : [];

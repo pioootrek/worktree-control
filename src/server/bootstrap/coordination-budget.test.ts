@@ -100,19 +100,11 @@ function harness(options: { fake?: FakeSessions; limiter?: McpInitializeLimiter 
   const fake = options.fake ?? new FakeSessions();
   const clock = { time: T0 };
   const revokedCredentials = new Set<string>();
-  const revokedLegacy = new Set<string>();
-  /** Every `legacyRevoked` question, as [machine principal, credential]. */
-  const asked: Array<[unknown, unknown]> = [];
   const hooks = {
     revoked: (row: Row): boolean => row.credentialId !== null && revokedCredentials.has(row.credentialId),
-    legacyRevoked: (_principalId: string, credentialId: string): boolean => revokedLegacy.has(credentialId),
   };
-  const budget = new CoordinationBudget(
-    fake.port, () => clock.time, row => hooks.revoked(row),
-    (principalId, credentialId) => { asked.push([principalId, credentialId]); return hooks.legacyRevoked(principalId, credentialId); },
-    options.limiter ?? permissive(),
-  );
-  return { fake, clock, budget, hooks, revokedCredentials, revokedLegacy, asked };
+  const budget = new CoordinationBudget(fake.port, () => clock.time, row => hooks.revoked(row), options.limiter ?? permissive());
+  return { fake, clock, budget, hooks, revokedCredentials };
 }
 type Harness = ReturnType<typeof harness>;
 
@@ -152,13 +144,13 @@ function openOther(h: Harness, listener: "api" | "unix", accountId: string | nul
   ticket.release();
   return room;
 }
-/** `count` admitted legacy leases; returns their releases. */
-function leases(h: Harness, accountId: string | null, count: number, credentialId = "legacy-credential"): Array<() => void> {
+/** `count` admitted initializes whose rows are not created; returns their releases. */
+function reserve(h: Harness, accountId: string | null, count: number): Array<() => void> {
   const releases: Array<() => void> = [];
   for (let index = 0; index < count; index += 1) {
-    const decision = h.budget.legacy(accountId, credentialId, noop);
-    if (!decision.allowed) throw new Error(`legacy lease ${index} refused: ${decision.scope}`);
-    releases.push(decision.release);
+    const ticket = h.budget.request(), decision = ticket.initialize(accountId);
+    if (!decision.allowed) throw new Error(`reservation ${index} refused: ${decision.scope}`);
+    releases.push(() => ticket.release());
   }
   return releases;
 }
@@ -167,9 +159,9 @@ function available(h: Harness, accountId: string | null) {
   const releases: Array<() => void> = [];
   let refusal: CoordinationBudgetDecision = { allowed: true };
   for (;;) {
-    const decision = h.budget.legacy(accountId, "probe-credential", noop);
-    if (!decision.allowed) { refusal = decision; break; }
-    releases.push(decision.release);
+    const ticket = h.budget.request(), decision = ticket.initialize(accountId);
+    if (!decision.allowed) { ticket.release(); refusal = decision; break; }
+    releases.push(() => ticket.release());
     if (releases.length > 64) throw new Error("budget is unbounded");
   }
   for (const release of releases) release();
@@ -186,45 +178,41 @@ describe("coordination budget", () => {
     expect(COORDINATION_BUDGET_RETRY_SECONDS).toBe(60);
   });
 
-  it("counts legacy leases and durable rows together at the exact owner and global bounds", () => {
+  it("counts reservations and durable rows together at the exact owner and global bounds", () => {
     const h = harness();
     durable(h, null, 12);
-    leases(h, null, 20);
+    reserve(h, null, 20);
     expect(h.budget.request().initialize(null)).toEqual(full("credential"));
-    expect(h.budget.legacy(null, "legacy-credential", noop)).toEqual(full("credential"));
     // A second owner is not affected by the first owner's bound, up to the global bound, which is checked first.
     durable(h, "account-a", 16);
-    leases(h, "account-a", 16);
-    expect(h.budget.legacy("account-a", "legacy-credential", noop)).toEqual(full("global"));
+    reserve(h, "account-a", 16);
+    expect(h.budget.request().initialize("account-a")).toEqual(full("global"));
     expect(h.budget.request().initialize("account-b")).toEqual(full("global"));
-    expect(h.budget.legacy("account-b", "legacy-credential", noop)).toEqual(full("global"));
     // The API and unix pool is separate.
     expect(openOther(h, "unix", null)).toBe(true);
     expect(openOther(h, "api", "account-b")).toBe(true);
   });
 
-  it("transfers a slot from legacy to durable and back, saturating in both directions", () => {
+  it("frees a reserved slot once, and the slot of a row when it is closed and its ticket settled", () => {
     const h = harness();
-    const releases = leases(h, null, 32);
+    const releases = reserve(h, null, 32);
     expect(h.budget.request().initialize(null)).toEqual(full("credential"));
     releases[0]!();
     releases[0]!(); // idempotent: frees one slot only
     const opened = openMcp(h, null);
     expect(opened.decision).toEqual({ allowed: true });
-    expect(h.budget.legacy(null, "legacy-credential", noop)).toEqual(full("credential"));
-    expect(available(h, null).free).toBe(0);
-    // Closing the durable row and settling its ticket returns the slot to legacy.
+    expect(available(h, null)).toEqual({ free: 0, refusal: full("credential") });
     opened.ticket!.store.close(opened.row!, h.clock.time);
     expect(available(h, null).free).toBe(0);
     opened.ticket!.release();
     expect(available(h, null).free).toBe(1);
-    leases(h, null, 1);
+    reserve(h, null, 1);
     expect(h.budget.request().initialize(null)).toEqual(full("credential"));
   });
 
   it("counts a pending reservation until its row exists, then the row once", () => {
     const h = harness();
-    leases(h, null, 31);
+    reserve(h, null, 31);
     const ticket = h.budget.request();
     expect(ticket.initialize(null)).toEqual({ allowed: true });
     expect(available(h, null)).toEqual({ free: 0, refusal: full("credential") });
@@ -290,7 +278,7 @@ describe("coordination budget", () => {
     expect(ticket.store.capacity(row, h.clock.time)).toBe(false);
     expect(() => ticket.store.create(row, h.clock.time)).toThrow("store capacity");
     expect(h.fake.rows.size).toBe(0);
-    leases(h, null, 31);
+    reserve(h, null, 31);
     expect(available(h, null).free).toBe(0);
     ticket.release();
     expect(available(h, null).free).toBe(1);
@@ -357,7 +345,7 @@ describe("coordination budget", () => {
     h.fake.port.use(revoked!, T0);
     h.fake.port.use(closed!, T0);
     h.fake.port.close(closed!, T0);
-    leases(h, "account-a", 29);
+    reserve(h, "account-a", 29);
     h.revokedCredentials.add(old);
     h.clock.time = expired!.expiresAt;
     expect(available(h, "account-a")).toEqual({ free: 0, refusal: full("credential") });
@@ -376,7 +364,7 @@ describe("coordination budget", () => {
     opened.ticket!.release();
     const tickets: CoordinationTicket[] = [h.budget.request(), h.budget.request()];
     for (const ticket of tickets) ticket.pin(opened.row!);
-    leases(h, "account-a", 31);
+    reserve(h, "account-a", 31);
     expect(available(h, "account-a").free).toBe(0);
     h.clock.time = opened.row!.expiresAt;
     expect(available(h, "account-a").free).toBe(0);
@@ -399,7 +387,6 @@ describe("coordination budget", () => {
     expect(() => ticket.initialize("account-a")).toThrow("Coordination budget could not verify a session credential.");
     expect(h.fake.invalidated).toEqual([]);
     for (const row of rows) expect(h.fake.rows.has(row.id)).toBe(true);
-    expect(() => h.budget.legacy("account-a", "legacy-credential", noop)).toThrow(/could not verify/);
     const api = h.budget.request();
     expect(() => api.store.capacity(session("api", "account-a", h.clock.time), h.clock.time)).toThrow(/could not verify/);
     h.hooks.revoked = () => "yes" as unknown as boolean;
@@ -408,95 +395,6 @@ describe("coordination budget", () => {
     // The failed initialize reserved nothing.
     expect(available(h, "account-a").free).toBe(30);
     expect(h.fake.invalidated).toEqual([]);
-  });
-
-  it("signals a revoked token-scoped machine credential once and keeps its installation slot until its own release", () => {
-    const h = harness();
-    let signals = 0;
-    // A scoped credential in token mode: the installation's allowance, its own verified principal.
-    const revoked = h.budget.legacy(null, "old-credential", () => { signals += 1; }, "scoped-principal");
-    if (!revoked.allowed) throw new Error("refused");
-    leases(h, null, 31);
-    // Preparation: each of the 31 filler admissions asked about the scoped lease once while it still authorized;
-    // the fillers carry no machine principal and are never asked about.
-    expect(h.asked).toEqual(Array.from({ length: 31 }, () => ["scoped-principal", "old-credential"]));
-    expect(signals).toBe(0);
-    h.asked.splice(0);
-    h.revokedLegacy.add("old-credential");
-    expect(available(h, null)).toEqual({ free: 0, refusal: full("credential") });
-    expect(signals).toBe(1);
-    expect(available(h, null).free).toBe(0);
-    expect(signals).toBe(1);
-    // After revocation: asked about the scoped lease only, with its verified principal, once, never again once signalled.
-    expect(h.asked).toEqual([["scoped-principal", "old-credential"]]);
-    revoked.release();
-    expect(available(h, null).free).toBe(1);
-    expect(signals).toBe(1);
-  });
-
-  it("admits into a slot that a drain released synchronously at settlement", () => {
-    const h = harness();
-    const holder: { release?: () => void } = {};
-    const drained = h.budget.legacy(null, "old-credential", () => holder.release!(), "scoped-principal");
-    if (!drained.allowed) throw new Error("refused");
-    holder.release = drained.release;
-    leases(h, null, 31);
-    h.revokedLegacy.add("old-credential");
-    expect(openMcp(h, null).decision).toEqual({ allowed: true });
-    expect(available(h, null).free).toBe(0);
-  });
-
-  it("never asks about a lease without a machine principal, and asks an account lease with its account by default", () => {
-    const h = harness();
-    let signals = 0;
-    const signal = () => { signals += 1; };
-    // The pre-mode secret, an installation token and the open mode's anonymous identity: no machine credential.
-    for (const credentialId of ["legacy-installation-secret", "installation-credential", "anonymous-credential"]) {
-      expect(h.budget.legacy(null, credentialId, signal).allowed).toBe(true);
-      expect(h.budget.legacy(null, credentialId, signal, null).allowed).toBe(true);
-      h.revokedLegacy.add(credentialId);
-    }
-    // better-auth: the account is the owner and the verified principal.
-    const account = h.budget.legacy("account-a", "account-credential", signal);
-    expect(account.allowed).toBe(true);
-    expect(h.budget.legacy("account-a", "account-credential", signal, "account-a").allowed).toBe(true);
-    expect(available(h, null).free).toBe(32 - 6);
-    expect(signals).toBe(0);
-    expect(h.asked.length).toBeGreaterThan(0);
-    expect(h.asked.every(([principalId, credentialId]) => principalId === "account-a" && credentialId === "account-credential")).toBe(true);
-    h.revokedLegacy.add("account-credential");
-    expect(available(h, "account-a")).toEqual({ free: 30, refusal: full("credential") });
-    // Both account leases are signalled once; they and the installation leases keep their slots.
-    expect(signals).toBe(2);
-    expect(available(h, null).free).toBe(32 - 6);
-    expect(available(h, "account-a").free).toBe(30);
-    expect(signals).toBe(2);
-  });
-
-  it("refuses a malformed machine principal before admission work, holding nothing", () => {
-    const h = harness();
-    const inventoryCalls = h.fake.inventoryCalls;
-    const malformed: Array<[string | null, unknown]> = [
-      [null, ""], [null, 7], [null, "p".repeat(257)], ["account-a", "account-b"], ["account-a", null], ["account-a", ""],
-    ];
-    for (const [accountId, principalId] of malformed) {
-      expect(() => h.budget.legacy(accountId, "credential", noop, principalId as string | null)).toThrow(TypeError);
-    }
-    expect(h.fake.inventoryCalls).toBe(inventoryCalls);
-    expect(h.asked).toEqual([]);
-    expect(available(h, null).free).toBe(32);
-    expect(available(h, "account-a").free).toBe(32);
-  });
-
-  it("fails closed when a legacy revocation check throws, without signalling", () => {
-    const h = harness();
-    let signals = 0;
-    const lease = h.budget.legacy("account-a", "legacy-credential", () => { signals += 1; });
-    expect(lease.allowed).toBe(true);
-    h.hooks.legacyRevoked = () => { throw new Error("detail"); };
-    expect(() => h.budget.request().initialize("account-b")).toThrow("Coordination budget could not verify a session credential.");
-    expect(() => h.budget.legacy("account-b", "legacy-credential", noop)).toThrow(/could not verify/);
-    expect(signals).toBe(0);
   });
 
   it("counts live rows after a restart and frees them only at their expiry", () => {
@@ -513,7 +411,7 @@ describe("coordination budget", () => {
     expect(openOther(restarted, "unix", null)).toBe(true);
   });
 
-  it("rate-limits both MCP paths before admission work, charging attempts that capacity refuses", () => {
+  it("rate-limits initializes before admission work, charging attempts that capacity refuses", () => {
     const fake = new FakeSessions();
     for (let index = 0; index < 32; index += 1) {
       const row = session("mcp", null, T0);
@@ -523,10 +421,9 @@ describe("coordination budget", () => {
     for (let index = 0; index < 8; index += 1) expect(h.budget.request().initialize(null)).toEqual(full("credential"));
     const inventoryCalls = fake.inventoryCalls;
     expect(h.budget.request().initialize(null)).toEqual({ allowed: false, scope: "rate", retryAfterSeconds: 10 });
-    expect(h.budget.legacy(null, "legacy-credential", noop)).toEqual({ allowed: false, scope: "rate", retryAfterSeconds: 10 });
     expect(fake.inventoryCalls).toBe(inventoryCalls);
     // Another owner's burst of 8 empties the global bucket of 16.
-    for (let index = 0; index < 8; index += 1) expect(h.budget.legacy("account-a", "legacy-credential", noop).allowed).toBe(true);
+    for (let index = 0; index < 8; index += 1) expect(h.budget.request().initialize("account-a")).toEqual({ allowed: true });
     expect(h.budget.request().initialize("account-b")).toEqual({ allowed: false, scope: "rate", retryAfterSeconds: 5 });
     // After a refill, the capacity decision applies again.
     h.clock.time = T0 + 10_000;
@@ -535,7 +432,7 @@ describe("coordination budget", () => {
 
   it("keeps the state of each budget instance to itself", () => {
     const first = harness();
-    leases(first, null, 32);
+    reserve(first, null, 32);
     const second = harness();
     expect(available(first, null).free).toBe(0);
     expect(available(second, null).free).toBe(32);
@@ -553,7 +450,7 @@ describe("coordination budget diagnostics", () => {
     expect(h.budget.diagnostics()).toEqual({
       observedAt: new Date(T0).toISOString(),
       slots: 0, limit: 64, ownerLimit: 32, largestOwnerSlots: 0,
-      legacy: 0, pending: 0, live: 0, unused: 0, draining: 0, oldestUnusedSeconds: null, firstUseSeconds: 120,
+      pending: 0, live: 0, unused: 0, draining: 0, oldestUnusedSeconds: null, firstUseSeconds: 120,
       limiter: { trackedOwners: 0, maxOwners, ownerBurst: owner.burst, ownerRefillMs: owner.refillMs, globalBurst: global.burst, globalRefillMs: global.refillMs },
       attempts: ATTEMPTS_NONE,
     });
@@ -562,17 +459,12 @@ describe("coordination budget diagnostics", () => {
 
   it("counts each MCP slot once by its holder, the largest owner across credentials, as admission does", () => {
     const h = harness();
-    let signals = 0;
-    // Legacy: a scoped lease that will be signalled to drain, and two installation leases.
-    const signalled = h.budget.legacy(null, "old-credential", () => { signals += 1; }, "scoped-principal");
-    if (!signalled.allowed) throw new Error("refused");
-    leases(h, null, 2);
-    h.revokedLegacy.add("old-credential");
+    // Pending: three admitted initializes of the installation without rows.
+    const reserved = reserve(h, null, 3);
     // Live: account-a holds six rows over two credentials, one of them used.
     const rowsA = [...durable(h, "account-a", 4, randomUUID()), ...durable(h, "account-a", 2, randomUUID())];
-    expect(signals).toBe(1);
     h.fake.port.use(rowsA[0]!, T0);
-    // Pending: two admitted initializes of account-b without rows.
+    // And two of account-b.
     const pendingTickets = [h.budget.request(), h.budget.request()];
     for (const ticket of pendingTickets) expect(ticket.initialize("account-b")).toEqual({ allowed: true });
     // A live row held by its ticket counts once, as live.
@@ -595,7 +487,7 @@ describe("coordination budget diagnostics", () => {
     expect(h.budget.diagnostics()).toEqual({
       observedAt: new Date(T0 + COORDINATION_FIRST_USE_MS - 1).toISOString(),
       slots: 13, limit: 64, ownerLimit: 32, largestOwnerSlots: 6,
-      legacy: 3, pending: 2, live: 7, unused: 6, draining: 1, oldestUnusedSeconds: 119, firstUseSeconds: 120,
+      pending: 5, live: 7, unused: 6, draining: 1, oldestUnusedSeconds: 119, firstUseSeconds: 120,
       limiter: { trackedOwners: 2, maxOwners: 256, ...PERMISSIVE },
       // Thirteen initial decisions; the eight capacity and create rechecks and the API and unix opens count nothing.
       attempts: { ...ATTEMPTS_NONE, admitted: 13 },
@@ -608,57 +500,52 @@ describe("coordination budget diagnostics", () => {
     // At the first-use deadline the unused rows expire; the held one is draining until its ticket settles.
     h.clock.time = T0 + COORDINATION_FIRST_USE_MS;
     expect(h.budget.diagnostics()).toMatchObject({
-      slots: 8, largestOwnerSlots: 5, legacy: 3, pending: 2, live: 1, unused: 0, draining: 2, oldestUnusedSeconds: null,
+      slots: 8, largestOwnerSlots: 5, pending: 5, live: 1, unused: 0, draining: 2, oldestUnusedSeconds: null,
     });
     second.release();
     expect(h.budget.diagnostics()).toMatchObject({ slots: 8, draining: 2 });
     drained.ticket!.release();
     heldLive.ticket!.release();
     for (const ticket of pendingTickets) ticket.release();
-    signalled.release();
-    expect(h.budget.diagnostics()).toMatchObject({ slots: 3, largestOwnerSlots: 2, legacy: 2, pending: 0, live: 1, unused: 0, draining: 0 });
+    reserved[0]!();
+    expect(h.budget.diagnostics()).toMatchObject({ slots: 3, largestOwnerSlots: 2, pending: 2, live: 1, unused: 0, draining: 0 });
     expect(available(h, null).free).toBe(30);
     apiTicket.release();
   });
 
-  it("observes without admitting: no revocation check, deletion, signal, limiter charge or clock mark", () => {
+  it("observes without admitting: no revocation check, deletion, limiter charge or clock mark", () => {
     const run = (observe: boolean) => {
       const h = harness({ limiter: new McpInitializeLimiter() });
-      let revokedCalls = 0, signals = 0;
+      let revokedCalls = 0;
       const revoked = h.hooks.revoked;
       h.hooks.revoked = row => { revokedCalls += 1; return revoked(row); };
       const old = randomUUID();
       durable(h, "account-a", 2, old);
-      const lease = h.budget.legacy(null, "old-legacy", () => { signals += 1; }, "scoped-principal");
-      expect(lease.allowed).toBe(true);
-      leases(h, null, 7); // the installation's burst of 8 is spent at T0
+      reserve(h, null, 8); // the installation's burst of 8 is spent at T0
       h.revokedCredentials.add(old);
-      h.revokedLegacy.add("old-legacy");
       if (observe) {
-        const calls = { inventory: h.fake.inventoryCalls, revoked: revokedCalls, asked: h.asked.length };
+        const calls = { inventory: h.fake.inventoryCalls, revoked: revokedCalls };
         for (const at of [T0 + 50_000, T0 + 5_000, T0 + 50_000]) {
           h.clock.time = at;
           // The revoked rows stay counted until an admission deletes them.
-          expect(h.budget.diagnostics()).toMatchObject({ slots: 10, live: 2, unused: 2, legacy: 8, oldestUnusedSeconds: (at - T0) / 1000 });
+          expect(h.budget.diagnostics()).toMatchObject({ slots: 10, live: 2, unused: 2, pending: 8, oldestUnusedSeconds: (at - T0) / 1000 });
         }
         expect(h.fake.inventoryCalls).toBe(calls.inventory + 3);
         expect(revokedCalls).toBe(calls.revoked);
-        expect(h.asked).toHaveLength(calls.asked);
-        expect(signals).toBe(0);
         expect(h.fake.invalidated).toEqual([]);
         expect(h.fake.rows.size).toBe(2);
       }
       h.clock.time = T0 + 1_000;
       // Had a read moved the limiter's clock mark to T0 + 50 s, this would be admitted.
       const decisions = [h.budget.request().initialize(null), h.budget.request().initialize("account-b")];
-      return { decisions, diagnostics: h.budget.diagnostics(), invalidated: h.fake.invalidated.length, signals };
+      return { decisions, diagnostics: h.budget.diagnostics(), invalidated: h.fake.invalidated.length };
     };
     const observed = run(true);
     expect(observed).toEqual(run(false));
     expect(observed.decisions).toEqual([{ allowed: false, scope: "rate", retryAfterSeconds: 9 }, { allowed: true }]);
-    expect(observed).toMatchObject({ invalidated: 2, signals: 1 });
+    expect(observed.invalidated).toBe(2);
     expect(observed.diagnostics).toMatchObject({
-      slots: 9, live: 0, legacy: 8, pending: 1, limiter: { trackedOwners: 2 }, attempts: { ...ATTEMPTS_NONE, admitted: 11, rateRefused: 1 },
+      slots: 9, live: 0, pending: 9, limiter: { trackedOwners: 2 }, attempts: { ...ATTEMPTS_NONE, admitted: 11, rateRefused: 1 },
     });
   });
 
@@ -695,17 +582,16 @@ describe("coordination budget diagnostics", () => {
     const credential = randomUUID();
     const accounts = Array.from({ length: 40 }, () => `account-${randomUUID()}`);
     const rows = accounts.flatMap(account => durable(h, account, 1, credential));
-    const lease = h.budget.legacy(null, "legacy-credential-value", noop, "scoped-principal-value");
-    expect(lease.allowed).toBe(true);
+    reserve(h, null, 1);
     const diagnostics = h.budget.diagnostics();
-    expect(diagnostics).toMatchObject({ slots: 41, largestOwnerSlots: 1, live: 40, legacy: 1, limiter: { trackedOwners: 40 } });
+    expect(diagnostics).toMatchObject({ slots: 41, largestOwnerSlots: 1, live: 40, pending: 1, limiter: { trackedOwners: 40 } });
     const json = JSON.stringify(diagnostics);
-    for (const value of [...rows.map(row => row.id), ...accounts, credential, INSTALLATION, "a".repeat(64), "legacy-credential-value", "scoped-principal-value", "account", "installation"]) {
+    for (const value of [...rows.map(row => row.id), ...accounts, credential, INSTALLATION, "a".repeat(64), "account", "installation"]) {
       expect(json).not.toContain(value);
     }
     expect(json.length).toBeLessThan(1024);
     expect(Object.keys(diagnostics).sort()).toEqual([
-      "attempts", "draining", "firstUseSeconds", "largestOwnerSlots", "legacy", "limit", "limiter", "live", "observedAt",
+      "attempts", "draining", "firstUseSeconds", "largestOwnerSlots", "limit", "limiter", "live", "observedAt",
       "oldestUnusedSeconds", "ownerLimit", "pending", "slots", "unused",
     ]);
     expect(Object.keys(diagnostics.limiter).sort()).toEqual(["globalBurst", "globalRefillMs", "maxOwners", "ownerBurst", "ownerRefillMs", "trackedOwners"]);
@@ -725,7 +611,7 @@ describe("coordination budget diagnostics", () => {
     const r = harness({ fake, limiter: new McpInitializeLimiter() });
     for (let index = 0; index < 8; index += 1) expect(r.budget.request().initialize(null)).toEqual(full("credential"));
     expect(r.budget.request().initialize(null)).toMatchObject({ allowed: false, scope: "rate" });
-    expect(r.budget.legacy(null, "legacy-credential", noop)).toMatchObject({ allowed: false, scope: "rate" });
+    expect(r.budget.request().initialize(null)).toMatchObject({ allowed: false, scope: "rate" });
     expect(r.budget.diagnostics().attempts).toEqual({ ...ATTEMPTS_NONE, rateRefused: 2, ownerRefused: 8 });
 
     const g = harness();
@@ -736,26 +622,24 @@ describe("coordination budget diagnostics", () => {
     expect(unreserved.store.capacity(session("mcp", "account-c", g.clock.time), g.clock.time)).toBe(false);
     expect(openOther(g, "unix", null)).toBe(true);
     expect(g.budget.request().initialize("account-c")).toEqual(full("global"));
-    expect(g.budget.legacy("account-c", "legacy-credential", noop)).toEqual(full("global"));
+    expect(g.budget.request().initialize("account-a")).toEqual(full("global"));
     g.hooks.revoked = () => { throw new Error("provider detail"); };
     expect(() => g.budget.request().initialize("account-c")).toThrow(/could not verify/);
-    expect(() => g.budget.legacy("account-c", "legacy-credential", noop)).toThrow(/could not verify/);
     g.hooks.revoked = () => false;
-    expect(() => g.budget.legacy("account-a", "legacy-credential", noop, "account-b")).toThrow(TypeError);
     expect(g.budget.diagnostics().attempts).toEqual({ ...ATTEMPTS_NONE, admitted: 64, globalRefused: 2 });
   });
 
-  it("starts from the stored live rows after a restart, with no leases, reservations or attempts", () => {
+  it("starts from the stored live rows after a restart, with no reservations or attempts", () => {
     const first = harness();
     durable(first, null, 3);
-    leases(first, null, 2);
+    reserve(first, null, 2);
     expect(first.budget.request().initialize(null)).toEqual({ allowed: true });
     const restarted = harness({ fake: first.fake });
     expect(restarted.budget.diagnostics()).toMatchObject({
-      slots: 3, largestOwnerSlots: 3, legacy: 0, pending: 0, live: 3, unused: 3, draining: 0, oldestUnusedSeconds: 0,
+      slots: 3, largestOwnerSlots: 3, pending: 0, live: 3, unused: 3, draining: 0, oldestUnusedSeconds: 0,
       limiter: { trackedOwners: 0 }, attempts: ATTEMPTS_NONE,
     });
-    expect(first.budget.diagnostics()).toMatchObject({ slots: 6, legacy: 2, pending: 1, attempts: { ...ATTEMPTS_NONE, admitted: 6 } });
+    expect(first.budget.diagnostics()).toMatchObject({ slots: 6, pending: 3, attempts: { ...ATTEMPTS_NONE, admitted: 6 } });
   });
 
   it("reports the limiter's actual configuration and its bounded owner cap", () => {

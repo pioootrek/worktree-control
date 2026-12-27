@@ -243,7 +243,7 @@ test("Account: an administrator saves the server limit and reads the MCP diagnos
   expect(sent(fixture.system, "capacity.set")).toMatchObject([{ body: { enabled: true, limit: 4 }, idempotencyKey: null }]);
   expect(sent(fixture.system, "capacity.read")).toEqual([]);
   const mcp = page.locator("[data-system-mcp]");
-  await expect(mcp).toContainText("5 / 128");
+  await expect(mcp).toContainText("14 / 64");
   await mcp.getByRole("button", { name: en("accountSystem.mcpPhase"), exact: true }).click();
   await expect(mcp).toContainText("127.0.0.1:47831");
   expectAccountTransport(fixture);
@@ -270,7 +270,7 @@ test("Account: the size of a worktree, the logs, a failed export and the System 
   await expect(page.locator("[data-log-lines]")).toContainText("long x");
   await fits();
   await openNarrowView(page, "layout.system", "pl");
-  await expect(page.locator("[data-system-mcp]")).toContainText("5 / 128");
+  await expect(page.locator("[data-system-mcp]")).toContainText("14 / 64");
   await fits();
   expectAccountTransport(fixture);
 });

@@ -40,7 +40,7 @@ describe("real server capacity", () => {
     expect(completed(await operation(fixture, a!, "start"))).toBe(true); expect(completed(await operation(fixture, b!, "start"))).toBe(true);
     const before = await Promise.all([endpointIdentity(a!), endpointIdentity(b!)]);
     expect(await operation(fixture, c!, "start")).toMatchObject(exhausted);
-    const mcp = await fixture.mcp(undefined, "/mcp/operations");
+    const mcp = await fixture.mcp();
     try {
       // A claim is protection, not a start: it is granted with every slot taken and leaves the capacity as it was.
       const claim = await mcp.call<ClaimHeldResult>("claim_acquire", { registrationId: c!.id, worktreePath: c!.main, reason: "capacity C1", idempotencyKey: "c1" });
@@ -58,7 +58,7 @@ describe("real server capacity", () => {
   it.each(["http", "mcp"] as const)("C2: grants the last slot once when %s arrives first", async (first) => {
     fixture = await startControllerFixture(); const [a, b, c] = fixture.projects; await configure(fixture, true, 2);
     expect(completed(await operation(fixture, a!, "start"))).toBe(true);
-    const mcp = await fixture.mcp(undefined, "/mcp/operations"); const admitted = first === "http" ? b! : c!, rejected = first === "http" ? c! : b!;
+    const mcp = await fixture.mcp(); const admitted = first === "http" ? b! : c!, rejected = first === "http" ? c! : b!;
     await fixture.setMode(admitted, "gate");
     try {
       const pending = first === "http" ? operation(fixture, admitted, "start").then(result => result.body) : mcpStart(mcp, admitted, `c2-${first}`);
