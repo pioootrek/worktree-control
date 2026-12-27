@@ -3401,13 +3401,18 @@ the detailed test boundaries.
 
 ### After an unclean stop or a storage failure
 
-**A full disk.** While there is no space, the controller refuses every
-request that needs its database (`security_fence_pending`). Free some space and
-leave the controller running: it knows that the failed write was rolled back,
-settles the witness at the next request and continues with the same credentials
-and grants. Do not stop it before that. A later process does not have this
-knowledge, so a controller that ends while the disk is full can still need the
-explicit recovery below. Monitor the free space of the disk that holds the data
+**A full disk.** Without space the controller cannot record a protected write
+and refuses requests with `security_fence_pending`. Free some space while the
+controller is still running, then send any request, for example open the
+dashboard. The running controller knows how its last write ended, so it can
+settle the witness and continue with the same credentials and grants. If the
+answer is still `security_fence_pending`, restart the controller. It opens
+normally, or it refuses with `security_fence_recovery_required`; then follow the
+steps below.
+
+Do not stop the controller while the disk is full. A new process cannot tell
+whether the last write was rolled back, and may need the explicit recovery that
+revokes credentials and grants. Monitor the free space of the disk with the data
 directory, above all on a broker with workers: it writes every few seconds.
 
 On the integration branch, first restore reliable storage and restart the

@@ -326,6 +326,8 @@ describe("a storage that ran out of space while its owner lives", () => {
   it("regains E0 as soon as there is space, whichever witness was missing it", () => {
     const write = (f: Installation) => f.db.prepare(principal("tx-a")).run();
     const undone = (f: Installation) => f.db.transaction(() => { write(f); throw new Error("inner"); })();
+    // Nothing of a failed COMMIT may be left to a later process when the witness says it is over.
+    const logSize = (f: Installation) => fs.statSync(`${f.path}-wal`).size;
     for (const [name, from, body] of [["announcement", 1, write], ["preparation", 2, write], ["confirmation of a rollback", 2, undone]] as const) {
       const f = installation(), e0 = payloadOf(f.path).epoch as string;
       fillWitnessStorage(f, from);
@@ -333,7 +335,69 @@ describe("a storage that ran out of space while its owner lives", () => {
       // Nothing is served while the witness cannot be settled.
       for (let attempt = 0; attempt < 3; attempt++) expect(() => read(f), name).toThrowError(latched);
       vi.restoreAllMocks();
+      const rename = fs.renameSync, sizes: number[] = [];
+      vi.spyOn(fs, "renameSync").mockImplementation((source, target) => { if (String(target) === witnessFile(f.path)) sizes.push(logSize(f)); rename(source, target); });
+      expect(read(f), name).toBe(e0);
+      vi.restoreAllMocks();
+      expect(sizes, name).toEqual([0]);
       regained(f, e0, name);
+    }
+  });
+
+  it("confirms the E1 of a COMMIT it saw succeed, whether it lives on or stops first", () => {
+    for (const stops of [false, true]) {
+      const f = installation(), e0 = payloadOf(f.path).epoch as string;
+      fillWitnessStorage(f, 3);
+      expect(() => f.db.prepare(principal("tx-a")).run()).toThrowError(expect.objectContaining({ code: "security_fence_pending", committed: true }));
+      expect(() => read(f)).toThrowError(latched);
+      vi.restoreAllMocks();
+      const { nextEpoch } = payloadOf(f.path);
+      expect(nextEpoch).not.toBe(e0);
+      if (!stops) {
+        expect(read(f)).toBe(nextEpoch);
+        expect(payloadOf(f.path)).toMatchObject({ state: "confirmed", epoch: nextEpoch });
+        f.db.prepare(principal("tx-later")).run();
+      }
+      f.close();
+      expect(start(f.paths)).toBe("admitted");
+      expect([rows(f.path, "tx-a"), rows(f.path, "tx-later")]).toEqual([1, stops ? 0 : 1]);
+    }
+  });
+
+  it("lets a provider roll back the transaction whose announcement found no space, and then regains E0", async () => {
+    for (const explicit of [true, false]) {
+      const f = installation(), e0 = payloadOf(f.path).epoch as string, storage = f.store.authenticationProviderStorage();
+      fillWitnessStorage(f, 1);
+      const borrowed = storage.borrow(async () => {
+        const connection = storage.createProviderConnection();
+        try {
+          connection.prepare("BEGIN IMMEDIATE").run([]);
+          expect(() => connection.prepare(principal("tx-a")).run([])).toThrowError(latched);
+          expect(() => connection.prepare("COMMIT").run([])).toThrowError(latched);
+          if (explicit) connection.prepare("ROLLBACK").run([]);
+        } finally { connection.close(); }
+      });
+      // A transaction the provider left open is rolled back for it, and provider admission closes as before.
+      if (explicit) await borrowed; else await expect(borrowed).rejects.toMatchObject({ code: "provider_closed" });
+      expect(() => read(f)).toThrowError(latched);
+      vi.restoreAllMocks();
+      regained(f, e0, explicit ? "rolled back" : "left open");
+    }
+  });
+
+  it("latches for good when another fault meets the attempt to regain", () => {
+    for (const fault of ["publication", "checkpoint"] as const) {
+      const f = installation();
+      fillWitnessStorage(f, 2);
+      expect(() => f.db.prepare(principal("tx-a")).run(), fault).toThrowError(latched);
+      vi.restoreAllMocks();
+      if (fault === "publication") fillWitnessStorage(f, 1, "EIO");
+      else vi.spyOn(Database.prototype, "pragma").mockImplementation(() => { throw Object.assign(new Error("fixture"), { code: "SQLITE_IOERR_WRITE" }); });
+      expect(() => read(f), fault).toThrowError(latched);
+      vi.restoreAllMocks();
+      expect(() => read(f), fault).toThrowError(latched);
+      f.close();
+      expect(start(f.paths), fault).toEqual(refused("unprepared"));
     }
   });
 
