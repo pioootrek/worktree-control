@@ -105,6 +105,7 @@ it("writes one controller log line per changed state of the worker's exchange, w
   let answer: (url: string) => Response = refusal(401, "unauthenticated", "invalid_credential");
   const request = vi.fn(async (url: string) => answer(url));
   vi.stubGlobal("fetch", request);
+  vi.stubEnv("LC_ALL", "C");
   vi.useFakeTimers();
   try {
     await runtime.start();
@@ -117,7 +118,7 @@ it("writes one controller log line per changed state of the worker's exchange, w
     // The store of this fixture takes no receipt.
     const assignment = { requestId: "request", attemptId: "attempt", projectId: "project", workerId: "worker", presetId: "node:test", commitSha: "a".repeat(40) };
     answer = () => new Response(JSON.stringify({ version: 2, assignments: [assignment], cancellations: [] })); await vi.advanceTimersByTimeAsync(3000);
-  } finally { await runtime.close(); vi.useRealTimers(); vi.unstubAllGlobals(); }
+  } finally { await runtime.close(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); }
   expect(request).toHaveBeenCalledTimes(21);
   expect(controller.mock.calls).toEqual([
     ["remote_verification.worker_exchange_refused", { status: 401, category: "unauthenticated", reason: "invalid_credential" }],
