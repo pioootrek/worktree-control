@@ -289,6 +289,137 @@ describe("the prepared publication of an ordinary transaction", () => {
   });
 });
 
+describe("a storage that ran out of space while its owner lives", () => {
+  const full = (code: "ENOSPC" | "SQLITE_FULL") => Object.assign(new Error("fixture: no space"), { code });
+  const latched = expect.objectContaining({ code: "security_fence_pending" });
+  const read = (f: Installation) => f.db.prepare("SELECT epoch FROM security_checkpoint WHERE singleton=1").pluck().get();
+  /** No witness can be written from the publication number `from` on, until the mocks are restored. */
+  function fillWitnessStorage(f: Installation, from: number, code = "ENOSPC") {
+    const open = fs.openSync;
+    let publications = 0;
+    vi.spyOn(fs, "openSync").mockImplementation((path, ...rest) => {
+      if (String(path).startsWith(join(securityFenceRoot(f.path), ".journal-")) && ++publications >= from) throw Object.assign(new Error("fixture: no space"), { code });
+      return open(path, ...rest);
+    });
+  }
+  /** SQLite ends the transaction itself when its COMMIT finds no space. */
+  function rollbackInsteadOfCommit(error: Error) {
+    const prototype = statementPrototype(), run = prototype.run as (...parameters: unknown[]) => unknown;
+    vi.spyOn(prototype, "run").mockImplementation(function (this: Database.Statement, ...parameters: unknown[]) {
+      if (this.source !== "COMMIT") return run.apply(this, parameters);
+      run.apply(this.database.prepare("ROLLBACK"), []);
+      throw error;
+    } as never);
+  }
+  function regained(f: Installation, e0: string, name: string) {
+    expect(read(f), name).toBe(e0);
+    expect(payloadOf(f.path), name).toMatchObject({ state: "confirmed", epoch: e0 });
+    f.db.prepare(principal("tx-later")).run();
+    const e1 = read(f);
+    expect(e1, name).not.toBe(e0);
+    f.close();
+    expect([rows(f.path, "tx-a"), rows(f.path, "tx-later")], name).toEqual([0, 1]);
+    expect(start(f.paths), name).toBe("admitted");
+    expect(epochOf(f.path), name).toBe(e1);
+  }
+
+  it("regains E0 as soon as there is space, whichever witness was missing it", () => {
+    const write = (f: Installation) => f.db.prepare(principal("tx-a")).run();
+    const undone = (f: Installation) => f.db.transaction(() => { write(f); throw new Error("inner"); })();
+    for (const [name, from, body] of [["announcement", 1, write], ["preparation", 2, write], ["confirmation of a rollback", 2, undone]] as const) {
+      const f = installation(), e0 = payloadOf(f.path).epoch as string;
+      fillWitnessStorage(f, from);
+      expect(() => body(f), name).toThrowError(latched);
+      // Nothing is served while the witness cannot be settled.
+      for (let attempt = 0; attempt < 3; attempt++) expect(() => read(f), name).toThrowError(latched);
+      vi.restoreAllMocks();
+      regained(f, e0, name);
+    }
+  });
+
+  it("regains E0 after a visible publication whose directory found no space", () => {
+    const f = installation(), e0 = payloadOf(f.path).epoch as string, rename = fs.renameSync, sync = fs.fsyncSync;
+    let renamed = false;
+    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => { rename(from, to); if (String(to) === witnessFile(f.path)) renamed = true; });
+    vi.spyOn(fs, "fsyncSync").mockImplementation(fd => {
+      if (renamed && fs.realpathSync(`/proc/self/fd/${fd}`) === securityFenceRoot(f.path)) throw full("ENOSPC");
+      sync(fd);
+    });
+    expect(() => f.db.prepare(principal("tx-a")).run()).toThrowError(latched);
+    expect(payloadOf(f.path).state).toBe("announced");
+    // This attempt leaves its own E0 visible and still unconfirmed.
+    expect(() => read(f)).toThrowError(latched);
+    expect(payloadOf(f.path).state).toBe("confirmed");
+    expect(() => read(f)).toThrowError(latched);
+    vi.restoreAllMocks();
+    regained(f, e0, "directory");
+  });
+
+  it("reads what a COMMIT without space left behind: E0 is regained, a committed E1 is left for the next start", () => {
+    const rolledBack = installation(), e0 = payloadOf(rolledBack.path).epoch as string;
+    rollbackInsteadOfCommit(full("SQLITE_FULL"));
+    expect(() => rolledBack.db.prepare(principal("tx-a")).run()).toThrowError(expect.objectContaining({ code: "security_fence_pending",
+      diagnostic: { phase: "commit", reason: "commit_unknown", commit: "unknown" } }));
+    expect(payloadOf(rolledBack.path).state).toBe("prepared");
+    vi.restoreAllMocks();
+    regained(rolledBack, e0, "rolled back");
+
+    const committed = installation();
+    faultCommit(commit => { commit(); throw full("SQLITE_FULL"); });
+    expect(() => committed.db.prepare(principal("tx-a")).run()).toThrowError(latched);
+    vi.restoreAllMocks();
+    for (let attempt = 0; attempt < 2; attempt++) expect(() => read(committed)).toThrowError(latched);
+    const prepared = payloadOf(committed.path);
+    expect(prepared.state).toBe("prepared");
+    committed.close();
+    expect(start(committed.paths)).toBe("admitted");
+    expect([rows(committed.path, "tx-a"), epochOf(committed.path)]).toEqual([1, prepared.nextEpoch]);
+  });
+
+  it("stays latched for another fault, and for good once anything else touched the database or the witness", () => {
+    const other = installation();
+    fillWitnessStorage(other, 2, "EIO");
+    expect(() => other.db.prepare(principal("tx-a")).run()).toThrowError(latched);
+    vi.restoreAllMocks();
+    expect(() => read(other)).toThrowError(latched);
+    other.close();
+    expect(start(other.paths)).toEqual(refused("unprepared"));
+
+    for (const [name, touch] of [
+      ["witness", (f: Installation) => rewrite(f.path, payload => { payload.nonce = "0".repeat(64); })],
+      ["database", (f: Installation) => fs.utimesSync(f.path, new Date(0), new Date(0))],
+    ] as const) {
+      const f = installation();
+      fillWitnessStorage(f, 2);
+      expect(() => f.db.prepare(principal("tx-a")).run(), name).toThrowError(latched);
+      vi.restoreAllMocks();
+      const original = readFileSync(witnessFile(f.path));
+      touch(f);
+      expect(() => read(f), name).toThrowError(latched);
+      writeFileSync(witnessFile(f.path), original);
+      const before = readFileSync(witnessFile(f.path));
+      expect(() => read(f), name).toThrowError(latched);
+      f.close();
+      expect(readFileSync(witnessFile(f.path)), name).toEqual(before);
+    }
+  });
+
+  it("waits for a reader to finish before it empties the write-ahead log", () => {
+    const f = installation(), e0 = payloadOf(f.path).epoch as string;
+    f.db.prepare(AUDIT).run();
+    const other = new Database(f.path, { readonly: true });
+    const reading = other.prepare("SELECT id FROM controller_audit_events").iterate();
+    reading.next();
+    fillWitnessStorage(f, 2);
+    expect(() => f.db.prepare(principal("tx-a")).run()).toThrowError(latched);
+    vi.restoreAllMocks();
+    expect(() => read(f)).toThrowError(latched);
+    reading.return?.();
+    other.close();
+    regained(f, e0, "reader");
+  });
+});
+
 describe("startup recovery of a prepared E1", () => {
   it("recovers only under a held controller lock that acquireControllerLock issued; inspections never publish", () => {
     const f = installation(), prepared = commitUnconfirmed(f), bytes = readFileSync(witnessFile(f.path));

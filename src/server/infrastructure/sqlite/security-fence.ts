@@ -307,6 +307,8 @@ interface TransactionOwner {
 }
 const newOwner = (savepoints: string[] | null = null): TransactionOwner => ({ epoch: null, phase: "open", outcome: null, prepared: null, savepoints });
 const STATEMENT: SqliteOperation = { kind: "statement", source: "" };
+/** The two ways a storage without space reports itself: the file system's and SQLite's. */
+const outOfSpace = (error: unknown, code: "ENOSPC" | "SQLITE_FULL"): boolean => (error as { code?: unknown } | null | undefined)?.code === code;
 const isThenable = (value: unknown): value is PromiseLike<unknown> => !!value && typeof (value as { then?: unknown }).then === "function";
 const freshEpoch = (previous: string) => { let epoch: string; do { epoch = randomBytes(32).toString("hex"); } while (epoch === previous); return epoch; };
 const controlOf = (kind: SqliteOperation): TransactionControl => kind.kind === "statement" ? statementControl(kind.source) : kind.kind === "rollback" ? "rollback" : null;
@@ -463,6 +465,16 @@ export class SecurityFence implements SqliteExecutionBoundary {
    * rollback, an ambiguous end or a read never sets it.
    */
   #committed = false;
+  /** Whether a witness publication that failed for lack of space is what latched this fence. */
+  #spaceFault = false;
+  /**
+   * After a lack of space, while the fence is latched: the hashes of every
+   * witness this fence may have left at the path. Set only when the latched
+   * transaction ended and committed no epoch; `#regain` then may confirm E0.
+   */
+  #regainable: Set<string> | null = null;
+  /** Payloads whose failed publication may still have become visible. */
+  readonly #attempted = new Set<string>();
   /** The error a stamp fault after that commit latched with, which the owner reports if its body caught it. */
   #committedFault: SecurityFenceError | null = null;
   /** Step 54 or above: every fenced row writes the owner's E1. Below it the historical triggers write random epochs. */
@@ -765,7 +777,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
     return provenance==="restored" && this.#base.state==="confirmed" && this.#base.receipt && this.#base.restore ? "ordinary" : provenance;
   }
   assert(): void {
-    if (this.failed) throw new SecurityFenceError("security_fence_pending");
+    if (this.failed && !this.#regain()) throw new SecurityFenceError("security_fence_pending");
     try {
       const stat = lstatSync(this.path), current = this.readCurrent();
       if (stat.dev !== this.inode.dev || stat.ino !== this.inode.ino || imageStamp(this.path)!==this.images || !current || hash(current) !== hash(this.#published)
@@ -775,6 +787,56 @@ export class SecurityFence implements SqliteExecutionBoundary {
         this.images=imageStamp(this.path);
       }
     } catch (error) { this.failed = true; throw new SecurityFenceError("security_fence_recovery_required", undefined, { phase: "admission", reason: "witness_changed", commit: "none" }, error); }
+  }
+  /**
+   * Ends the latch a lack of space caused, as soon as there is space again.
+   * The owner of the failed transaction is still alive, holds the ownership
+   * locks and saw it end, so it needs none of the evidence a later process
+   * lacks. It confirms E0 only while nothing outside it changed the database,
+   * its WAL or the witness since, and only after a truncating checkpoint: then
+   * no frame of the failed COMMIT is left for a later process to read, and the
+   * E0 it observes is all there is. Without space it stays latched and the next
+   * admission tries again; any mismatch latches for good.
+   */
+  #regain(): boolean {
+    const visible = this.#regainable;
+    if (!visible || this.#depth > 0 || this.#owner || this.database.inTransaction) return false;
+    try {
+      const stat = lstatSync(this.path);
+      if (stat.dev !== this.inode.dev || stat.ino !== this.inode.ino || imageStamp(this.path) !== this.images || !visible.has(hash(this.readCurrent()))) throw new Error();
+    } catch { this.#regainable = null; return false; }
+    let emptied = false;
+    try {
+      const [result] = this.database.pragma("wal_checkpoint(TRUNCATE)") as { busy: number; log: number }[];
+      emptied = result?.busy === 0 && result.log === 0;
+    } catch { /* Still no space, or a reader: a later admission tries again. */ }
+    try {
+      this.images = imageStamp(this.path);
+      if (!emptied) return false;
+      const point = checkpoint(this.database), base = this.#base;
+      if (point.epoch !== base.epoch || point.installation !== base.installation || hash(policy(this.database)) !== hash(base.policy) || ownerIdentity(this.database) !== base.owner
+        || hash(fileIdentity(this.path)) !== hash(base.file) || restore(this.path) !== base.restore) throw new Error();
+      assertDurability(this.database);
+    } catch { this.#regainable = null; return false; }
+    try { this.#publish(this.#base); } catch { return false; }
+    this.#published = this.#base; this.pending = false;
+    this.failed = false; this.#spaceFault = false; this.#regainable = null; this.#latch = undefined;
+    return true;
+  }
+  /** Every publication of an owned transaction; remembers what a failed one may have left visible, and why it failed. */
+  #publish<T extends WitnessPayload>(payload: T): T {
+    this.#attempted.add(hash(witnessPayloadSchema.parse(payload)));
+    try {
+      const published = publish(this.path, payload);
+      this.#attempted.clear();
+      return published;
+    } catch (error) { this.#spaceFault = outOfSpace(error, "ENOSPC"); throw error; }
+  }
+  /** After a latched transaction ended without committing an epoch: `#regain` may settle it if only space was missing. */
+  #awaitSpace(): void {
+    if (!this.#spaceFault || this.database.inTransaction) return;
+    // Only the owned execution that just ended may account for the image it left.
+    try { this.images = imageStamp(this.path); this.#regainable = new Set([hash(this.#base), hash(this.#published), ...this.#attempted]); } catch { /* Stays latched. */ }
   }
   /**
    * One facade call. The outermost call (no other call running) is the
@@ -926,7 +988,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
   #abort(owner: TransactionOwner, cause?: unknown): void {
     if (owner.phase === "ended") return;
     owner.phase = "ended"; owner.outcome = "ambiguous";
-    if (!this.database.inTransaction) return;
+    if (!this.database.inTransaction) { owner.cause = cause; return; }
     const failure = (error: unknown) => { this.failed = true; return new SecurityFenceError("security_fence_pending", undefined, { phase: "rollback", reason: "rollback_failed", commit: "not_committed" }, cause ?? error); };
     try { this.#sql.rollback.run(); } catch (error) { throw failure(error); }
     if (this.database.inTransaction) throw failure(undefined);
@@ -1083,10 +1145,13 @@ export class SecurityFence implements SqliteExecutionBoundary {
     if (!owner || owner.phase !== "ended") return;
     this.#owner = null;
     // No fenced effect announced anything; a latched fence publishes nothing more.
-    if (owner.epoch === null || this.failed) return;
+    if (owner.epoch === null) return;
+    if (this.failed) { if (owner.outcome === "rolled_back") this.#awaitSpace(); return; }
     // The announced or prepared witness stays: neither a commit nor a rollback is inferred.
     if (owner.outcome !== "committed" && owner.outcome !== "rolled_back") {
       this.failed = true;
+      // SQLite itself ends a transaction whose COMMIT finds no space. What the database then holds is read later, never inferred.
+      if (outOfSpace(owner.cause, "SQLITE_FULL")) { this.#spaceFault = true; this.#awaitSpace(); }
       throw new SecurityFenceError("security_fence_pending", undefined,
         { phase: "commit", reason: owner.prepared ? "commit_unknown" : "unobserved_end", commit: "unknown" }, owner.cause);
     }
@@ -1123,8 +1188,8 @@ export class SecurityFence implements SqliteExecutionBoundary {
       this.pending = true;
       try {
         this.#published = this.#epochTriggers
-          ? publish(this.path, announcementSchema.parse({ format: 3, purpose: "ordinary", state: "announced", base: this.#base, nextEpoch: epoch, nonce }))
-          : publish(this.path, { ...this.#base, state: "pending" });
+          ? this.#publish(announcementSchema.parse({ format: 3, purpose: "ordinary", state: "announced", base: this.#base, nextEpoch: epoch, nonce }))
+          : this.#publish({ ...this.#base, state: "pending" });
       } catch (error) { this.failed=true; throw new SecurityFenceError("security_fence_pending", undefined, { phase: "announce", reason: "publication", commit: "not_committed" }, error); }
     }
     return owner.epoch;
@@ -1175,7 +1240,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
       reason = "publication";
       const fields = { format: 3, purpose: "ordinary", state: "prepared", base: announced.base, nextEpoch: announced.nextEpoch, nonce: announced.nonce,
         policy: finalPolicy, owner: finalOwner } as const;
-      prepared = publish(this.path, preparationSchema.parse({ ...fields, digest: preparedDigest(fields) }));
+      prepared = this.#publish(preparationSchema.parse({ ...fields, digest: preparedDigest(fields) }));
     } catch (error) {
       this.failed = true;
       throw new SecurityFenceError("security_fence_pending", undefined, { phase: "prepare", reason, commit: "not_committed" }, error);
@@ -1232,12 +1297,14 @@ export class SecurityFence implements SqliteExecutionBoundary {
    * failed, even after its rename became visible, is replaced by what this
    * fence published before (the exact prepared or announced witness) so that
    * a later process accepts only that evidence. The first failure stays the
-   * cause even when putting the earlier witness back fails too.
+   * cause even when putting the earlier witness back fails too. An E0 that
+   * only lacked the space for its witness is confirmed later (`#regain`).
    */
   #confirm({ next, committed, commit }: { next: Record; committed: true | undefined; commit: FenceCommitKnowledge }): void {
-    try { publish(this.path, next); }
+    try { this.#publish(next); }
     catch (first) {
       this.failed = true;
+      if (next === this.#base) this.#awaitSpace();
       let republished = true;
       try { publish(this.path, this.#published); } catch { republished = false; /* Keep the original uncertainty; never announce success. */ }
       throw new SecurityFenceError("security_fence_pending", committed, { phase: "confirm", reason: "publication", commit: committed ? "committed" : commit, republished }, first);

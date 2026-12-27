@@ -3401,14 +3401,23 @@ the detailed test boundaries.
 
 ### After an unclean stop or a storage failure
 
+**A full disk.** While there is no space, the controller refuses every
+request that needs its database (`security_fence_pending`). Free some space and
+leave the controller running: it knows that the failed write was rolled back,
+settles the witness at the next request and continues with the same credentials
+and grants. Do not stop it before that. A later process does not have this
+knowledge, so a controller that ends while the disk is full can still need the
+explicit recovery below. Monitor the free space of the disk that holds the data
+directory, above all on a broker with workers: it writes every few seconds.
+
 On the integration branch, first restore reliable storage and restart the
 controller with the same database, state directory and witness. If it opens
 normally, leave the credentials and grants in place. If it refuses with
 `security_fence_recovery_required`, stop the controller and run
 `auth fence inspect` before deciding whether to resume. Inspection alone
-does not confirm a write. After a full disk the controller may ignore the
-first SIGTERM and print `Controller shutdown did not complete cleanly.`; send
-a second one. In the inspection result, `witness.phase` names
+does not confirm a write. While the disk is full the controller may ignore the
+first SIGTERM and print `Controller shutdown did not complete cleanly.`; free
+some space before you send a second one. In the inspection result, `witness.phase` names
 the last recorded stage and `witness.reason` identifies a mismatch without
 exposing credential values. Check `witness.recovery` before taking action.
 
