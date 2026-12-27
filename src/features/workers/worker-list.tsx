@@ -17,6 +17,7 @@ import type { TranslationKey } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import type { ProjectWorker } from "@/shared/contracts/remote-results";
+import { namedAccount, type Agents } from "./use-agents";
 import { WorkersFailure, type WorkersSession } from "./use-workers-session";
 import { standingOf, withdrawable, withdrawalInput, type RegisterInput, type Standing, type WorkersPlace } from "./worker-model";
 import { hindranceText } from "./worker-texts";
@@ -42,11 +43,12 @@ export function WorkerStanding({ worker, place, now }: { worker: ProjectWorker; 
 /** A withdrawal that was not confirmed; the same request is sent again while its outcome is open. */
 interface Withdrawal { worker: ProjectWorker; input: RegisterInput; key: string; failure: WorkersFailure }
 
-export function WorkerList({ session, workers, projectId, place, manage, places, onWithdrawn, onChanged, onEdit, onSetup }: {
+export function WorkerList({ session, workers, projectId, place, agents, manage, places, onWithdrawn, onChanged, onEdit, onSetup }: {
   session: WorkersSession;
   workers: readonly ProjectWorker[];
   projectId: string;
   place: WorkersPlace;
+  agents: Agents;
   manage: boolean;
   places: WorkerPlaces;
   /** The last one takes this list with it, so what follows is up to the view. */
@@ -100,7 +102,8 @@ export function WorkerList({ session, workers, projectId, place, manage, places,
       <ul className="min-w-0 divide-y rounded-lg border" aria-label={t("workers.title")} data-worker-list>
         {workers.map(worker => {
           const standing = standingOf(worker, place);
-          const why = hindranceText(standing, worker.accountId, mode, t);
+          const account = typeof worker.accountId === "string" ? namedAccount(agents, worker.accountId) : worker.accountId;
+          const why = hindranceText(standing, account, mode, t);
           const { workerId, name } = worker;
           return (
             <li key={workerId} className="@container grid min-w-0 grid-cols-1 gap-3 px-3 py-3 sm:px-4" data-worker={workerId} data-standing={standing}>
@@ -109,7 +112,7 @@ export function WorkerList({ session, workers, projectId, place, manage, places,
                   <h2 className="font-medium wrap-anywhere">{name}</h2>
                   <WorkerStanding worker={worker} place={place} now={now} />
                   <Value kind="id" value={workerId} label={t("workers.id")} hideLabel className="text-muted-foreground" />
-                  {typeof worker.accountId === "string" && <p className="flex min-w-0 items-start gap-1.5 text-xs text-muted-foreground"><UserCog aria-hidden className="mt-px size-3.5 shrink-0" /><span className="min-w-0 wrap-anywhere">{t("workers.signsInAs", { account: worker.accountId })}</span></p>}
+                  {typeof account === "string" && <p className="flex min-w-0 items-start gap-1.5 text-xs text-muted-foreground"><UserCog aria-hidden className="mt-px size-3.5 shrink-0" /><span className="min-w-0 wrap-anywhere">{t("workers.signsInAs", { account })}</span></p>}
                 </div>
                 <Presets ids={worker.presetIds} />
                 {manage && (

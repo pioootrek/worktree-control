@@ -3,10 +3,12 @@
 import { useEffect, useRef, useState } from "react";
 
 import { accountOperations, isAbort, isUnauthenticated, toProjectId } from "@/features/account-admin/account-admin-client";
-import { liveTokens } from "@/features/account-admin/account-admin-model";
+import { liveTokens, tokenState } from "@/features/account-admin/account-admin-model";
 
 export interface Agent {
   accountId: string;
+  /** The label of its newest token that works: an account itself has no name. */
+  label: string | null;
   /** Whether it holds the executor role on the project; null when the roles could not be read. */
   executor: boolean | null;
   /** Whether it has a token that works now; null when that is not known. */
@@ -20,12 +22,18 @@ export interface Agents {
   more: boolean;
 }
 
+/** The account's ID, and before it the name a person gave its token, where the accounts were read. */
+export function namedAccount({ items }: Agents, accountId: string): string {
+  const label = items.find(agent => agent.accountId === accountId)?.label ?? null;
+  return label === null ? accountId : `${label} (${accountId})`;
+}
+
 /** The accounts come twenty at a time; an installation with more than this many is searched by typing the ID. */
 const MAX_PAGES = 25;
 const NONE: Agents = Object.freeze({ state: "loading", items: [], more: false });
 
-/** The agent accounts a worker of the project can sign in with; only for a signed-in administrator. Read when `enabled`. */
-export function useAgents(projectId: string, onSessionLost: () => void, enabled: boolean): Agents {
+/** The agent accounts a worker of the project can sign in with; only for a signed-in administrator. Read again for every `moment`, not for null. */
+export function useAgents(projectId: string, onSessionLost: () => void, moment: "list" | "form" | "setup" | null): Agents {
   const [agents, setAgents] = useState<Agents>(NONE);
   const lost = useRef(onSessionLost);
   useEffect(() => { lost.current = onSessionLost; }, [onSessionLost]);
@@ -33,7 +41,7 @@ export function useAgents(projectId: string, onSessionLost: () => void, enabled:
   if (asked !== projectId) { setAsked(projectId); setAgents(NONE); }
 
   useEffect(() => {
-    if (!enabled) return;
+    if (moment === null) return;
     const controller = new AbortController();
     const { signal } = controller;
     const operations = accountOperations({ kind: "session" });
@@ -51,14 +59,15 @@ export function useAgents(projectId: string, onSessionLost: () => void, enabled:
       return null;
     };
     const accounts = async () => {
-      const found: { accountId: string; token: boolean | null }[] = [];
+      const found: Omit<Agent, "executor">[] = [];
       let cursor: string | null = null;
       for (let page = 0; page < MAX_PAGES; page++) {
         const { items, nextCursor }: Awaited<ReturnType<typeof operations.list>> = await operations.list({ cursor }, signal);
         for (const account of items) {
           if (account.kind !== "agent" || account.status !== "active") continue;
-          const { count, more } = liveTokens(account, Date.now());
-          found.push({ accountId: account.accountId, token: count > 0 ? true : more ? null : false });
+          const now = Date.now(), { count, more } = liveTokens(account, now);
+          const [newest] = account.tokens.filter(token => tokenState(token, now) === "active").sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+          found.push({ accountId: account.accountId, label: newest?.label ?? null, token: count > 0 ? true : more ? null : false });
         }
         if (nextCursor === null) return { found, more: false };
         cursor = nextCursor;
@@ -79,7 +88,7 @@ export function useAgents(projectId: string, onSessionLost: () => void, enabled:
       if (isUnauthenticated(cause)) lost.current(); else setAgents({ state: "failed", items: [], more: false });
     });
     return () => controller.abort();
-  }, [enabled, projectId]);
+  }, [moment, projectId]);
 
   return agents;
 }

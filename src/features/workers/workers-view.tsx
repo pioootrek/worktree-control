@@ -66,7 +66,7 @@ export function WorkersView({ credential, coordination, onSessionLost, owner, mo
   const shown = editable ? step : null;
   const connecting = shown?.kind === "setup" ? shown.workerId : null;
   useEffect(() => { awaited.current = connecting; }, [connecting]);
-  const agents = useAgents(projectId, onSessionLost, editable && mode === "account" && shown !== null);
+  const agents = useAgents(projectId, onSessionLost, !editable || mode !== "account" ? null : shown !== null ? shown.kind : workers.some(({ accountId }) => typeof accountId === "string") ? "list" : null);
 
   const full = workers.length >= PROJECT_MAX_WORKERS;
   const blocked = full ? t("workers.full", { most: PROJECT_MAX_WORKERS }) : null;
@@ -123,7 +123,7 @@ export function WorkersView({ credential, coordination, onSessionLost, owner, mo
         <Verdict tone={verdict.tone} text={archived ? `${t("workers.archived")}${manage ? ` ${t("workers.archivedManage")}` : ""}` : t(`workers.verdict.${verdict.text}`, { working: verdict.working, count: value.length, name: value[0]!.name })}
           action={<div className="flex min-w-0 flex-wrap items-center gap-2"><Button type="button" variant="ghost" size="icon" aria-label={t("workers.refresh")} title={t("workers.refresh")} onClick={refresh}><RefreshCw aria-hidden /></Button>{register}</div>} />
         {blocked !== null && editable && <p id="workers-full" className="max-w-prose text-sm text-muted-foreground">{blocked}</p>}
-        <WorkerList session={session} workers={value} projectId={projectId} place={place} manage={manage} places={places} onWithdrawn={withdrawn} onChanged={refresh} onEdit={change} onSetup={setup} />
+        <WorkerList session={session} workers={value} projectId={projectId} place={place} agents={agents} manage={manage} places={places} onWithdrawn={withdrawn} onChanged={refresh} onEdit={change} onSetup={setup} />
         <p className="max-w-prose text-xs text-pretty text-muted-foreground">{t("workers.what")}</p>
       </>
     );
