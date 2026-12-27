@@ -121,15 +121,26 @@ describe("remote_request and request_submitter", () => {
   const REQUEST = { kind: "remote_request" as const, id: "request-1" };
   const cancel = { require: allOf(onProject("tests:run", "item"), requestSubmitter("item")) };
 
-  it("only the stored submitter cancels; full authority is not exempt", async () => {
+  it("the stored submitter cancels, and whoever manages the workers; nobody else does", async () => {
     const { world: fixture, alice, bob, runner } = world();
+    const admin = fixture.human("ada"), robot = fixture.agent("robot");
+    fixture.grants.grant({ accountId: admin.id, role: "admin", scope: { kind: "installation" } });
+    // An agent never holds the administrator's role, so a stored one gives it nothing.
+    fixture.grants.grant({ accountId: robot.id, role: "admin", scope: { kind: "installation" } });
+    fixture.grants.grant({ accountId: robot.id, role: "operator", scope: { kind: "project", projectId: projectA } });
     fixture.resolver.put(REQUEST, projectA, { kind: "remote_request", submitter: { kind: "account", accountId: alice.id } });
     expect(await runner.run(guarded(cancel, REQUEST), alice.context, {})).toMatchObject({ ok: true });
     const refused = { ok: false, error: { category: "forbidden", status: 403, reason: "not_submitter", retry: "none", effect: null } };
-    expect(await runner.run(guarded(cancel, REQUEST), bob.context, {})).toEqual(refused);
-    expect(await runner.run(guarded(cancel, REQUEST), fixture.installation().context, {})).toEqual(refused);
-    fixture.resolver.setRelation(REQUEST, { kind: "remote_request", submitter: { kind: "installation" } });
-    expect(await runner.run(guarded(cancel, REQUEST), fixture.installation().context, {})).toMatchObject({ ok: true });
+    const managers = { admin: admin.context, installation: fixture.installation().context, operator: fixture.operator() };
+    for (const submitter of [{ kind: "account", accountId: alice.id }, { kind: "installation" }, { kind: "operator" }] as StoredPrincipal[]) {
+      fixture.resolver.setRelation(REQUEST, { kind: "remote_request", submitter });
+      for (const context of [bob.context, robot.context]) expect(await runner.run(guarded(cancel, REQUEST), context, {}), submitter.kind).toEqual(refused);
+      for (const [name, context] of Object.entries(managers)) expect(await runner.run(guarded(cancel, REQUEST), context, {}), `${name}, ${submitter.kind}`).toMatchObject({ ok: true });
+    }
+    // Managing the workers is decided on the current grants, as everything else is.
+    fixture.grants.revokeAll(admin.id);
+    fixture.grants.grant({ accountId: admin.id, role: "maintainer", scope: { kind: "project", projectId: projectA } });
+    expect(await runner.run(guarded(cancel, REQUEST), admin.context, {})).toEqual(refused);
   });
 
   it("masks a missing and an invisible request identically", async () => {

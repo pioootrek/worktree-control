@@ -185,6 +185,7 @@ export const runOriginatingSession = (resource: string): Requirement => Object.f
 export const workerAssignment = (resource: string): Requirement => Object.freeze({ kind: "predicate", predicate: "worker_assignment", resource });
 export const claimHolderIfClaimed = (resource: string): Requirement => Object.freeze({ kind: "predicate", predicate: "claim_holder_if_claimed", resource });
 export const scheduleOwner = (resource: string): Requirement => Object.freeze({ kind: "predicate", predicate: "schedule_owner", resource });
+/** The stored submitter, or whoever holds installation `workers:manage` (an administrator, full authority). */
 export const requestSubmitter = (resource: string): Requirement => Object.freeze({ kind: "predicate", predicate: "request_submitter", resource });
 export const intentOrigin = (resource: string): Requirement => Object.freeze({ kind: "predicate", predicate: "intent_origin", resource });
 export const anyProject = (permission: ProjectPermission): Requirement => Object.freeze({ kind: "any_project", permission });

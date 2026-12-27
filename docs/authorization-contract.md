@@ -3704,8 +3704,9 @@ identity and report sequence serve that purpose.
 attempt and the latest report without its logs. `get_logs` releases at most
 200 lines of 2,000 characters. No submitter, credential or host path is
 released. `cancel` records the request for cancellation; only the worker's
-report confirms it. As everywhere with `request_submitter`, full authority does
-not cancel another principal's request. A request that an old release stored
+report confirms it. An administrator and full authority may cancel another
+principal's request, so an unfinished one can be ended after its submitter lost
+the role or the account. A request that an old release stored
 and no project took over has no project: full authority only, and `get`
 answers `conflict` / `remote_request_unmapped`.
 
@@ -4476,8 +4477,9 @@ The two local history methods are ineligible for owner consent.
 
 Delta 6, review F8. Resource kind `remote_request` carries its stored
 submitter. `request_submitter` holds when the caller's durable principal is
-the submitter, otherwise `forbidden`/`not_submitter`; full authority is not
-exempt.
+the submitter, or when the caller holds installation `workers:manage` (a human
+`admin`, full authority), otherwise `forbidden`/`not_submitter`. The exception
+is the owner's decision of 2026-12-27; an agent cannot hold that permission.
 
 The application authorization interface `decideForPrincipal` (also
 `PhaseScope.authorizePrincipal`) decides a requirement for a stored principal
