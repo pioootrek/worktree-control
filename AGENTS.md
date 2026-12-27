@@ -111,7 +111,7 @@ While working, run `pnpm test:fast` (preset `node:test:fast`) for a result
 in about two minutes. It runs lint, typecheck and the fast unit-test tier, and
 leaves out heavy unit-test files and the `scripts/*.test.mjs` tests. The full
 `pnpm check` is still required before a pull request. Where it does not fit the
-queue's time limit, `test:fast`, `test:part-1` to `test:part-3` and
+queue's time limit, `test:fast`, `test:part-1` to `test:part-4` and
 `test:resources` on one commit replace it. A unit-test file is fast
 unless its leading comment lines declare
 `// test-tier: heavy (<short reason>)`, with a few truthful words such as
