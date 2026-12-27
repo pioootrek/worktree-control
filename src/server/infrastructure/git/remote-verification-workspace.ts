@@ -30,6 +30,17 @@ export class RemoteVerificationWorkspaceError extends Error {
   }
 }
 
+/** What a Git command of a preparation was for. The last two run in the new workspace, the others in the source repository. */
+type PreparationStep = "open_source" | "list_remotes" | "fetch" | "find_commit" | "confirm_origin" | "clone" | "checkout" | "inspect_workspace";
+/** A failed Git command of a preparation, for this machine's operator only: never a path, an output or a remote's address. */
+export interface WorkspaceCommandFailure {
+  attemptId: string;
+  projectId: string | null;
+  repository: "source" | "workspace";
+  step: PreparationStep;
+  exitCode: number | null;
+}
+
 function executeGit(args: string[], signal: AbortSignal, timeout: number): Promise<string> {
   return new Promise((resolvePromise, reject) => {
     execFile("git", args, { encoding: "utf8", timeout, maxBuffer: 2 * 1024 * 1024, signal }, (error, stdout) => {
@@ -55,6 +66,7 @@ export class SystemRemoteVerificationWorkspacePreparer implements RemoteVerifica
   constructor(
     workspaceRoot: string,
     private readonly admission: GitCommandAdmission,
+    private readonly commandFailed?: (failure: WorkspaceCommandFailure) => void,
   ) {
     this.root = resolve(workspaceRoot);
   }
@@ -85,7 +97,7 @@ export class SystemRemoteVerificationWorkspacePreparer implements RemoteVerifica
       throw new RemoteVerificationWorkspaceError("invalid_input", "Wymagany jest pełny identyfikator commita Git.");
     }
 
-    const git = (args: string[], timeout: number, priority: "operational" | "remote" = "operational") => this.git(args, timeout, priority, input);
+    const git = (step: PreparationStep, args: string[], timeout: number, priority: "operational" | "remote" = "operational") => this.git(step, args, timeout, priority, input);
     input.preparation?.throwIfAborted();
     const repositoryPath = await this.canonicalRepository(input.repositoryPath, input);
     const root = await this.ensureRoot();
@@ -93,7 +105,7 @@ export class SystemRemoteVerificationWorkspacePreparer implements RemoteVerifica
 
     let remotes: string[];
     try {
-      remotes = (await git(["-C", repositoryPath, "remote"], 5_000))
+      remotes = (await git("list_remotes", ["-C", repositoryPath, "remote"], 5_000))
         .split(/\r?\n/).filter(Boolean);
     } catch (error) {
       if (error instanceof PreparationError) throw error;
@@ -105,7 +117,7 @@ export class SystemRemoteVerificationWorkspacePreparer implements RemoteVerifica
     }
 
     try {
-      await git(["-C", repositoryPath, "fetch", "--no-tags", "--prune", "--", sourceRemote], 120_000, "remote");
+      await git("fetch", ["-C", repositoryPath, "fetch", "--no-tags", "--prune", "--", sourceRemote], 120_000, "remote");
     } catch (error) {
       if (error instanceof PreparationError) throw error;
       input.preparation?.throwIfAborted();
@@ -115,6 +127,7 @@ export class SystemRemoteVerificationWorkspacePreparer implements RemoteVerifica
     let resolvedCommit: string;
     try {
       resolvedCommit = (await git(
+        "find_commit",
         ["-C", repositoryPath, "rev-parse", "--verify", `${commitSha}^{commit}`],
         5_000,
         "remote",
@@ -126,7 +139,7 @@ export class SystemRemoteVerificationWorkspacePreparer implements RemoteVerifica
     }
     let containingRefs: string;
     try {
-      containingRefs = (await git([
+      containingRefs = (await git("confirm_origin", [
         "-C", repositoryPath, "for-each-ref", "--format=%(refname)", `--contains=${resolvedCommit}`,
         `refs/remotes/${sourceRemote}/`,
       ], 10_000, "remote")).trim();
@@ -150,10 +163,11 @@ export class SystemRemoteVerificationWorkspacePreparer implements RemoteVerifica
       }
       await mkdir(target, { mode: 0o700 });
       try {
-        await git(["clone", "--quiet", "--no-checkout", "--", repositoryPath, target], 60_000, "remote");
-        await git(["-C", target, "checkout", "--quiet", "--detach", resolvedCommit], 30_000, "remote");
-        const executedCommitSha = (await git(["-C", target, "rev-parse", "HEAD"], 5_000, "remote")).trim().toLowerCase();
+        await git("clone", ["clone", "--quiet", "--no-checkout", "--", repositoryPath, target], 60_000, "remote");
+        await git("checkout", ["-C", target, "checkout", "--quiet", "--detach", resolvedCommit], 30_000, "remote");
+        const executedCommitSha = (await git("inspect_workspace", ["-C", target, "rev-parse", "HEAD"], 5_000, "remote")).trim().toLowerCase();
         const status = await git(
+          "inspect_workspace",
           ["-C", target, "status", "--porcelain=v1", "--untracked-files=all"],
           10_000,
           "remote",
@@ -209,7 +223,7 @@ export class SystemRemoteVerificationWorkspacePreparer implements RemoteVerifica
     }
     let topLevel: string;
     try {
-      topLevel = (await this.git(["-C", canonical, "rev-parse", "--show-toplevel"], 5_000, "operational", input)).trim();
+      topLevel = (await this.git("open_source", ["-C", canonical, "rev-parse", "--show-toplevel"], 5_000, "operational", input)).trim();
     } catch (error) {
       if (error instanceof PreparationError) throw error;
       input.preparation?.throwIfAborted();
@@ -232,11 +246,22 @@ export class SystemRemoteVerificationWorkspacePreparer implements RemoteVerifica
     return realpath(this.root);
   }
 
-  private git(args: string[], timeout: number, priority: "operational" | "remote" = "operational", input?: PrepareRemoteVerificationWorkspaceInput): Promise<string> {
-    const context = input?.preparation;
-    return this.admission.run(priority, (signal) => context ? context.command({
-      executable: "git", args, cwd: input!.repositoryPath, environment: input!.environment ?? {},
-      signal, timeoutMs: timeout, errorCode: "source_command_failed",
-    }) : executeGit(args, signal, timeout), { signal: context?.signal });
+  private async git(step: PreparationStep, args: string[], timeout: number, priority: "operational" | "remote", input: PrepareRemoteVerificationWorkspaceInput): Promise<string> {
+    const context = input.preparation;
+    try {
+      return await this.admission.run(priority, (signal) => context ? context.command({
+        executable: "git", args, cwd: input.repositoryPath, environment: input.environment ?? {},
+        signal, timeoutMs: timeout, errorCode: "source_command_failed",
+      }) : executeGit(args, signal, timeout), { signal: context?.signal });
+    } catch (error) {
+      // The broker gets the code alone; which step it was stays on this machine.
+      if (error instanceof PreparationError && error.code === "source_command_failed") {
+        try {
+          this.commandFailed?.({ attemptId: input.requestId, projectId: input.projectId ?? null,
+            repository: step === "checkout" || step === "inspect_workspace" ? "workspace" : "source", step, exitCode: error.exitCode });
+        } catch { /* A log line changes nothing about the preparation. */ }
+      }
+      throw error;
+    }
   }
 }

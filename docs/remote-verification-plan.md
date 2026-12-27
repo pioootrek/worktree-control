@@ -325,8 +325,9 @@ worktree-control start --remote-verification-config /srv/wtc-broker/remote.json
 ```
 
 Give the broker a disk space alarm. Routine work writes protected rows, such as
-the last use of a credential. If the disk fills during such a write, the broker
-may then open only after
+the last use of a credential. When the disk is full, the broker refuses requests
+with `database_unavailable` and goes on by itself after you free some space. Do
+that while it runs: a broker stopped during a full disk may open only after
 [explicit recovery](authentication.md#after-an-unclean-stop-or-a-storage-failure),
 which revokes every credential, grant and worker registration.
 
@@ -472,6 +473,7 @@ The codes carry no token, address or path.
 | `remote_verification.worker_exchange_restored` | The broker answers again. | Nothing. |
 | `remote_verification.worker_report_refused` | The broker refused a report. The line names the attempt and the reason, once per attempt and process. | See below. |
 | `remote_verification.worker_assignment_not_accepted` | The worker did not store an assignment. The line names the attempt and the reason. | `worker_receipt_capacity_exhausted`: 1,000 receipts and none [can be replaced](#results-and-delivery). Recovery does not free a receipt; [prepare a new installation](#prepare-the-worker-installation) for this worker with new directories. Other reasons: check the worker ID and the worker's database. |
+| `remote_verification.worker_git_failed` | A Git command failed while the worker prepared a checkout. The requester sees only `source_command_failed` and an empty log. The line names the attempt, the project, the step, the exit code and the `repository`: `source` is the clone in `sourceCachePath`, `workspace` the new checkout. | See [the steps](#a-failed-git-step). |
 | `test_queue.admission_blocked` | This installation runs no new tests, because it cannot confirm that an earlier execution was cleaned up. | See [offline recovery](#offline-recovery-on-linux). |
 
 | Reason of a refused poll | What to do |
@@ -482,7 +484,8 @@ The codes carry no token, address or path.
 | `installation_token_in_account_mode` | Use the token of the worker's agent account. |
 | `invalid_credential` | The token was revoked, replaced or has expired, or the account is disabled. Issue a new one. |
 | `unrecognized_credential` | The file does not hold a token of a known form, for example a cut one or one with extra characters. Put the whole token there, and nothing else. |
-| `credential_no_longer_valid` | The token stopped being valid during the request. A broker with a full disk can also answer this for a valid token, so check its disk before you replace the token. |
+| `credential_no_longer_valid` | The token stopped being valid during the request. Issue a new one. |
+| `database_unavailable` | The broker cannot use its storage, for example because [its disk is full](authentication.md#after-an-unclean-stop-or-a-storage-failure). The token is still good; the worker goes on by itself when the broker answers again. |
 | `worker_not_registered` | [Register the worker](#register-the-worker) again, with the account it now signs in with. |
 
 A worker whose account lacks `executor` polls successfully and gets no work. It
@@ -499,6 +502,18 @@ at once. The log line gives the status and reason:
 - `409`, such as `report_conflict` or `stale_report`: the broker cannot accept
   this report for the attempt. Keep the reason and read the request's status
   before submitting again.
+
+#### A failed Git step
+
+| Step | What to check on the worker |
+| --- | --- |
+| `open_source`, `list_remotes`, `confirm_origin`, `clone` | The clone in `sourceCachePath` is damaged, for example after a loss of power, or cannot be read. Make a new clone at the same path; no restart is needed. |
+| `fetch` | The network and the access to `sourceRemote`, then the clone as above. |
+| `find_commit` | The commit is not in the source: push it, then submit again. If it is there, check the clone as above. |
+| `checkout`, `inspect_workspace` | The free space and the access rights of `workspaceRoot`, then the clone as above. |
+
+A worker with a damaged clone stays connected and `ready: true`; every request
+fails until the clone is replaced.
 
 ### Stop or replace a worker
 

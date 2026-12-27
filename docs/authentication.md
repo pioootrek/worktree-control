@@ -3402,13 +3402,31 @@ the detailed test boundaries.
 ### After an unclean stop or a storage failure
 
 **A full disk.** Without space the controller cannot record a protected write
-and refuses requests with `security_fence_pending`. Free some space while the
-controller is still running, then send any request, for example open the
-dashboard. The running controller knows how its last write ended, so it can
-settle the witness and continue with the same credentials and grants. If the
-answer is still `security_fence_pending`, restart the controller. It opens
+and refuses every request until it can:
+
+- HTTP and MCP answer `503` with `database_unavailable`, and with
+  `Retry-After: 1` when repeating the request is safe. A call inside an open
+  session of the older `/mcp` endpoint gets an MCP error with the same reason. A
+  valid credential is never called invalid because of it, so do not replace
+  tokens; sessions stay.
+- The dashboard still opens. It says that the installation cannot answer now and
+  goes on by itself later.
+- A remote worker keeps its work and tries again.
+- `logs/controller.log` gets one line `security_fence.latched`, with the phase
+  and with `outOfSpace: true` when space was the cause. If the disk has no room
+  for this line either, only `security_fence.regained` appears, later.
+
+Free some space while the controller is still running, then send any request, for
+example open the dashboard. The running controller knows how its last write
+ended, so it can settle the witness and continue with the same credentials and
+grants. It then writes `security_fence.regained`, with the time since when it was
+refusing requests. If the answer is still `503`, restart the controller. It opens
 normally, or it refuses with `security_fence_recovery_required`; then follow the
 steps below.
+
+A request with an idempotency key that was refused during the full disk can be
+repeated with the same key. It runs once. If its effect had already begun, the
+answer is `previous_attempt_outcome_unknown`; inspect the result first.
 
 Do not stop the controller while the disk is full. A new process cannot tell
 whether the last write was rolled back, and may need the explicit recovery that
@@ -3497,8 +3515,11 @@ The token alone gives no access to projects. Review and
 [grant the required roles](#manage-roles-integration-branch) separately.
 
 A publication failure can leave the process running but unable to serve
-protected reads or writes (`security_fence_pending`). Freeing space does
-not clear that state. Restart after correcting the storage problem. A
+protected reads or writes; requests get `503` `database_unavailable`. If only
+space was missing, the process goes on by itself
+[after you free some](#after-an-unclean-stop-or-a-storage-failure). After any
+other storage fault (`outOfSpace: false` in the line `security_fence.latched`),
+correct the storage problem and restart. A
 failed confirmation can leave an uncertain answer even when SQLite
 committed the change. The next process checks what actually survived.
 

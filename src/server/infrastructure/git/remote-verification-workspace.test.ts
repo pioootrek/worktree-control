@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { GitCommandAdmission, type GitCommandPriority, SystemGitWorktreeReader } from "@/server/git-worktrees";
-import { SystemRemoteVerificationWorkspacePreparer } from "./remote-verification-workspace";
+import { PreparationSession } from "@/server/modules/verification";
+import { SystemRemoteVerificationWorkspacePreparer, type WorkspaceCommandFailure } from "./remote-verification-workspace";
 
 const directories: string[] = [];
 
@@ -102,6 +103,36 @@ describe("SystemRemoteVerificationWorkspacePreparer", () => {
     await preparer.cleanup(recreated);
     expect(existsSync(workspace.path)).toBe(false);
     expect(readFileSync(join(setup.workspaceRoot, "unrelated.txt"), "utf8")).toBe("keep\n");
+  });
+
+  it("names the failed step of the source repository for this machine's log, without a path", async () => {
+    const setup = fixture();
+    const failures: WorkspaceCommandFailure[] = [];
+    const preparer = new SystemRemoteVerificationWorkspacePreparer(setup.workspaceRoot, new GitCommandAdmission(), failure => {
+      failures.push(failure);
+      throw new Error("the log is unavailable");
+    });
+    const prepare = async (requestId: string, commitSha: string) => {
+      const preparation = new PreparationSession(60_000);
+      try {
+        return await preparer.prepare({ requestId, projectId: "broker-project", repositoryPath: setup.worker, sourceRemote: "origin", commitSha,
+          preparation, environment: { PATH: process.env.PATH ?? "", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
+      } finally { preparation.close(); }
+    };
+    const failed = { code: "source_command_failed", message: "source_command_failed" };
+    const line = { projectId: "broker-project", repository: "source", exitCode: 128 };
+    await preparer.cleanup(await prepare("request-good", setup.remoteOnlyCommit));
+    expect(failures).toEqual([]);
+
+    await expect(prepare("request-absent", "f".repeat(40))).rejects.toMatchObject(failed);
+    // As a power loss left it: the clone's own files hold nothing.
+    writeFileSync(join(setup.worker, ".git", "HEAD"), "");
+    await expect(prepare("request-broken", setup.remoteOnlyCommit)).rejects.toMatchObject(failed);
+    expect(failures).toEqual([
+      { ...line, attemptId: "request-absent", step: "find_commit" },
+      { ...line, attemptId: "request-broken", step: "open_source" },
+    ]);
+    expect(JSON.stringify(failures)).not.toContain(setup.root);
   });
 
   it("reclaims an orphaned request workspace before retrying preparation", async () => {

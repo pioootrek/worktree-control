@@ -102,6 +102,8 @@ export interface RemoteVerificationStore {
 
 export interface PrepareRemoteVerificationWorkspaceInput {
   requestId: string;
+  /** The broker's project, only to name it in the worker's own log. */
+  projectId?: string;
   repositoryPath: string;
   sourceRemote: string;
   commitSha: string;
