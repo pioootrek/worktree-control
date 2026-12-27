@@ -1,6 +1,6 @@
 ---
 audience: "people running Worktree Control and choosing how callers authenticate"
-last_reviewed: "2026-12-24"
+last_reviewed: "2026-12-27"
 source_of_truth: "authentication modes, identities, optional account mode and protected recovery for the 0.2.0 release candidate"
 status: "active"
 ---
@@ -28,6 +28,8 @@ membership commands no longer apply on the integration branch. See the
 For browser and CLI changes, see
 [project and identity reads](#replace-old-browser-and-cli-reads-integration-branch)
 and [Knowledge content](#use-knowledge-content-integration-branch).
+If an MCP client is configured with `/mcp`, start with
+[Move MCP clients from `/mcp`](#move-mcp-clients-from-mcp-integration-branch).
 
 ## Describe local authority (integration branch)
 
@@ -246,14 +248,14 @@ deadline to one hour from now, up to eight hours from initialization.
 After expiry, initialize again. If a write lost its reply, check the
 outcome before deciding whether to submit another write.
 
-The two MCP endpoints share 64 places, with up to 32 per account in
+MCP sessions share 64 places, with up to 32 per account in
 account mode. In token and open modes, all callers share one installation
 allowance of 32. Initialization also has a burst limit of eight per owner
 and sixteen overall. The controller restores one attempt every ten seconds
 per owner and one every five seconds overall. Follow `Retry-After` on
 refusal. A closed or revoked session can still occupy a place while its
-last request finishes. The [diagnostic list](mcp-diagnostics.md) covers
-only the older endpoint.
+last request finishes. [MCP diagnostics](mcp-diagnostics.md#shared-mcp-capacity)
+show how many places are taken.
 
 The following raw requests demonstrate that listing tools and describing
 authority also work without presenting the handle. They discard the
@@ -520,13 +522,12 @@ whose answer was lost.
 
 ### Project resources on MCP (integration branch)
 
-Point the MCP client at `/mcp/operations` for identity and project reads. The
-old `/mcp` catalogue no longer includes `get_identity`, `list_projects`,
-`get_project_status`, `get_project_status_compact` or `list_worktrees`. Use
-`session_describe` for authority and `project_list` for discovery. Both
-status tools become `project_status`, with `compact: true` for the shorter
-view. Use `project_worktrees` for worktree discovery. The three project
-resource addresses also moved to the operations endpoint.
+Point the MCP client at `/mcp/operations` for identity and project reads.
+Use `session_describe` for authority and `project_list` for discovery. They
+replace `get_identity` and `list_projects`. `get_project_status` and
+`get_project_status_compact` become `project_status`, with `compact: true`
+for the shorter view. `project_worktrees` replaces `list_worktrees`. The
+three project resources are served on the same endpoint.
 
 **Scoped agents in token mode lose project discovery.** In this mode
 `/mcp/operations` accepts only the installation token. It rejects a scoped
@@ -554,10 +555,8 @@ cursor from `project_list` back to that tool. The resource URI takes no
 query parameters. A registration with a null project ID has no individual
 resource URI.
 
-Test runs, capacity and the test queue still use the original `/mcp`
-session. Its `projectId` argument for a managed server takes the
-**registration ID**. For a registration without a parent, full authority can
-use `test_preset_list` on the operations endpoint to identify worktree paths.
+For a registration without a parent, full authority can use
+`test_preset_list` to identify worktree paths.
 
 ### Reserve and operate a server (integration branch)
 
@@ -817,7 +816,7 @@ A change to a registration beyond the first page also changes the cursor,
 even when the first page looks identical.
 
 To wait for a test run, use [`test_run_wait`](#run-tests-integration-branch).
-The old `wait_for_status_change` tool is gone from `/mcp`.
+The released `wait_for_status_change` tool has no counterpart of that name.
 
 ### Run tests (integration branch)
 
@@ -957,9 +956,6 @@ printf '%s' '{"enabled":true,"limit":2}' |
 | `/api/projects/<id>/storage/…` and `/api/projects/<id>/godot-web…` | `storage.refresh`, `storage.cache_delete`, `godot_web.*` |
 | `worktree-control mcp diagnostics` | `system diagnostics.mcp` |
 | `worktree-control project godot-web` and `project rebuild-web` | `system godot_web.configure` and `system godot_web.rebuild` |
-
-An installation connected to `/mcp` finds no tools there any more. Connect it
-to `/mcp/operations`.
 
 ### Replace old browser and CLI reads (integration branch)
 
@@ -1137,7 +1133,8 @@ For files and capacity, use the same entry points with `attachments`,
 `create_attachment`. For example, to check capacity from the CLI, run
 `worktree-control knowledge attachment_policy --json '{"projectId":"example"}'`.
 
-Move content and attachment clients off `/api/knowledge` and the old `/mcp` catalogue.
+Move content and attachment clients off `/api/knowledge` and
+[the `/mcp` address](#move-mcp-clients-from-mcp-integration-branch).
 Reconcile any write whose result you lost before switching. The new
 operations cannot replay a write from the old idempotency table. Pass
 an optional key as the HTTP `Idempotency-Key` header, the MCP
@@ -1475,10 +1472,9 @@ agent's roles unchanged.
 
 **Before switching modes**, revoke any token you want to retire.
 An account token works only in `better-auth`. Restarting in `token` mode
-blocks it on the older HTTP and MCP endpoints too. Switching modes does
+blocks it on MCP and the older HTTP endpoints too. Switching modes does
 not revoke the credential. If you return to `better-auth`, an unexpired,
-unrevoked token can work again. The isolated `sandbox` command creates a
-separate temporary credential for use inside its own installation.
+unrevoked token can work again.
 
 Use the agent's account ID from `account get`. Choose a private terminal
 where stdout is neither logged nor recorded.
@@ -1680,6 +1676,76 @@ Creating a human or holding the controller lock does not supply that proof.
 needs an owner session: the operator that holds the lock of the stopped
 controller runs it.
 
+## Move MCP clients from `/mcp` (integration branch)
+
+Released versions serve MCP at `/mcp`. The integration build serves it only
+at `/mcp/operations`, on the same host and port. Change the address in every
+client before or right after the upgrade.
+
+### What an old client sees
+
+Every request to `/mcp` or `/mcp/`, with or without a query string, gets
+`410 Gone` and this JSON-RPC error:
+
+```json
+{"jsonrpc":"2.0","error":{"code":-32000,"message":"The MCP address /mcp was removed. Use /mcp/operations on the same host and port."},"id":null}
+```
+
+The method and the credential make no difference, because the controller
+answers before authentication. Other unknown paths get `404`.
+
+Many clients show only "410 Gone". The controller therefore counts these
+requests and writes `mcp.removed_address_requested` to its log, at most once
+in ten minutes. The log line holds the count and nothing from the request.
+The **System** view shows a warning with the same count, and
+[`diagnostics.mcp`](mcp-diagnostics.md#integration-branch) returns it as
+`removedAddressRequests`. The count starts again when the controller restarts.
+
+### Change the client
+
+Set the address to `http://127.0.0.1:47832/mcp/operations`, or use your own
+`--mcp-port`. `worktree-control config mcp` prints the address and the header
+for the current mode. The credential depends on the mode.
+
+| Mode | What the client sends |
+| --- | --- |
+| `token` | The installation token. A scoped `wts_` agent token is refused with `credential_not_accepted_here`. |
+| `better-auth` | The agent's own [account token](#manage-agent-tokens-integration-branch). Grant the agent a [project role](#manage-roles-integration-branch). |
+| `open` | Nothing. Remove the `Authorization` header, or the request is refused with `credential_in_open_mode`. |
+| `legacy` | No MCP endpoint serves this mode. Select another mode with `auth mode set`, after `auth token generate` for `token`, and restart. |
+
+The [explicit upgrade](#the-explicit-upgrade-unreleased-integration-build)
+revokes earlier agent tokens and releases claims. In `better-auth`, issue new
+agent tokens and claim again.
+
+Tool names differ on the new address. See the replacements for
+[project reads](#project-resources-on-mcp-integration-branch),
+[claims and server control](#reserve-and-operate-a-server-integration-branch),
+[test runs](#run-tests-integration-branch) and
+[storage, capacity and logs](#storage-capacity-logs-and-godot-web-integration-branch).
+
+The controller no longer creates, reads or prints the `mcp-token` file. An
+existing file stays in the data directory and opens nothing.
+
+### Installed services and old MCP options
+
+Releases from `0.1.1` accept seven session options:
+`--mcp-claim-renewal-idle-minutes`, `--mcp-session-idle-minutes`,
+`--mcp-open-session-idle-minutes`, `--mcp-reconnect-grace-seconds`,
+`--mcp-drain-seconds`, `--mcp-max-sessions` and
+`--mcp-max-sessions-per-credential`. On the integration build they have no
+effect.
+
+- `start` still accepts them, each with a value, and prints a warning that
+  names them. A service definition that carries them keeps starting.
+- `service install` refuses any of them typed on the command line. It drops
+  the ones it finds in the installed definition and lists each as a changed
+  setting. Preview with `--print`. An installed definition changes only with
+  `service install --refresh`. Migrating a legacy `worktree-switcher` service
+  also needs `--yes`.
+
+A [test sandbox](test-sandbox.md) suite also has to follow the new descriptor.
+
 ## What this release provides
 
 Implemented in `0.2.0`:
@@ -1720,7 +1786,7 @@ Scoped agent tokens from `identity` commands work in `legacy`, `token` and
 `better-auth` modes. Owner sessions work in `legacy` and `token` modes; in
 account mode they authorize only protected local administration over the
 private socket. `legacy` is upgrade compatibility only and cannot be selected
-again.
+again. On the integration branch, `legacy` mode has no MCP endpoint.
 
 ### How a mode is selected
 
@@ -1878,14 +1944,15 @@ credential, and scoped agent tokens keep their grants.
    `worktree-control auth token generate`. Token mode cannot be selected
    without it.
 3. Select the next-start mode: `worktree-control auth mode set token`.
-   Pairing and `mcp-token` keep working in the running legacy boot.
+   Pairing keeps working in the running legacy boot, and so does `mcp-token`
+   in released versions.
 4. Restart explicitly with `worktree-control service restart`. The new boot
    applies token mode and stops accepting pairing and `mcp-token`. Sign in to
    the dashboard with the token in each browser.
 5. Replace the bearer token in installation MCP clients with the installation
    token. In the 0.2.0 release candidate, agents keep their scoped `wts_`
-   tokens. For the integration branch, see the
-   [limits on agent discovery](#project-resources-on-mcp-integration-branch).
+   tokens. For the integration branch, see
+   [Move MCP clients from `/mcp`](#move-mcp-clients-from-mcp-integration-branch).
 6. Export `WORKTREE_CONTROL_TOKEN` where you run online CLI commands.
 
 If a client still fails, run `auth status` to confirm the mode and the token
@@ -3405,8 +3472,7 @@ the detailed test boundaries.
 and refuses every request until it can:
 
 - HTTP and MCP answer `503` with `database_unavailable`, and with
-  `Retry-After: 1` when repeating the request is safe. A call inside an open
-  session of the older `/mcp` endpoint gets an MCP error with the same reason. A
+  `Retry-After: 1` when repeating the request is safe. A
   valid credential is never called invalid because of it, so do not replace
   tokens; sessions stay.
 - The dashboard still opens. It says that the controller cannot use its data now

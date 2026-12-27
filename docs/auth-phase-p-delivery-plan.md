@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of auth unification"
-last_reviewed: "2026-12-25"
+last_reviewed: "2026-12-27"
 source_of_truth: "P(b) D3 delivery plan implementing the owner-accepted order of revision 5"
 status: "reference"
 ---
@@ -647,7 +647,7 @@ deletes them, so D3-11 adds no code. The design, for the owner to decide:
 
 | Old path / unfinished obligation | Why it remains | Deleting or resolving step |
 | --- | --- | --- |
-| Legacy `/mcp` in `mcp-runtime.ts` | D3-12 removed its last tools, remote verification for principals. No caller finds a tool or resource | E removes the empty router and F removes legacy mode |
+| Legacy `/mcp` in `mcp-runtime.ts` | Closed in slice E: the runtime, its session governor and its place holder in the shared budget are deleted. `/mcp` answers 410 and the listener serves only `/mcp/operations` | F removes legacy mode |
 | Internal `IdentityService.describeIdentity` calls | Closed: D3-12 removed `remote-verification-controller.ts`, their last caller | None. D3-10a removed `UserSchedules.authorize`. D3-1a retired owner sessions and preserved historical author IDs |
 | Sensitive output field allowlists (D5) and source-reading residues (D8) | different application resources and awaited effects | each affected family, with exact DTO and await-site assertions |
 

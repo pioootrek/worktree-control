@@ -28,7 +28,7 @@ The sidebar lists the views your session may use.
 | **DEV vault** | Keep development credentials of one registration: read, copy, change and compare its entries. See the [Vault guide](dev-environment-vault.md#use-the-dashboard) | `g` `v` |
 | **Exports** | Set up regular exports of project discussions, read and download their files. See [Exports](#exports) | `g` `e` |
 | **Installation backups** | See whether the installation is backed up, make a backup and restore one. See [Installation backups](#installation-backups) | `g` `b` |
-| **System** | Check the server limit, MCP sessions and the test queue | `g` `s` |
+| **System** | Check the server limit, agent connections (MCP) and the test queue | `g` `s` |
 | **Accounts** | See accounts. A signed-in administrator can also change them | `g` `u` |
 | **Roles** | Grant and revoke project roles. Accounts only | `g` `o` |
 

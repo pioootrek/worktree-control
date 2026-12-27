@@ -1,6 +1,6 @@
 ---
 audience: "contributors implementing the controller and user interface"
-last_reviewed: "2026-12-24"
+last_reviewed: "2026-12-27"
 source_of_truth: "runtime, persistence, configuration, and distribution decisions"
 status: "active"
 ---
@@ -1908,9 +1908,8 @@ An authentication generation change invalidates sessions in the transaction
 that saves the policy.
 
 The [shared MCP budget](mcp-diagnostics.md#shared-mcp-capacity) combines
-live bindings with in-memory reservations, legacy sessions and unfinished
-requests on retired bindings. Admission and diagnostics enumerate these
-places the same way. The diagnostic read takes one bounded inventory under
+live bindings with in-memory reservations and unfinished requests on retired
+bindings. Admission and diagnostics enumerate these places the same way. The diagnostic read takes one bounded inventory under
 database admission. It leaves expired rows and revocation checks to the
 normal lifecycle. The controller returns counts without exposing the
 inventory. A restart recovers the live bindings from SQLite and starts
@@ -2120,17 +2119,18 @@ leave `last_used_at` untouched. Historical principal and credential rows
 remain available for attribution.
 
 Account credentials remain bound to `better-auth` on the older transports
-too. The isolated sandbox runs in token mode and creates a temporary
-agent with its own Knowledge grant. The sandbox issuer and the token-mode
-agent check use a separate SHA-256 input domain. The verifier selects one
-domain from the active mode and credential kind. It never tries the other
-domain after a failed comparison. Changing the configured next-start mode
-does not change authentication in a running controller.
+too. In token mode the agent check hashes the token in a SHA-256 input
+domain of its own, so an account token is refused there. The verifier selects
+one domain from the active mode and credential kind. It never tries the other
+domain after a failed comparison. No production path stores a verifier of the
+token-mode domain, because the sandbox creates no agent. Changing the
+configured next-start mode does not change authentication in a running
+controller.
 
 When checking a queued action in token mode, a credential ID alone
-cannot establish that the agent authenticated with a sandbox token.
+cannot establish that the agent authenticated in that domain.
 The identity service checks the stored verifier against a bounded
-in-memory record of successful sandbox authentications. After a restart
+in-memory record of successful authentications. After a restart
 or eviction, the agent must present the token again. Each check still
 requires an active principal and a current credential.
 
