@@ -94,7 +94,7 @@ function refuseLiveOwner(path: string): void {
   }
   // Earlier releases did not synchronize the lock: after a loss of power it can be there without its content.
   // Nothing that ran before this boot still owns anything.
-  if (/^\0*$/.test(readFileSync(path, "utf8")) && stat.mtimeMs < Date.now() - uptime() * 1000) return;
+  if (/^\0*$/.test(readFileSync(path, "utf8")) && stat.mtimeMs < bootTime()) return;
   throw new Error("Ownership lock is incomplete or unrecognized. Inspect it before removal.");
 }
 
@@ -107,9 +107,14 @@ function ownerAlive(record: LockRecord): boolean {
       if (startTicks !== null) return startTicks === there.startTicks;
     }
   }
-  // Outside Linux, a record with this PID from before this process is the lock of its dead predecessor.
-  if (!here && record.pid === process.pid && Date.parse(record.startedAt) < performance.timeOrigin) return false;
+  // This PID in a record from before this process is a dead predecessor's. On Linux only one from before this boot:
+  // since then it can also be the live owner in another PID namespace, such as a container with the same data.
+  if (!there && record.pid === process.pid && Date.parse(record.startedAt) < (here ? bootTime() : performance.timeOrigin)) return false;
   return processExists(record.pid);
+}
+
+function bootTime(): number {
+  return Date.now() - uptime() * 1000;
 }
 
 function ownIdentity(): ProcessIdentity | null {

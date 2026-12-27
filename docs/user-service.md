@@ -491,12 +491,15 @@ Ownership lock is incomplete or unrecognized. Inspect it before removal.
 ```
 
 Version 0.2.0 and earlier can leave an empty lock when the power fails shortly
-after a start, and can take an unrelated process that got the old PID for a
-running controller. Later versions recognize both on Linux and start; on macOS
-they recognize the empty lock and their own PID. Otherwise, make sure that no
-controller runs, stop the service, and remove `controller.lock` from the state
-directory and `state.sqlite3.owner.lock` from the data directory. Leave the
-database and all other files in place, and start again.
+after a start. They can also take an unrelated process that got the old PID for
+a running controller: `Worktree Control is already running (PID …)`. Later
+versions start over an empty lock, and over one that names their own PID, when
+it is from before the last boot. On Linux their own locks cannot be mistaken for
+another process. A lock of 0.2.0, or any lock on macOS, whose PID belongs to an
+unrelated process still needs you once. Make sure that no controller
+runs, stop the service, and remove `controller.lock` from the state directory
+and `state.sqlite3.owner.lock` from the data directory. Leave the database and
+all other files in place, and start again.
 
 ### The service is installed but does not start
 

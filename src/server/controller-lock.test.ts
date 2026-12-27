@@ -94,6 +94,15 @@ describe("acquireControllerLock", () => {
       }
     });
 
+    it("does not keep the lock of an earlier release from before this boot when this process got its PID", () => {
+      const { path } = place(), earlierRelease = { pid: process.pid, token: "another", startedAt: new Date(0).toISOString() };
+      writeFileSync(path, JSON.stringify(earlierRelease));
+      acquireControllerLock(path).release();
+      // Another process with the PID can be the owner itself, whose clock was wrong when it started.
+      writeFileSync(path, JSON.stringify({ ...earlierRelease, pid: process.ppid }));
+      expect(() => acquireControllerLock(path)).toThrow(`PID ${process.ppid}`);
+    });
+
     it("is believed where nothing proves the opposite", () => {
       const { path } = place(), record = recorded(path);
       const { process: identity, ...earlierRelease } = record;
