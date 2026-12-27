@@ -2146,8 +2146,8 @@ schemas of these DTOs.
 Existing credential and browser boundary refusals take precedence. A
 provider session reaching an unknown route gets 401 `invalid_credential`.
 Otherwise the API answers 404 `not_found`, as it does for every unknown path
-under `/api/`: the same body for every method and caller, without reading the
-credential, the request body or the database. An answer on an unknown path
+under `/api/`: the same body whatever the method, without checking a
+credential or reading the request body or the database. An answer on an unknown path
 therefore says nothing about a credential. Ask `session.describe` for that.
 D3-3b also retires `/api/identity/admin` in favour of `project.create`.
 

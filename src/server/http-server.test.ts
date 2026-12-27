@@ -127,6 +127,15 @@ describe("controller access boundary", () => {
     expect(await (await fetch(`${f.base}/api/auth/status`)).json()).toEqual({ mode: "legacy", loginAvailable: false });
   });
 
+  it("has no MCP address: with a provider cookie or without one it is a file nobody has", async () => {
+    const f = await fixture();
+    for (const path of ["/mcp", "/mcp/operations"]) for (const headers of [{}, { Cookie: COOKIE }]) {
+      const missing = await fetch(`${f.base}${path}`, { headers });
+      expect([missing.status, await missing.text()], path).toEqual([404, "Not found"]);
+      expect((await fetch(`${f.base}${path}`, { method: "POST", headers, body: "{}" })).status, path).toBe(405);
+    }
+  });
+
   it("allows the inline bootstrap scripts required by a static Next.js export", async () => {
     const { base } = await fixture();
     const response = await fetch(base);

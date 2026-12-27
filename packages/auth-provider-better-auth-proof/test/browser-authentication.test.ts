@@ -49,7 +49,7 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
       expect(await f.client().call(RETIRED_KNOWLEDGE_ROUTE, { body: retired[0], cookie: "__Secure-wtc.session_token=forged-fixture" }))
         .toMatchObject({ status: 401, body: { code: "invalid_credential" } });
       expect(await client.call("/api/auth/status", { method: "GET" })).toMatchObject({ status: 200, body: { mode: "open", loginAvailable: true } });
-      for (const path of ["/api/dashboard", "/api/projects/x/reservation", "/api/projects/x/start", "/api/config", "/api/identity", "/api/identity/admin", "/api/dev-vault", "/api/backups", "/api/user-backups", "/api/downloads/secret", "/api/events", "/mcp"]) {
+      for (const path of ["/api/dashboard", "/api/projects/x/reservation", "/api/projects/x/start", "/api/config", "/api/identity", "/api/identity/admin", "/api/dev-vault", "/api/backups", "/api/user-backups", "/api/downloads/secret", "/api/events"]) {
         expect(await client.call(path, { body: {} })).toMatchObject({ status: 401, body: { code: "invalid_credential" } });
       }
       const native = readCommitted(f.path, db => db.prepare('SELECT token FROM authentication_ba_session LIMIT 1').get() as { token: string });

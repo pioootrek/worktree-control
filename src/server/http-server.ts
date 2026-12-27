@@ -72,9 +72,6 @@ export function createControllerServer(options: {
         authenticationJson(response, 400, { code: "invalid_request" }); return;
       }
       const api = (request.url ?? "").startsWith("/api/");
-      if ((request.url ?? "").startsWith("/mcp") && hasProviderCookie(request)) {
-        authenticationJson(response, 401, { code: "invalid_credential" }); return;
-      }
       if (api && options.authentication?.mode() === "better-auth"
         && (request.headers[CONTROLLER_TOKEN_HEADER.toLowerCase()] !== undefined || request.headers[LEGACY_CONTROLLER_TOKEN_HEADER.toLowerCase()] !== undefined
           || bearerToken(request)?.startsWith("wsi_") || (hasProviderCookie(request) && request.headers.authorization !== undefined))) {
@@ -89,8 +86,9 @@ export function createControllerServer(options: {
       }
       // The parsed path alone decides, whatever the Host header says, so another spelling of an API path is one too.
       const { pathname } = new URL(request.url ?? "/", "http://controller.invalid");
-      // Every API path is answered above or does not exist. The answer is the same for every method and caller:
-      // it reads no credential, no body and no database, so it says nothing about any of them.
+      // Every API path is answered above or does not exist. A provider cookie, and in better-auth mode a credential
+      // of another mode, is refused above by its shape alone. Everything else gets this one answer, whatever the method:
+      // it checks no credential and reads no body and no database, so it says nothing about any of them.
       if (pathname.startsWith("/api/")) { authenticationJson(response, 404, { code: "not_found" }); return; }
       // The dashboard's files come from the package alone. They need no database, so
       // the page opens, and says what is wrong, also while the installation cannot use its data.
