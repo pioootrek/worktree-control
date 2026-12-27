@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { accessSync, constants, lstatSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import type { RemoteDependencySetupPolicy } from "@/server/modules/remote-verification";
+import { remoteDependencySetupSchema, type RemoteDependencySetupPolicy } from "@/server/modules/remote-verification";
 import type { RemoteFailureCode } from "@/shared/contracts/remote-setup-failures";
 import { directoryFaults, linuxRecoveryIdentity, overlap, within, type DirectoryFault, type LinuxRecoveryIdentity } from "./remote-worker-recovery";
 
@@ -65,19 +65,26 @@ function workspaceProblems(root: string): Found[] {
 
 function cloneProblems(path: string, input: WorkerSetupInput): Found[] {
   const clone = command(`(umask 022 && git clone REPOSITORY_ADDRESS ${quoted(path)})`);
-  let cache: string;
-  try { cache = realpathSync(path); } catch { return [{ code: "worker_clone_missing", path, correction: clone }]; }
-  try {
-    // A linked worktree has a .git file, and its objects belong to somebody's checkout.
-    if (!lstatSync(join(cache, ".git")).isDirectory()) return [{ code: "independent_source_cache_required", path, correction: null }];
-  } catch { return [{ code: "worker_clone_missing", path, correction: clone }]; }
+  // Its place is judged before a clone is offered there: a missing one would only be refused after it was made.
+  const cache = placeOf(path);
   for (const { repositoryPath } of input.projects) {
     const repository = resolve(repositoryPath);
     const places = [repository, ...(reachable(repository) ? [realpathSync(repository)] : [])];
     if (within(repository, resolve(path)) || places.some(place => within(place, cache))) return [{ code: "independent_source_cache_required", path, correction: null }];
   }
   if (overlap(input.workspaceRoot, cache)) return [{ code: "worker_paths_overlap", path, correction: null }];
+  try {
+    // A linked worktree has a .git file, and its objects belong to somebody's checkout.
+    if (!lstatSync(join(cache, ".git")).isDirectory()) return [{ code: "independent_source_cache_required", path, correction: null }];
+  } catch { return [{ code: "worker_clone_missing", path, correction: clone }]; }
   return directoryProblems(cache, "worker_clone_unsafe");
+}
+/** Where a path leads after links, also when its last parts do not exist yet. */
+function placeOf(path: string): string {
+  const absolute = resolve(path);
+  let existing = absolute;
+  while (!reachable(existing) && existing !== dirname(existing)) existing = dirname(existing);
+  return join(realpathSync(existing), absolute.slice(existing.length));
 }
 
 function projectProblems(mapping: WorkerSetupMapping, input: WorkerSetupInput): Found[] {
@@ -147,7 +154,9 @@ function toolProblems({ nodeExecutable, nodeVersion, pnpmEntryPoint, pnpmVersion
   if (!node) return found;
   const nodeFound = version(["--version"])?.replace(/^v/, "") ?? null;
   if (nodeFound === null) return [...found, { code: "worker_node_unavailable", path: nodeExecutable, correction: { use: process.execPath } }];
-  if (nodeFound !== nodeVersion) found.push({ code: "worker_node_mismatch", path: nodeExecutable, correction: { use: nodeFound } });
+  // A version the configuration does not accept is no correction. This process runs on one that it does.
+  const accepted = remoteDependencySetupSchema.shape.nodeVersion.safeParse(nodeFound).success;
+  if (nodeFound !== nodeVersion) found.push({ code: "worker_node_mismatch", path: nodeExecutable, correction: { use: accepted ? nodeFound : process.execPath } });
   if (!pnpm) return found;
   const pnpmFound = version([pnpm, "--version"]);
   if (pnpmFound === null) found.push({ code: "worker_pnpm_unavailable", path: pnpmEntryPoint, correction: null });

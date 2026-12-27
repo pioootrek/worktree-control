@@ -3,7 +3,7 @@ import type { GitCommandAdmission, GitWorktreeReader } from "@/server/git-worktr
 import type { AuthenticationMode } from "@/server/modules/authentication";
 import type { LogWriter } from "@/server/log-writer";
 import type { ProjectLifecycle } from "@/server/modules/lifecycle";
-import { RemoteVerificationWorker, type RemoteWorkerExchangeEvent, type WorkerRecoveryService } from "@/server/modules/remote-verification";
+import { owesReports, RemoteVerificationWorker, type RemoteWorkerExchangeEvent, type WorkerRecoveryService } from "@/server/modules/remote-verification";
 import { nothingRuns, tokenFileProblem, SystemRemoteVerificationWorkspacePreparer, SystemRemoteWorkerExecution, workerSetupProblems, type WorkerSetupFailure, type WorkerSetupProblem } from "@/server/infrastructure/git";
 import type { SqliteStateStore } from "@/server/sqlite-store";
 import { ProjectTestCommandResolver } from "@/server/test-command";
@@ -62,15 +62,18 @@ export function createRemoteVerificationRuntime(config: RemoteVerificationConfig
   catch {
     const problem = tokenFileProblem(workerConfig!.tokenFile!);
     logProblem(logs, { ...problem });
-    throw new Error(workerSetupReport(workerConfig!.workerId, [problem], true));
+    throw new Error(workerSetupReport(workerConfig!.workerId, [problem], "refused"));
   }
+  let deliversOnly = false;
   if (workerConfig) {
     const problems = (dependencies.inspect ?? (({ workspaceRoot, mappings }) => workerSetupProblems({ workspaceRoot, mappings, projects: store.listProjects(), databasePath })))(workerConfig);
     for (const problem of problems) logProblem(logs, { ...problem });
-    // A broker in the same process serves others, so only a machine that is nothing but a worker stays down.
-    const refuse = !config.listener && nothingRuns(problems, workerConfig.mappings);
-    if (refuse) throw new Error(workerSetupReport(workerConfig.workerId, problems, true));
-    if (problems.length) report(workerSetupReport(workerConfig.workerId, problems, false));
+    // A broker in the same process serves others, so only a machine that is nothing but a worker stays down. One with
+    // saved results still sends them: that needs neither a clone nor a tool.
+    const useless = !config.listener && nothingRuns(problems, workerConfig.mappings);
+    deliversOnly = useless && owesReports(store.remoteConnection.receipts(), workerConfig.workerId);
+    if (useless && !deliversOnly) throw new Error(workerSetupReport(workerConfig.workerId, problems, "refused"));
+    if (problems.length) report(workerSetupReport(workerConfig.workerId, problems, deliversOnly ? "delivers" : "partial"));
   }
   const worker = workerConfig ? new RemoteVerificationWorker(workerConfig.workerId, store.remoteConnection, jobs, id => store.getTestRun(id),
     new SystemRemoteWorkerExecution(workerConfig.workerId, workerConfig.mappings, store, lifecycle, git, new ProjectTestCommandResolver(),
@@ -81,7 +84,7 @@ export function createRemoteVerificationRuntime(config: RemoteVerificationConfig
       logExchange(logs, event);
       const text = workerExchangeReport(workerConfig, event);
       if (text) report(text);
-    }) : null;
+    }, deliversOnly) : null;
   return {
     listenerOpen: () => listener?.server.listening === true,
     stopOperations: () => listener?.stopOperations(),

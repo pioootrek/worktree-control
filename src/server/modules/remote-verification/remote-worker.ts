@@ -102,6 +102,8 @@ export class RemoteVerificationWorker {
     private readonly admission: DatabaseAdmission = directAdmission,
     private readonly now: () => number = () => performance.now(),
     private readonly observe: (event: RemoteWorkerExchangeEvent) => void = () => undefined,
+    /** This machine can run no test now: it asks for none, so requests wait at the broker, and sends the reports it has saved. */
+    private readonly deliversOnly = false,
   ) {
     const savedReceipts = connection.receipts();
     if (hasUnconfirmedRemoteExecution(savedReceipts, run, reconciled)) jobs.blockAdmission("remote_execution_cleanup_unconfirmed");
@@ -146,13 +148,13 @@ export class RemoteVerificationWorker {
       }
     });
     if (this.now() < this.pausedUntil) return;
-    const poll = await this.transport.poll().catch((error: unknown) => {
+    const poll = this.deliversOnly ? { cancellations: [], assignments: [] } : await this.transport.poll().catch((error: unknown) => {
       this.follow(exchangeFailure(error));
       const seconds = refusalOf(error)?.retryAfterSeconds;
       if (seconds) this.pausedUntil = this.now() + Math.min(seconds * 1000, MAX_BACKOFF_MS);
       throw error;
     });
-    this.follow(null);
+    if (!this.deliversOnly) this.follow(null);
     for (const attemptId of poll.cancellations) {
       const receipt = await this.admitted(() => {
         const current = this.receipts.has(attemptId) ? this.connection.receipt(attemptId) : null;
@@ -195,7 +197,9 @@ export class RemoteVerificationWorker {
         uploads++;
         try {
           await this.transport.report(report);
+          if (this.deliversOnly) this.follow(null);
         } catch (error) {
+          if (this.deliversOnly) this.follow(exchangeFailure(error));
           // Keep rejected evidence immutable and ordered, but retry other attempts too.
           this.postpone(report.attemptId, error);
           failure ??= error;
@@ -361,6 +365,12 @@ export class RemoteVerificationWorker {
 }
 
 export function fingerprint(value: unknown): string { return createHash("sha256").update(JSON.stringify(value)).digest("hex"); }
+
+/** Whether a worker still has something to tell its broker: a report without an answer, or an attempt whose end it has yet to report. */
+export function owesReports(receipts: readonly WorkerReceiptSummary[], workerId: string): boolean {
+  return receipts.some(({ assignment, acknowledgedSequence, reportCount, lastPhase }) =>
+    assignment.workerId === workerId && (acknowledgedSequence < reportCount || !lastPhase || !settled.has(lastPhase)));
+}
 
 /** The receipt itself says that no process was started for it, and nothing in it contradicts that. */
 function neverStarted(receipt: WorkerReceiptSummary): boolean {

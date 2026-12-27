@@ -438,10 +438,12 @@ directory, the workspace root, every source clone and registration, and with
 `dependencySetup` the Node and pnpm files and their versions. It prints each
 problem with the path and the command that corrects it, and writes the same to
 `logs/controller.log`. If no mapping could run a test, the controller does not
-start. If some can, it starts, and requests for the others fail with the same
-code. A controller that is also a broker always starts. The worker protocol
-carries no such state, so the broker shows a worker that did not start as one
-without contact.
+start, unless this worker still has saved results to send. Then it starts, sends
+them and asks for no test, so requests wait at the broker until the correction
+and a restart. If some mappings work, it starts, and requests for the others
+fail with the same code. A controller that is also a broker always starts. The
+worker protocol carries no such state, so the broker shows a worker that did not
+start, or only sends results, as one without contact.
 
 The controller refuses to start with an unusable credential file. It reads the
 file again for every request, so replacing its content needs no restart.

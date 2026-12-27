@@ -63,6 +63,13 @@ describe("the paths of a worker", () => {
     expect(f.found({ workspaceRoot: f.at("clones", "game", "w") })).toMatchObject([{ code: "worker_paths_overlap", projectId: "remote" }]);
   });
 
+  it("offers no clone at a place where it would be refused afterwards", () => {
+    const f = fixture();
+    symlinkSync(f.at("human"), f.at("human-alias"));
+    for (const path of [f.at("w", "game"), f.at("w")]) expect(f.clone(path), path).toEqual([{ code: "worker_paths_overlap", projectId: "remote", path, correction: null }]);
+    for (const path of [f.at("human", "new", "game"), f.at("human-alias", "game")]) expect(f.clone(path), path).toEqual([{ code: "independent_source_cache_required", projectId: "remote", path, correction: null }]);
+  });
+
   it("names an unknown or lost local project and a machine without an identity", () => {
     const f = fixture();
     expect(f.found({ projects: [] })).toEqual([{ code: "worker_project_unknown", projectId: "remote", path: null, correction: { command: "worktree-control projects list" } }]);
@@ -95,6 +102,12 @@ describe.runIf(process.platform === "linux")("the tools of a worker", () => {
   it("may be a pnpm file that only Node reads, and get nothing of this process's environment", () => {
     process.env.WTC_CHECK_SECRET = "secret";
     try { expect(tools({})).toEqual([]); } finally { delete process.env.WTC_CHECK_SECRET; }
+  });
+
+  it("offers no Node version that the configuration refuses", () => {
+    const f = fixture(), node = f.at("node");
+    writeFileSync(node, "#!/bin/sh\necho v20.19.0\n"); chmodSync(node, 0o755);
+    expect(tools({ nodeExecutable: node })).toContainEqual({ code: "worker_node_mismatch", correction: { use: process.execPath } });
   });
 
   it("are named when they are missing, open to everybody or of another version", () => {
