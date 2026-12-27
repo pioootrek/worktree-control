@@ -379,7 +379,8 @@ function statusWorkers(ports: ProjectReadPorts, project: CatalogProject, scope: 
   const accounts = scope.authority.mode === "better-auth";
   return port(() => ports.workers!(project.id), "worker_read_failed").map(worker => ({
     ...worker,
-    // Grants outlive a mode change, and an account executes in account mode alone.
+    // An account executes in account mode alone, but its grants outlive a mode change, so the mode is asked here. A stored
+    // installation needs no such question: `authorizePrincipal` gives it nothing in account mode.
     ready: project.status === "active" && (worker.accountId === null || accounts) && scope.authorizePrincipal(
       worker.accountId === null ? { kind: "installation" } : { kind: "account", accountId: worker.accountId }, WORKER_READY).allowed,
   }));
