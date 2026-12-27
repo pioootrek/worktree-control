@@ -104,7 +104,7 @@ export const CLI_HELP = [
   "                     submit and cancel take [--idempotency-key KEY]; without one, repeating an uncertain submit can start a second run",
   "                     recovery of a stopped worker as JSON, with the controller lock as authority and no credential, on Linux:",
   "                     inspect [--attempt-id ID], reconcile --attempt-id ID --operation-id ID (after a reboot of the same host);",
-  "                     start opts in with --remote-verification-config FILE",
+  "                     start opts in with --remote-verification-config FILE; the Workers view of the dashboard prints both files and every step",
   "  worker             register PROJECT_ID --worker ID --name NAME --preset ID [--preset ID ...] through the running controller: which",
   "                     worker may verify the project and with which presets; one project per call, --no-presets withdraws it.",
   "                     --account ACCOUNT_ID names the agent account the worker signs in with: required in better-auth mode, refused in",
@@ -143,7 +143,8 @@ export const CLI_HELP = [
   "The project command is removed with its last actions, godot-web and rebuild-web; use system godot_web.configure and",
   "system godot_web.rebuild. The mcp diagnostics command is removed; use system diagnostics.mcp.",
   "",
-  "Guides: README.md and docs/ in the installed package.",
+  "Guides: README.md and docs/ in the installed package; the others, such as remote workers, are at",
+  "https://github.com/pioootrek/worktree-control/tree/main/docs",
 ].join("\n");
 
 /**

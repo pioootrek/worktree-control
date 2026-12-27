@@ -257,10 +257,23 @@ and the address `192.0.2.10` as placeholders. Add your own `--data-dir` and
 
 2. Prepare an independent clone as the source cache, outside registered
    repositories. Configure a named remote there that has the commits to verify.
-   Requests cannot supply repository URLs or filesystem paths. Use owner-only
-   directories (`0700`), canonical paths without symlinks and safe parent
-   permissions.
-3. Choose a workspace root for the per-run clones.
+   Requests cannot supply repository URLs or filesystem paths.
+
+   ```bash
+   (umask 022 && git clone REPOSITORY_ADDRESS /srv/wtc-worker/sources/game)
+   ```
+
+3. Choose a workspace root for the per-run clones. It is created when missing.
+   Keep its path short: `TMPDIR` of a test is 42 characters longer
+   (`/.tmp-` and the attempt ID), and the path of a Unix socket may have 107
+   characters on Linux. `/home/dev/w` leaves a test 53 characters after
+   `TMPDIR/`, `/home/dev/worker-copies` leaves 41.
+
+   The clone, the workspace root, the data directory and every directory above
+   them must be real directories that neither the group nor others can write to,
+   unless the sticky bit is set as on `/tmp`. The umask of a stock Ubuntu user
+   is `002`, so a plain `git clone` or `mkdir` there fails this check. Correct
+   it with `chmod go-w`.
 4. Give the worker's own controller a credential. A first start in an
    interactive terminal prints its installation token. Before a start without a
    terminal, run `worktree-control auth token generate` and keep the output
@@ -370,13 +383,13 @@ uncertain.
 
 ### Configure the worker
 
-Put the credential in its file with an editor. Never pass it on a command line.
+Let the shell read the credential into its file. Never pass it on a command line.
 The file must be a regular file, not a symlink, owned by the user who runs the
 worker's controller and readable by nobody else (mode `0600`). It holds the
 token and nothing else; surrounding white space is ignored.
 
 ```bash
-install -m 600 /dev/null /srv/wtc-worker/credential
+(umask 077 && read -rs token && printf %s "$token" > /srv/wtc-worker/credential)
 ```
 
 ```json
@@ -414,8 +427,21 @@ install -m 600 /dev/null /srv/wtc-worker/credential
   (`dependency_setup_disabled`). `preparationTimeoutMs` is optional.
 
 ```bash
-worktree-control start --remote-verification-config /srv/wtc-worker/remote.json
+worktree-control start --host 127.0.0.1 --no-open --remote-verification-config /srv/wtc-worker/remote.json
 ```
+
+Without `--host 127.0.0.1` the worker machine's own dashboard listens on every
+address. A worker needs no inbound port.
+
+When it starts, the worker checks its machine: Linux with a machine ID, the data
+directory, the workspace root, every source clone and registration, and with
+`dependencySetup` the Node and pnpm files and their versions. It prints each
+problem with the path and the command that corrects it, and writes the same to
+`logs/controller.log`. If no mapping could run a test, the controller does not
+start. If some can, it starts, and requests for the others fail with the same
+code. A controller that is also a broker always starts. The worker protocol
+carries no such state, so the broker shows a worker that did not start as one
+without contact.
 
 The controller refuses to start with an unusable credential file. It reads the
 file again for every request, so replacing its content needs no restart.
@@ -462,7 +488,10 @@ does not name the preset, and with `project_archived` for an archived project.
 
 The worker's controller writes these lines to `logs/controller.log` in its state
 directory. An exchange line appears when the state changes, not on every poll.
-The codes carry no token, address or path.
+The codes carry no token, address or path, with one exception:
+`remote_verification.worker_setup_problem` names the paths of this machine and
+the command that corrects them. It stays in this file and on the terminal, and is
+never sent to the broker.
 
 | Code | Meaning | What to do |
 | --- | --- | --- |
@@ -472,6 +501,8 @@ The codes carry no token, address or path.
 | `remote_verification.worker_exchange_restored` | The broker answers again. | Nothing. |
 | `remote_verification.worker_report_refused` | The broker refused a report. The line names the attempt and the reason, once per attempt and process. | See below. |
 | `remote_verification.worker_assignment_not_accepted` | The worker did not store an assignment. The line names the attempt and the reason. | `worker_receipt_capacity_exhausted`: 1,000 receipts and none [can be replaced](#results-and-delivery). Recovery does not free a receipt; [prepare a new installation](#prepare-the-worker-installation) for this worker with new directories. Other reasons: check the worker ID and the worker's database. |
+| `remote_verification.worker_setup_problem` | Something on this machine is set up wrong, found at the start or by a test. The line has `code`, and `path` and `correction` or `cause` and `exitCode`. | Follow `correction`. |
+| `remote_verification.worker_setup_failed` | A test did not run. The line names the attempt and the reason that the result carries. | See [reasons of a failure](#reasons-of-a-failure). |
 | `test_queue.admission_blocked` | This installation runs no new tests, because it cannot confirm that an earlier execution was cleaned up. | See [offline recovery](#offline-recovery-on-linux). |
 
 | Reason of a refused poll | What to do |
@@ -640,6 +671,24 @@ delivered. Local run details remain protected from normal history pruning until
 a durable receipt outcome preserves their completion evidence. This can retain
 up to 1,000 additional run details while collection is delayed.
 
+### Reasons of a failure
+
+The `errorCode` of a result is one of a fixed list. It never holds a path, output
+or a secret. `status REQUEST_ID --text` adds a sentence that says what to correct
+and on which machine. The project's workers view lists all of them at the end of
+the setup steps. The list is
+[`remote-setup-failures.ts`](../src/shared/contracts/remote-setup-failures.ts).
+
+The code stays a free identifier in the protocol and in the database. A broker of
+an earlier build stores and answers codes it does not know, and a code of an
+earlier worker is shown as it came.
+
+A failed `pnpm install` is told apart by the last known error code that pnpm
+printed, for example `ERR_PNPM_OUTDATED_LOCKFILE` as
+`dependency_lockfile_outdated`, `ELIFECYCLE` as `dependency_script_failed` and
+`ERR_PNPM_META_FETCH_FAIL` as `dependency_registry_unreachable`. Anything else
+is `dependency_install_failed`. The output itself is not kept.
+
 ### Worker-local dependency preparation
 
 Omitting `dependencySetup` preserves the dependency-free behavior. A mapping may
@@ -653,7 +702,7 @@ override any of its values:
     "kind": "pnpm",
     "nodeExecutable": "/opt/worker-tools/node/bin/node",
     "nodeVersion": "24.15.0",
-    "pnpmEntryPoint": "/opt/worker-tools/pnpm/bin/pnpm.cjs",
+    "pnpmEntryPoint": "/opt/worker-tools/pnpm/node_modules/pnpm/bin/pnpm.mjs",
     "pnpmVersion": "11.5.2",
     "scripts": "trusted-repository"
   }
@@ -661,7 +710,10 @@ override any of its values:
 ```
 
 These are illustrative local paths, not a toolchain installer. The worker must
-already have the executable Node binary and pnpm JavaScript entry point. Node
+already have the executable Node binary and pnpm's JavaScript entry point
+`bin/pnpm.mjs`, which `npm install --prefix /opt/worker-tools/pnpm pnpm@11.5.2`
+puts in place. Node reads that file, so it has to be readable and not
+executable. A file that everybody can write to is refused. Node
 must be at least 22 and match the configured exact version; pnpm must be an
 exact version in the supported 11.1+ major-11 range and match both its reported
 version and the committed `packageManager` pin. Missing or mismatched tools fail
@@ -706,7 +758,7 @@ credentials are copied. Inline auth/token/password settings in a root `.npmrc`
 are refused.
 Trusted source-cache Git configuration and committed repository configuration
 remain executable inputs; do not put secrets in them. Setup stdout/stderr is
-not published. Only stable bounded setup error codes are retained; normal test
+not published. Only [codes of a fixed list](#reasons-of-a-failure) are retained; normal test
 output retains the existing bounded-tail contract.
 
 The attempt-owned pnpm launcher applies the same explicit store/cache, engine,
