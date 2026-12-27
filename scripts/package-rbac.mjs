@@ -17,7 +17,7 @@ import { PUBLIC_BASELINE, verifyPublicBaseline } from "./package-artifact.mjs";
 import { assertReleasePair, PROVIDER_RELEASE_FILES, shrinkwrapClosure } from "./provider-release.mjs";
 import {
   byOperation, createKnowledgeAcceptance, KNOWLEDGE_ATTACHMENT_TOOLS, KNOWLEDGE_CONTENT_TOOLS, KNOWLEDGE_FULL_AUTHORITY_TOOLS, KNOWLEDGE_MODULE_URL, KNOWLEDGE_TOOLS,
-  RETIRED_LEGACY_KNOWLEDGE, withKnowledgeOperationTools,
+  legacySessionListsNoTool, legacyToolRetired, RETIRED_LEGACY_KNOWLEDGE, withKnowledgeOperationTools,
 } from "./package-rbac-knowledge.mjs";
 const exec = promisify(execFile);
 const repository = resolve(import.meta.dirname, "..");
@@ -1873,9 +1873,9 @@ async function projectResources(label, client) {
   return { visible, uris: listed.resources.map(resource => resource.uri) };
 }
 /**
- * On /mcp, the old identity, project read, claim, runtime, test-run, system and Vault tools are unknown tools, and every former
- * resource is an unknown resource. An installation session (open or token mode) still answers its resource requests, with
- * empty lists; an agent session serves no resources.
+ * On /mcp, the old identity, project read, claim, runtime, test-run, system, Vault and remote verification tools and every former
+ * resource are gone. An installation session (open or token mode) still answers its tool and resource requests, with
+ * empty lists and unknown names; an agent session serves neither.
  */
 const REMOVED_LEGACY_TOOLS = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees",
   "claim_project", "renew_project_claim", "release_project_claim", "start_project", "restart_project", "stop_project",
@@ -1885,12 +1885,10 @@ const REMOVED_LEGACY_TOOLS = ["get_identity", "list_projects", "get_project_stat
   "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export", "dev_vault",
   "submit_remote_verification", "get_remote_verification", "get_remote_verification_logs", "cancel_remote_verification"];
 async function legacyProjectReadsRemoved(label, client, { installation }) {
-  const names = (await client.listTools()).tools.map(tool => tool.name);
+  await legacySessionListsNoTool(client, label, { installation });
   const registrationId = observe(db => db.prepare("SELECT id FROM projects ORDER BY id LIMIT 1").get())?.id ?? MISSING_TOKEN;
   for (const name of REMOVED_LEGACY_TOOLS) {
-    assert(!names.includes(name), `${label}: ${name} is no longer listed`);
-    const result = await client.callTool({ name, arguments: name === "get_identity" || name === "list_projects" ? {} : { projectId: registrationId } });
-    assert.deepEqual([result.isError, result.content], [true, [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }]], `${label}: ${name} is an unknown tool`);
+    await legacyToolRetired(client, name, name === "get_identity" || name === "list_projects" ? {} : { projectId: registrationId }, label, { installation });
   }
   const rejection = async request => { const outcome = await request().then(value => ({ value }), error => ({ error })); assert(!("value" in outcome), `${label}: a removed resource request resolved`);
     assert(outcome.error instanceof operationsSdk.McpError, `${label}: a removed resource request rejects with an MCP error`); return outcome.error; };
@@ -1911,7 +1909,7 @@ async function legacyProjectReadsRemoved(label, client, { installation }) {
       assert.deepEqual([error.code, error.message], [-32601, "MCP error -32601: Method not found"], `${label}: the session serves no resources`);
     }
   }
-  legacyReadEvidence.push({ label, removedTools: REMOVED_LEGACY_TOOLS, toolAnswer: "unknown tool (-32602 in an isError result)",
+  legacyReadEvidence.push({ label, removedTools: REMOVED_LEGACY_TOOLS, toolAnswer: installation ? "unknown tool (-32602 in an isError result)" : "method not found (-32601)",
     resources: served ? "served, none listed" : "not served",
     projectForms: served ? "unknown resource (-32602)" : "method not found (-32601)" });
 }
@@ -4911,8 +4909,8 @@ try {
   /**
    * The same account token in better-auth, where it belongs. Its account holds no account grant and no live legacy
    * grant. The operations API names the agent account, and knowledge.task on the API and /mcp/operations answers like a
-   * missing project (D3-2b), and so does knowledge.attachment_policy (D3-2c). Its legacy MCP session lists no Knowledge
-   * tool and answers all 37 legacy Knowledge operations as unknown tools, and the retired route answers them 404 (D3-3b).
+   * missing project (D3-2b), and so does knowledge.attachment_policy (D3-2c). Its legacy MCP session serves no tool
+   * methods, so none of the 37 legacy Knowledge operations is reachable there, and the retired route answers them 404 (D3-3b).
    * A failed connection, a protocol error or a rejected call is not a denial and fails the step.
    */
   const betterAuthAgentWithoutGrant = async ({ token, accountId }, label) => {
@@ -4925,7 +4923,7 @@ try {
     const operationsKnowledgeTask = await knowledgeChecks.taskRead(`${label}: a credential without a role`, token, { projectId: knowledge.id, taskId: task.value.id, visible: false });
     const operationsAttachmentPolicy = await knowledgeChecks.attachmentPolicyRead(`${label}: a credential without a role`, token, { projectId: knowledge.id, visible: false });
     await knowledgeChecks.legacySurface(`${label}: legacy agent`, { client: await connect(token), call: legacyKnowledgeCall(token), authority: "agent", projectId: knowledge.id });
-    return { accountId, operationsActor: "agent", operationsKnowledgeTask, operationsAttachmentPolicy, legacyKnowledge: "retired (404 route, unknown tools, project unchanged)",
+    return { accountId, operationsActor: "agent", operationsKnowledgeTask, operationsAttachmentPolicy, legacyKnowledge: "retired (404 route, no tool methods, project unchanged)",
       knowledge: "retired route: 404 not_found",
       legacyRetired: `${RETIRED_LEGACY_KNOWLEDGE.length} operations refused on both`, accountGrants: 0, liveLegacyGrants: 0 };
   };
@@ -5509,12 +5507,9 @@ try {
     // D3-1e: its legacy session (better-auth) serves no identity or project read; project.list of the same credential
     // on the operations surface releases nothing (no role), and its resources only the root.
     await legacyProjectReadsRemoved("mcp-legacy/better-auth agent", old, { installation: false });
-    // D3-2b and D3-2c: the same session keeps only the project archive, restore and link operations, which Knowledge
-    // authorization refuses it.
+    // D3-2b, D3-2c and D3-3b: nor any Knowledge operation, by route or by tool.
     await knowledgeChecks.legacySurface("mcp-legacy/better-auth agent", { client: old, call: legacyKnowledgeCall(currentAgentCredential.token), authority: "agent", projectId: knowledge.id });
     assert.deepEqual(await bearerRead(currentAgentCredential.token)("project.list", { limit: 50 }), { status: 200, body: { items: [], nextCursor: null } });
-    const names = (await old.listTools()).tools.map(tool => tool.name);
-    for (const name of ["get_runtime_logs", "get_project_storage", "get_server_capacity", "get_test_queue"]) assert(!names.includes(name));
     await old.close(); clients.splice(clients.indexOf(old), 1);
   });
   // The human admin of the token step stays signed in: the provider limits sign-ins, so no further login here.
@@ -6166,7 +6161,7 @@ try {
   const boundary = tokenEvidence.modeBoundary.at(-1);
   assert.equal(boundary.tokenMode.tokens.length, 3, "The lane agent's token and both new agents' tokens were refused in token mode.");
   assert.deepEqual([boundary.betterAuth.accountId, boundary.betterAuth.operationsKnowledgeTask, boundary.betterAuth.operationsAttachmentPolicy, boundary.betterAuth.knowledge,
-    boundary.betterAuth.legacyKnowledge], [oldAgent.id, "resource_not_found", "resource_not_found", "retired route: 404 not_found", "retired (404 route, unknown tools, project unchanged)"]);
+    boundary.betterAuth.legacyKnowledge], [oldAgent.id, "resource_not_found", "resource_not_found", "retired route: 404 not_found", "retired (404 route, no tool methods, project unchanged)"]);
   assert.equal(boundary.tokenMode.installation.operationsAttachmentPolicy, "served (api, mcp)", "The installation token read the attachment policy on both operations surfaces.");
   for (const mode of ["open", "token"]) for (const surface of ["unix", "cli-socket", "cli-offline", "worker-tls", "mcp", "api-bearer"]) {
     assert(accountEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} account and token refusals`);
