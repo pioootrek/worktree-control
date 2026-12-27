@@ -1,6 +1,6 @@
 ---
 audience: "people running Worktree Control on a development machine"
-last_reviewed: "2026-10-27"
+last_reviewed: "2026-12-27"
 source_of_truth: "user-service installation, operation, logs, and removal"
 status: "active"
 ---
@@ -102,13 +102,16 @@ an existing definition.
 `--memory-warning-mib` adds a visual warning when one managed process group
 reaches the configured aggregate resident-memory threshold. It reports only;
 the controller never terminates a server because of this threshold.
-The `--mcp-*` session options (`--mcp-claim-renewal-idle-minutes`,
+In released versions, the `--mcp-*` session options (`--mcp-claim-renewal-idle-minutes`,
 `--mcp-session-idle-minutes`, `--mcp-open-session-idle-minutes`,
 `--mcp-reconnect-grace-seconds`, `--mcp-drain-seconds`, `--mcp-max-sessions`
 and `--mcp-max-sessions-per-credential`) override the MCP session limits
 described in [session liveness, cleanup and admission](reservations-and-mcp.md#session-liveness-cleanup-and-admission).
 Explicit MCP session values are written into the definition and retained on
-subsequent installs or refreshes.
+subsequent installs or refreshes. On the authorization integration branch these
+options have no effect. Read
+[what happens to an installed service](authentication.md#move-mcp-clients-from-mcp-integration-branch)
+before upgrading one that carries them.
 
 The [installation backup options](../README.md#optional-installation-backups)
 are accepted here too. On the authorization integration branch,
@@ -118,7 +121,7 @@ in the dashboard.
 The values become part of the service definition. Later installs, legacy
 migrations and `service install --refresh` inherit every omitted startup
 setting from that definition, including data/state directories, network,
-backup policies and MCP limits. Explicit options replace only their own
+backup policies and, in released versions, MCP limits. Explicit options replace only their own
 setting; passing `--user-backup-target` replaces the full target list, and
 `--backup-remote-disabled` clears the inherited remote transfer settings.
 The new package supplies its own dashboard asset path unless `--web-root` is
@@ -273,7 +276,7 @@ A refresh or legacy migration restarts the controller and stops its managed
 development servers and active test jobs. After the upgrade, agents must
 reacquire claims and start the required servers through the normal workflow.
 
-Commands that read the access record or MCP token do not parse the installed
+Commands that read the access record or print the MCP configuration do not parse the installed
 service definition. If you choose custom directories, pass the matching path:
 
 ```bash

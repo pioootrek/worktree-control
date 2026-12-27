@@ -14,7 +14,8 @@ disrupting another human or agent.
 Use the host-configured `worktree-control` MCP server. Some clients still
 list it under its former name, `worktree-switcher`, with the same tool names.
 The host operator manages the endpoint and credentials in private client
-configuration.
+configuration. If the connection fails with `410 Gone`, report that the
+operator has to change the MCP address to `/mcp/operations`.
 
 If the session has no Worktree Control MCP tools, report “The worktree-control
 MCP server is not connected in this session” in the user's language and stop
@@ -50,18 +51,26 @@ and `project_worktrees`. Match the registration and exact checkout path.
 If the list is truncated or discovery is incomplete, do not infer that
 a missing worktree is available.
 
-Use the **registration ID** as the `projectId` argument for claims and
-tests on the stateful `/mcp` connection. A registration listed with a null
-parent has no project status or worktrees URI. An authorized
-`list_test_presets` can still identify exact checkout paths. If you cannot
-verify the target, stop and report what is missing. Never switch credentials
-or endpoints to retry an access refusal. A project role does not establish
-permission to use a legacy runtime tool.
+These controllers serve claims, server control and tests on the same
+connection, and take the **registration ID** as `registrationId`. The sections
+below use the tool names of older controllers. Use these instead:
 
-In token mode on these controllers a scoped `wts_` agent has no project
-catalogue. With a known registration ID and the respective grants it can
-still use `list_test_presets` and wait for its own test runs on `/mcp`.
-Do not request an installation token for an agent.
+| Older controllers | `/mcp/operations` |
+| --- | --- |
+| `claim_project` | `claim_acquire`, which only reserves, then `runtime_start` or `runtime_switch` |
+| `renew_project_claim`, `release_project_claim` | `claim_renew`, `claim_release` with `claimId` |
+| `start_project`, `restart_project`, `stop_project` | `runtime_start`, `runtime_restart`, `runtime_stop` |
+| `list_test_presets`, `run_test` | `test_preset_list`, `test_run_enqueue` |
+| `get_test_run`, `get_test_run_status`, `cancel_test_run` | `test_run_read`, `test_run_cancel` |
+| `wait_for_status_change` | `test_run_wait` for a run, `project_wait` for a project |
+| `get_test_queue`, `get_server_capacity`, `get_runtime_logs` | `test_queue_read`, `capacity_read`, `runtime_logs_read` |
+| `get_web_export_status`, `rebuild_web_export`, `configure_godot_web` | `godot_web_status`, `godot_web_rebuild`, `godot_web_configure` |
+
+A registration listed with a null parent has no project status or worktrees
+URI. An authorized `test_preset_list` can still identify exact checkout paths.
+If you cannot verify the target, stop and report what is missing. Never switch
+credentials or endpoints to retry an access refusal. In token mode only the
+installation token is accepted there. Do not request it for an agent.
 
 On older controllers, use `list_projects` to find the registered project. Use `list_worktrees` to
 match the current checkout to an exact controller-discovered path, then prefer
@@ -187,9 +196,8 @@ scoped revision fields to an older compatibility controller.
 ## Renew and release
 
 The MCP session renews its claims automatically only while you keep using it.
-Only tool calls and resource reads on that stateful session count.
-Stateless project reads, listing tools, reconnecting and server
-renewals do not. Renewal stops 15 minutes after your last call, and the claim
+Only tool calls and resource reads on that session count.
+Listing tools, pings, reconnecting and server renewals do not. Renewal stops 15 minutes after your last call, and the claim
 then expires with its remaining TTL (at most 30 minutes).
 
 During long work without MCP calls, such as editing or a local build, call
@@ -203,9 +211,10 @@ Call `release_project_claim` when the task no longer needs exclusive control.
 Release does not stop the development server.
 
 Claims belong to the MCP session that created them. If that session is lost, a
-new session cannot renew or release the old claim. A session whose connection
-stays down for more than 15 minutes after your last call, or that stays idle for
-60 minutes, is closed by the controller; then claim again from the new session.
+new session cannot renew or release the old claim. The controller closes idle
+sessions: on older controllers after 15 minutes without a connection or 60
+minutes without a call, on `/mcp/operations` an hour after the last use and
+eight hours after the start at the latest. Then claim again from a new session.
 Report a stale claim and let it expire, or ask the user to review it in the
 dashboard. The controller may refuse a new session when too many are open; close
 unused MCP clients rather than retrying in a loop.
@@ -278,8 +287,7 @@ When `project_wait` is available on `/mcp/operations`, use the parent
 project ID and `cursor: "unobserved"` for the first observation. Pass its
 cursor back unchanged on the next call. A change returns the first compact
 status page. If the registration list is truncated, follow `project_status`
-pages with `afterRegistrationId`. A timeout omits the snapshot. A project
-wait on this endpoint cannot renew a claim held on `/mcp`. On an older
+pages with `afterRegistrationId`. A timeout omits the snapshot. On an older
 controller, use the project target of `wait_for_status_change` only if
 its input schema accepts `projectId`.
 

@@ -1,35 +1,110 @@
 ---
 audience: "operators and contributors measuring MCP resources"
-last_reviewed: "2026-12-20"
+last_reviewed: "2026-12-27"
 source_of_truth: "implemented diagnostic read, session policy observations and measurements"
 status: "active"
 ---
 
 # MCP observations and repeatable measurement
 
-The diagnostic read observes the controller. Session admission, idle cleanup and
-claim renewal policy are implemented in the `mcp-sessions` application module and
-described in [session liveness, cleanup and admission](reservations-and-mcp.md#session-liveness-cleanup-and-admission);
-this read reports their outcomes and never decides them.
+The diagnostic read observes the controller. It reports what session admission
+and policy did and never decides them.
 
-On the authorization integration branch, `/mcp` and `/mcp/operations`
-share [logical session limits](auth-phase-p-sessions-plan.md#capacity-proposal).
-Read [shared capacity](#shared-mcp-capacity) to find out why a new connection
-might be refused. The session list and the older `admission` counts cover
-only the legacy `/mcp` governor. The renewal and claim counters in
-that view do not measure holders on `/mcp/operations`. On this branch
-read [project status](authentication.md#reserve-and-operate-a-server-integration-branch)
-on the operations session to check a claim. A client receiving `Retry-After` should
-wait for that interval before attempting a new initialize.
+Released versions and the authorization integration branch report different
+things. For the integration branch, read the next section and the
+[measurement trials](#coordination-transport-trial). The
+[local administrative read](#local-administrative-read) and
+[Dashboard Sessions](#dashboard-sessions) describe released versions.
+
+## Integration branch
+
+Use the operation `diagnostics.mcp` with the installation permission
+`diagnostics:read`. On the controller host, run
+`printf '{}' | worktree-control system diagnostics.mcp --input-stdin`. The
+[operator guide](authentication.md#storage-capacity-logs-and-godot-web-integration-branch)
+lists the other surfaces.
+
+| Field | Meaning |
+| --- | --- |
+| `server` | The MCP listener: phase, address, transport, network and whether it asks for a bearer token. |
+| `listen` | Host and port of the API listener. |
+| `status` | `enabled`, or `disabled` with `--no-mcp`. `mcp` is null when disabled. |
+| `mcp.connections` | Physical open sockets on the MCP listener, including idle and unauthenticated connections. This is neither an agent count nor a session count. |
+| `mcp.removedAddressRequests` | Requests to the [removed `/mcp` address](authentication.md#move-mcp-clients-from-mcp-integration-branch) since the controller started. |
+| `mcp.controllerProcess` | Resident and heap memory and CPU of the controller alone. `processSampleAgeMs` and `processSampleIntervalMs` date the sample. |
+| `mcp.coordination` | The [shared session budget](#shared-mcp-capacity). |
+| `statusWaits` | Waiting project and run waits (`waiters`), their `targets` and the shared sampling timer (`samplerTimers`). |
+
+The reply has no list of sessions. It carries no credential, session or account
+identifiers.
+
+The controller samples its process when the read asks, at most once every five
+seconds. The first CPU sample is unknown. Later percentages are elapsed CPU
+time as a share of one logical core.
+
+### Shared MCP capacity
+
+Inspect `mcp.coordination`. A value of `null` means the read was unavailable,
+for example during maintenance or if the controller received unexpected fields
+or inconsistent totals from the budget. Treat it as unknown.
+
+At `coordination.observedAt`, `slots` is the sum of three counts.
+
+| Field | What occupies a place |
+| --- | --- |
+| `pending` | Accepted initializations awaiting a stored session. |
+| `live` | Unexpired, open MCP bindings for the current installation and policy. |
+| `draining` | Sessions that have closed, expired or been invalidated while accepted work is still finishing. |
+
+Several concurrent requests on one binding occupy one place. A pending
+initialization becomes live when the controller creates the row. Each
+count already includes the work it represents. Browser and CLI sessions use
+a different pool.
+
+Compare `slots` with `limit` (64), and `largestOwnerSlots` with
+`ownerLimit` (32). In account mode the controller counts an account across
+its credentials. In open and token modes the installation shares one
+allowance. The busiest owner's count is anonymous. Even below both limits,
+credential limits, retained close receipts or the initialize rate can
+prevent a new session. The read never rechecks revocations, deletes rows
+or charges an attempt. A revoked credential can still occupy a place
+until an admission checks it.
+
+`unused` is the subset of `live` awaiting its first tool call or resource
+read. Compare `oldestUnusedSeconds` (whole seconds, null when none) with
+`firstUseSeconds` (120). Discovery and ping leave this deadline unchanged.
+An expired row drops out of the live count even before physical cleanup.
+
+Use the change in `attempts` between two readings to distinguish rate
+refusals (`rateRefused`) from a full owner allowance (`ownerRefused`) or
+pool (`globalRefused`). `admitted` counts successful initial budget checks.
+The SDK, storage or delivery can still fail afterwards. Only completed
+budget decisions increment these counters. They saturate
+at the largest safe integer and reset with the controller.
+
+`limiter` reports the owner and global burst sizes and the milliseconds
+needed to regain one attempt. A full owner bucket allows eight attempts
+and regains one every ten seconds. The global bucket allows sixteen and
+regains one every five seconds. `trackedOwners` counts retained account
+buckets, including idle ones, up to `maxOwners` (256). The installation
+bucket is separate. Neither the bucket count nor the number of sessions
+identifies how many agents are running.
+
+### System view
+
+Open **System** and find **Agent connections (MCP)**. It is there also when no
+project is registered, and for an account with `diagnostics:read`. It shows the
+address agents use and a warning if a client has tried the removed address.
+Expand **Places for agents** for the budget, **Controller resources** for the
+process sample and the open connections, and **MCP server** for the listener.
+**Refresh the MCP state** reads everything again.
+
+The view reads `POST /api/operations/diagnostics.mcp`, which decides on
+`diagnostics:read` in every mode and again before it answers.
 
 ## Local administrative read
 
-On the **authorization integration branch** use the operation `diagnostics.mcp`
-with the installation permission `diagnostics:read`. On the controller host,
-run `printf '{}' | worktree-control system diagnostics.mcp --input-stdin`.
-The [operator guide](authentication.md#storage-capacity-logs-and-godot-web-integration-branch)
-lists the other surfaces. The observations below are unchanged. The rest of
-this section describes released versions.
+This section describes released versions.
 
 Run `worktree-control mcp diagnostics` against a running controller. For an
 isolated instance, supply `--data-dir PATH --state-dir PATH`, or use the existing
@@ -80,100 +155,16 @@ first CPU sample is unknown; subsequent percentages are elapsed CPU time as a
 percentage of one logical core. The process sample is the controller alone,
 not descendants, managed servers or proxies.
 
-## Shared MCP capacity
-
-On the integration branch, inspect `mcp.coordination` in the CLI or HTTP
-reply. The field is absent when the controller has no shared budget read.
-A value of `null` means the read was unavailable, for example during
-maintenance or if the controller received unexpected fields or inconsistent
-totals from the budget. Treat both cases as unknown. An empty legacy session list
-can coexist with live operations sessions after a controller restart.
-
-At `coordination.observedAt`, `slots` is the sum of four counts.
-
-| Field | What occupies a place |
-| --- | --- |
-| `legacy` | All shared places held by `/mcp`, including initialization and unfinished work after closure. |
-| `pending` | Accepted `/mcp/operations` initializations awaiting a stored session. |
-| `live` | Unexpired, open MCP bindings for the current installation and policy. |
-| `draining` | Operations sessions that have closed, expired or been invalidated while accepted work is still finishing. |
-
-On `/mcp`, a client that disconnects before the controller dispatches
-an admitted initialize can produce a `transport-close` entry. If the
-session closes during initialization, its place stays in `legacy` until
-the SDK work returns and the response finishes or closes. This can
-leave a place occupied after the session disappears from the list.
-
-Several concurrent requests on one binding occupy one place. A pending
-initialization becomes live when the controller creates the row. Each
-count already includes the work it represents. Do not add the older
-`logicalSessions` or `drainingSessions` totals. The controller samples
-those separately. Browser and CLI sessions use a different pool.
-
-Compare `slots` with `limit` (64), and `largestOwnerSlots` with
-`ownerLimit` (32). In account mode the controller counts an account across
-its credentials. In open and token modes the installation shares one
-allowance. The busiest owner's count is anonymous. Even below both limits,
-credential limits, retained close receipts or the initialize rate can
-prevent a new session. The read never rechecks revocations, deletes rows
-or charges an attempt. A revoked credential can still occupy a place
-until an admission checks it.
-
-`unused` is the subset of `live` awaiting its first tool call or resource
-read. Compare `oldestUnusedSeconds` (whole seconds, null when none) with
-`firstUseSeconds` (120). Discovery and ping leave this deadline unchanged.
-An expired row drops out of the live count even before physical cleanup.
-
-Use the change in `attempts` between two readings to distinguish rate
-refusals (`rateRefused`) from a full owner allowance (`ownerRefused`) or
-pool (`globalRefused`). `admitted` counts successful initial budget checks.
-The SDK, storage or delivery can still fail afterwards. Only completed
-budget decisions on the two paths increment these counters. They saturate
-at the largest safe integer and reset with the controller.
-
-`limiter` reports the owner and global burst sizes and the milliseconds
-needed to regain one attempt. A full owner bucket allows eight attempts
-and regains one every ten seconds. The global bucket allows sixteen and
-regains one every five seconds. `trackedOwners` counts retained account
-buckets, including idle ones, up to `maxOwners` (256). The installation
-bucket is separate. Neither the bucket count nor the number of sessions
-identifies how many agents are running.
-
 ## Dashboard Sessions
 
-On the integration branch, open **System** and find **MCP sessions**. It is
-there also when no project is registered, and for an account with
-`diagnostics:read`. The session list comes first and covers the legacy
-endpoint alone. Expand **Shared MCP capacity** for the places on both
-endpoints, with **Place breakdown** and **Decisions since controller start**
-inside it. **Refresh sessions** reads everything again.
-
-In released versions, open **Resources → Sessions** in the installation
-dashboard, including when
-no runtime project is registered. **Shared MCP capacity** shows how many
-places both endpoints occupy, how many belong to the busiest owner and
-how many operations sessions await first use. Expand **Place breakdown**
-to see which sessions still occupy places. Expand **Admission decisions
-and rate limit** to check why starts were refused. The session list below
-these readings covers the legacy endpoint alone.
-
-On the integration branch the view reads `POST /api/operations/diagnostics.mcp`,
-which decides on `diagnostics:read` in every mode and again before it answers.
-In released versions
-`GET /api/mcp/diagnostics` reads the same snapshot as the local operator
-CLI. In token mode it requires the current installation token. Legacy
-mode accepts the dashboard pairing header. Retired owner sessions and
-browser login cookies do not grant access. In account mode use the
-local operator CLI. In credential-enforcing modes, callers authenticated
-as agents or workers receive 403. Missing, expired, revoked or invalid
-credentials receive 401. The route checks Origin, accepts only GET and
-returns `Cache-Control: no-store`.
-
-The controller checks installation access again after the asynchronous
-read. If the token changed while the request was waiting, the old token
-receives 401 without any snapshot. If maintenance began, the HTTP read
-returns 503. A successful response with `coordination: null` still has
-the other observations.
+In released versions, open **Resources → Sessions** for controller-wide observations, including when
+no runtime project is registered. `GET /api/mcp/diagnostics` reads the same
+snapshot as the owner CLI. It accepts the current installation authority and
+owner sessions through shared authentication and owner authorization. Legacy
+mode also accepts the existing dashboard pairing header. In credential-enforcing
+modes, valid agent and worker credentials receive 403, while missing, expired,
+revoked or invalid credentials receive 401. The route checks Origin, accepts
+only GET, and returns `Cache-Control: no-store`.
 
 Explicit open mode retains its existing trust semantics: every caller resolves
 as anonymous installation authority and bearer credentials are ignored. It does
@@ -184,8 +175,7 @@ renewal policy, the effective close deadline and remaining absolute lifetime.
 A null activity timestamp means no qualifying activity has been observed; it
 never proves an agent is dead. Local labels do not identify clients, credentials
 or projects, and the snapshot has no per-session claim project, worktree or
-lease expiry. The **Claims** column counts the project claims a session holds;
-the line below the table says so. Recent closures show time, reason and operations at close; they
+lease expiry. Recent closures show time, reason and operations at close; they
 have no session labels. Omitted details remain explicit beside aggregate counts.
 
 Controller RSS/CPU has its own scope and sample age, separate from the existing
@@ -193,7 +183,7 @@ managed-server resources. Unknown first CPU samples remain unknown. Effective
 policy values are positive; zero does not disable a limit.
 
 The dashboard's existing resource polling owner reads diagnostics approximately
-every five seconds while the view with the sessions is open and the browser document is visible.
+every five seconds while Sessions is active and the browser document is visible.
 Reads do not overlap and have a ten-second timeout. Leaving the view or changing
 credentials cancels the pending read. Manual refresh uses the same poll. Local
 one-second display ticks advance age and remaining-time labels without extra
@@ -294,6 +284,8 @@ The benchmark requires an already available `mcp-remote` 0.8.2 fixture and
 records the proxy entry's SHA-256. It adds no proxy to the production package.
 Use worktree discovery, `list_test_presets`, `run_test` and terminal polling
 for queued verification.
+The script still opens its measured sessions on `/mcp`, which answers 410 on
+the integration branch, so a run there fails until the script moves.
 On the integration branch, version 3 of the report records the probes in
 `probes`. After reconnecting, the client calls `get_server_capacity`.
 A separate SDK client opens a session on `/mcp/operations` and calls
@@ -433,6 +425,8 @@ measurements above were not repeated or relabeled as this newer revision.
 
 ## Implemented session contract — 2026-10-07
 
+This records the session contract of released versions.
+
 Production sampling of `mcp diagnostics` every two minutes for 43 hours
 (2026-10-05 11:15 to 2026-10-07 06:34 UTC, 1,301 samples) showed:
 
@@ -456,7 +450,7 @@ visible details) gives a retained-session peak of about 20 (p95 16), below the
 64-session global and 32-per-credential bounds even if every agent shares the
 installation credential. The bounds were therefore kept.
 
-Acceptance tests use owned SDK clients, an in-process loopback listener and a
+Its acceptance tests used owned SDK clients, an in-process loopback listener and a
 manual clock (`src/server/transports/mcp/mcp-session-policy.test.ts`,
 `mcp-session-lease.test.ts` and `src/server/modules/mcp-sessions`). The lease
 test uses the real application service and SQLite reservations: after abrupt

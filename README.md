@@ -182,8 +182,10 @@ In token mode, this prints a bearer-token placeholder. Supply the installation
 token privately in your client's configuration, or set `WORKTREE_CONTROL_TOKEN`
 before running the command to include it in the output. Do not commit that output.
 
-On the **authorization integration branch**, connect to `/mcp/operations`
-for `session_describe`, `project_list`, `project_status`, `project_worktrees`
+On the **authorization integration branch**, MCP is served only at
+`/mcp/operations`; see
+[Move MCP clients from `/mcp`](docs/authentication.md#move-mcp-clients-from-mcp-integration-branch)
+before upgrading. Connect there for `session_describe`, `project_list`, `project_status`, `project_worktrees`
 and [`project_wait`](docs/authentication.md#wait-for-a-project-change-integration-branch).
 Use a project ID for these reads. Use the registration ID on the same
 `/mcp/operations` session to [reserve and operate the server](docs/authentication.md#reserve-and-operate-a-server-integration-branch).

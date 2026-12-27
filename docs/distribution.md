@@ -1,6 +1,6 @@
 ---
 audience: "maintainers publishing Worktree Control to MCP directories"
-last_reviewed: "2026-11-08"
+last_reviewed: "2026-12-27"
 source_of_truth: "official MCP Registry manifest, directory submission steps and listing copy"
 status: "active"
 ---
@@ -27,6 +27,12 @@ transport:
 - header: `Authorization: Bearer <token>`, using the installation token or a
   scoped agent token. Open mode needs no header. In the optional account mode
   only individual agent credentials work; the installation token is refused.
+
+The manifest describes the released package. The authorization integration
+branch serves MCP at `/mcp/operations` and accepts different credentials, so
+the address and the header description in `server.json` have to change before
+a release from that branch is published. See
+[Move MCP clients from `/mcp`](authentication.md#move-mcp-clients-from-mcp-integration-branch).
 
 `worktree-control config mcp` prints the same URL and header. Two limits apply
 to clients that launch the package themselves:

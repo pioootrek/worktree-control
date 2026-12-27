@@ -45,6 +45,18 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 - **pnpm's file for a remote worker no longer has to be executable**, because the
   worker runs it through Node. It has to be a readable regular file that not
   everybody can write to.
+- **Breaking: MCP is served only at `/mcp/operations` on the authorization
+  integration branch.** `/mcp` answers `410 Gone` to every method and
+  credential, before authentication, with a JSON-RPC error that names the new
+  address. Change the address in every client. It takes the installation token
+  in `token` mode, the agent's own account token in `better-auth` and nothing
+  in `open`; `legacy` mode has no MCP endpoint. The seven `--mcp-*` session
+  options have no effect: `start` warns about them, and `service install`
+  refuses them typed and drops inherited ones. The `mcp-token` file is no
+  longer created, read or printed. `diagnostics.mcp` has no session list and
+  counts requests to the old address. The test sandbox creates no agent,
+  refuses `--permissions` and prints `worktree-control-sandbox/2`. See
+  [Move MCP clients from `/mcp`](docs/authentication.md#move-mcp-clients-from-mcp-integration-branch).
 - **Breaking: remote verification uses the shared operations on the
   authorization integration branch.** Workers have no token or grants of their
   own. An administrator registers each one for a project and its presets, with
