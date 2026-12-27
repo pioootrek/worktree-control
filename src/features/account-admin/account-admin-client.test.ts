@@ -277,6 +277,8 @@ describe("account administration client: answers about the request", () => {
         // A lost session or authority stays recognizable, so the surface still ends or clears it.
         expect(isUnauthenticated(cause), String(status)).toBe(status === 401);
         expect(isForbidden(cause), String(status)).toBe(status === 403);
+        // A 404 that is not the controller's proves nothing about the project: the change stays one to inspect.
+        expect(isResourceHidden(cause), String(status)).toBe(false);
       }
     }
     // A read keeps its plain classification and no effect.

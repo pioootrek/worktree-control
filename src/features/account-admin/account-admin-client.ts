@@ -579,9 +579,11 @@ export const isAccountNotFound = (cause: unknown) => isOperationError(cause) && 
  * The named resource is missing or not visible to the caller; the server
  * answers both alike and so does the browser. An account named as the
  * recipient of a change (`account_not_found`) is not this: it concerns only
- * that request, not what the caller may see.
+ * that request, not what the caller may see. Neither is a 404 the controller
+ * did not release after a change was sent: its effect is unknown.
  */
-export const isResourceHidden = (cause: unknown) => isOperationError(cause) && cause.category === "not_found" && cause.reason !== "account_not_found";
+export const isResourceHidden = (cause: unknown) => isOperationError(cause) && cause.category === "not_found" && cause.reason !== "account_not_found"
+  && cause.effect !== "unknown";
 /** The role revision the request was decided on is no longer current: nothing changed, the user refreshes and decides again. */
 export const isRevisionConflict = (cause: unknown) => isOperationError(cause) && cause.reason === "role_revision_conflict";
 /** The effect may have happened: never retried blindly; the user inspects first, and an explicit retry reuses the intent key. */

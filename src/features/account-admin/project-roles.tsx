@@ -290,7 +290,6 @@ function ProjectRolesPanel({ credential, projectId, name, currentAccountId, onSe
       {allowed && granting !== null && page && (
         <GrantRoleDialog
           key={granting.opening}
-          credential={credential}
           projectId={projectId}
           request={granting}
           revision={page.revision}
@@ -311,7 +310,6 @@ function ProjectRolesPanel({ credential, projectId, name, currentAccountId, onSe
       {allowed && revoking && (
         <RevokeRoleDialog
           key={revoking.opening}
-          credential={credential}
           projectId={projectId}
           request={revoking}
           isSelf={revoking.accountId === currentAccountId}
@@ -539,7 +537,6 @@ function Target({ label, children, data }: { label: string; children: string; da
  * not an account ID is marked invalid as it is typed and cannot be sent.
  */
 function GrantRoleDialog({ projectId, request, revision, roles, onClose, returnFocus, onGranted, onSavedBeforeLoss, onConflictRefresh, onReauthenticate }: {
-  credential: OperationCredential;
   projectId: ProjectId;
   request: GrantRequest;
   /** The revision of the page shown when the dialog opened; later reads never change this request. */
@@ -690,7 +687,6 @@ function LostPermissions({ holder, role }: { holder: RoleListItem; role: Project
  * that did not start, an unknown outcome or a refusal of another request.
  */
 function RevokeRoleDialog({ projectId, request, isSelf, roles, onClose, returnFocus, onRevoked, onSavedBeforeLoss, onConflictRefresh, onReauthenticate }: {
-  credential: OperationCredential;
   projectId: ProjectId;
   request: RevokeRequest;
   isSelf: boolean;
