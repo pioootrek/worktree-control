@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { OperationError } from "@/features/operations/operation-client";
 import {
-  ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, AccountOperationError, DEFAULT_TOKEN_LABEL, ENROLLMENT_TEXT_MAX, PASSWORD_MAX, PASSWORD_MIN,
-  ROLE_LIST_LIMIT, TOKEN_LABEL_MAX, accountOperations, deliversToken, emailProblem, enrollmentEmail, enrollmentName, installationCredential,
+  ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, DEFAULT_TOKEN_LABEL, ENROLLMENT_TEXT_MAX, PASSWORD_MAX, PASSWORD_MIN,
+  ROLE_LIST_LIMIT, TOKEN_LABEL_MAX, accountOperations, deliversToken, emailProblem, enrollmentEmail, enrollmentName,
   nameProblem, passwordProblem, providerRefusal, isAccountNotFound, isAccountsDisabled, isCanonicalInstant, isForbidden, isLastAdmin, isLoginStale,
   isResourceHidden, isRevisionConflict, isRevocableTokenId, isSensitiveProjectRole, isTokenNotFound, isUnauthenticated, localInstant,
   mayHaveTakenEffect, newIntentKey, projectRoles, recipientAccepts, rolePermissions, roleRecipient, toAccountId, toProjectId, tokenLabelProblem, tookEffect,
@@ -10,7 +11,7 @@ import {
 } from "./account-admin-client";
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
-const OPEN = "open-mode";
+const TOKEN = `wsi_11111111-1111-4111-8111-111111111111_${"a".repeat(64)}`;
 const id = (value: string) => value as AccountId;
 const project = (value: string) => value as ProjectId;
 const REVISION = "0123456789abcdef0123456789abcdef";
@@ -51,32 +52,27 @@ describe("account administration client: credentials", () => {
 
   it("installation mode sends only the installation bearer and omits cookies", async () => {
     const fetch = stub(json(200, { items: [], nextCursor: null }));
-    await accountOperations({ kind: "installation", token: "wsi_fixture" }).list({ cursor: "ada", limit: 5 });
+    await accountOperations({ kind: "installation", token: TOKEN }).list({ cursor: "ada", limit: 5 });
     const { init, headers, body } = sent(fetch);
     expect(init.credentials).toBe("omit");
-    expect(headers.get("authorization")).toBe("Bearer wsi_fixture");
+    expect(headers.get("authorization")).toBe(`Bearer ${TOKEN}`);
     expect(headers.get("x-worktree-control-token")).toBeNull();
     expect(body).toEqual({ cursor: "ada", limit: 5 });
   });
 
-  it("open mode sends no credential at all, never the open-mode placeholder", async () => {
+  it("open mode sends no credential at all", async () => {
     const fetch = stub(json(503, error("unavailable", 503, "accounts_not_enabled", "none", null)));
-    const credential = installationCredential(OPEN, OPEN)!;
-    expect(credential).toEqual({ kind: "open" });
-    await expect(accountOperations(credential).list({})).rejects.toSatisfy(isAccountsDisabled);
+    await expect(accountOperations({ kind: "open" }).list({})).rejects.toSatisfy(isAccountsDisabled);
     const { init, headers } = sent(fetch);
     expect(init.credentials).toBe("omit");
     expect(headers.get("authorization")).toBeNull();
-    expect(JSON.stringify([...headers])).not.toContain(OPEN);
   });
 
-  it("recognizes only the installation token: agent, Knowledge, legacy and malformed tokens are never sent", async () => {
-    expect(installationCredential("wsi_abc", OPEN)).toEqual({ kind: "installation", token: "wsi_abc" });
-    for (const token of ["", "wts_agent", "ui-fixture-token", "owner-session", "wsi_", "wsi_bad token", "wsi_x\r\nX-Other: 1"]) {
-      expect(installationCredential(token, OPEN), token).toBeNull();
-    }
+  it("never sends a credential outside its kind's grammar", async () => {
     const fetch = stub(json(200, { items: [], nextCursor: null }));
-    await expect(accountOperations({ kind: "installation", token: "wts_agent" }).list({})).rejects.toThrow(TypeError);
+    for (const token of ["wts_agent", "wsi_fixture", TOKEN.replace("wsi_", "wts_")]) {
+      await expect(accountOperations({ kind: "installation", token }).list({})).rejects.toMatchObject({ status: 0, reason: "invalid_credential" });
+    }
     expect(fetch).not.toHaveBeenCalled();
   });
 });
@@ -100,20 +96,20 @@ describe("account administration client: mutations", () => {
   it("a transport failure of a mutation is an unknown outcome to inspect, never a retryable error", async () => {
     vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new TypeError("connection reset"))));
     const cause = await accountOperations({ kind: "session" }).disable(id("bot"), "k-1").catch((value: unknown) => value);
-    expect(cause).toBeInstanceOf(AccountOperationError);
-    expect(cause).toMatchObject({ category: "outcome_unknown", retry: "inspect_first", effect: "unknown" });
+    expect(cause).toBeInstanceOf(OperationError);
+    expect(cause).toMatchObject({ retry: "inspect_first", effect: "unknown" });
     expect(mayHaveTakenEffect(cause)).toBe(true);
     // A read failure is retryable and carries no effect.
     const read = await accountOperations({ kind: "session" }).get(id("bot")).catch((value: unknown) => value);
-    expect(read).toMatchObject({ category: "unavailable", retry: "retry", effect: null });
+    expect(read).toMatchObject({ status: 0, reason: "transport_failed", effect: null });
   });
 
-  it("a malformed success of a mutation is an unknown outcome; of a read, an internal error", async () => {
+  it("a malformed success of a mutation is an unknown outcome; of a read, a plain failure", async () => {
     stub(json(200, { account: { accountId: "bot", kind: "agent", status: "active" } }));
     expect(await accountOperations({ kind: "session" }).disable(id("bot"), "k").catch((value: unknown) => value))
-      .toMatchObject({ category: "outcome_unknown", reason: "malformed_response" });
+      .toMatchObject({ reason: "malformed_response", effect: "unknown" });
     expect(await accountOperations({ kind: "session" }).list({}).catch((value: unknown) => value))
-      .toMatchObject({ category: "internal", reason: "malformed_response", effect: null });
+      .toMatchObject({ status: 0, reason: "malformed_response", effect: null });
   });
 
   it("an aborted request rejects with the abort, so callers can discard it", async () => {
@@ -186,7 +182,7 @@ describe("account administration client: released shapes", () => {
     }
     // A created account must be empty and active.
     stub(json(200, { account: { ...agent } }));
-    expect(await accountOperations({ kind: "session" }).create({ kind: "agent" }, "k").catch((value: unknown) => value)).toMatchObject({ category: "outcome_unknown" });
+    expect(await accountOperations({ kind: "session" }).create({ kind: "agent" }, "k").catch((value: unknown) => value)).toMatchObject({ effect: "unknown" });
   });
 
   it("releases stored roles the account's kind may not be granted, for cleanup, while granting stays restricted", async () => {
@@ -238,7 +234,7 @@ describe("account administration client: released shapes", () => {
   it("derives a safe error from a failure without the released envelope", async () => {
     stub(new Response("<html>bad gateway</html>", { status: 502 }));
     expect(await accountOperations({ kind: "session" }).create({ kind: "human" }, "k").catch((value: unknown) => value))
-      .toMatchObject({ category: "outcome_unknown", effect: "unknown" });
+      .toMatchObject({ effect: "unknown" });
     stub(new Response("nope", { status: 401 }));
     expect(await accountOperations({ kind: "session" }).list({}).catch((value: unknown) => value)).toSatisfy(isUnauthenticated);
     stub(json(403, { error: { category: "forbidden", status: 403, reason: "Not A Code", retry: "none", effect: null } }));
@@ -252,20 +248,20 @@ describe("account administration client: answers about the request", () => {
 
   it("a detail about another account is malformed, never shown as the requested one", async () => {
     stub(json(200, { account: { ...human, accountId: "bob", roles: { installation: [], projects: [] }, adminRevision: "0" } }));
-    expect(await failure(session().get(id("ada")))).toMatchObject({ category: "internal", reason: "mismatched_response", effect: null });
+    expect(await failure(session().get(id("ada")))).toMatchObject({ status: 0, reason: "mismatched_response", effect: null });
   });
 
   it("a disable result about another account is an unknown outcome to inspect", async () => {
     stub(json(200, { account: { accountId: "ada", kind: "human", status: "disabled" }, changed: true, revokedTokens: 0, reclaimedSessions: 1, sessionsRemaining: false }));
     const cause = await failure(session().disable(id("bot"), "k"));
-    expect(cause).toMatchObject({ category: "outcome_unknown", reason: "mismatched_response", retry: "inspect_first", effect: "unknown" });
+    expect(cause).toMatchObject({ reason: "mismatched_response", retry: "inspect_first", effect: "unknown" });
     expect(mayHaveTakenEffect(cause)).toBe(true);
     expect(tookEffect(cause)).toBe(false);
   });
 
   it("a created account of another kind than chosen is an unknown outcome to inspect", async () => {
     stub(json(200, { account: { ...human, accountId: "new-1", enrollment: "absent" } }));
-    expect(await failure(session().create({ kind: "agent" }, "k"))).toMatchObject({ category: "outcome_unknown", reason: "mismatched_response" });
+    expect(await failure(session().create({ kind: "agent" }, "k"))).toMatchObject({ reason: "mismatched_response", effect: "unknown" });
     stub(json(200, { account: { ...agent, accountId: "new-2", tokens: [] } }));
     await expect(session().create({ kind: "agent" }, "k")).resolves.toMatchObject({ account: { accountId: "new-2", kind: "agent" } });
   });
@@ -281,7 +277,6 @@ describe("account administration client: answers about the request", () => {
         // A lost session or authority stays recognizable, so the surface still ends or clears it.
         expect(isUnauthenticated(cause), String(status)).toBe(status === 401);
         expect(isForbidden(cause), String(status)).toBe(status === 403);
-        if (status !== 401 && status !== 403) expect(cause, String(status)).toMatchObject({ category: "outcome_unknown" });
       }
     }
     // A read keeps its plain classification and no effect.
@@ -292,14 +287,14 @@ describe("account administration client: answers about the request", () => {
   it("an envelope whose status differs from the answer is not a released error", async () => {
     // Taken at face value this would claim that nothing started and a retry is safe.
     stub(json(409, error("unavailable", 503, "database_unavailable", "retry", "not_started")));
-    expect(await failure(session().disable(id("bot"), "k"))).toMatchObject({ category: "outcome_unknown", reason: "malformed_error", effect: "unknown" });
+    expect(await failure(session().disable(id("bot"), "k"))).toMatchObject({ reason: "malformed_error", effect: "unknown" });
     stub(json(503, error("unavailable", 503, "database_unavailable", "retry", "not_started")));
     expect(await failure(session().disable(id("bot"), "k"))).toMatchObject({ category: "unavailable", retry: "retry", effect: "not_started" });
   });
 
   it("only a stated effect counts as taken", () => {
     const make = (effect: "committed" | "cleanup_unconfirmed" | "unknown" | "not_started" | null) =>
-      new AccountOperationError({ category: "unauthenticated", status: 401, reason: "invalid_credential", retry: "reauthenticate", effect });
+      new OperationError(401, "invalid_credential", "unauthenticated", "reauthenticate", effect);
     expect(tookEffect(make("committed"))).toBe(true);
     expect(tookEffect(make("cleanup_unconfirmed"))).toBe(true);
     expect(tookEffect(make("unknown"))).toBe(false);
@@ -354,9 +349,8 @@ describe("account administration client: errors the controller cannot release", 
     for (const [name, status, body] of impossible) {
       stub(json(status, body));
       const cause = await failure(recoverSelf());
-      const lost = status === 401 ? "unauthenticated" : status === 403 ? "forbidden" : "outcome_unknown";
-      expect(cause, name).toBeInstanceOf(AccountOperationError);
-      expect(cause, name).toMatchObject({ category: lost, status: lost === "outcome_unknown" ? 409 : status, reason: "malformed_error", retry: "inspect_first", effect: "unknown" });
+      expect(cause, name).toBeInstanceOf(OperationError);
+      expect(cause, name).toMatchObject({ status, reason: "malformed_error", retry: "inspect_first", effect: "unknown" });
       // Never confirmed as saved, never a refusal before effects, never safe to retry.
       expect(tookEffect(cause), name).toBe(false);
       expect(mayHaveTakenEffect(cause), name).toBe(true);
@@ -371,8 +365,8 @@ describe("account administration client: errors the controller cannot release", 
     for (const [name, status, body] of impossible) {
       stub(json(status, body));
       const cause = await failure(session().list({}));
-      // The statuses here are 401, 403, 409, 500 and 503: the last three are a plain unavailable read.
-      const category = status === 401 ? "unauthenticated" : status === 403 ? "forbidden" : "unavailable";
+      // A 409 says nothing by itself; a 500 and a 503 are a plain unavailable read.
+      const category = status === 401 ? "unauthenticated" : status === 403 ? "forbidden" : status === 409 ? null : "unavailable";
       expect(cause, name).toMatchObject({ category, status, reason: "malformed_error", effect: null });
       expect(mayHaveTakenEffect(cause), name).toBe(false);
     }
@@ -397,8 +391,8 @@ describe("account administration client: errors the controller cannot release", 
     for (const [body, { took, may }] of released) {
       stub(json(body.error.status, body));
       const cause = await failure(recoverSelf());
-      expect(cause, JSON.stringify(body)).toBeInstanceOf(AccountOperationError);
-      const { category, status, reason, retry, effect } = cause as AccountOperationError;
+      expect(cause, JSON.stringify(body)).toBeInstanceOf(OperationError);
+      const { category, status, reason, retry, effect } = cause as OperationError;
       expect({ category, status, reason, retry, effect }, JSON.stringify(body)).toEqual(body.error);
       expect(tookEffect(cause), JSON.stringify(body)).toBe(took);
       expect(mayHaveTakenEffect(cause), JSON.stringify(body)).toBe(may);
@@ -486,7 +480,7 @@ describe("role administration client", () => {
       ["<html>", {}],
     ] as const) {
       stub(json(200, body));
-      expect(await failure(session().roles({ projectId: project("web"), ...input })), JSON.stringify(body).slice(0, 80)).toMatchObject({ category: "internal", reason: "malformed_response", effect: null });
+      expect(await failure(session().roles({ projectId: project("web"), ...input })), JSON.stringify(body).slice(0, 80)).toMatchObject({ status: 0, reason: "malformed_response", effect: null });
     }
     for (const [body, input] of [
       // Another project, more rows than requested, a page that does not continue after the cursor, a cursor that does not advance.
@@ -497,7 +491,7 @@ describe("role administration client", () => {
       [page([], "bob"), {}],
     ] as const) {
       stub(json(200, body));
-      expect(await failure(session().roles({ projectId: project("web"), ...input })), JSON.stringify(body)).toMatchObject({ category: "internal", reason: "mismatched_response" });
+      expect(await failure(session().roles({ projectId: project("web"), ...input })), JSON.stringify(body)).toMatchObject({ status: 0, reason: "mismatched_response" });
     }
   });
 
@@ -548,7 +542,7 @@ describe("role administration client", () => {
     ] as const) {
       stub(json(200, body));
       expect(await failure(session().roles({ projectId: project("web"), ...input })), JSON.stringify(body).slice(0, 120))
-        .toMatchObject({ category: "internal", status: 500, reason: "mismatched_response", retry: "none", effect: null });
+        .toMatchObject({ status: 0, reason: "mismatched_response", effect: null });
     }
   });
 
@@ -581,7 +575,7 @@ describe("role administration client", () => {
       [() => session().roles({ projectId: project("web"), limit: 1 }), page([item(reserved, ["reader"])], reserved)],
     ] as const) {
       stub(json(200, body));
-      expect(await failure(call()), JSON.stringify(body).slice(0, 120)).toMatchObject({ category: "internal", status: 500, reason: "malformed_response", retry: "none", effect: null });
+      expect(await failure(call()), JSON.stringify(body).slice(0, 120)).toMatchObject({ status: 0, reason: "malformed_response", effect: null });
     }
     // Successful mutations naming it: the effect is unknown, never confirmed, also when the request named it.
     const input = (role: "reader" | "operator") => ({ projectId: project("web"), accountId: id(reserved), role, expectedRevision: REVISION });
@@ -596,7 +590,7 @@ describe("role administration client", () => {
     ] as const) {
       stub(json(200, body));
       const cause = await failure(call());
-      expect(cause, JSON.stringify(body).slice(0, 120)).toMatchObject({ category: "outcome_unknown", reason: "malformed_response", retry: "inspect_first", effect: "unknown" });
+      expect(cause, JSON.stringify(body).slice(0, 120)).toMatchObject({ reason: "malformed_response", retry: "inspect_first", effect: "unknown" });
       expect(mayHaveTakenEffect(cause)).toBe(true);
       expect(tookEffect(cause)).toBe(false);
     }
@@ -629,7 +623,7 @@ describe("role administration client", () => {
     for (const body of [change({ projectId: null, role: "admin", granted: false }), change({ role: "admin" }), change({ projectId: null })]) {
       stub(json(200, body));
       // Wrong direction, a project on the installation role, or no project on a project role.
-      expect(await failure(session().grantAdmin({ accountId: id("ada"), expectedRevision: "0" }, "k")), JSON.stringify(body)).toMatchObject({ category: "outcome_unknown", effect: "unknown" });
+      expect(await failure(session().grantAdmin({ accountId: id("ada"), expectedRevision: "0" }, "k")), JSON.stringify(body)).toMatchObject({ effect: "unknown" });
     }
   });
 
@@ -641,7 +635,7 @@ describe("role administration client", () => {
     ]) {
       stub(json(200, body));
       const cause = await failure(session().grantRole(input, "k"));
-      expect(cause, JSON.stringify(body)).toMatchObject({ category: "outcome_unknown", retry: "inspect_first", effect: "unknown" });
+      expect(cause, JSON.stringify(body)).toMatchObject({ retry: "inspect_first", effect: "unknown" });
       expect(mayHaveTakenEffect(cause)).toBe(true);
     }
   });
@@ -669,7 +663,7 @@ describe("role administration client", () => {
       ] as const) {
         stub(json(200, body));
         const cause = await failure(send(expected));
-        expect(cause, `${name} ${expected} ${JSON.stringify(body)}`).toMatchObject({ category: "outcome_unknown", reason: "mismatched_response", retry: "inspect_first", effect: "unknown" });
+        expect(cause, `${name} ${expected} ${JSON.stringify(body)}`).toMatchObject({ reason: "mismatched_response", retry: "inspect_first", effect: "unknown" });
         expect(tookEffect(cause)).toBe(false);
       }
     }
@@ -712,8 +706,8 @@ describe("role administration client", () => {
     expect(isAccountsDisabled(await failure(accountOperations({ kind: "open" }).roles({ projectId: project("web") })))).toBe(true);
     // A transport failure of a role mutation is an unknown outcome; of role.list, a plain retryable failure.
     vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new TypeError("reset"))));
-    expect(await failure(session().grantAdmin({ accountId: id("ada"), expectedRevision: "0" }, "k"))).toMatchObject({ category: "outcome_unknown" });
-    expect(await failure(session().roles({ projectId: project("web") }))).toMatchObject({ category: "unavailable", retry: "retry", effect: null });
+    expect(await failure(session().grantAdmin({ accountId: id("ada"), expectedRevision: "0" }, "k"))).toMatchObject({ effect: "unknown" });
+    expect(await failure(session().roles({ projectId: project("web") }))).toMatchObject({ status: 0, reason: "transport_failed", effect: null });
   });
 });
 
@@ -798,7 +792,7 @@ describe("agent token client", () => {
       const expiresAt = "2030-01-01T01:00:00.000Z";
       const input = { accountId: id("bot"), label: "CI runner", expiresAt };
       vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new TypeError("reset"))));
-      expect(await failure(session().issueToken(input, "k-lost"))).toMatchObject({ category: "outcome_unknown", effect: "unknown" });
+      expect(await failure(session().issueToken(input, "k-lost"))).toMatchObject({ effect: "unknown" });
 
       vi.setSystemTime(new Date("2030-01-01T02:00:00.000Z"));
       // A new issue (or an edited one) still needs a future expiry, and nothing is sent.
@@ -825,7 +819,7 @@ describe("agent token client", () => {
       stub(json(400, error("invalid_request", 400, "invalid_token_expiry", "none", "not_started")));
       expect(await failure(session().retryTokenIssue(input, "k-expired"))).toMatchObject({ reason: "invalid_token_expiry", effect: "not_started" });
       stub(json(200, { ...delivered, expiresAt: FUTURE }));
-      expect(await failure(session().retryTokenIssue(input, "k-lost"))).toMatchObject({ category: "outcome_unknown", reason: "mismatched_response" });
+      expect(await failure(session().retryTokenIssue(input, "k-lost"))).toMatchObject({ reason: "mismatched_response", effect: "unknown" });
 
       // Every other check of the input stays: the format of the expiry, the label, the account and the key.
       const unsent = stub(json(200, receipt));
@@ -867,16 +861,16 @@ describe("agent token client", () => {
     for (const answer of answers) {
       stub(json(200, answer));
       const cause = await failure(session().issueToken({ accountId: id("bot") }, "k"));
-      expect(cause, JSON.stringify(answer)).toMatchObject({ category: "outcome_unknown", reason: "malformed_response", effect: "unknown" });
+      expect(cause, JSON.stringify(answer)).toMatchObject({ reason: "malformed_response", effect: "unknown" });
       expect(JSON.stringify(cause) + String(cause)).not.toContain("wts_");
     }
     // Another account, or another expiry than requested.
     stub(json(200, { ...delivered, accountId: "other" }));
-    expect(await failure(session().issueToken({ accountId: id("bot") }, "k"))).toMatchObject({ category: "outcome_unknown", reason: "mismatched_response" });
+    expect(await failure(session().issueToken({ accountId: id("bot") }, "k"))).toMatchObject({ reason: "mismatched_response", effect: "unknown" });
     stub(json(200, { ...delivered, expiresAt: FUTURE }));
-    expect(await failure(session().issueToken({ accountId: id("bot") }, "k"))).toMatchObject({ category: "outcome_unknown", reason: "mismatched_response" });
+    expect(await failure(session().issueToken({ accountId: id("bot") }, "k"))).toMatchObject({ reason: "mismatched_response", effect: "unknown" });
     stub(json(200, delivered));
-    expect(await failure(session().issueToken({ accountId: id("bot"), expiresAt: FUTURE }, "k"))).toMatchObject({ category: "outcome_unknown", reason: "mismatched_response" });
+    expect(await failure(session().issueToken({ accountId: id("bot"), expiresAt: FUTURE }, "k"))).toMatchObject({ reason: "mismatched_response", effect: "unknown" });
   });
 
   it("revoke names exactly one token ID and checks the answer names the same account and token", async () => {
@@ -895,11 +889,11 @@ describe("agent token client", () => {
       { accountId: "other", tokenId: TOKEN_ID, changed: true },
     ]) {
       stub(json(200, answer));
-      expect(await failure(session().revokeToken({ accountId: id("bot"), tokenId: TOKEN_ID }, "k"))).toMatchObject({ category: "outcome_unknown", reason: "mismatched_response" });
+      expect(await failure(session().revokeToken({ accountId: id("bot"), tokenId: TOKEN_ID }, "k"))).toMatchObject({ reason: "mismatched_response", effect: "unknown" });
     }
     for (const answer of [{ accountId: "bot", tokenId: TOKEN_ID }, { accountId: "bot", tokenId: TOKEN_ID, changed: "yes" }, { accountId: "bot", tokenId: TOKEN_ID, changed: false, token: SECRET }]) {
       stub(json(200, answer));
-      expect(await failure(session().revokeToken({ accountId: id("bot"), tokenId: TOKEN_ID }, "k"))).toMatchObject({ category: "outcome_unknown", reason: "malformed_response" });
+      expect(await failure(session().revokeToken({ accountId: id("bot"), tokenId: TOKEN_ID }, "k"))).toMatchObject({ reason: "malformed_response", effect: "unknown" });
     }
   });
 
@@ -918,7 +912,7 @@ describe("agent token client", () => {
     // A transport failure of an issue is an unknown outcome to inspect: the token may exist and was not received.
     vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new TypeError("reset"))));
     const lost = await failure(session().issueToken({ accountId: id("bot") }, "k"));
-    expect(lost).toMatchObject({ category: "outcome_unknown", reason: "transport_failed", retry: "inspect_first", effect: "unknown" });
+    expect(lost).toMatchObject({ reason: "transport_failed", retry: "inspect_first", effect: "unknown" });
     expect(mayHaveTakenEffect(lost)).toBe(true);
   });
 });
@@ -1019,15 +1013,15 @@ describe("provider sign-in client", () => {
     ]) {
       stub(json(200, answer));
       const cause = await failure(session().enroll(enrollment, "k"));
-      expect(cause, JSON.stringify(answer)).toMatchObject({ category: "outcome_unknown", reason: "malformed_response", effect: "unknown" });
+      expect(cause, JSON.stringify(answer)).toMatchObject({ reason: "malformed_response", effect: "unknown" });
       expect(JSON.stringify(cause) + String(cause)).not.toContain(PASSWORD.trim());
     }
     stub(json(200, { ...receipt, accountId: "other" }));
-    expect(await failure(session().recover({ accountId: id("ada"), newPassword: PASSWORD }, "k"))).toMatchObject({ category: "outcome_unknown", reason: "mismatched_response" });
+    expect(await failure(session().recover({ accountId: id("ada"), newPassword: PASSWORD }, "k"))).toMatchObject({ reason: "mismatched_response", effect: "unknown" });
     // A lost answer may have taken effect: inspect before any retry, which reuses the key.
     vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new TypeError("reset"))));
     const lost = await failure(session().recover({ accountId: id("ada"), newPassword: PASSWORD }, "k"));
-    expect(lost).toMatchObject({ category: "outcome_unknown", reason: "transport_failed", retry: "inspect_first", effect: "unknown" });
+    expect(lost).toMatchObject({ reason: "transport_failed", retry: "inspect_first", effect: "unknown" });
     expect(mayHaveTakenEffect(lost)).toBe(true);
     expect(providerRefusal(lost)).toBeNull();
   });
@@ -1043,7 +1037,7 @@ describe("provider sign-in client", () => {
     for (const [category, status, reason] of refusals) {
       stub(json(status, error(category, status, reason, status === 503 ? "retry" : "none", "not_started")));
       const cause = await failure(session().enroll(enrollment, "k"));
-      expect(cause).toBeInstanceOf(AccountOperationError);
+      expect(cause).toBeInstanceOf(OperationError);
       expect(providerRefusal(cause), reason).toBe(reason);
       expect(mayHaveTakenEffect(cause)).toBe(false);
     }

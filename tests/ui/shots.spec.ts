@@ -14,16 +14,24 @@ import { storedWorker } from "./worker-fixture";
  * the page asked for nothing the fixture refuses.
  */
 
-const PASSES: readonly { width: number; theme: "light" | "dark"; locale: Locale; view?: string }[] = [
+interface Pass { width: number; theme: "light" | "dark"; locale: Locale; view?: string }
+const PASSES: readonly Pass[] = [
   { width: 1440, theme: "light", locale: "en" }, { width: 1440, theme: "dark", locale: "en" }, { width: 320, theme: "light", locale: "en" }, { width: 320, theme: "dark", locale: "en" },
   { width: 1440, theme: "light", locale: "pl" }, { width: 320, theme: "light", locale: "pl" },
   // The usual width of a phone, for the view with the most states.
   { width: 390, theme: "light", locale: "en", view: "exports" }, { width: 390, theme: "dark", locale: "en", view: "exports" },
 ];
 const SESSIONS: readonly SessionName[] = ["installation", "maintainer"];
+/** One page of accounts for every session, which says different things to these three. */
+const ACCOUNT_SESSIONS: readonly SessionName[] = ["installation", "open", "administrator"];
+const ACCOUNT_PASSES: readonly Pass[] = (["en", "pl"] as const).flatMap(locale => [1440, 390].map(width => ({ width, theme: "light" as const, locale, view: "accounts" })));
+const SHOTS = [
+  ...SESSIONS.flatMap(session => PASSES.map(pass => ({ session, ...pass }))),
+  ...ACCOUNT_SESSIONS.flatMap(session => ACCOUNT_PASSES.map(pass => ({ session, ...pass }))),
+];
 
 /** Every view in the sidebar's order, by the address that opens it. */
-const VIEWS: readonly { name: string; search: string; title: TranslationKey; only?: SessionName }[] = [
+const VIEWS: readonly { name: string; search: string; title: TranslationKey; only?: SessionName; passes?: "own" }[] = [
   { name: "worktrees", search: `?project=${WEB}`, title: "dashboard.navWorktrees" },
   { name: "tests", search: `?view=tests&project=${WEB}`, title: "dashboard.navTests" },
   { name: "analysis", search: `?view=analysis&project=${WEB}`, title: "dashboard.navAnalysis" },
@@ -38,6 +46,7 @@ const VIEWS: readonly { name: string; search: string; title: TranslationKey; onl
   { name: "exports", search: "?view=exports", title: "dashboard.navExports" },
   { name: "backups", search: "?view=backups", title: "backups.title", only: "installation" },
   { name: "system", search: "?view=system", title: "layout.system" },
+  { name: "accounts", search: "?view=accounts", title: "accountAdmin.title", passes: "own" },
   { name: "roles", search: `?view=roles&rolesProject=${STOREFRONT}`, title: "account.tab.roles", only: "maintainer" },
   { name: "security", search: "?view=security", title: "account.tab.security", only: "maintainer" },
 ];
@@ -64,8 +73,8 @@ async function dress(page: Page, theme: "light" | "dark", locale: Locale) {
   ] as [string, string][]);
 }
 
-for (const session of SESSIONS) for (const { width, theme, locale, view } of PASSES) {
-  const pass = `${session}-${width}-${theme}-${locale}`;
+for (const { session, width, theme, locale, view } of SHOTS) {
+  const pass = `${session}-${width}-${theme}-${locale}${view === "accounts" ? "-accounts" : ""}`;
   test(`shows ${pass}`, { tag: "@shots" }, async ({ page }) => {
     const t = (key: TranslationKey) => translate(locale, key);
     let taken = 0;
@@ -83,8 +92,8 @@ for (const session of SESSIONS) for (const { width, theme, locale, view } of PAS
     await dress(page, theme, locale);
     const { errors, vault, userBackups } = await mountWorld(page, session);
 
-    for (const { name, search, title, only } of VIEWS) {
-      if ((only && only !== session) || (view && view !== name)) continue;
+    for (const { name, search, title, only, passes } of VIEWS) {
+      if ((only && only !== session) || (view ? view !== name : passes === "own")) continue;
       await open(page, search, t(title));
       await shoot(name, true);
 

@@ -11,7 +11,6 @@ import {
   type RegistrationPlacementDetail, type RegistrationPlacementFacts, type RegistrationStatus, type RegistrationSummary, type RegistrationWorktrees,
   type RetryDisposition, type SessionDescription, type WorktreeInsights,
 } from "@/shared/contracts/operations";
-import { EVENTS_SUBSCRIBE } from "@/shared/contracts/event-operations";
 import { isKnowledgeContentWrite, knowledgeContentNames, type KnowledgeContentName } from "@/shared/contracts/knowledge-content";
 import {
   isKnowledgeAttachmentName, isKnowledgeAttachmentWrite, knowledgeAttachmentNames, knowledgeAttachmentRequestBytes, knowledgeAttachmentResponseBytes,
@@ -53,33 +52,26 @@ import { BACKUP_OVERVIEW_BYTES, decodeBackupResult, type BackupResult } from "@/
 import { parseRemoteInput, PROJECT_MAX_WORKERS, type RemoteInput } from "@/shared/contracts/remote-operations";
 import { decodeRemoteResult, projectWorkerSchema, type ProjectWorker, type RemoteResult } from "@/shared/contracts/remote-results";
 import { decodeUserBackupResult, USER_BACKUP_OVERVIEW_BYTES, USER_EXPORT_RESPONSE_BYTES, type UserBackupResult } from "@/shared/contracts/user-backup-results";
+import {
+  checkAborted, exact, fail, isIdempotencyKey, localError, malformed, MAX_RESPONSE_BYTES, mismatched, OperationError, plainInput, post, prepare, sentWriteFailure,
+  type Expected, type OperationCredential, type Prepared,
+} from "@/features/operations/operation-client";
 import { pageLargeRequests, type LargeRequestPriority } from "@/features/projects/large-request-gate";
 import { knowledgeThreadContentConfirms, knowledgeWriteConfirmationFault } from "@/features/knowledge/knowledge-write-confirmation";
 import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attachment-answers";
 
 /**
  * The typed browser client of the shared project reads: `session.describe`,
- * `project.list`, `project.status` and `project.worktrees`, each one
- * same-origin `POST /api/operations/{id}`. Both the account-mode dashboard and
- * the installation dashboard use it. It imports the operations contract only,
- * never a controller module.
- *
- * The credential is explicit and exclusive, and is never stored here:
- * - `session`: the same-origin HttpOnly provider cookie, never a header;
- * - `installation`: the installation bearer (`wsi_…`) and no cookie;
- * - `open`: no credential at all and no cookie;
- * - `agent`: the agent bearer (`wts_…`) and no cookie.
- * A bearer that does not have its kind's exact grammar is never sent. There is
- * no fallback to another credential, no retry of a refused request and no
- * redirect; nothing is cached.
+ * `project.list`, `project.status` and `project.worktrees`, and of the
+ * operation families below, for every session. The credential rules, the
+ * bounds of an answer and the errors are those of `operations/operation-client.ts`,
+ * which sends every request. It imports the operations contract only, never a
+ * controller module.
  *
  * Every answer is validated against the contract and field-copied, and must
  * agree with the request and the credential: the project asked for, the mode,
  * listener and actor the credential produces, and the fields its authority
- * releases. Anything else is a `ProjectReadError`, which carries only a status
- * and a fixed reason, never a body, a token or a cause. Cancellation rejects
- * with the signal's reason. A 401 refuses by its status: its body, which only
- * names the reason, is awaited for at most one second from the headers.
+ * releases. Anything else is an `OperationError`.
  *
  * Tab coordination (D1c-2). `listAllProjects`, `projectStatus`,
  * `projectWorktrees` and `registrationWorktrees` take an optional `tab` (from
@@ -270,12 +262,6 @@ export type {
   RegistrationId, RegistrationStatus, RegistrationSummary, RegistrationWorktrees, SessionDescription,
 };
 
-export type ProjectReadCredential =
-  | { kind: "session" }
-  | { kind: "installation"; token: string }
-  | { kind: "open" }
-  | { kind: "agent"; token: string };
-
 export type ProjectReadOperationId = "session.describe" | "project.list" | "project.status" | "project.worktrees";
 type CoordinationOperationId = "coordination.open" | "coordination.renew";
 
@@ -285,44 +271,7 @@ export type ProjectStatusDetail = Omit<ProjectStatusResult, "compact" | "registr
 /** The header of one project from the first `project.status` page: no registration is returned. */
 export type ProjectStatusHeader = Pick<ProjectStatusResult, "projectId" | "name" | "status" | "revision" | "writable">;
 
-/**
- * A failed read. `status` is the released status of a controller error, the
- * HTTP status of a refusal without a released error, or 0 when there was no
- * usable answer (a transport failure, a redirect, a malformed or mismatched
- * success, an input this client will not send). `reason` is the released
- * reason or one of this client's fixed reasons. `category` and `retry` are
- * null when the client has no answer to take them from, except for its own
- * retryable coordination failures (category `unavailable`, retry `retry`):
- * `coordination_capacity`, `coordination_lost` and the retryable
- * `coordination_unavailable` (see the module comment).
- */
-export class ProjectReadError extends Error {
-  readonly status: number;
-  readonly reason: string;
-  readonly category: ErrorCategory | null;
-  readonly retry: RetryDisposition | null;
-  /** A write's effect: released with its refusal, or `unknown` for an unclassified failure after it was sent; otherwise null. */
-  readonly effect: EffectState | null;
-  constructor(status: number, reason: string, category: ErrorCategory | null = null, retry: RetryDisposition | null = null,
-    effect: EffectState | null = null) {
-    super(`Project read failed (${reason}).`);
-    this.name = "ProjectReadError";
-    this.status = status;
-    this.reason = reason;
-    this.category = category;
-    this.retry = retry;
-    this.effect = effect;
-  }
-}
-
 // Bounds of the controller (contract: project reads, session.describe, HTTP transport).
-/** The HTTP transport's response ceiling, in UTF-8 bytes. */
-const MAX_RESPONSE_BYTES = 256 * 1024;
-/**
- * How long a 401's body may take to arrive, counted once from its headers. The status already ends the
- * session; the body only says why (such as `credential_in_open_mode`), so it is not waited for longer.
- */
-const REFUSAL_BODY_BUDGET_MS = 1000;
 /** Most projects one description lists. */
 const MAX_DESCRIBED_PROJECTS = 500;
 /** Most items in one `project.list` page; also the page size this client asks for first. */
@@ -343,234 +292,12 @@ const MAX_LIST_REQUESTS = MAX_LIST_ITEMS + 8;
 /** `project.status` pages of one project: every page but the last is full, and the last may be empty. */
 const MAX_STATUS_PAGES = Math.ceil(MAX_CATALOG_REGISTRATIONS / MAX_PROJECT_REGISTRATIONS) + 1;
 
-/** The controller's bearer grammar (`classifyBearer`): exactly 105 characters. */
-const INSTALLATION_TOKEN = /^wsi_[0-9a-f-]{36}_[0-9a-f]{64}$/;
-const AGENT_TOKEN = /^wts_[0-9a-f-]{36}_[0-9a-f]{64}$/;
-const ERROR_REASON = /^[a-z][a-z0-9_]{0,63}$/;
-const JSON_TYPE = /^application\/json(?:\s*;\s*charset=utf-8)?$/i;
 const CANONICAL_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
 const PHASES: readonly RegistrationPhase[] = ["stopped", "starting", "running", "stopping", "failed"];
 const CLAIMS: readonly ClaimRelation[] = ["none", "own", "other"];
 
-/** What a credential must produce on the API listener (the acceptance table). */
-interface Expected { mode: AuthenticationMode; actor: ActorKind; fullAuthority: boolean }
-interface Prepared { kind: ProjectReadCredential["kind"]; headers: Record<string, string>; credentials: RequestCredentials; expected: Expected }
-
-const localError = (reason: string) => new ProjectReadError(0, reason);
-const malformed = () => localError("malformed_response");
-const mismatched = () => localError("mismatched_response");
-const fail = (error: ProjectReadError = malformed()): never => { throw error; };
-
-/** Reads the credential once; anything that is not exactly one of the four kinds is never sent. */
-function prepare(credential: ProjectReadCredential): Prepared {
-  const kind = (typeof credential === "object" && credential !== null ? (credential as { kind?: unknown }).kind : undefined) as
-    ProjectReadCredential["kind"] | undefined;
-  const headers: Record<string, string> = { "Content-Type": "application/json", Accept: "application/json" };
-  switch (kind) {
-    case "session":
-      return { kind, headers, credentials: "same-origin", expected: { mode: "better-auth", actor: "human", fullAuthority: false } };
-    case "open":
-      return { kind, headers, credentials: "omit", expected: { mode: "open", actor: "installation", fullAuthority: true } };
-    case "installation": case "agent": {
-      const token: unknown = (credential as { token?: unknown }).token;
-      const grammar = kind === "installation" ? INSTALLATION_TOKEN : AGENT_TOKEN;
-      if (typeof token !== "string" || token.length !== 105 || !grammar.test(token)) throw localError("invalid_credential");
-      headers.Authorization = `Bearer ${token}`;
-      return kind === "installation"
-        ? { kind, headers, credentials: "omit", expected: { mode: "token", actor: "installation", fullAuthority: true } }
-        : { kind, headers, credentials: "omit", expected: { mode: "better-auth", actor: "agent", fullAuthority: false } };
-    }
-    default:
-      throw localError("invalid_credential");
-  }
-}
-
-function abortReason(signal: AbortSignal | undefined): unknown {
-  return signal?.reason ?? new DOMException("The operation was aborted.", "AbortError");
-}
-function checkAborted(signal: AbortSignal | undefined): void {
-  if (signal?.aborted) throw abortReason(signal);
-}
-
-const STOPPED = Symbol("stopped");
-type Stop = Promise<typeof STOPPED>;
-
-/**
- * Settles with `STOPPED` once the 401 budget, started now, is spent or the caller cancels, whichever comes
- * first. It never rejects. `release` clears the timer and the abort listener; call it once the body is read.
- */
-function refusalDeadline(signal: AbortSignal | undefined): { stopped: Stop; release: () => void } {
-  let release: () => void = () => undefined;
-  const stopped = new Promise<typeof STOPPED>(resolve => {
-    const stop = () => resolve(STOPPED);
-    const timer = setTimeout(stop, REFUSAL_BODY_BUDGET_MS);
-    signal?.addEventListener("abort", stop, { once: true });
-    release = () => { clearTimeout(timer); signal?.removeEventListener("abort", stop); };
-    if (signal?.aborted) stop();
-  });
-  return { stopped, release };
-}
-
-/**
- * The body as text, or null when it is larger than the transport ceiling, not UTF-8, or `stopped` settled
- * first. A body read no further is cancelled without waiting for its source to settle the cancellation,
- * which it may never do; a read still pending then ends with the cancellation and is no longer looked at.
- */
-async function boundedText(response: Response, stopped?: Stop, limit = MAX_RESPONSE_BYTES): Promise<string | null> {
-  const body = response.body;
-  if (!body) return "";
-  const reader = body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  const abandon = () => { void reader.cancel().catch(() => undefined); return null; };
-  for (;;) {
-    // Racing attaches a handler to the read, so a read that fails after the race is lost never goes unhandled.
-    const next = stopped ? await Promise.race([reader.read(), stopped]) : await reader.read();
-    if (next === STOPPED) return abandon();
-    const { done, value } = next;
-    if (done) break;
-    if (!ArrayBuffer.isView(value)) return abandon();
-    size += value.byteLength;
-    if (size > limit) return abandon();
-    chunks.push(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
-  }
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-  try {
-    // A byte-order mark is kept, so JSON.parse refuses it like any other stray character.
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-  } catch { return null; }
-}
-
-/**
- * The body as parsed JSON, or `undefined` when it is not JSON of an acceptable
- * size (at most `limit` bytes) and type. A body that breaks off is a transport
- * failure, except under a 401: the status alone is the controller's refusal,
- * so its body is treated as malformed and nothing of what arrived is read.
- * The same holds for a 401 body that is not complete when its budget runs
- * out. Cancellation, also while a 401 body is awaited, rejects with the
- * signal's reason.
- */
-async function jsonBody(response: Response, signal: AbortSignal | undefined, limit = MAX_RESPONSE_BYTES): Promise<unknown> {
-  // Only a 401 is bounded in time: every other answer keeps the transport's own behaviour.
-  const deadline = response.status === 401 ? refusalDeadline(signal) : null;
-  let raw: string | null;
-  try { raw = await boundedText(response, deadline?.stopped, limit); } catch {
-    checkAborted(signal);
-    if (response.status === 401) return undefined;
-    throw localError("transport_failed");
-  } finally { deadline?.release(); }
-  checkAborted(signal);
-  if (raw === null || !JSON_TYPE.test(response.headers.get("Content-Type") ?? "")) return undefined;
-  try { return JSON.parse(raw) as unknown; } catch { return undefined; }
-}
-
-/** A JSON object (never an array) with exactly these keys. */
-function exact(value: unknown, required: readonly string[], optional: readonly string[] = []): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) throw malformed();
-  const keys = Object.keys(value);
-  if (!required.every(key => keys.includes(key)) || keys.some(key => !required.includes(key) && !optional.includes(key))) throw malformed();
-  return value as Record<string, unknown>;
-}
 const has = (value: Record<string, unknown>, key: string) => Object.prototype.hasOwnProperty.call(value, key);
-
-/**
- * The released error of a refusal, or null when the body is not one the
- * controller can release for a read: the exact envelope and fields, closed
- * vocabularies, the category's own status equal to the answer's, and no
- * effect (reads report `null`). A lifecycle mutation's refusal may also report
- * an effect state, and `outcome_unknown` only with the `unknown` effect.
- */
-function releasedError(body: unknown, httpStatus: number, mutation = false): ProjectReadError | null {
-  try {
-    const error = exact(exact(body, ["error"]).error, ["category", "status", "reason", "retry", "effect"]);
-    const { category, status, reason, retry, effect } = error;
-    if (typeof category !== "string" || !(errorCategories as readonly string[]).includes(category)) return null;
-    if (!mutation && (category === "outcome_unknown" || effect !== null)) return null;
-    if (mutation && effect !== null && !(typeof effect === "string" && (effectStates as readonly string[]).includes(effect))) return null;
-    if (mutation && (category === "outcome_unknown") !== (effect === "unknown")) return null;
-    if (typeof status !== "number" || status !== errorCategoryStatus[category as ErrorCategory] || status !== httpStatus) return null;
-    if (typeof reason !== "string" || !ERROR_REASON.test(reason)) return null;
-    if (typeof retry !== "string" || !(retryDispositions as readonly string[]).includes(retry)) return null;
-    return new ProjectReadError(status, reason, category as ErrorCategory, retry as RetryDisposition, mutation ? effect as EffectState | null : null);
-  } catch { return null; }
-}
-
-/** A refusal without a released error: only the answer's own status is used, never what its body claims. */
-function derivedError(status: number): ProjectReadError {
-  const category: ErrorCategory | null = status === 401 ? "unauthenticated" : status === 403 ? "forbidden" : status === 404 ? "not_found"
-    : status === 413 ? "payload_too_large" : status === 429 ? "rate_limited" : status >= 500 && status <= 599 ? "unavailable" : null;
-  const retry: RetryDisposition | null = category === "unauthenticated" ? "reauthenticate"
-    : category === "unavailable" || category === "rate_limited" ? "retry" : category === null ? null : "none";
-  return new ProjectReadError(Number.isSafeInteger(status) && status >= 100 && status <= 599 ? status : 0, "malformed_error", category, retry);
-}
-
-/** The singleton request header that presents a coordination secret. */
-const COORDINATION_HEADER = "Coordination-Session";
-
-/** The header that carries a write's idempotency key; never sent with a read. */
-const IDEMPOTENCY_HEADER = "Idempotency-Key";
-
-/** One request under the credential's rules. */
-const requestInit = (prepared: Prepared, headers: Record<string, string>, body: string, signal: AbortSignal | undefined): RequestInit => ({
-  method: "POST",
-  mode: "same-origin",
-  cache: "no-store",
-  // Only a session carries the HttpOnly cookie; bearer and open requests send no ambient credential at all.
-  credentials: prepared.credentials,
-  redirect: "error",
-  // Not "no-referrer": under it a same-origin POST may carry `Origin: null` (Fetch, append a request
-  // `Origin` header), which the cookie boundary refuses. "strict-origin" keeps the real Origin and limits
-  // any Referer to the origin alone, never a path or query.
-  referrerPolicy: "strict-origin",
-  headers: { ...prepared.headers, ...headers },
-  body,
-  signal,
-});
-
-/**
- * Opens `events.subscribe`, the one operation that answers with a stream, and gives its response as it is: the caller
- * (`event-stream.ts`) reads the status and the frames. It never presents the tab's coordination session.
- */
-export async function openEventStream(credential: ProjectReadCredential, signal: AbortSignal): Promise<Response> {
-  return fetch(`/api/operations/${EVENTS_SUBSCRIBE}`, requestInit(prepare(credential), { Accept: "text/event-stream" }, "{}", signal));
-}
-
-/**
- * One POST of one read, lifecycle, Knowledge or project mutation request. Resolves with the parsed JSON of a 200 answer; never
- * follows a redirect. `presentation` adds `Coordination-Session` beside the credential; `mutation` admits a
- * refusal's effect state; `idempotencyKey` adds `Idempotency-Key`; `serialized` is the body when already encoded;
- * `responseBytes` is the operation's own answer bound, when it has one.
- */
-async function post(prepared: Prepared,
-  operation: ProjectReadOperationId | CoordinationOperationId | KnowledgeOperationId | ProjectMutationId | ClaimOperationId | RuntimeOperationId | ConfigurationOperationId
-    | TestRunOperationId | SystemOperationId | VaultOperationId | UserBackupOperationId | BackupClientOperationId | "worker.register",
-  input: object,
-  signal: AbortSignal | undefined,
-  options: { presentation?: string; mutation?: boolean; idempotencyKey?: string; serialized?: string; responseBytes?: number } = {}): Promise<unknown> {
-  checkAborted(signal);
-  let response: Response;
-  try {
-    response = await fetch(`/api/operations/${operation}`, requestInit(prepared, {
-      ...(options.presentation === undefined ? {} : { [COORDINATION_HEADER]: options.presentation }),
-      ...(options.idempotencyKey === undefined ? {} : { [IDEMPOTENCY_HEADER]: options.idempotencyKey }),
-    }, options.serialized ?? JSON.stringify(input), signal));
-  } catch {
-    checkAborted(signal);
-    throw localError("transport_failed");
-  }
-  checkAborted(signal);
-  const redirect = response.redirected || response.type === "opaqueredirect" || (response.status >= 300 && response.status <= 399);
-  if (redirect || response.type === "opaque" || response.type === "error" || (response.ok && response.status !== 200)) {
-    await response.body?.cancel().catch(() => undefined);
-    throw localError(redirect ? "redirected" : "malformed_response");
-  }
-  const body = await jsonBody(response, signal, options.responseBytes);
-  if (response.status !== 200) throw releasedError(body, response.status, options.mutation === true) ?? derivedError(response.status);
-  return body === undefined ? fail() : body;
-}
 
 // Field validators. Each returns a fresh value or throws `malformed_response`.
 const text = (value: unknown): string => (typeof value === "string" ? value : fail());
@@ -652,7 +379,7 @@ function parseDescription(value: unknown, expected: Expected): SessionDescriptio
 }
 
 /** The caller's current authority on the API listener: a hint for the dashboard, never an authorization decision. */
-export async function describeSession(credential: ProjectReadCredential, signal?: AbortSignal): Promise<SessionDescription> {
+export async function describeSession(credential: OperationCredential, signal?: AbortSignal): Promise<SessionDescription> {
   const prepared = prepare(credential);
   return parseDescription(await post(prepared, "session.describe", {}, signal), prepared.expected);
 }
@@ -665,51 +392,52 @@ const STALE_COORDINATION: ReadonlySet<string> = new Set(["invalid_coordination_s
 const COORDINATION_REFUSALS: ReadonlySet<string> = new Set([
   ...STALE_COORDINATION, "coordination_unavailable", "coordination_purpose_mismatch", "invalid_coordination_presentation", "coordination_listener_excluded",
 ]);
-/** The credential kind each scope reads with. */
-const SCOPE_CREDENTIAL: Readonly<Record<TabCoordination["scope"], ProjectReadCredential["kind"]>> = Object.freeze({
-  open: "open", token: "installation", account: "session",
+/** The coordination scope each credential's tab has; an agent's requests never carry a binding. */
+const COORDINATION_SCOPE: Readonly<Record<OperationCredential["kind"], TabCoordination["scope"] | null>> = Object.freeze({
+  open: "open", installation: "token", session: "account", agent: null,
 });
+export const coordinationScope = (kind: OperationCredential["kind"]) => COORDINATION_SCOPE[kind];
 
-const unauthenticatedRefusal = (error: unknown): error is ProjectReadError =>
-  error instanceof ProjectReadError && error.status === 401 && error.category === "unauthenticated";
+const unauthenticatedRefusal = (error: unknown): error is OperationError =>
+  error instanceof OperationError && error.status === 401 && error.category === "unauthenticated";
 const staleBinding = (error: unknown) => unauthenticatedRefusal(error) && STALE_COORDINATION.has(error.reason);
 const coordinationRefusal = (error: unknown) => unauthenticatedRefusal(error) && COORDINATION_REFUSALS.has(error.reason);
 /** Any other 401 (a released one, a torn or late body, `account_changed`): the login is gone. */
-const lostLogin = (error: unknown) => error instanceof ProjectReadError && error.status === 401 && !coordinationRefusal(error);
+const lostLogin = (error: unknown) => error instanceof OperationError && error.status === 401 && !coordinationRefusal(error);
 const capacityRefusal = (error: unknown) =>
-  error instanceof ProjectReadError && error.status === 503 && error.category === "busy" && error.reason === "coordination_capacity";
-const accountChanged = () => new ProjectReadError(401, "account_changed", "unauthenticated", "reauthenticate");
+  error instanceof OperationError && error.status === 503 && error.category === "busy" && error.reason === "coordination_capacity";
+const accountChanged = () => new OperationError(401, "account_changed", "unauthenticated", "reauthenticate");
 /** No session could be established and the read may not run unbound: retryable, never a lost login. */
-const capacityExhausted = () => new ProjectReadError(0, "coordination_capacity", "unavailable", "retry");
+const capacityExhausted = () => new OperationError(0, "coordination_capacity", "unavailable", "retry");
 /** The tab's binding was refused as stale twice, or no new one could replace a refused one: a later read may recover. */
-const coordinationLost = () => new ProjectReadError(0, "coordination_lost", "unavailable", "retry");
+const coordinationLost = () => new OperationError(0, "coordination_lost", "unavailable", "retry");
 /** The controller could not decide on the binding, or the tab's lifecycle request was busy: a later read may succeed. */
-const coordinationUnavailable = () => new ProjectReadError(0, "coordination_unavailable", "unavailable", "retry");
+const coordinationUnavailable = () => new OperationError(0, "coordination_unavailable", "unavailable", "retry");
 /** A presentation the controller refuses for this request (purpose, grammar, listener): repeating it does not help. */
 const coordinationRefused = () => localError("coordination_unavailable");
 /** A renew failure that shows neither a stale binding nor a lost login: the adopted binding may be renewed again later. */
-const transientRenewFailure = (error: unknown) => error instanceof ProjectReadError && error.status !== 401
+const transientRenewFailure = (error: unknown) => error instanceof OperationError && error.status !== 401
   && (error.reason === "transport_failed" || error.retry === "retry" || error.category === "outcome_unknown");
 /**
  * An account confirmation failure that shows neither a stale binding, a lost login nor another account: no answer
  * (its deadline is seen by the signal) or a retryable 503. A malformed or mismatched description keeps nothing.
  */
-const transientConfirmFailure = (error: unknown) => error instanceof ProjectReadError
+const transientConfirmFailure = (error: unknown) => error instanceof OperationError
   && (error.reason === "transport_failed" || (error.status === 503 && error.retry === "retry"));
 
 /**
  * `failure` with the effect `error` released, if any: a write's coordination refusal released after the effect
  * keeps it through the mapping. A read's refusal never carries an effect, so this leaves a read's failure as it is.
  */
-function withEffect(failure: ProjectReadError, error: unknown): ProjectReadError {
-  const effect = error instanceof ProjectReadError ? error.effect : null;
-  return effect === null ? failure : new ProjectReadError(failure.status, failure.reason, failure.category, failure.retry, effect);
+function withEffect(failure: OperationError, error: unknown): OperationError {
+  const effect = error instanceof OperationError ? error.effect : null;
+  return effect === null ? failure : new OperationError(failure.status, failure.reason, failure.category, failure.retry, effect);
 }
 
 /** A write's failure before it was sent: a lifecycle request's effect, or a sibling's, is never the write's. */
 function unsentFailure(error: unknown): unknown {
-  return error instanceof ProjectReadError && error.effect !== null
-    ? new ProjectReadError(error.status, error.reason, error.category, error.retry, "not_started") : error;
+  return error instanceof OperationError && error.effect !== null
+    ? new OperationError(error.status, error.reason, error.category, error.retry, "not_started") : error;
 }
 
 /** A failure as the read reports it: a coordination refusal never reaches the caller as a 401. */
@@ -720,8 +448,8 @@ function coordinationFailure(error: unknown): unknown {
 }
 
 /** A coordination refusal that does not show the binding stale: only the controller's own unavailability is retryable. */
-function refusalFailure(error: unknown): ProjectReadError {
-  return error instanceof ProjectReadError && error.reason === "coordination_unavailable" ? coordinationUnavailable() : coordinationRefused();
+function refusalFailure(error: unknown): OperationError {
+  return error instanceof OperationError && error.reason === "coordination_unavailable" ? coordinationUnavailable() : coordinationRefused();
 }
 
 /** `coordination.open`: exactly `{}` and no presentation; the answer must carry the secret of the session it names. */
@@ -781,7 +509,7 @@ function establisher(prepared: Prepared, port: CoordinationPort): CoordinationEs
       if (port.scope === "account") {
         try { await confirmAccount(prepared, port.accountId, binding.secret, signal); } catch (error) {
           // Only the renewed candidate is kept, for a later independent renew with this credential; never on a 401.
-          const refused = error instanceof ProjectReadError && error.status === 401;
+          const refused = error instanceof OperationError && error.status === 401;
           if (binding === candidate && !refused && (signal.aborted || transientConfirmFailure(error))) retain();
           throw error;
         }
@@ -799,7 +527,7 @@ function portFor(tab: TabCoordination, prepared: Prepared): CoordinationPort {
   const port = coordinationPort(tab);
   if (!port) throw localError("invalid_coordination");
   if (!port.live) throw localError("coordination_ended");
-  if (SCOPE_CREDENTIAL[port.scope] !== prepared.kind) throw localError("coordination_scope_mismatch");
+  if (coordinationScope(prepared.kind) !== port.scope) throw localError("coordination_scope_mismatch");
   if (port.scope === "account" && port.accountId === null) throw localError("invalid_coordination");
   return port;
 }
@@ -829,7 +557,7 @@ async function coordinated<T>(prepared: Prepared, tab: TabCoordination | undefin
   /** Whether this read has presented a binding that was refused: from then on it is never unbound. */
   let presented = false;
   const settled = (value: T): T => {
-    if (!port.live) throw once ? new ProjectReadError(0, "coordination_ended", null, null, "committed") : localError("coordination_ended");
+    if (!port.live) throw once ? new OperationError(0, "coordination_ended", null, null, "committed") : localError("coordination_ended");
     return value;
   };
   for (let attempt = 0; ; attempt++) {
@@ -838,7 +566,7 @@ async function coordinated<T>(prepared: Prepared, tab: TabCoordination | undefin
     try { outcome = await port.acquire(credential, establish, signal); } catch (error) {
       if (signal?.aborted) throw error;
       if (error instanceof TabCoordinationEnded) throw localError("coordination_ended");
-      if (!(error instanceof ProjectReadError)) throw coordinationUnavailable();
+      if (!(error instanceof OperationError)) throw coordinationUnavailable();
       // The bound describe of a new session presented it.
       if (staleBinding(error) && attempt === 0) { presented = true; continue; }
       // Nothing of a write was sent yet.
@@ -1045,7 +773,7 @@ function parseListPage(value: unknown, limit: number, fullAuthority: boolean): {
  * within the catalogue's bounds; a page the transport refuses as too large is
  * asked for again, at the same cursor, with half the page size.
  */
-export async function listAllProjects(credential: ProjectReadCredential, signal?: AbortSignal, tab?: TabCoordination): Promise<ProjectListItem[]> {
+export async function listAllProjects(credential: OperationCredential, signal?: AbortSignal, tab?: TabCoordination): Promise<ProjectListItem[]> {
   const prepared = prepare(credential);
   return coordinated(prepared, tab, signal, presentation => listPages(prepared, signal, presentation));
 }
@@ -1063,7 +791,7 @@ async function listPages(prepared: Prepared, signal: AbortSignal | undefined, pr
     try {
       answer = await post(prepared, "project.list", cursor === null ? { limit } : { limit, cursor }, signal, options);
     } catch (error) {
-      if (error instanceof ProjectReadError && error.category === "payload_too_large" && error.reason === "response_too_large" && limit > 1) {
+      if (error instanceof OperationError && error.category === "payload_too_large" && error.reason === "response_too_large" && limit > 1) {
         limit = Math.max(1, Math.floor(limit / 2));
         continue;
       }
@@ -1170,7 +898,7 @@ async function statusPages(prepared: Prepared, requested: ProjectId, compact: bo
  * module comment for the paging rules; `registrationsTruncated` is always
  * false.
  */
-export async function projectRegistrations(credential: ProjectReadCredential, projectId: string,
+export async function projectRegistrations(credential: OperationCredential, projectId: string,
   options: { compact?: boolean; signal?: AbortSignal; tab?: TabCoordination } = {}): Promise<ProjectStatusResult> {
   const prepared = prepare(credential);
   const requested = requestedProject(projectId);
@@ -1180,7 +908,7 @@ export async function projectRegistrations(credential: ProjectReadCredential, pr
 }
 
 /** The detailed status of one project with every registration; never compact. */
-export async function projectStatus(credential: ProjectReadCredential, projectId: string, signal?: AbortSignal, tab?: TabCoordination): Promise<ProjectStatusDetail> {
+export async function projectStatus(credential: OperationCredential, projectId: string, signal?: AbortSignal, tab?: TabCoordination): Promise<ProjectStatusDetail> {
   const options: { compact: false; signal?: AbortSignal; tab?: TabCoordination } = { compact: false };
   if (signal !== undefined) options.signal = signal;
   if (tab !== undefined) options.tab = tab;
@@ -1192,7 +920,7 @@ export async function projectStatus(credential: ProjectReadCredential, projectId
  * alone, checked as the paged read checks that page; never a further page.
  * See the module comment.
  */
-export async function projectHeader(credential: ProjectReadCredential, projectId: string, signal?: AbortSignal, tab?: TabCoordination): Promise<ProjectStatusHeader> {
+export async function projectHeader(credential: OperationCredential, projectId: string, signal?: AbortSignal, tab?: TabCoordination): Promise<ProjectStatusHeader> {
   const prepared = prepare(credential);
   const requested = requestedProject(projectId);
   return coordinated(prepared, tab, signal, async presentation => {
@@ -1207,7 +935,7 @@ export async function projectHeader(credential: ProjectReadCredential, projectId
  * The workers of one project from its first detailed `project.status` page alone; null when the session may not see
  * them, which takes `tests:run` there.
  */
-export async function projectWorkers(credential: ProjectReadCredential, projectId: string, signal?: AbortSignal, tab?: TabCoordination): Promise<ProjectWorker[] | null> {
+export async function projectWorkers(credential: OperationCredential, projectId: string, signal?: AbortSignal, tab?: TabCoordination): Promise<ProjectWorker[] | null> {
   const prepared = prepare(credential);
   const requested = requestedProject(projectId);
   return coordinated(prepared, tab, signal, async presentation => parseStatusPage(
@@ -1268,7 +996,7 @@ function parseWorktrees(value: unknown, requested: { projectId: ProjectId } | { 
 }
 
 /** The discovered worktrees of one project's registrations; every call discovers. */
-export async function projectWorktrees(credential: ProjectReadCredential, projectId: string, signal?: AbortSignal, tab?: TabCoordination): Promise<ProjectWorktreesResult> {
+export async function projectWorktrees(credential: OperationCredential, projectId: string, signal?: AbortSignal, tab?: TabCoordination): Promise<ProjectWorktreesResult> {
   const prepared = prepare(credential);
   const requested = requestedProject(projectId);
   return coordinated(prepared, tab, signal, async presentation => parseWorktrees(
@@ -1279,7 +1007,7 @@ export async function projectWorktrees(credential: ProjectReadCredential, projec
  * One page of one registration's worktrees with the insights that decide whether a tree may be cleaned up, in Git's
  * order and after `after` when given. It also reaches a parentless registration. Every call discovers.
  */
-export async function registrationWorktrees(credential: ProjectReadCredential, registrationId: string,
+export async function registrationWorktrees(credential: OperationCredential, registrationId: string,
   options: { after?: string; signal?: AbortSignal; tab?: TabCoordination } = {}): Promise<RegistrationWorktrees> {
   const { after, signal, tab } = options;
   const prepared = prepare(credential);
@@ -1297,8 +1025,6 @@ export type KnowledgeOperationName = KnowledgeContentName | "create_thread" | Kn
 type KnowledgeOperationId = `knowledge.${KnowledgeOperationName}`;
 
 const KNOWLEDGE_OPERATIONS: ReadonlySet<string> = new Set<string>([...knowledgeContentNames, "create_thread", ...knowledgeAttachmentNames]);
-/** The runner's idempotency key grammar. */
-const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
 /** The API listener's request ceilings: the default, and the one of a retained Knowledge write. */
 const KNOWLEDGE_READ_BODY_BYTES = 64 * 1024;
 const KNOWLEDGE_WRITE_BODY_BYTES = 256 * 1024;
@@ -1314,28 +1040,6 @@ export function isKnowledgeWrite(name: KnowledgeOperationName): boolean {
   if (!isKnowledgeOperationName(name)) throw new TypeError("Unknown Knowledge operation.");
   if (isKnowledgeAttachmentName(name)) return isKnowledgeAttachmentWrite(name);
   return name === "create_thread" || isKnowledgeContentWrite(name);
-}
-
-/** A plain JSON object (never an array) as the caller gave it. */
-function plainInput(value: unknown): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) throw localError("invalid_input");
-  const prototype: unknown = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) throw localError("invalid_input");
-  return value as Record<string, unknown>;
-}
-
-/**
- * A write failure the controller did not classify, after the request was sent: its effect is unknown. That
- * is no usable answer (status 0) and every refusal without a released error (`malformed_error`), whatever
- * its status: a torn or rewritten 4xx may follow the commit as well as precede it. A 401 among them stays a
- * 401, so the lost login is still reported. A released refusal keeps its own effect (null at a boundary).
- */
-function sentWriteFailure(error: unknown): unknown {
-  if (!(error instanceof ProjectReadError) || error.effect !== null) return error;
-  if (error.status === 0 || error.reason === "malformed_error") {
-    return new ProjectReadError(error.status, error.reason, error.category, error.retry, "unknown");
-  }
-  return error;
 }
 
 /** A read's answer: a JSON object, never an array; the caller owns its shape. */
@@ -1384,7 +1088,7 @@ function attachmentAnswer(request: KnowledgeAttachmentRequest | null, answer: un
  * upload as `{ value }`. With `tab` the request presents the tab's binding
  * under the rules of the module comment.
  */
-export async function knowledgeOperation(credential: ProjectReadCredential, name: KnowledgeOperationName, input: object,
+export async function knowledgeOperation(credential: OperationCredential, name: KnowledgeOperationName, input: object,
   options: { signal?: AbortSignal; tab?: TabCoordination; idempotencyKey?: string } = {}): Promise<object> {
   const prepared = prepare(credential);
   if (!isKnowledgeOperationName(name)) throw localError("unknown_operation");
@@ -1393,7 +1097,7 @@ export async function knowledgeOperation(credential: ProjectReadCredential, name
   const requested = requestedProject(typeof raw.projectId === "string" ? raw.projectId : "");
   const write = isKnowledgeWrite(name);
   const key = options.idempotencyKey;
-  if (write ? typeof key !== "string" || !IDEMPOTENCY_KEY.test(key) : key !== undefined) throw localError("invalid_idempotency_key");
+  if (write ? !isIdempotencyKey(key) : key !== undefined) throw localError("invalid_idempotency_key");
   let serialized: string;
   // The parsed body as sent: an answer is confirmed against it, never against `raw`, which the caller may change.
   let sent: unknown;
@@ -1448,14 +1152,14 @@ function mutationAnswer<N extends ProjectMutationId>(operation: N, request: Proj
  * checked copy of the result; sends at most one request. With `tab` the
  * request presents the tab's binding under the rules of the module comment.
  */
-export async function projectMutation<N extends ProjectMutationId>(credential: ProjectReadCredential, operation: N, input: object,
+export async function projectMutation<N extends ProjectMutationId>(credential: OperationCredential, operation: N, input: object,
   options: { idempotencyKey?: string; signal?: AbortSignal; tab?: TabCoordination } = {}): Promise<ProjectMutationResults[N]> {
   const prepared = prepare(credential);
   if (!isProjectMutationId(operation)) throw localError("unknown_operation");
   const raw = plainInput(input);
   if (Object.prototype.hasOwnProperty.call(raw, "idempotencyKey")) throw localError("invalid_input");
   const { idempotencyKey: key, signal, tab } = options;
-  if (key !== undefined && (typeof key !== "string" || !IDEMPOTENCY_KEY.test(key))) throw localError("invalid_idempotency_key");
+  if (key !== undefined && !isIdempotencyKey(key)) throw localError("invalid_idempotency_key");
   let serialized: string;
   // The parsed body as sent: the answer is confirmed against it, never against `raw`, which the caller may change.
   let request: ProjectMutationInput<N>;
@@ -1504,14 +1208,14 @@ function claimAnswer<N extends ClaimOperationId>(operation: N, request: ClaimInp
  * `mismatched_response` with the effect `unknown`, as is an unclassified
  * failure after sending.
  */
-export async function claimOperation<N extends ClaimOperationId>(credential: ProjectReadCredential, operation: N, input: object,
+export async function claimOperation<N extends ClaimOperationId>(credential: OperationCredential, operation: N, input: object,
   options: { idempotencyKey?: string; signal?: AbortSignal; tab?: TabCoordination } = {}): Promise<ClaimResults[N]> {
   const prepared = prepare(credential);
   if (!isClaimOperationId(operation)) throw localError("unknown_operation");
   const raw = plainInput(input);
   if (Object.prototype.hasOwnProperty.call(raw, "idempotencyKey")) throw localError("invalid_input");
   const { idempotencyKey: key, signal, tab } = options;
-  if (key !== undefined && (typeof key !== "string" || !IDEMPOTENCY_KEY.test(key))) throw localError("invalid_idempotency_key");
+  if (key !== undefined && !isIdempotencyKey(key)) throw localError("invalid_idempotency_key");
   let serialized: string;
   // The parsed body as sent: the answer is confirmed against it, never against `raw`, which the caller may change.
   let request: ClaimInput<N>;
@@ -1558,14 +1262,14 @@ function runtimeAnswer<N extends RuntimeOperationId>(operation: N, request: Runt
  * failure after sending. A receipt whose outcome is `failed` is a success of
  * the request: the caller reads its `error` code.
  */
-export async function runtimeOperation<N extends RuntimeMutationId>(credential: ProjectReadCredential, operation: N, input: object,
+export async function runtimeOperation<N extends RuntimeMutationId>(credential: OperationCredential, operation: N, input: object,
   options: { idempotencyKey?: string; signal?: AbortSignal; tab?: TabCoordination } = {}): Promise<RuntimeResults[N]> {
   const prepared = prepare(credential);
   if (!isRuntimeMutationId(operation)) throw localError("unknown_operation");
   const raw = plainInput(input);
   if (Object.prototype.hasOwnProperty.call(raw, "idempotencyKey")) throw localError("invalid_input");
   const { idempotencyKey: key, signal, tab } = options;
-  if (key !== undefined && (typeof key !== "string" || !IDEMPOTENCY_KEY.test(key))) throw localError("invalid_idempotency_key");
+  if (key !== undefined && !isIdempotencyKey(key)) throw localError("invalid_idempotency_key");
   let serialized: string;
   let request: RuntimeInput<N>;
   try { serialized = JSON.stringify(raw); request = parseRuntimeInput(operation, JSON.parse(serialized)); } catch { throw localError("invalid_input"); }
@@ -1597,7 +1301,7 @@ const MAX_METRICS_PAGES = 60;
  * never repeating a cursor or a registration, and a page the transport refuses as too large is asked for again, at the
  * same cursor, with half the page size. The answer is delivered only as the checked copy `parseRuntimeResult` gives.
  */
-export async function runtimeMetrics(credential: ProjectReadCredential, options: { signal?: AbortSignal; tab?: TabCoordination } = {}): Promise<RuntimeMetricsItem[]> {
+export async function runtimeMetrics(credential: OperationCredential, options: { signal?: AbortSignal; tab?: TabCoordination } = {}): Promise<RuntimeMetricsItem[]> {
   const prepared = prepare(credential);
   const { signal, tab } = options;
   return coordinated(prepared, tab, signal, async presentation => {
@@ -1615,7 +1319,7 @@ export async function runtimeMetrics(credential: ProjectReadCredential, options:
           ...(presentation === undefined ? {} : { presentation }), responseBytes: METRICS_RESPONSE_BYTES,
         }));
       } catch (error) {
-        if (error instanceof ProjectReadError && error.category === "payload_too_large" && error.reason === "response_too_large" && limit > 1) {
+        if (error instanceof OperationError && error.category === "payload_too_large" && error.reason === "response_too_large" && limit > 1) {
           limit = Math.max(1, Math.floor(limit / 2));
           continue;
         }
@@ -1678,7 +1382,7 @@ function configurationAnswer<N extends ConfigurationOperationId>(operation: N, r
  * `CONFIGURATION_VALUE_BYTES`, the large reads may answer up to that bound, and everything else keeps 64 KiB out and
  * the transport's 256 KiB in. An answer is delivered only as the checked copy `configurationAnswer` gives.
  */
-export async function configurationOperation<N extends ConfigurationOperationId>(credential: ProjectReadCredential, operation: N, input: object,
+export async function configurationOperation<N extends ConfigurationOperationId>(credential: OperationCredential, operation: N, input: object,
   options: { idempotencyKey?: string; signal?: AbortSignal; tab?: TabCoordination; priority?: LargeRequestPriority } = {}): Promise<ConfigurationResult<N>> {
   const prepared = prepare(credential);
   if (!isConfigurationOperationId(operation)) throw localError("unknown_operation");
@@ -1686,7 +1390,7 @@ export async function configurationOperation<N extends ConfigurationOperationId>
   if (Object.prototype.hasOwnProperty.call(raw, "idempotencyKey")) throw localError("invalid_input");
   const { idempotencyKey: key, signal, tab, priority = "high" } = options;
   const write = isConfigurationMutationId(operation);
-  if (key !== undefined && (!write || typeof key !== "string" || !IDEMPOTENCY_KEY.test(key))) throw localError("invalid_idempotency_key");
+  if (key !== undefined && (!write || !isIdempotencyKey(key))) throw localError("invalid_idempotency_key");
   let serialized: string;
   // The parsed body as sent: the answer is confirmed against it, never against `raw`, which the caller may change.
   let request: ConfigurationInput<N>;
@@ -1801,7 +1505,7 @@ function testRunAnswer<N extends DashboardTestRunOperationId>(operation: N, requ
  * safe DTO, never output or a command; output is `test_run.logs` alone. An answer is delivered only as the checked
  * copy `testRunAnswer` gives.
  */
-export async function testRunOperation<N extends DashboardTestRunOperationId>(credential: ProjectReadCredential, operation: N, input: object,
+export async function testRunOperation<N extends DashboardTestRunOperationId>(credential: OperationCredential, operation: N, input: object,
   options: { idempotencyKey?: string; signal?: AbortSignal; tab?: TabCoordination } = {}): Promise<TestRunResult<N>> {
   const prepared = prepare(credential);
   if (!isDashboardTestRunOperationId(operation)) throw localError("unknown_operation");
@@ -1809,7 +1513,7 @@ export async function testRunOperation<N extends DashboardTestRunOperationId>(cr
   if (Object.prototype.hasOwnProperty.call(raw, "idempotencyKey")) throw localError("invalid_input");
   const { idempotencyKey: key, signal, tab } = options;
   const write = isDashboardTestRunMutationId(operation);
-  if (key !== undefined && (!write || !KEYED_TEST_OPERATIONS.has(operation) || typeof key !== "string" || !IDEMPOTENCY_KEY.test(key))) {
+  if (key !== undefined && (!write || !KEYED_TEST_OPERATIONS.has(operation) || !isIdempotencyKey(key))) {
     throw localError("invalid_idempotency_key");
   }
   // Only a history page may exceed the transport's own ceiling, as the controller allows it.
@@ -1895,7 +1599,7 @@ function systemAnswer<N extends SystemOperationId>(operation: N, request: System
  * coordination session alone: a claim that pins the target is compared by the controller, so without a binding the
  * request is refused there and never here. An answer is delivered only as the checked copy `systemAnswer` gives.
  */
-export async function systemOperation<N extends SystemOperationId>(credential: ProjectReadCredential, operation: N, input: object,
+export async function systemOperation<N extends SystemOperationId>(credential: OperationCredential, operation: N, input: object,
   options: { idempotencyKey?: string; signal?: AbortSignal; tab?: TabCoordination } = {}): Promise<SystemResult<N>> {
   const prepared = prepare(credential);
   if (!isSystemOperationId(operation)) throw localError("unknown_operation");
@@ -1903,7 +1607,7 @@ export async function systemOperation<N extends SystemOperationId>(credential: P
   if (Object.prototype.hasOwnProperty.call(raw, "idempotencyKey")) throw localError("invalid_input");
   const { idempotencyKey: key, signal, tab } = options;
   const write = isSystemMutationId(operation);
-  if (key !== undefined && (!write || !isKeyedSystemMutation(operation) || typeof key !== "string" || !IDEMPOTENCY_KEY.test(key))) {
+  if (key !== undefined && (!write || !isKeyedSystemMutation(operation) || !isIdempotencyKey(key))) {
     throw localError("invalid_idempotency_key");
   }
   let serialized: string;
@@ -1959,7 +1663,7 @@ function vaultAnswer<N extends VaultOperationId>(operation: N, request: VaultInp
  * update, which may be `VAULT_BODY_BYTES` long and waits for one of the page's large slots. An answer is delivered only
  * as the checked copy `vaultAnswer` gives.
  */
-export async function vaultOperation<N extends VaultOperationId>(credential: ProjectReadCredential, operation: N, input: object,
+export async function vaultOperation<N extends VaultOperationId>(credential: OperationCredential, operation: N, input: object,
   options: { idempotencyKey?: string; signal?: AbortSignal; tab?: TabCoordination } = {}): Promise<VaultResult<N>> {
   const prepared = prepare(credential);
   if (!isVaultOperationId(operation)) throw localError("unknown_operation");
@@ -1967,7 +1671,7 @@ export async function vaultOperation<N extends VaultOperationId>(credential: Pro
   if (Object.prototype.hasOwnProperty.call(raw, "idempotencyKey")) throw localError("invalid_input");
   const { idempotencyKey: key, signal, tab } = options;
   const write = isVaultMutationId(operation);
-  if (key !== undefined && (!write || typeof key !== "string" || !IDEMPOTENCY_KEY.test(key))) throw localError("invalid_idempotency_key");
+  if (key !== undefined && (!write || !isIdempotencyKey(key))) throw localError("invalid_idempotency_key");
   let serialized: string;
   // The parsed body as sent: the answer is confirmed against it, never against `raw`, which the caller may change.
   let request: VaultInput<N>;
@@ -2032,7 +1736,7 @@ const USER_BACKUP_RESPONSE_BYTES: Partial<Record<UserBackupOperationId, number>>
  * so they wait for one of the page's (`large-request-gate.ts`) in the order of `priority`. An answer is delivered only
  * as the checked copy `userBackupAnswer` gives.
  */
-export async function userBackupOperation<N extends UserBackupOperationId>(credential: ProjectReadCredential, operation: N, input: object,
+export async function userBackupOperation<N extends UserBackupOperationId>(credential: OperationCredential, operation: N, input: object,
   options: { idempotencyKey?: string; signal?: AbortSignal; tab?: TabCoordination; priority?: LargeRequestPriority } = {}): Promise<UserBackupResult<N>> {
   const prepared = prepare(credential);
   if (!isUserBackupOperationId(operation)) throw localError("unknown_operation");
@@ -2040,7 +1744,7 @@ export async function userBackupOperation<N extends UserBackupOperationId>(crede
   if (Object.prototype.hasOwnProperty.call(raw, "idempotencyKey")) throw localError("invalid_input");
   const { idempotencyKey: key, signal, tab, priority = "high" } = options;
   const write = isUserBackupMutationId(operation);
-  if (key !== undefined && (!write || typeof key !== "string" || !IDEMPOTENCY_KEY.test(key))) throw localError("invalid_idempotency_key");
+  if (key !== undefined && (!write || !isIdempotencyKey(key))) throw localError("invalid_idempotency_key");
   let serialized: string;
   // The parsed body as sent: the answer is confirmed against it, never against `raw`, which the caller may change.
   let request: UserBackupInput<N>;
@@ -2098,7 +1802,7 @@ function backupAnswer<N extends BackupClientOperationId>(operation: N, request: 
  * A preview and a restore verify the whole copy first and may take minutes. The overview takes one of the page's large
  * slots.
  */
-export async function backupOperation<N extends BackupClientOperationId>(credential: ProjectReadCredential, operation: N, input: object,
+export async function backupOperation<N extends BackupClientOperationId>(credential: OperationCredential, operation: N, input: object,
   options: { idempotencyKey?: string; signal?: AbortSignal; tab?: TabCoordination; priority?: LargeRequestPriority } = {}): Promise<BackupResult<N>> {
   const prepared = prepare(credential);
   if (!isBackupOperationId(operation) || (operation as string) === "backup.remote_rebind") throw localError("unknown_operation");
@@ -2106,7 +1810,7 @@ export async function backupOperation<N extends BackupClientOperationId>(credent
   const { idempotencyKey: key, signal, tab, priority = "high" } = options;
   const write = isBackupMutationId(operation);
   if (write && Object.prototype.hasOwnProperty.call(raw, "idempotencyKey")) throw localError("invalid_input");
-  if (key !== undefined && (!write || typeof key !== "string" || !IDEMPOTENCY_KEY.test(key))) throw localError("invalid_idempotency_key");
+  if (key !== undefined && (!write || !isIdempotencyKey(key))) throw localError("invalid_idempotency_key");
   let serialized: string;
   // The parsed body as sent: the answer is confirmed against it, never against `raw`, which the caller may change.
   let request: BackupInput<N>;
@@ -2134,12 +1838,12 @@ export async function backupOperation<N extends BackupClientOperationId>(credent
  * sent at most once under its key and reports an unclassified failure after sending with the effect `unknown`. The
  * receipt must repeat what was sent.
  */
-export async function registerWorker(credential: ProjectReadCredential, input: RemoteInput<"worker.register">,
+export async function registerWorker(credential: OperationCredential, input: RemoteInput<"worker.register">,
   options: { idempotencyKey: string; signal?: AbortSignal; tab?: TabCoordination }): Promise<RemoteResult<"worker.register">> {
   const prepared = prepare(credential);
   const raw = plainInput(input);
   const { idempotencyKey, signal, tab } = options;
-  if (typeof idempotencyKey !== "string" || !IDEMPOTENCY_KEY.test(idempotencyKey)) throw localError("invalid_idempotency_key");
+  if (!isIdempotencyKey(idempotencyKey)) throw localError("invalid_idempotency_key");
   let serialized: string;
   // The parsed body as sent: the receipt is confirmed against it, never against `raw`, which the caller may change.
   let request: RemoteInput<"worker.register">;
@@ -2168,6 +1872,6 @@ export function tabCoordinationEnd(tab: TabCoordination): AbortSignal | null {
 }
 
 /** Throws the same local refusal a bound read would when `tab` cannot be used with `credential`. */
-export function checkTabCoordination(credential: ProjectReadCredential, tab: TabCoordination): void {
+export function checkTabCoordination(credential: OperationCredential, tab: TabCoordination): void {
   portFor(tab, prepare(credential));
 }

@@ -7,13 +7,12 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { ViewFailed, ViewLoading } from "@/components/view-state";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
-import type { ProjectReadCredential } from "@/features/projects/project-reads-client";
+import type { OperationCredential } from "@/features/operations/operation-client";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import type { KnowledgeFilters } from "@/shared/contracts/knowledge";
 import { AttachmentCapacity } from "./attachment-capacity";
 import type { KnowledgeChange } from "./knowledge-change";
-import type { KnowledgeAccess } from "./knowledge-client";
 import { KnowledgeEditor, type EditorMode } from "./knowledge-editor";
 import { approvalHint, credentialKey, exportHint } from "./knowledge-hints";
 import { closesReader } from "./list-keyboard";
@@ -45,8 +44,8 @@ const EDITOR_TITLES = {
  * session. There is no separate Knowledge credential, sign-in or disconnect.
  * The credential is never rendered or put into a key.
  */
-export function KnowledgeDashboard({ credential, coordination, access, change, onSessionLost, takeSearchFocus }: {
-  credential: ProjectReadCredential; coordination: TabCoordination; access: KnowledgeAccess;
+export function KnowledgeDashboard({ credential, coordination, change, onSessionLost, takeSearchFocus }: {
+  credential: OperationCredential; coordination: TabCoordination;
   change: KnowledgeChange; onSessionLost?: () => void;
   /** True once after the view was opened to search: its search field takes the focus. */
   takeSearchFocus: () => boolean;
@@ -61,7 +60,7 @@ export function KnowledgeDashboard({ credential, coordination, access, change, o
   const workspaceRef = useRef<HTMLDivElement>(null);
   const readerRef = useRef<HTMLDivElement>(null);
   const token = useKnowledgeSession(credential, coordination, onSessionLost);
-  const model = useKnowledge(token, change, access);
+  const model = useKnowledge(token, change);
   const { selection, identity, projects, filters } = model;
   const locationSearch = useSyncExternalStore(subscribeLocation, locationSnapshot, serverLocationSnapshot);
   const returnSearchHref = identity && selection.tab !== "memory"
@@ -105,7 +104,7 @@ export function KnowledgeDashboard({ credential, coordination, access, change, o
 
   // A refused session is reported to its owner; the view offers only a refresh with the same session.
   if (model.sessionError) return <div className="max-w-xl space-y-4">
-    <Alert variant="destructive"><AlertDescription>{t(access === "installation" ? "knowledge.installationAccessRejected" : access === "account" ? "knowledge.accountAccessRejected" : "knowledge.openAccessRejected")}</AlertDescription></Alert>
+    <Alert variant="destructive"><AlertDescription>{t(token.kind === "installation" ? "knowledge.installationAccessRejected" : token.kind === "session" ? "knowledge.accountAccessRejected" : "knowledge.openAccessRejected")}</AlertDescription></Alert>
     <Button variant="outline" onClick={model.reload}><RefreshCw aria-hidden />{t("knowledge.refresh")}</Button>
   </div>;
   if (!identity) return model.error ? <ViewFailed title={t("knowledge.loadFailed")} onRetry={model.reload} /> : <ViewLoading shape="table" label={t("knowledge.loading")} />;
@@ -122,7 +121,7 @@ export function KnowledgeDashboard({ credential, coordination, access, change, o
     {!selection.projectId && (model.error ? <ViewFailed title={t("knowledge.loadFailed")} onRetry={model.reload} />
       : !projects.items.length && <p className="max-w-prose text-sm text-muted-foreground">{t("knowledge.noProjectsHelp")}</p>)}
     {notice && <p role="status" className="text-sm text-success-foreground">{t("knowledge.saved")}</p>}
-    {selection.tab === "memory" ? selection.projectId && <MemoryPanel key={scope} token={token} access={access} principalId={identity.principal.id} projectId={selection.projectId} recordId={selection.recordId}
+    {selection.tab === "memory" ? selection.projectId && <MemoryPanel key={scope} token={token} principalId={identity.principal.id} projectId={selection.projectId} recordId={selection.recordId}
       writable={writable} approval={approval} changeVersion={model.refreshVersion} takeSearchFocus={takeSearchFocus} onSelect={(tab, id, replyId, fromSearch) => navigate(tab, id, selection.projectId, replyId, fromSearch)} /> : selection.projectId && <>
       <div className={cn("shrink-0 space-y-2", selection.recordId && "hidden lg:block")}>
         {project && !writable && <p className="text-sm text-muted-foreground">{t("knowledge.readOnly")}</p>}
@@ -170,7 +169,7 @@ export function KnowledgeDashboard({ credential, coordination, access, change, o
             <Button size="sm" variant="ghost" className="ml-auto" onClick={model.reload}><RefreshCw aria-hidden />{t("knowledge.refresh")}</Button>
           </div>
           {model.error && <Alert variant="destructive"><AlertDescription>{t("knowledge.loadFailed")}</AlertDescription></Alert>}
-          <KnowledgeEditor key={`${scope}:${mode}:${mode === "task" || mode === "thread" ? "new" : selection.recordId}`} token={token} access={access} principalId={identity.principal.id} projectId={selection.projectId} mode={mode}
+          <KnowledgeEditor key={`${scope}:${mode}:${mode === "task" || mode === "thread" ? "new" : selection.recordId}`} token={token} principalId={identity.principal.id} projectId={selection.projectId} mode={mode}
             record={mode === "thread" || mode === "task" ? undefined : detail ?? undefined} onCancel={closeEditor} onConflict={model.reload} onSaved={(recordId, tab) => {
               focusReaderAfterSaveRef.current = true; closeEditor(); setNotice(true);
               model.select({ ...selection, tab: tab ?? selection.tab, recordId: recordId ?? selection.recordId }); model.reload();

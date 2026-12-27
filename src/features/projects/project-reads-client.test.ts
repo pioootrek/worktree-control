@@ -1,16 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { type OperationCredential, OperationError } from "@/features/operations/operation-client";
 import {
-  ProjectReadError, describeSession, isKnowledgeOperationName, isKnowledgeWrite, isProjectMutationId, knowledgeOperation, listAllProjects, projectMutation,
-  projectHeader, projectRegistrations, projectStatus, projectWorktrees, registrationWorktrees, type ProjectMutationId, type ProjectReadCredential,
+  describeSession, isKnowledgeOperationName, isKnowledgeWrite, isProjectMutationId, knowledgeOperation, listAllProjects, projectMutation,
+  projectHeader, projectRegistrations, projectStatus, projectWorktrees, registrationWorktrees, type ProjectMutationId,
 } from "./project-reads-client";
 
 const INSTALLATION_TOKEN = `wsi_${"0123abcd-".repeat(4)}_${"a".repeat(64)}`;
 const AGENT_TOKEN = `wts_${"4567cdef-".repeat(4)}_${"b".repeat(64)}`;
-const installation: ProjectReadCredential = { kind: "installation", token: INSTALLATION_TOKEN };
-const agent: ProjectReadCredential = { kind: "agent", token: AGENT_TOKEN };
-const session: ProjectReadCredential = { kind: "session" };
-const open: ProjectReadCredential = { kind: "open" };
+const installation: OperationCredential = { kind: "installation", token: INSTALLATION_TOKEN };
+const agent: OperationCredential = { kind: "agent", token: AGENT_TOKEN };
+const session: OperationCredential = { kind: "session" };
+const open: OperationCredential = { kind: "open" };
 
 // The contract's closed permission lists, in contract order (pinned here, not imported).
 const PROJECT_PERMISSIONS = [
@@ -125,10 +126,10 @@ function settles(promise: Promise<unknown>) {
   return state;
 }
 
-async function failure(promise: Promise<unknown>): Promise<ProjectReadError> {
+async function failure(promise: Promise<unknown>): Promise<OperationError> {
   try { await promise; } catch (error) {
-    expect(error).toBeInstanceOf(ProjectReadError);
-    return error as ProjectReadError;
+    expect(error).toBeInstanceOf(OperationError);
+    return error as OperationError;
   }
   throw new Error("Expected the read to fail.");
 }
@@ -244,7 +245,7 @@ describe("project reads client: credentials", () => {
       { kind: "owner", token: INSTALLATION_TOKEN }, { kind: "knowledge" }, null, undefined, "session",
     ];
     for (const credential of bad) {
-      const error = await refused(describeSession(credential as ProjectReadCredential), 0, "invalid_credential");
+      const error = await refused(describeSession(credential as OperationCredential), 0, "invalid_credential");
       expect(error.message).not.toContain("wsi_");
       expect(error.message).not.toContain("wts_");
     }
@@ -280,7 +281,7 @@ describe("project reads client: session.describe", () => {
   });
 
   it("refuses an authority the credential cannot produce", async () => {
-    const cases: [ProjectReadCredential, unknown][] = [
+    const cases: [OperationCredential, unknown][] = [
       [installation, fullDescription("open")],
       [installation, fullDescription("better-auth")],
       [open, fullDescription("token")],
@@ -485,7 +486,7 @@ describe("project reads client: project.status", () => {
   });
 
   it("refuses an answer about another project, a compact answer or a closed field full authority must receive", async () => {
-    const cases: [ProjectReadCredential, unknown][] = [
+    const cases: [OperationCredential, unknown][] = [
       [installation, status({ projectId: "beta" })],
       [session, status({ projectId: "beta" })],
       [installation, status({ compact: true })],
@@ -712,7 +713,7 @@ describe("project reads client: transport and failures", () => {
   it("keeps a 401 whose body breaks off as the controller's refusal, never trusting what arrived of it", async () => {
     // A whole released refusal, then a prefix of one: neither is read, since the body never ended.
     const whole = JSON.stringify({ error: { category: "unauthenticated", status: 401, reason: "credential_in_open_mode", retry: "reauthenticate", effect: null } });
-    const calls: [ProjectReadCredential, (credential: ProjectReadCredential) => Promise<unknown>][] = [
+    const calls: [OperationCredential, (credential: OperationCredential) => Promise<unknown>][] = [
       [installation, credential => listAllProjects(credential)],
       [session, credential => describeSession(credential)],
       [session, credential => listAllProjects(credential)],
@@ -801,7 +802,7 @@ describe("project reads client: a 401 body is awaited for one second at most", (
 
   const openModeRefusal = JSON.stringify({ error: { category: "unauthenticated", status: 401, reason: "credential_in_open_mode", retry: "reauthenticate", effect: null } });
   // The installation dashboard's bearer and the account dashboard's cookie both meet a 401 this way.
-  const calls: [string, ProjectReadCredential, (credential: ProjectReadCredential, signal?: AbortSignal) => Promise<unknown>][] = [
+  const calls: [string, OperationCredential, (credential: OperationCredential, signal?: AbortSignal) => Promise<unknown>][] = [
     ["installation", installation, (credential, signal) => listAllProjects(credential, signal)],
     ["cookie", session, (credential, signal) => describeSession(credential, signal)],
   ];
@@ -1101,7 +1102,7 @@ describe("project reads client: every registration through project.status pages"
   });
 
   it("checks a header's one page as the first page of the paged read", async () => {
-    const cases: [ProjectReadCredential, unknown, string][] = [
+    const cases: [OperationCredential, unknown, string][] = [
       [installation, status({ projectId: "beta" }), "mismatched_response"],
       [installation, status({ compact: true }), "mismatched_response"],
       [installation, status({ writable: false }), "mismatched_response"],

@@ -1,8 +1,9 @@
 import { type KnowledgeFailure, type KnowledgeInput, type KnowledgeOperation, type KnowledgePage } from "@/shared/contracts/knowledge";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
+import { type OperationCredential, OperationError } from "@/features/operations/operation-client";
 import {
-  checkTabCoordination, describeSession, isKnowledgeOperationName, isKnowledgeWrite, knowledgeOperation, listAllProjects,
-  ProjectReadError, projectHeader, tabCoordinationEnd, type ProjectReadCredential, type SessionDescription,
+  checkTabCoordination, coordinationScope, describeSession, isKnowledgeOperationName, isKnowledgeWrite, knowledgeOperation, listAllProjects, projectHeader,
+  tabCoordinationEnd, type SessionDescription,
 } from "@/features/projects/project-reads-client";
 
 /**
@@ -82,11 +83,8 @@ export class KnowledgeWriteOutcomeError extends Error {
   }
 }
 
-/** Who mounted the Knowledge view: the installation dashboard in open or token mode, or the account dashboard. */
-export type KnowledgeAccess = "open" | "installation" | "account";
-
-/** An opaque handle of one mounted session; only `createKnowledgeSession` makes one. */
-export interface KnowledgeCredential { readonly access: KnowledgeAccess | null }
+/** An opaque handle of one mounted session; only `createKnowledgeSession` makes one. It names its credential's kind, null for an unusable one. */
+export interface KnowledgeCredential { readonly kind: OperationCredential["kind"] | null }
 
 /**
  * The actor the Knowledge view renders for. `principal.id` keys drafts, search
@@ -118,7 +116,7 @@ interface Turns {
 }
 
 interface Session {
-  readonly credential: ProjectReadCredential;
+  readonly credential: OperationCredential;
   readonly tab: TabCoordination;
   /** The local refusal of a credential that may not be used with this view, or null. */
   readonly refusal: string | null;
@@ -131,16 +129,13 @@ interface Session {
 
 const sessions = new WeakMap<KnowledgeCredential, Session>();
 
-const ACCESS: Readonly<Record<string, KnowledgeAccess>> = Object.freeze({ session: "account", installation: "installation", open: "open" });
-const SCOPE: Readonly<Record<KnowledgeAccess, TabCoordination["scope"]>> = Object.freeze({ account: "account", installation: "token", open: "open" });
-
 /** A fresh copy of a supported credential, or null: a scoped agent credential is never a Knowledge credential. */
-function copyCredential(credential: ProjectReadCredential): ProjectReadCredential | null {
+function copyCredential(credential: OperationCredential): OperationCredential | null {
   const kind: unknown = typeof credential === "object" && credential !== null ? (credential as { kind?: unknown }).kind : undefined;
-  if (kind === "session" || kind === "open") return Object.freeze<ProjectReadCredential>({ kind });
+  if (kind === "session" || kind === "open") return Object.freeze<OperationCredential>({ kind });
   if (kind === "installation") {
     const token: unknown = (credential as { token?: unknown }).token;
-    return typeof token === "string" ? Object.freeze<ProjectReadCredential>({ kind, token }) : null;
+    return typeof token === "string" ? Object.freeze<OperationCredential>({ kind, token }) : null;
   }
   return null;
 }
@@ -152,22 +147,21 @@ function copyCredential(credential: ProjectReadCredential): ProjectReadCredentia
  * handle must belong to the credential's scope (and in account scope name
  * the account).
  */
-export function createKnowledgeSession(credential: ProjectReadCredential, coordination: TabCoordination, onSessionLost?: () => void) {
+export function createKnowledgeSession(credential: OperationCredential, coordination: TabCoordination, onSessionLost?: () => void) {
   const copy = copyCredential(credential);
-  const access = copy ? ACCESS[copy.kind] ?? null : null;
-  let refusal: string | null = access === null ? "invalid_credential" : null;
-  if (access !== null) {
+  let refusal: string | null = copy === null ? "invalid_credential" : null;
+  if (copy !== null) {
     const scope: unknown = typeof coordination === "object" && coordination !== null ? coordination.scope : undefined;
-    if (scope !== SCOPE[access]) refusal = "coordination_scope_mismatch";
+    if (scope !== coordinationScope(copy.kind)) refusal = "coordination_scope_mismatch";
   }
   let active = false;
   let reported = false;
-  const serial = access === "account" && refusal === null;
+  const serial = copy?.kind === "session" && refusal === null;
   const ended = serial ? tabCoordinationEnd(coordination) : null;
   const turns: Turns = { active: false, waiting: [], ended, onEnded: () => { refuseWaiting(turns, "ended"); } };
-  const handle: KnowledgeCredential = Object.freeze({ access });
+  const handle: KnowledgeCredential = Object.freeze({ kind: copy?.kind ?? null });
   sessions.set(handle, {
-    credential: copy ?? Object.freeze<ProjectReadCredential>({ kind: "open" }),
+    credential: copy ?? Object.freeze<OperationCredential>({ kind: "open" }),
     tab: coordination,
     refusal,
     serial,
@@ -295,7 +289,7 @@ const UNCERTAIN_REASONS: ReadonlySet<string> = new Set(["request_in_progress", "
  * the signal's reason.
  */
 function viewFailure(session: Session, error: unknown, write: boolean, signal: AbortSignal | undefined): unknown {
-  if (!(error instanceof ProjectReadError)) return error;
+  if (!(error instanceof OperationError)) return error;
   if (error.status === 401) session.lost(signal);
   const effect = error.effect !== null && UNCERTAIN_EFFECTS.has(error.effect) ? error.effect as KnowledgeWriteOutcomeError["effect"] : null;
   if (write && (effect !== null || UNCERTAIN_REASONS.has(error.reason))) return new KnowledgeWriteOutcomeError(error.reason, effect ?? "unknown", error.status);
@@ -341,7 +335,7 @@ export async function knowledgeRequest<T, K extends KnowledgeOperation = Knowled
 
 /** A refusal of the identity read is an access error; anything untrustworthy is a load failure, never an identity. */
 function describeFailure(session: Session, error: unknown, signal: AbortSignal | undefined): unknown {
-  if (!(error instanceof ProjectReadError)) return error;
+  if (!(error instanceof OperationError)) return error;
   if (error.status === 401) { session.lost(signal); return accessDenied(401, error.reason); }
   if (error.status === 403) return accessDenied(403, error.reason);
   if (error.status === 0 && error.reason === "invalid_credential") return accessDenied(401);
@@ -350,12 +344,11 @@ function describeFailure(session: Session, error: unknown, signal: AbortSignal |
 
 /**
  * The Knowledge actor, from `session.describe` with exactly the session's
- * credential; `access` must name that credential's view. In account scope the
- * described account must be the tab's: another account is a lost login.
+ * credential. The described account must be the tab's: another account is a
+ * lost login. An installation or open session has none on either side.
  */
-export async function knowledgeIdentity(token: KnowledgeCredential, access: KnowledgeAccess, signal?: AbortSignal): Promise<KnowledgeIdentity> {
+export async function knowledgeIdentity(token: KnowledgeCredential, signal?: AbortSignal): Promise<KnowledgeIdentity> {
   const session = sessionOf(token);
-  if (token.access !== access) throw accessDenied(401);
   return inTurn(session, signal, async () => {
     let description: SessionDescription;
     try {
@@ -365,7 +358,7 @@ export async function knowledgeIdentity(token: KnowledgeCredential, access: Know
     } catch (error) {
       throw describeFailure(session, error, signal);
     }
-    if (access === "account" && description.actor.accountId !== session.tab.accountId) {
+    if (description.actor.accountId !== session.tab.accountId) {
       session.lost(signal);
       throw accessDenied(401, "account_changed");
     }
@@ -421,8 +414,4 @@ export async function knowledgeProject(token: KnowledgeCredential, projectId: st
 
 export function isKnowledgeAccessError(error: unknown): boolean {
   return error instanceof KnowledgeClientError && (error.status === 401 || error.status === 403);
-}
-
-export function isKnowledgeSessionLoss(error: unknown): boolean {
-  return error instanceof KnowledgeClientError && error.status === 401;
 }

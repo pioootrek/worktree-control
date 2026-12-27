@@ -11,7 +11,7 @@ import { ViewFailed, ViewLoading } from "@/components/view-state";
 import { useI18n } from "@/i18n/provider";
 import { knowledgeSourceHref } from "@/shared/contracts/knowledge-links";
 import type { KnowledgeMemory } from "@/shared/contracts/knowledge-memory";
-import { knowledgeRequest, type KnowledgeAccess, type KnowledgeCredential } from "./knowledge-client";
+import { knowledgeRequest, type KnowledgeCredential } from "./knowledge-client";
 import type { KnowledgeApprovalHint } from "./knowledge-hints";
 import { MemoryEditorDialog } from "./memory-editor-dialog";
 import { MemoryHistory } from "./memory-history";
@@ -28,8 +28,8 @@ const linkClass = "underline underline-offset-2 focus-visible:outline-2 focus-vi
  * One open memory. Its owner mounts it anew for every record, so an answer, a
  * pending write or a replacement typed for one record never reaches another.
  */
-export function MemoryReader({ token, access, principalId, projectId, recordId, writable, approval, changeVersion, version, expanded, onExpandedChange, onChanged, onHold, onSelect, onClose }: {
-  token: KnowledgeCredential; access: KnowledgeAccess; principalId: string; projectId: string; recordId: string;
+export function MemoryReader({ token, principalId, projectId, recordId, writable, approval, changeVersion, version, expanded, onExpandedChange, onChanged, onHold, onSelect, onClose }: {
+  token: KnowledgeCredential; principalId: string; projectId: string; recordId: string;
   writable: boolean; approval: KnowledgeApprovalHint | "unavailable";
   /** Reported changes of the project, and the view's own request to read again. */
   changeVersion: number; version: number;
@@ -87,7 +87,7 @@ export function MemoryReader({ token, access, principalId, projectId, recordId, 
         </>}
       </div>
     </div>
-    {record && <MemoryEditorDialog open={editing} trigger={() => editRef.current} token={token} access={access} principalId={principalId} projectId={projectId} record={record}
+    {record && <MemoryEditorDialog open={editing} trigger={() => editRef.current} token={token} principalId={principalId} projectId={projectId} record={record}
       onClose={() => setEditing(false)} onConflict={onChanged} onSaved={id => { setEditing(false); onChanged(); onSelect(id); }} />}
   </article>;
 }

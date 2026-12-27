@@ -1,4 +1,4 @@
-import type { KnowledgeAccess } from "./knowledge-client";
+import type { KnowledgeCredential } from "./knowledge-client";
 
 /**
  * Knowledge editor drafts of the installation dashboard (open and
@@ -234,14 +234,14 @@ function slot(resolve: (create: boolean) => { store: Storage; key: string } | nu
 }
 
 /**
- * The draft slot of one Knowledge editor. Account access stores under the
- * account prefix and `identity`. Every other access uses the current
- * installation draft session, keyed by the access mode and `identity`; the
+ * The draft slot of one Knowledge editor, by its session's kind of credential.
+ * An account session stores under the account prefix and `identity`. Every other
+ * uses the current installation draft session, keyed by that kind and `identity`; the
  * session scope is created on the first write only, and a store never adopts a
  * scope other than the first one it used.
  */
-export function openKnowledgeDraftStore(access: KnowledgeAccess, identity: KnowledgeDraftIdentity): KnowledgeDraftStore {
-  if (access === "account") {
+export function openKnowledgeDraftStore(kind: KnowledgeCredential["kind"], identity: KnowledgeDraftIdentity): KnowledgeDraftStore {
+  if (kind === "session") {
     return slot(() => {
       const store = storage();
       return store ? { store, key: `${ACCOUNT_PREFIX}${identity}` } : null;
@@ -251,7 +251,7 @@ export function openKnowledgeDraftStore(access: KnowledgeAccess, identity: Knowl
   let pinned: string | null = null;
   let ended = false;
   const live = () => !ended && opened === epoch;
-  const suffix = `${encodeURIComponent(access)}:${identity}`;
+  const suffix = `${encodeURIComponent(kind ?? "")}:${identity}`;
   return slot(create => {
     if (!live()) return null;
     const store = storage();

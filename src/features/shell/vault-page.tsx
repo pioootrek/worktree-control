@@ -9,7 +9,7 @@ import { useI18n } from "@/i18n/provider";
 import { VaultView } from "./lazy-parts";
 import type { ViewProps } from "./view-props";
 
-export function VaultPage({ account, all, selected, workspace: { access, data, knowledge, notify, registryViews } }: ViewProps) {
+export function VaultPage({ session, all, selected, workspace: { access, data, knowledge, notify, registryViews } }: ViewProps) {
   const { t } = useI18n();
   const id = useId();
   if (!knowledge) return null;
@@ -20,9 +20,9 @@ export function VaultPage({ account, all, selected, workspace: { access, data, k
     : { read: access.project(registrationId, "secrets:read"), write: access.project(registrationId, "secrets:write"), audit: access.project(registrationId, "roles:manage") };
   const registration = registrationId !== undefined && may !== null && (offered(may.read) || offered(may.write) || offered(may.audit))
     ? { id: registrationId, mappingVersion: view?.mappingVersion ?? null, archived: view?.archived ?? false, access: may } : null;
-  const recovery = offered(access.installation("vault:recover")) ? { onReauthenticate: account?.onReauthenticate ?? null } : null;
-  // A role with values alone lists no project, so an account may name a registration it does not see.
-  const byId = registration === null && account !== null && (offered(access.any("secrets:read")) || offered(access.any("secrets:write")));
+  const recovery = offered(access.installation("vault:recover")) ? { onReauthenticate: () => session.end("signOut") } : null;
+  // A role with values alone lists no project, so a session with roles may name a registration it does not see.
+  const byId = registration === null && access.limited && (offered(access.any("secrets:read")) || offered(access.any("secrets:write")));
   const listed = data.projects.length > 0;
 
   return (

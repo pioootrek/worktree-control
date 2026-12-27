@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { AccountApiError, authStatus, getSession, isSessionLoss, parseBrowserSession, signIn, signOut } from "./account-client";
+import { AccountApiError, authStatus, getSession, parseBrowserSession, signIn, signOut } from "./account-client";
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -30,7 +30,6 @@ describe("account client", () => {
     expect(cause).toBeInstanceOf(AccountApiError);
     expect(cause.status).toBe(401);
     expect(cause.code).toBe("invalid_credential");
-    expect(isSessionLoss(cause)).toBe(true);
   });
 
   it("falls back to a generic code for a non-JSON failure", async () => {
@@ -82,7 +81,6 @@ describe("account client", () => {
     const cause = await getSession().catch(error => error);
     expect(cause).toBeInstanceOf(AccountApiError);
     expect(cause.code).toBe("malformed_response");
-    expect(isSessionLoss(cause)).toBe(false);
   });
 
   it("resolves sign-out only on the server's sign-out proof", async () => {
@@ -92,10 +90,5 @@ describe("account client", () => {
       stubFetch(jsonResponse(200, body));
       await expect(signOut()).rejects.toMatchObject({ code: "malformed_response" });
     }
-  });
-
-  it("treats only a 401 as session loss, never a 403 denial", () => {
-    expect(isSessionLoss(new AccountApiError(403, "origin_forbidden"))).toBe(false);
-    expect(isSessionLoss(new Error("network"))).toBe(false);
   });
 });

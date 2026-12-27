@@ -6,7 +6,7 @@ import { useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import type { Hint } from "@/features/projects/project-management-model";
-import type { ProjectReadCredential } from "@/features/projects/project-reads-client";
+import type { OperationCredential } from "@/features/operations/operation-client";
 import { RegistrationIdForm } from "@/features/projects/registration-id-form";
 import { useI18n } from "@/i18n/provider";
 import { UNKNOWN_ACCESS, type ConfigurationAccess } from "./configuration-model";
@@ -14,7 +14,7 @@ import { ProfileValues } from "./profile-values";
 import { useConfigurationSession } from "./use-configuration-session";
 
 interface Sender {
-  credential: ProjectReadCredential;
+  credential: OperationCredential;
   coordination: TabCoordination;
   onSessionLost: () => void;
   /** What the session may do with values in at least one project; which registrations that covers is not known here. */

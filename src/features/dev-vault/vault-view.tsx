@@ -14,7 +14,7 @@ import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import { useChangeRevision } from "@/features/events/live-changes";
 import { useLeave } from "@/features/navigation/unsaved-changes";
 import type { Hint } from "@/features/projects/project-management-model";
-import type { ProjectReadCredential } from "@/features/projects/project-reads-client";
+import type { OperationCredential } from "@/features/operations/operation-client";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import { VAULT_MAX_ENTRIES } from "@/shared/contracts/vault-operations";
@@ -41,12 +41,12 @@ export interface VaultRegistration {
  * installation's key for whoever may do it. Values are read only on the user's request and stay in component state.
  */
 export function VaultView({ credential, coordination, onSessionLost, registration, recovery, notify, children }: {
-  credential: ProjectReadCredential;
+  credential: OperationCredential;
   coordination: TabCoordination;
   onSessionLost: () => void;
   registration: VaultRegistration | null;
   /** Null without `vault:recover`. */
-  recovery: { onReauthenticate: (() => void) | null } | null;
+  recovery: { onReauthenticate: () => void } | null;
   notify: (message: string) => void;
   children?: ReactNode;
 }) {

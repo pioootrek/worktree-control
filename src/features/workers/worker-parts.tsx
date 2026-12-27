@@ -13,7 +13,7 @@ import type { WorkersFailure } from "./use-workers-session";
 export interface KnownPresets { ids: readonly string[]; loading: boolean; failed: boolean; discover: () => void }
 
 /** Where the view sends the user for what is decided elsewhere; null where the session cannot do it. */
-export interface WorkerPlaces { roles: (() => void) | null; accounts: (() => void) | null; reauthenticate: (() => void) | null }
+export interface WorkerPlaces { roles: (() => void) | null; accounts: (() => void) | null; reauthenticate: () => void }
 
 export const PLACES = Object.freeze({
   register: "[data-worker-register]",
@@ -32,10 +32,10 @@ export function RegistrationFailure({ failure, earlier = false, onReauthenticate
   failure: WorkersFailure;
   /** The outcome of an earlier attempt is still open, which this refusal does not settle. */
   earlier?: boolean;
-  onReauthenticate: (() => void) | null;
+  onReauthenticate: () => void;
 }) {
   const { t } = useI18n();
-  const stale = failure.write === "freshLogin" && onReauthenticate !== null;
+  const stale = failure.write === "freshLogin";
   return (
     <Alert variant={failure.open ? "warning" : "destructive"} data-worker-failure={failure.write ?? undefined}>
       <AlertDescription className="grid justify-items-start gap-2">

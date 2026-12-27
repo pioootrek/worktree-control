@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { VAULT_BODY_BYTES } from "@/shared/contracts/vault-operations";
-import { isVaultMutationId, ProjectReadError, vaultOperation, type ProjectReadCredential } from "./project-reads-client";
+import { type OperationCredential, OperationError } from "@/features/operations/operation-client";
+import { isVaultMutationId, vaultOperation } from "./project-reads-client";
 
 // The Vault operations (D3-9) on `/api/operations/<id>`: keys, single sending and the checked answer. Every value is synthetic.
 const INSTALLATION_TOKEN = `wsi_${"0123abcd-".repeat(4)}_${"a".repeat(64)}`;
-const installation: ProjectReadCredential = { kind: "installation", token: INSTALLATION_TOKEN };
+const installation: OperationCredential = { kind: "installation", token: INSTALLATION_TOKEN };
 const AT = "2026-12-24T10:00:00.000Z";
 
 const json = (status: number, body: unknown) =>
@@ -17,8 +18,8 @@ function stub(answer: () => Response) {
 }
 const failureOf = async (promise: Promise<unknown>) => {
   const error = await promise.then(() => null, (cause: unknown) => cause);
-  expect(error).toBeInstanceOf(ProjectReadError);
-  return error as ProjectReadError;
+  expect(error).toBeInstanceOf(OperationError);
+  return error as OperationError;
 };
 afterEach(() => vi.unstubAllGlobals());
 

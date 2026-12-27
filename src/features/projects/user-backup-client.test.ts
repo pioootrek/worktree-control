@@ -2,10 +2,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { USER_BACKUP_OVERVIEW_BYTES, USER_EXPORT_ARTIFACT_BYTES } from "@/shared/contracts/user-backup-results";
 import { pageLargeRequests } from "./large-request-gate";
-import { isUserBackupMutationId, ProjectReadError, userBackupOperation, type ProjectReadCredential } from "./project-reads-client";
+import { type OperationCredential, OperationError } from "@/features/operations/operation-client";
+import { isUserBackupMutationId, userBackupOperation } from "./project-reads-client";
 
 // The export schedules (D3-10) on `/api/operations/<id>`: keys, single sending and the checked answer. Every text is synthetic.
-const installation: ProjectReadCredential = { kind: "installation", token: `wsi_${"0123abcd-".repeat(4)}_${"a".repeat(64)}` };
+const installation: OperationCredential = { kind: "installation", token: `wsi_${"0123abcd-".repeat(4)}_${"a".repeat(64)}` };
 const AT = "2026-12-24T10:00:00.000Z";
 const SCHEDULE = "5c4ed01e-0000-4000-8000-000000000001", OTHER = "5c4ed01e-0000-4000-8000-000000000002";
 const EXECUTION = "e8ec0000-0000-4000-8000-000000000001", ANOTHER = "e8ec0000-0000-4000-8000-000000000002";
@@ -18,8 +19,8 @@ function stub(answer: () => Response) {
 }
 const failureOf = async (promise: Promise<unknown>) => {
   const error = await promise.then(() => null, (cause: unknown) => cause);
-  expect(error).toBeInstanceOf(ProjectReadError);
-  return error as ProjectReadError;
+  expect(error).toBeInstanceOf(OperationError);
+  return error as OperationError;
 };
 afterEach(() => vi.unstubAllGlobals());
 

@@ -11,7 +11,7 @@ import { formatAge, ViewEmpty, ViewFailed, ViewLoading, ViewStale } from "@/comp
 import { useCommands, type Command } from "@/features/commands";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import { useLeave } from "@/features/navigation/unsaved-changes";
-import type { ProjectReadCredential } from "@/features/projects/project-reads-client";
+import type { OperationCredential } from "@/features/operations/operation-client";
 import { useI18n } from "@/i18n/provider";
 import type { UserScheduleDto } from "@/shared/contracts/user-backup-results";
 import { cadence, exportsVerdict, lastExport, newScheduleBlocker, nextExport, scheduleNames, type ExportsOverview } from "./exports-model";
@@ -29,7 +29,7 @@ import { dueText, useNow } from "./when";
  * recovery of export files for whoever holds `backups:manage`. The content of an export stays in component state.
  */
 export function ExportsView({ credential, coordination, onSessionLost, schedules, recovery, projects, notify }: {
-  credential: ProjectReadCredential;
+  credential: OperationCredential;
   coordination: TabCoordination;
   onSessionLost: () => void;
   /** Whether the session may export in any project. */

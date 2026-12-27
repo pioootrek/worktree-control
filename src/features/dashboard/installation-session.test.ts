@@ -2,9 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { ProjectListItem, ProjectStatusResult, RegistrationSummary, SessionDescription } from "@/features/projects/project-reads-client";
 import type { Outcome } from "@/features/projects/read-outcome";
-import { completeListing, installationCredential, listedEntries, listedProjects, MAX_LISTED_REGISTRATIONS, needsList, OPEN_ACCESS, projectsToRead, registrationParents, relist, withReadable, withSameRights } from "./installation-session";
-
-const TOKEN = `wsi_11111111-1111-4111-8111-111111111111_${"a".repeat(64)}`;
+import { completeListing, listedEntries, listedProjects, MAX_LISTED_REGISTRATIONS, needsList, projectsToRead, registrationParents, relist, withReadable, withSameRights } from "./installation-session";
 
 function registration(id: string, extra: object = {}): RegistrationSummary {
   return { registrationId: id, name: `Registry ${id}`, port: 4000, phase: "stopped", worktreePath: null, claim: "none", mappingVersion: 1, ...extra } as RegistrationSummary;
@@ -20,25 +18,6 @@ const status = (projectId: string, registrations: RegistrationSummary[], registr
 });
 const idsOf = (entries: ReadonlyArray<{ registrationId: string }>) => entries.map(entry => entry.registrationId);
 const ids = (prefix: string, count: number) => Array.from({ length: count }, (_, index) => `${prefix}${String(index).padStart(5, "0")}`);
-
-describe("installationCredential", () => {
-  it("maps the open-mode marker to no credential and only an exact installation bearer to a bearer", () => {
-    expect(installationCredential(OPEN_ACCESS)).toEqual({ kind: "open" });
-    expect(installationCredential(TOKEN)).toEqual({ kind: "installation", token: TOKEN });
-  });
-
-  it.each([
-    ["a pairing token", "ui-fixture-token"],
-    ["an agent token", `wts_11111111-1111-4111-8111-111111111111_${"a".repeat(64)}`],
-    ["a short installation token", "wsi_fixture-installation"],
-    ["an overlong installation token", `${TOKEN}0`],
-    ["upper-case hex", TOKEN.toUpperCase().replace("WSI_", "wsi_")],
-    ["surrounding space", ` ${TOKEN}`],
-    ["an empty value", ""],
-  ])("refuses %s", (_label, token) => {
-    expect(installationCredential(token)).toBeNull();
-  });
-});
 
 describe("listedProjects", () => {
   it("names every project by name, also one without a registration, and the registrations of no project last", () => {

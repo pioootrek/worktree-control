@@ -3,21 +3,19 @@
 import { BackupsView, RestoreWatch } from "./lazy-parts";
 import type { ViewProps } from "./view-props";
 
-const MODES = { installation: "token", open: "open", account: "better-auth" } as const;
-
-export function BackupsPage({ session, account, workspace: { knowledge, notify }, onRestoring }: ViewProps) {
+export function BackupsPage({ workspace: { access, knowledge, notify }, onRestoring }: ViewProps) {
   if (!knowledge) return null;
   return (
     <BackupsView credential={knowledge.credential} coordination={knowledge.coordination} onSessionLost={knowledge.onSessionLost} notify={notify}
-      mode={MODES[session.kind]} accountId={account?.id ?? null} onRestoring={onRestoring} />
+      mode={knowledge.mode} accountId={access.accountId} onRestoring={onRestoring} />
   );
 }
 
 /** A restore goes on while the backups are not on screen. */
-export function RestoreElsewhere({ session, account, workspace: { knowledge }, onRestoring }: Pick<ViewProps, "session" | "account" | "workspace" | "onRestoring">) {
+export function RestoreElsewhere({ workspace: { access, knowledge }, onRestoring }: Pick<ViewProps, "workspace" | "onRestoring">) {
   if (!knowledge) return null;
   return (
     <RestoreWatch credential={knowledge.credential} coordination={knowledge.coordination} onSessionLost={knowledge.onSessionLost}
-      mode={MODES[session.kind]} accountId={account?.id ?? null} onRestoring={onRestoring} />
+      mode={knowledge.mode} accountId={access.accountId} onRestoring={onRestoring} />
   );
 }

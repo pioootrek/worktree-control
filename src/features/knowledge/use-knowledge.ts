@@ -5,7 +5,7 @@ import type { KnowledgeTaskCounts, KnowledgeTaskPage, KnowledgeFilters, Knowledg
 import { knowledgeVersion, type KnowledgeChange } from "./knowledge-change";
 import {
   isKnowledgeAccessError, knowledgeIdentity, knowledgeProject, knowledgeProjects, knowledgeRequest,
-  type KnowledgeAccess, type KnowledgeCredential, type KnowledgeIdentity, type KnowledgeProjectEntry, type KnowledgeProjectHeader,
+  type KnowledgeCredential, type KnowledgeIdentity, type KnowledgeProjectEntry, type KnowledgeProjectHeader,
 } from "./knowledge-client";
 import { sameKnowledgeIdentity } from "./knowledge-hints";
 
@@ -13,7 +13,7 @@ export type KnowledgeTab = "backlog" | "discussions" | "memory";
 export interface KnowledgeSelection { projectId: string; tab: KnowledgeTab; recordId: string; replyId?: string }
 const emptyPage = <T,>(): KnowledgePage<T> => ({ items: [], nextOffset: null });
 
-export function useKnowledge(token: KnowledgeCredential, change: KnowledgeChange, access: KnowledgeAccess) {
+export function useKnowledge(token: KnowledgeCredential, change: KnowledgeChange) {
   const [identity, setIdentity] = useState<KnowledgeIdentity | null>(null);
   // Only the fields `project.list` and `project.status` report; nothing is filled in for the rest.
   const [project, setProject] = useState<KnowledgeProjectHeader | null>(null);
@@ -88,7 +88,7 @@ export function useKnowledge(token: KnowledgeCredential, change: KnowledgeChange
     if (!token || !ready) return;
     const abort = new AbortController();
     void Promise.all([
-      knowledgeIdentity(token, access, abort.signal),
+      knowledgeIdentity(token, abort.signal),
       knowledgeProjects(token, projectOffset, abort.signal),
     ]).then(([who, page]) => {
       if (abort.signal.aborted) return;
@@ -105,7 +105,7 @@ export function useKnowledge(token: KnowledgeCredential, change: KnowledgeChange
       } else setDiscoveryError(true);
     });
     return () => abort.abort();
-  }, [token, access, ready, projectOffset, version, changeSelection]);
+  }, [token, ready, projectOffset, version, changeSelection]);
 
   useEffect(() => {
     if (!token || !identity || !selection.projectId) return;

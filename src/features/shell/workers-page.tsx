@@ -9,8 +9,6 @@ import { useI18n } from "@/i18n/provider";
 import { WorkersView } from "./lazy-parts";
 import type { ViewProps } from "./view-props";
 
-const MODES = { installation: "token", open: "open", account: "account" } as const;
-
 /** Workers belong to a project, which the chosen registration names. */
 export function WorkersPage(props: ViewProps) {
   const { selected, openProjectDialog, workspace: { access, data, registryParents, registryProjects } } = props;
@@ -31,7 +29,7 @@ export function WorkersPage(props: ViewProps) {
   return <ProjectWorkers key={projectId} {...props} selected={selected} project={{ projectId, name: listed?.name ?? selected.project.name, archived: listed?.archived ?? false }} />;
 }
 
-function ProjectWorkers({ session, account, workspace: { access, knowledge, notify }, selected, project, testForm, setTestForm, openView }: ViewProps & {
+function ProjectWorkers({ session, workspace: { access, knowledge, notify }, selected, project, testForm, setTestForm, openView }: ViewProps & {
   selected: NonNullable<ViewProps["selected"]>;
   project: { projectId: string; name: string; archived: boolean };
 }) {
@@ -45,14 +43,15 @@ function ProjectWorkers({ session, account, workspace: { access, knowledge, noti
     loading: asked && (discovery.loading || (presets === null && presetsFailure === null)), failed: presetsFailure !== null, discover,
   }), [asked, discover, discovery.loading, presets, presetsFailure]);
   const { projectId } = project;
+  const { accountId } = access;
   const places = {
-    roles: account && offered(access.onProject(projectId, "roles:manage")) ? () => openView("roles", { rolesProject: projectId }) : null,
-    accounts: account && offered(access.installation("accounts:manage")) ? () => openView("accounts") : null,
-    reauthenticate: account?.onReauthenticate ?? null,
+    roles: accountId !== null && offered(access.onProject(projectId, "roles:manage")) ? () => openView("roles", { rolesProject: projectId }) : null,
+    accounts: accountId !== null && offered(access.installation("accounts:manage")) ? () => openView("accounts") : null,
+    reauthenticate: () => session.end("signOut"),
   };
   if (!knowledge) return null;
   return (
     <WorkersView credential={knowledge.credential} coordination={knowledge.coordination} onSessionLost={knowledge.onSessionLost} notify={notify}
-      owner={account ? `account:${account.id}` : "installation"} mode={MODES[session.kind]} project={project} manage={offered(access.installation("workers:manage"))} presets={known} places={places} />
+      owner={accountId !== null ? `account:${accountId}` : "installation"} mode={knowledge.mode} project={project} manage={offered(access.installation("workers:manage"))} presets={known} places={places} />
   );
 }

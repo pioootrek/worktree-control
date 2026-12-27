@@ -4,7 +4,8 @@ import { useCallback, useEffect, useMemo, useRef } from "react";
 
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import { classifyMutationFailure, classifyReadFailure, READ_FAILURE_KEYS, type FailureKind, type ReadFailure } from "@/features/projects/project-management-model";
-import { ProjectReadError, projectWorkers, registerWorker, type ProjectReadCredential } from "@/features/projects/project-reads-client";
+import { type OperationCredential, OperationError } from "@/features/operations/operation-client";
+import { projectWorkers, registerWorker } from "@/features/projects/project-reads-client";
 import { useI18n } from "@/i18n/provider";
 import type { ProjectWorker, RemoteResult } from "@/shared/contracts/remote-results";
 import type { RegisterInput } from "./worker-model";
@@ -36,9 +37,9 @@ export interface WorkersSession {
   register(input: RegisterInput, idempotencyKey: string): Promise<RemoteResult<"worker.register">>;
 }
 
-interface Scope { credential: ProjectReadCredential; tab: TabCoordination }
+interface Scope { credential: OperationCredential; tab: TabCoordination }
 
-export function useWorkersSession({ credential, tab, onSessionLost }: { credential: ProjectReadCredential; tab: TabCoordination; onSessionLost: () => void }): WorkersSession {
+export function useWorkersSession({ credential, tab, onSessionLost }: { credential: OperationCredential; tab: TabCoordination; onSessionLost: () => void }): WorkersSession {
   const { t } = useI18n();
   const scope = useMemo<Scope>(() => ({ credential, tab }), [credential, tab]);
   const live = useRef<Scope | null>(null);
@@ -62,7 +63,7 @@ export function useWorkersSession({ credential, tab, onSessionLost }: { credenti
         if (signal.aborted) throw error;
         const read = classifyReadFailure(error);
         if (read === "session") throw lost(scope, false);
-        throw new WorkersFailure(latest.current.t(READ_FAILURE_KEYS[read]), { reason: error instanceof ProjectReadError ? error.reason : null, read });
+        throw new WorkersFailure(latest.current.t(READ_FAILURE_KEYS[read]), { reason: error instanceof OperationError ? error.reason : null, read });
       }
     },
     async register(input, idempotencyKey) {

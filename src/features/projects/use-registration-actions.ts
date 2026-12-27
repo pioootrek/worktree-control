@@ -5,7 +5,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import { readForceTarget } from "@/features/projects/force-target";
 import { IntentKeys } from "@/features/projects/project-management-model";
-import type { ClaimedRegistrationStatus, ProjectReadCredential } from "@/features/projects/project-reads-client";
+import type { OperationCredential } from "@/features/operations/operation-client";
+import type { ClaimedRegistrationStatus } from "@/features/projects/project-reads-client";
 import {
   failureEndsSession, failureMessage, failureNeedsRefresh, operateRegistration, reserveRegistration, ActionUnavailable,
   type ReserveAction, type RuntimeAction,
@@ -41,7 +42,7 @@ export interface RegistrationControls {
 }
 
 export interface RegistrationActionsOptions {
-  credential: ProjectReadCredential | null;
+  credential: OperationCredential | null;
   tab: TabCoordination | null;
   /** The registry's views of the registrations shown; read at the moment an action is sent. */
   views: RegistrationViews;
@@ -71,7 +72,7 @@ export interface RegistrationActions {
 const NO_DETAILS: ReadonlyMap<string, ClaimDetail> = new Map();
 
 /** What one session of the hook is: its credentials, its intent keys, and the identity that ends with it. */
-interface Scope { credential: ProjectReadCredential; tab: TabCoordination; keys: IntentKeys }
+interface Scope { credential: OperationCredential; tab: TabCoordination; keys: IntentKeys }
 
 export function useRegistrationActions({ credential, tab, views, notify, onChanged, onSessionLost, resolveDetail }: RegistrationActionsOptions): RegistrationActions {
   const { t } = useI18n();

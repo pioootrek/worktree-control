@@ -14,7 +14,7 @@ const worker = (change: Partial<ProjectWorker> = {}): ProjectWorker =>
   ({ workerId: "office", name: "Office", presetIds: ["node:test", "node:lint"], lastContactAt: AT, connected: true, ready: true, accountId: "agent-ci", ...change });
 const draft = (change: Partial<WorkerDraft> = {}): WorkerDraft => ({ name: "Office", workerId: "office", ownId: true, suffix: "", presetIds: ["node:test"], accountId: "agent-ci", ...change });
 const none = new Set<string>();
-const ACCOUNT = { mode: "account", archived: false } as const;
+const ACCOUNT = { mode: "better-auth", archived: false } as const;
 
 describe("the state of a worker", () => {
   it("tells work from silence and from a first contact that is due", () => {
@@ -31,7 +31,7 @@ describe("the state of a worker", () => {
     for (const mode of ["open", "token"] as const) expect(standingOf(stopped("agent-ci"), { mode, archived: false })).toBe("register");
     expect(standingOf(stopped(undefined), ACCOUNT)).toBe("blocked");
     // In an archived project nobody can work, whatever else there is.
-    for (const accountId of ["agent-ci", null, undefined]) for (const mode of ["account", "token", "open"] as const) expect(standingOf(stopped(accountId), { mode, archived: true })).toBe("archived");
+    for (const accountId of ["agent-ci", null, undefined]) for (const mode of ["better-auth", "token", "open"] as const) expect(standingOf(stopped(accountId), { mode, archived: true })).toBe("archived");
   });
 
   it("says whether a test can be sent away", () => {
@@ -70,7 +70,7 @@ describe("the form", () => {
     expect(suggestedId("工作", "k7x2")).toBe("worker-k7x2");
     expect(suggestedId("  ", "k7x2")).toBe("");
     expect(suggestedId("a".repeat(47) + " end", "k7x2")).toBe(`${"a".repeat(47)}-k7x2`);
-    expect(draftProblems(draft({ workerId: suggestedId("x".repeat(500), "k7x2") }), "account", none)).toEqual([]);
+    expect(draftProblems(draft({ workerId: suggestedId("x".repeat(500), "k7x2") }), "better-auth", none)).toEqual([]);
   });
 
   it("gives every form another end, which its suggestions keep", () => {
@@ -81,21 +81,21 @@ describe("the form", () => {
   });
 
   it("names what is missing in the order of the fields", () => {
-    expect(draftProblems(newWorker(), "account", none)).toEqual(["name", "id", "presets", "account"]);
+    expect(draftProblems(newWorker(), "better-auth", none)).toEqual(["name", "id", "presets", "account"]);
     expect(draftProblems(newWorker(), "token", none)).toEqual(["name", "id", "presets"]);
-    expect(draftProblems(draft(), "account", none)).toEqual([]);
-    expect(draftProblems(draft({ name: "x".repeat(121) }), "account", none)).toEqual(["nameLong"]);
-    expect(draftProblems(draft({ name: "a\u0007b" }), "account", none)).toEqual(["nameControl"]);
-    expect(draftProblems(draft({ workerId: "an id" }), "account", none)).toEqual(["id"]);
-    expect(draftProblems(draft(), "account", new Set(["office"]))).toEqual(["idTaken"]);
-    expect(draftProblems(draft({ presetIds: Array.from({ length: WORKER_MAX_PRESETS + 1 }, (_, index) => `p${index}`) }), "account", none)).toEqual(["presetsMany"]);
+    expect(draftProblems(draft(), "better-auth", none)).toEqual([]);
+    expect(draftProblems(draft({ name: "x".repeat(121) }), "better-auth", none)).toEqual(["nameLong"]);
+    expect(draftProblems(draft({ name: "a\u0007b" }), "better-auth", none)).toEqual(["nameControl"]);
+    expect(draftProblems(draft({ workerId: "an id" }), "better-auth", none)).toEqual(["id"]);
+    expect(draftProblems(draft(), "better-auth", new Set(["office"]))).toEqual(["idTaken"]);
+    expect(draftProblems(draft({ presetIds: Array.from({ length: WORKER_MAX_PRESETS + 1 }, (_, index) => `p${index}`) }), "better-auth", none)).toEqual(["presetsMany"]);
   });
 
   it("sends an account only in the mode that has them, and a confirmation only when it was given", () => {
     const common = { projectId: PROJECT, workerId: "office", name: "Office", presetIds: ["node:test"] };
-    expect(draftInput(draft({ name: "  Office " }), PROJECT, "account")).toEqual({ ...common, accountId: "agent-ci" });
+    expect(draftInput(draft({ name: "  Office " }), PROJECT, "better-auth")).toEqual({ ...common, accountId: "agent-ci" });
     for (const mode of ["open", "token"] as const) expect(draftInput(draft(), PROJECT, mode)).toEqual(common);
-    expect(draftInput(draft(), PROJECT, "account", true)).toEqual({ ...common, accountId: "agent-ci", replaceExecutor: true });
+    expect(draftInput(draft(), PROJECT, "better-auth", true)).toEqual({ ...common, accountId: "agent-ci", replaceExecutor: true });
   });
 
   it("offers every preset the page knows once, by name, and none the contract refuses", () => {
@@ -105,7 +105,7 @@ describe("the form", () => {
 
 describe("a change of a worker", () => {
   it("counts as none while everything is as it was, whether the worker can work or not", () => {
-    const same = draftInput(draftOf(worker(), "account"), PROJECT, "account");
+    const same = draftInput(draftOf(worker(), "better-auth"), PROJECT, "better-auth");
     expect(changesNothing(worker(), same)).toBe(true);
     expect(changesNothing(worker(), { ...same, presetIds: ["node:lint", "node:test"] })).toBe(true);
     expect(changesNothing(worker(), { ...same, name: "Rack" })).toBe(false);
@@ -124,7 +124,7 @@ describe("a change of a worker", () => {
   });
 
   it("says what the other machine has left to do", () => {
-    const same = draftInput(draftOf(worker(), "account"), PROJECT, "account");
+    const same = draftInput(draftOf(worker(), "better-auth"), PROJECT, "better-auth");
     expect(setupAfter(null, same)).toBe("new");
     expect(setupAfter(worker(), { ...same, name: "Rack" })).toBeNull();
     expect(setupAfter(worker(), { ...same, presetIds: ["node:test"] })).toBe("presets");
@@ -143,14 +143,14 @@ describe("a change of a worker", () => {
   });
 
   it("withdraws under the present account, and in a mode without accounts takes over what an account left", () => {
-    expect(withdrawalInput(worker(), PROJECT, "account")).toEqual({ projectId: PROJECT, workerId: "office", name: "Office", presetIds: [], accountId: "agent-ci" });
+    expect(withdrawalInput(worker(), PROJECT, "better-auth")).toEqual({ projectId: PROJECT, workerId: "office", name: "Office", presetIds: [], accountId: "agent-ci" });
     expect(withdrawalInput(worker(), PROJECT, "token")).toEqual({ projectId: PROJECT, workerId: "office", name: "Office", presetIds: [], replaceExecutor: true });
     expect(withdrawalInput(worker({ accountId: null }), PROJECT, "token")).toEqual({ projectId: PROJECT, workerId: "office", name: "Office", presetIds: [] });
-    expect([withdrawable(worker(), "account"), withdrawable(worker({ accountId: null }), "account"), withdrawable(worker({ accountId: null }), "open")]).toEqual([true, false, true]);
+    expect([withdrawable(worker(), "better-auth"), withdrawable(worker({ accountId: null }), "better-auth"), withdrawable(worker({ accountId: null }), "open")]).toEqual([true, false, true]);
   });
 
   it("finds in the list what a lost answer would have said", () => {
-    const input = draftInput(draftOf(worker(), "account"), PROJECT, "account");
+    const input = draftInput(draftOf(worker(), "better-auth"), PROJECT, "better-auth");
     expect(showsRegistered([worker()], input)).toBe(true);
     for (const change of [{ workerId: "rack" }, { name: "Rack" }, { presetIds: ["node:test"] }, { accountId: "agent-b" }, { accountId: undefined }]) expect(showsRegistered([worker(change)], input), JSON.stringify(change)).toBe(false);
     // The installation's worker stands there after a change of the mode too, but it cannot work.
@@ -164,7 +164,7 @@ describe("the configuration of the other machine", () => {
   const filled = (text: string) => [...BLANKS, ...DEPENDENCY_BLANKS].reduce((json, blank) => json.replaceAll(blank, VALUES[blank] ?? blank.toLowerCase()), text);
 
   it("is one finished file that the worker starts with, with or without dependencies, once the blanks are filled in", () => {
-    for (const mode of ["account", "token", "open"] as const) for (const dependencies of [true, false]) {
+    for (const mode of ["better-auth", "token", "open"] as const) for (const dependencies of [true, false]) {
       const text = workerConfiguration(worker(), PROJECT, mode, dependencies);
       for (const blank of BLANKS) expect(text.includes(blank), `${blank} in ${mode}`).toBe(mode !== "open" || blank !== "/TOKEN_FILE");
       for (const blank of DEPENDENCY_BLANKS) expect(text.includes(blank)).toBe(dependencies);
@@ -185,9 +185,9 @@ describe("the configuration of the other machine", () => {
   });
 
   it("has a file for the controller too, which an open installation can only start with its eyes open", () => {
-    for (const mode of ["account", "token", "open"] as const) {
+    for (const mode of ["better-auth", "token", "open"] as const) {
       const { listener } = remoteVerificationConfigSchema.parse(JSON.parse(listenerConfiguration(mode)));
-      expect(assertWorkerListenerExposure(listener!, mode === "account" ? "better-auth" : mode)).toBe(mode === "open" ? "acknowledged" : "closed");
+      expect(assertWorkerListenerExposure(listener!, mode)).toBe(mode === "open" ? "acknowledged" : "closed");
     }
   });
 

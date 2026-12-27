@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { FULL_ACCESS, UNKNOWN_ACCESS } from "@/features/configuration/configuration-model";
 import type { ProjectId, SessionDescription } from "@/features/projects/project-reads-client";
-import { holderRights, sessionAccess, type InstallationPermission, type ProjectPermission } from "./session-access";
+import { actingAccount, holderRights, sessionAccess, type InstallationPermission, type ProjectPermission } from "./session-access";
 
 const PARENTS = new Map([["web", "p-web"], ["api", "p-api"], ["solo", null]] as Array<[string, ProjectId | null]>);
 
@@ -81,5 +81,23 @@ describe("holderRights", () => {
     expect(installation).not.toBe(holderRights(described({})));
     expect(holderRights(described({ "p-web": OPERATOR }, { fullAuthority: true }))).toBe(installation);
     expect(holderRights(null)).not.toBe(holderRights(described({})));
+  });
+});
+
+describe("actingAccount", () => {
+  const installation = { kind: "installation", accountId: null } as const;
+
+  it("is the described account, and none in the modes without accounts, whatever the authority", () => {
+    expect(actingAccount(described({}, { actor: { kind: "human", accountId: "ada" as never } }), "ada")).toBe("ada");
+    for (const mode of ["token", "open"] as const) {
+      const access = sessionAccess(described({}, { actor: installation, mode, fullAuthority: true }), PARENTS);
+      // Full authority holds the permission for roles, but there is nobody to give one to.
+      expect([access.any("roles:manage"), access.accountId, access.limited]).toEqual(["allowed", null, false]);
+    }
+  });
+
+  it("is the account the sign-in proved until the first description", () => {
+    expect([sessionAccess(null, PARENTS, "ada").accountId, sessionAccess(null, PARENTS).accountId]).toEqual(["ada", null]);
+    expect(sessionAccess(described({}), PARENTS).limited).toBe(true);
   });
 });

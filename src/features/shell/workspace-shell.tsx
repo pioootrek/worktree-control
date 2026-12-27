@@ -35,25 +35,24 @@ import { type OpenView, useViewAddress } from "./use-view-address";
 import { useWorkspaceActions } from "./use-workspace-actions";
 import { UserMenu } from "./user-menu";
 import type { ViewId } from "./view-address";
-import type { AccountExtras, InstallationExtras } from "./view-props";
 import { existsFor, firstView, VIEWS } from "./views";
 
 const SIDEBAR_STORAGE = "sidebar";
 
 /**
- * The frame around every view, for one session of any kind: mount it anew for another session, so that no draft,
+ * The frame around every view, for one session, whoever signed in: mount it anew for another session, so that no draft,
  * dialog or late answer of the one before remains.
  */
-export function WorkspaceShell({ session, installation, account, who, onSignOut }: {
+export function WorkspaceShell({ session, who, onSignOut }: {
   session: WorkspaceSession;
-  installation: InstallationExtras | null;
-  account: AccountExtras | null;
   /** Who is signed in, or how. */
   who: string;
   onSignOut?: () => void;
 }) {
   const { t, locale } = useI18n();
   const theme = useTheme();
+  /** Nobody signs in, which the frame says all the time. */
+  const openMode = session.credential.kind === "open";
   const { guard, dialog: unsavedDialog } = useLeaveGuard();
   const { leave } = guard;
   const [address, openAddress] = useViewAddress(guard);
@@ -61,7 +60,7 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
   const [unnamed, setUnnamed] = useState<ViewId>("worktrees");
   const view = address.view ?? unnamed;
   const current = VIEWS.find(({ id }) => id === view)!;
-  const { choice, choose, keep } = useProjectSelection(session.kind);
+  const { choice, choose, keep } = useProjectSelection(session.accountId === null);
   /** The project a link names; Knowledge, System, Accounts and Roles have none. */
   const linked = current.ofProjects ? address.project : null;
   const wanted = useMemo(() => [linked, choice].filter(id => id !== null), [choice, linked]);
@@ -92,8 +91,8 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
   const shown = useMemo(() => (all ? projects : selected ? [selected] : []), [all, projects, selected]);
 
   // Nothing is offered to an account before its rights are known.
-  const undescribed = session.kind === "account" && loading && knowledge === null;
-  const views = useMemo(() => (undescribed ? [] : VIEWS.filter(def => existsFor(def, session.kind) && def.offered(access))), [access, session.kind, undescribed]);
+  const undescribed = session.accountId !== null && loading && knowledge === null;
+  const views = useMemo(() => (undescribed ? [] : VIEWS.filter(def => existsFor(def, access) && def.offered(access))), [access, undescribed]);
   const sidebarViews = useMemo(() => views.filter(({ inUserMenu }) => !inUserMenu), [views]);
   const first = undescribed ? unnamed : firstView(views);
   if (first !== unnamed) setUnnamed(first);
@@ -175,8 +174,8 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
     return () => cancelAnimationFrame(frame);
   }, [view, onScreen, loading, projects]);
 
-  /** What an account that lists no registration still has here: values by the registration's ID, and the Vault's key. */
-  const useful = account !== null && ((view === "configuration" || view === "vault") && (offered(access.any("secrets:read")) || offered(access.any("secrets:write")))
+  /** What a session that lists no registration still has here: values by the registration's ID, and the Vault's key. */
+  const useful = access.limited && ((view === "configuration" || view === "vault") && (offered(access.any("secrets:read")) || offered(access.any("secrets:write")))
     || view === "vault" && offered(access.installation("vault:recover")));
   /** Not while they are loading or no longer offered, as after the account lost its permission. */
   const backupsShown = view === "backups" && !loading && views.includes(current);
@@ -185,7 +184,7 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
     content = <ViewLoading shape="table" label={t("dashboard.connecting")} />;
   } else if (!views.includes(current)) {
     const name = t(current.label);
-    content = <ViewEmpty title={current.permission && existsFor(current, session.kind) ? t("shell.viewDenied", { view: name, permission: current.permission }) : t("shell.viewAbsent", { view: name })} />;
+    content = <ViewEmpty title={current.permission && existsFor(current, access) ? t("shell.viewDenied", { view: name, permission: current.permission }) : t("shell.viewAbsent", { view: name })} />;
   } else if (current.ofProjects && projects.length === 0 && !useful) {
     // An empty registry answer offers registration; a refused or incomplete one is not an empty installation.
     content = projectsUnavailable || incompleteProjects.length > 0 ? null
@@ -197,7 +196,7 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
           : <ViewEmpty title={t("shell.noProjects")} />;
   } else {
     content = (
-      <current.Page session={session} installation={installation} account={account} workspace={workspace} actions={actions} all={all} selected={selected} shown={shown}
+      <current.Page session={session} workspace={workspace} actions={actions} all={all} selected={selected} shown={shown}
         selectionKey={all ? ALL_PROJECTS : selected?.project.id} testForm={testForm} setTestForm={setTestForm} resources={{ view: resourceView, setView: setResourceView }}
         openLogs={openLogs} openView={openView} takeSearchFocus={takeSearchFocus} rolesProject={address.rolesProject} onRestoring={onRestoring} openProjectDialog={manageable ? openProjectDialog : null} />
     );
@@ -213,13 +212,13 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
             scope={!current.ofProjects ? t(current.label) : all ? t("projectSwitcher.all") : selected?.project.name ?? t("projectSwitcher.none")} />
           {/* On a phone the notice lies over the end of the page: the last control has to come out from under it. */}
           <main className={cn("min-w-0 flex-1", workspace.notice && !workspace.error && "max-sm:pb-28")}>
-            <AppHeader title={t(current.label)} titleRef={heading} open={session.kind === "open"} failure={restoring ? null : refreshFailure} restoring={restoring}
+            <AppHeader title={t(current.label)} titleRef={heading} open={openMode} failure={restoring ? null : refreshFailure} restoring={restoring}
               project={current.ofProjects && projects.length > 0 && (
                 <ProjectCombobox projects={projects} groups={registryProjects} views={registryViews} value={all ? ALL_PROJECTS : selected?.project.id ?? null} triggerRef={projectTrigger}
                   onChoose={chooseProject} onRefresh={workspace.refreshList} onManage={manageable ? () => openProjectDialog("manage", { trigger: projectTrigger.current }) : undefined} />
               )}
               menu={<UserMenu who={who} summary={loading ? undefined : dashboardSummary(locale, workspace.runningCount, projects.length)} theme={theme} onSecurity={views.some(({ id }) => id === "security") ? () => openView("security") : undefined} onSignOut={signOut} />} />
-            <ShellBanners open={session.kind === "open"} workspace={workspace} />
+            <ShellBanners open={openMode} workspace={workspace} />
             <div className="mx-auto grid max-w-[1460px] min-w-0 grid-cols-1 gap-4 px-3 py-4 sm:px-4 lg:px-6">
               <ShellAlerts workspace={workspace} ofProjects={current.ofProjects} removed={removed} restoring={restoring} onBackups={view === "backups" ? null : () => openView("backups")}
                 notFound={!loading && !projectsUnavailable && incompleteProjects.length === 0 && removed === null && linked !== null && linked !== onScreen} />
@@ -227,7 +226,7 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
             </div>
           </main>
           <ShellNotice workspace={workspace} />
-          {restoreFollowed && !backupsShown && <RestoreElsewhere session={session} account={account} workspace={workspace} onRestoring={onRestoring} />}
+          {restoreFollowed && !backupsShown && <RestoreElsewhere workspace={workspace} onRestoring={onRestoring} />}
           {dialog}
           {unsavedDialog}
         </SidebarProvider>

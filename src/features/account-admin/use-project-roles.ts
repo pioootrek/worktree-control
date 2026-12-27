@@ -1,9 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type OperationCredential, OperationError } from "@/features/operations/operation-client";
 import {
-  accountOperations, isAbort, isAccountsDisabled, isForbidden, isOperationError, isResourceHidden, isUnauthenticated,
-  type AccountAdminCredential, type AccountOperationError, type AccountOperations, type ProjectId, type RoleListResult,
+  accountOperations, isAbort, isAccountsDisabled, isForbidden, isResourceHidden, isUnauthenticated,
+  type AccountOperations, type ProjectId, type RoleListResult,
 } from "./account-admin-client";
 import type { AccountMutationResult, AdminAccess } from "./use-account-administration";
 
@@ -23,7 +24,7 @@ export interface RoleListView {
    * a transient failure is stale.
    */
   page: RoleListResult | null;
-  error: AccountOperationError | null;
+  error: OperationError | null;
   /** Zero-based page index in this result set. */
   index: number;
   stale: boolean;
@@ -35,7 +36,7 @@ export interface RoleListView {
   drifted: boolean;
 }
 
-const unexpected = (cause: unknown): AccountOperationError | null => (isOperationError(cause) ? cause : null);
+const unexpected = (cause: unknown): OperationError | null => (cause instanceof OperationError ? cause : null);
 
 /**
  * Role state of one project for one credential: the paged `role.list` and the
@@ -56,9 +57,9 @@ const unexpected = (cause: unknown): AccountOperationError | null => (isOperatio
  * polls.
  */
 export function useProjectRoles({ credential, projectId, onUnauthenticated, onAuthorityReset, onPageReleased }: {
-  credential: AccountAdminCredential;
+  credential: OperationCredential;
   projectId: ProjectId;
-  onUnauthenticated?: (cause: AccountOperationError) => void;
+  onUnauthenticated?: (cause: OperationError) => void;
   /** Called synchronously with every refusal and restart, so the surface drops its notices and dialogs with the rows. */
   onAuthorityReset?: () => void;
   /**
@@ -71,7 +72,7 @@ export function useProjectRoles({ credential, projectId, onUnauthenticated, onAu
 }) {
   const operations = useMemo<AccountOperations>(() => accountOperations(credential), [credential]);
   const [access, setAccess] = useState<RolesAccess>("pending");
-  const [refusal, setRefusal] = useState<AccountOperationError | null>(null);
+  const [refusal, setRefusal] = useState<OperationError | null>(null);
   const [list, setList] = useState<RoleListView>({ phase: "loading", page: null, error: null, index: 0, stale: false, drifted: false });
   /** `cursors[i]` opens page i; page 0 has none. */
   const cursors = useRef<Array<string | null>>([null]);
@@ -109,11 +110,11 @@ export function useProjectRoles({ credential, projectId, onUnauthenticated, onAu
     allowedRef.current = false;
     authorityReset.current?.();
     setAccess(next);
-    setRefusal(cause as AccountOperationError);
+    setRefusal(cause as OperationError);
     setList({ phase: "failed", page: null, error: null, index: 0, stale: false, drifted: false });
     if (next === "unauthenticated" && !lostReported.current) {
       lostReported.current = true;
-      unauthenticated.current?.(cause as AccountOperationError);
+      unauthenticated.current?.(cause as OperationError);
     }
     return true;
   }, [endEpoch]);

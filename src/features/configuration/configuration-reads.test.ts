@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
-import { ProjectReadError } from "@/features/projects/project-reads-client";
+import { OperationError } from "@/features/operations/operation-client";
 import type { RegistrationSnapshot } from "@/features/projects/registration-snapshot";
 import { NO_TEST_ACTIVITY } from "@/features/verification/test-activity";
 import { configure, readConfigurations } from "./configuration-reads";
@@ -50,8 +50,8 @@ describe("readConfigurations", () => {
 
   it("keeps a failure with its registration and rethrows a fatal one", async () => {
     mocked.answer = async (_operation, input) => {
-      if (input.registrationId === "busy") throw new ProjectReadError(503, "controller_busy", "busy");
-      if (input.registrationId === "gone") throw new ProjectReadError(403, "forbidden");
+      if (input.registrationId === "busy") throw new OperationError(503, "controller_busy", "busy");
+      if (input.registrationId === "gone") throw new OperationError(403, "forbidden");
       return read(input.registrationId);
     };
     const results = await readConfigurations(["busy", "gone", "ok"], options());
@@ -59,7 +59,7 @@ describe("readConfigurations", () => {
     expect(results.get("gone")?.configuration).toEqual({ ok: false, failure: "access" });
     expect(results.get("ok")?.configuration).toEqual({ ok: true, value: read("ok") });
 
-    const refused = new ProjectReadError(401, "invalid_credential");
+    const refused = new OperationError(401, "invalid_credential");
     mocked.answer = async () => { throw refused; };
     await expect(readConfigurations(["a"], options({ fatal: cause => cause === refused }))).rejects.toBe(refused);
   });

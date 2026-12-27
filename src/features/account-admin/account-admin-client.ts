@@ -1,15 +1,17 @@
 import {
   ACCOUNT_LIST_LIMIT, ACCOUNT_PASSWORD_MAX_LENGTH, ACCOUNT_PASSWORD_MIN_LENGTH, ACCOUNT_PROVIDER_TEXT_LENGTH, ACCOUNT_TOKENS_LIMIT, ROLE_LIST_LIMIT,
-  accountId as parseAccountId, effectStates, errorCategories, errorCategoryStatus, isProjectRole, isRole, isRoleRevision,
-  projectId as parseProjectId, projectPermissions, projectRoles, retryDispositions, roleDefinitions, roles as contractRoles,
+  accountId as parseAccountId, isProjectRole, isRole, isRoleRevision,
+  projectId as parseProjectId, projectPermissions, projectRoles, roleDefinitions, roles as contractRoles,
   type AccountCreateResult, type AccountDetail, type AccountDisableResult, type AccountEnrollInput, type AccountEnrollment, type AccountGetResult,
   type AccountId, type AccountKind, type AccountListResult, type AccountProjectRoles, type AccountProviderReceipt, type AccountRecoverInput,
   type AccountRoles, type AccountStatus, type AccountSummary, type AccountTokenIssueInput, type AccountTokenIssueResult, type AccountTokenReceipt,
-  type AccountTokenRevokeInput, type AccountTokenRevokeResult, type AccountTokenSummary, type AdminRoleChangeInput, type EffectState,
-  type ErrorCategory, type ProjectId, type ProjectPermission, type ProjectRole, type PublicOperationError, type RetryDisposition, type Role, type RoleChangeInput,
-  type RoleChangeResult, type RoleListItem, type RoleListResult, type RoleRevision,
+  type AccountTokenRevokeInput, type AccountTokenRevokeResult, type AccountTokenSummary, type AdminRoleChangeInput, type ProjectId,
+  type ProjectPermission, type ProjectRole, type Role, type RoleChangeInput, type RoleChangeResult, type RoleListItem, type RoleListResult, type RoleRevision,
 } from "@/shared/contracts/operations";
 import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
+import {
+  isIdempotencyKey, malformed, mismatched, OperationError, post, prepare, sentWriteFailure, type OperationCredential,
+} from "@/features/operations/operation-client";
 
 /**
  * The one typed browser client of the account and role administration
@@ -19,15 +21,11 @@ import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
  * `account.token_issue`, `account.token_revoke` (D3-1c; dispositions
  * 3.11 and 4.3) and `account.enroll`, `account.recover` (D3-1d; dispositions
  * 3.11, 4.3 and 4.8).
- * Both the account-mode dashboard and the installation dashboard use it. It
- * and the project reads client (`features/projects/project-reads-client.ts`)
- * are the only browser modules that import the operations contract.
+ * Every session uses it. The credential rules, the bounds of an answer and the
+ * errors are those of `operations/operation-client.ts`, which sends every
+ * request; where accounts are not enabled the controller answers
+ * `accounts_not_enabled`.
  *
- * The credential is explicit and exclusive:
- * - `session`: the same-origin HttpOnly provider cookie, never a header;
- * - `installation`: the installation bearer (`wsi_…`) and nothing else;
- * - `open`: no credential at all.
- * There is no owner token, product header, Knowledge credential or fallback.
  * Nothing here retries: a mutation is sent once per call, and an explicit
  * retry of the same intent passes the same idempotency key (for a token issue,
  * with the same input through `retryTokenIssue`).
@@ -47,15 +45,9 @@ export {
   type AccountCreateResult, type AccountDetail, type AccountDisableResult, type AccountEnrollInput, type AccountEnrollment, type AccountGetResult,
   type AccountId, type AccountKind, type AccountListResult, type AccountProjectRoles, type AccountProviderReceipt, type AccountRecoverInput,
   type AccountRoles, type AccountStatus, type AccountSummary, type AccountTokenIssueInput, type AccountTokenIssueResult, type AccountTokenReceipt,
-  type AccountTokenRevokeInput, type AccountTokenRevokeResult, type AccountTokenSummary, type AdminRoleChangeInput, type EffectState,
-  type ErrorCategory, type ProjectId, type ProjectPermission, type ProjectRole, type PublicOperationError, type RetryDisposition, type Role, type RoleChangeInput,
-  type RoleChangeResult, type RoleListItem, type RoleListResult, type RoleRevision,
+  type AccountTokenRevokeInput, type AccountTokenRevokeResult, type AccountTokenSummary, type AdminRoleChangeInput, type ProjectId,
+  type ProjectPermission, type ProjectRole, type Role, type RoleChangeInput, type RoleChangeResult, type RoleListItem, type RoleListResult, type RoleRevision,
 };
-
-export type AccountAdminCredential =
-  | { kind: "session" }
-  | { kind: "installation"; token: string }
-  | { kind: "open" };
 
 export type AccountOperationId = "account.list" | "account.get" | "account.create" | "account.disable"
   | "role.list" | "role.grant" | "role.revoke" | "admin_role.grant" | "admin_role.revoke"
@@ -64,10 +56,6 @@ export type AccountOperationId = "account.list" | "account.get" | "account.creat
 /** Whether `account.recover` keeps the account's verification code and passkeys (the default) or removes them. */
 export type RecoveryFactors = NonNullable<AccountRecoverInput["factors"]>;
 
-const INSTALLATION_TOKEN = /^wsi_[A-Za-z0-9._~+/=-]{1,4096}$/;
-const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
-/** A released error reason, by the controller's own rule. */
-const ERROR_REASON = /^[a-z][a-z0-9_]{0,63}$/;
 /** A token ID as input and as released: a lowercase UUID, the middle part of the token itself. */
 const TOKEN_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** An agent token: `wts_<token ID>_<64 lowercase hexadecimal digits>`. */
@@ -153,16 +141,6 @@ export function localInstant(value: string): string | null {
 /** An issue result that delivers the token; a replayed receipt has no `token` key. */
 export const deliversToken = (result: AccountTokenIssueResult): result is AccountTokenReceipt & { token: string } => "token" in result;
 
-/**
- * The credential the installation dashboard may use, or null when it holds
- * none that may administer accounts (a Knowledge, agent or legacy product
- * token): such a credential is never sent here.
- */
-export function installationCredential(token: string, openAccess: string): AccountAdminCredential | null {
-  if (token === openAccess) return { kind: "open" };
-  return INSTALLATION_TOKEN.test(token) ? { kind: "installation", token } : null;
-}
-
 /** A typed account ID, or null when the text is not one (surrounding whitespace is not trimmed: an ID is exact). */
 export function toAccountId(value: string): AccountId | null {
   try { return parseAccountId(value); } catch { return null; }
@@ -205,99 +183,9 @@ export function newIntentKey(): string {
   return crypto.randomUUID();
 }
 
-/** The released public error of an operation, or one the client derived from a transport failure or a malformed answer. */
-export class AccountOperationError extends Error {
-  readonly category: ErrorCategory;
-  readonly status: number;
-  readonly reason: string;
-  readonly retry: RetryDisposition;
-  readonly effect: EffectState | null;
-  constructor(error: PublicOperationError) {
-    super(`Account operation failed (${error.category}/${error.reason}).`);
-    this.name = "AccountOperationError";
-    this.category = error.category;
-    this.status = error.status;
-    this.reason = error.reason;
-    this.retry = error.retry;
-    this.effect = error.effect;
-  }
-}
-
 const mutation = (operation: AccountOperationId) => operation !== "account.list" && operation !== "account.get" && operation !== "role.list";
 
-/** A failure whose effect is not known to be absent: the user must inspect before any retry. */
-function unknownOutcome(reason: string): AccountOperationError {
-  return new AccountOperationError({ category: "outcome_unknown", status: errorCategoryStatus.outcome_unknown, reason, retry: "inspect_first", effect: "unknown" });
-}
-
-/** The released failure body is `{ error }` and its error has exactly these fields, as the controller releases them. */
-const ENVELOPE_KEYS: readonly string[] = ["error"];
-const ERROR_KEYS: readonly string[] = ["category", "status", "reason", "retry", "effect"];
-/** A JSON object (never an array) with exactly these keys. */
-const withKeys = (value: unknown, keys: readonly string[]): value is Record<string, unknown> => {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const own = Object.keys(value);
-  return own.length === keys.length && own.every(key => keys.includes(key));
-};
-
-/**
- * The outcome rules every released error keeps (the controller's release
- * check): an unknown effect is exactly the `outcome_unknown` category; once
- * execution began nothing is `busy` and no retry is safe; an effect that may
- * have happened, or whose cleanup is unconfirmed, is inspected before any
- * retry. An error that breaks one is not one the controller can release.
- */
-function keepsOutcomeRules({ category, retry, effect }: PublicOperationError): boolean {
-  if ((effect === "unknown") !== (category === "outcome_unknown")) return false;
-  const began = effect !== null && effect !== "not_started";
-  if (began && (category === "busy" || retry === "retry")) return false;
-  return !((effect === "unknown" || effect === "cleanup_unconfirmed") && retry !== "inspect_first");
-}
-
-/**
- * The released error of a non-2xx answer, or null when the body is not one the
- * controller can release: the exact envelope and fields, closed vocabularies,
- * the category's own status (which is also the answer's status) and the
- * outcome rules. Nothing in a body that fails any of these is believed.
- */
-function parsePublicError(value: unknown, httpStatus: number): PublicOperationError | null {
-  if (!withKeys(value, ENVELOPE_KEYS)) return null;
-  const error = value.error;
-  if (!withKeys(error, ERROR_KEYS)) return null;
-  const { category, status, reason, retry, effect } = error;
-  if (typeof category !== "string" || !(errorCategories as readonly string[]).includes(category)) return null;
-  // The status is the category's own and the answer's own; any other pairing is not a released error.
-  if (typeof status !== "number" || status !== errorCategoryStatus[category as ErrorCategory] || status !== httpStatus) return null;
-  if (typeof reason !== "string" || !ERROR_REASON.test(reason)) return null;
-  if (typeof retry !== "string" || !(retryDispositions as readonly string[]).includes(retry)) return null;
-  if (effect !== null && (typeof effect !== "string" || !(effectStates as readonly string[]).includes(effect))) return null;
-  const released: PublicOperationError = {
-    category: category as ErrorCategory, status, reason, retry: retry as RetryDisposition, effect: effect as EffectState | null,
-  };
-  return keepsOutcomeRules(released) ? released : null;
-}
-
-/**
- * A non-2xx answer without a released error (a proxy page, a truncated body,
- * an envelope the controller cannot release); only the answer's own status is
- * used, never anything the body claims. For a read it is a plain failure.
- * For a mutation nothing in it proves that no effect happened: the effect
- * stays unknown and nothing claims a retry is safe. A 401 or 403 keeps its category so the session or the
- * authority is still treated as lost, but never as a refusal before effects.
- */
-function derivedError(operation: AccountOperationId, status: number): AccountOperationError {
-  const category: ErrorCategory = status === 401 ? "unauthenticated" : status === 403 ? "forbidden" : status === 404 ? "not_found"
-    : status === 429 ? "rate_limited" : "unavailable";
-  if (mutation(operation)) {
-    if (category !== "unauthenticated" && category !== "forbidden") return unknownOutcome("malformed_error");
-    return new AccountOperationError({ category, status, reason: "malformed_error", retry: "inspect_first", effect: "unknown" });
-  }
-  const retry: RetryDisposition = category === "unauthenticated" ? "reauthenticate" : category === "unavailable" || category === "rate_limited" ? "retry" : "none";
-  return new AccountOperationError({ category, status, reason: "malformed_error", retry, effect: null });
-}
-
-class Malformed extends Error {}
-const fail = (): never => { throw new Malformed("malformed account answer"); };
+const fail = (): never => { throw malformed(); };
 const object = (value: unknown): Record<string, unknown> => (typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : fail());
 const text = (value: unknown, max = 512): string => (typeof value === "string" && value.length > 0 && value.length <= max ? value : fail());
 const instant = (value: unknown): string => {
@@ -448,69 +336,29 @@ function parseResult(operation: AccountOperationId, value: unknown): unknown {
   }
 }
 
-function headersFor(credential: AccountAdminCredential, key: string | undefined): Record<string, string> {
-  const headers: Record<string, string> = { "Content-Type": "application/json", Accept: "application/json" };
-  if (credential.kind === "installation") {
-    if (!INSTALLATION_TOKEN.test(credential.token)) throw new TypeError("Only an installation token may administer accounts.");
-    headers.Authorization = `Bearer ${credential.token}`;
-  }
-  if (key !== undefined) {
-    if (!IDEMPOTENCY_KEY.test(key)) throw new TypeError("Invalid idempotency key.");
-    headers["Idempotency-Key"] = key;
-  }
-  return headers;
-}
-
 /**
  * One POST of one operation; resolves only with a validated, field-copied
  * result that `matches` the request (the requested account, the chosen kind).
  * An answer about anything else is malformed: for a mutation its effect is
- * unknown. An abort rejects with the AbortError.
+ * unknown. An abort rejects with the signal's reason.
  */
-async function send<T>(credential: AccountAdminCredential, operation: AccountOperationId, input: unknown,
+async function send<T>(credential: OperationCredential, operation: AccountOperationId, input: object,
   options: { key?: string; signal?: AbortSignal; matches?: (result: T) => boolean }): Promise<T> {
-  const headers = headersFor(credential, options.key);
-  let response: Response;
+  const { key, signal, matches } = options;
+  if (key !== undefined && !isIdempotencyKey(key)) throw new TypeError("Invalid idempotency key.");
+  const prepared = prepare(credential);
+  const write = mutation(operation);
   try {
-    response = await fetch(`/api/operations/${operation}`, {
-      method: "POST",
-      cache: "no-store",
-      // Account mode carries the HttpOnly cookie; the bearer and open modes send no ambient credential at all.
-      credentials: credential.kind === "session" ? "same-origin" : "omit",
-      redirect: "error",
-      headers,
-      body: JSON.stringify(input),
-      signal: options.signal,
-    });
-  } catch (cause) {
-    if (options.signal?.aborted) throw cause;
-    // The request may have reached the server; a mutation's outcome is then unknown.
-    if (mutation(operation)) throw unknownOutcome("transport_failed");
-    throw new AccountOperationError({ category: "unavailable", status: 503, reason: "transport_failed", retry: "retry", effect: null });
+    const result = parseResult(operation, await post(prepared, operation, input, signal, { mutation: write, idempotencyKey: key })) as T;
+    if (matches && !matches(result)) throw mismatched();
+    return result;
+  } catch (error) {
+    throw write ? sentWriteFailure(error) : error;
   }
-  let body: unknown;
-  try { body = await response.json(); } catch (cause) {
-    if (options.signal?.aborted) throw cause;
-    body = undefined;
-  }
-  if (!response.ok) {
-    const error = parsePublicError(body, response.status);
-    throw error ? new AccountOperationError(error) : derivedError(operation, response.status);
-  }
-  let result: T;
-  try { result = parseResult(operation, body) as T; } catch {
-    if (mutation(operation)) throw unknownOutcome("malformed_response");
-    throw new AccountOperationError({ category: "internal", status: 500, reason: "malformed_response", retry: "none", effect: null });
-  }
-  if (options.matches && !options.matches(result)) {
-    if (mutation(operation)) throw unknownOutcome("mismatched_response");
-    throw new AccountOperationError({ category: "internal", status: 500, reason: "mismatched_response", retry: "none", effect: null });
-  }
-  return result;
 }
 
 /** The typed operations for one credential. Reads take no key; each mutation takes the caller's intent key. */
-export function accountOperations(credential: AccountAdminCredential) {
+export function accountOperations(credential: OperationCredential) {
   return {
     list: (input: { cursor?: string | null; limit?: number }, signal?: AbortSignal) =>
       send<AccountListResult>(credential, "account.list", {
@@ -606,7 +454,7 @@ const revisionAgrees = (result: RoleChangeResult, expected: RoleRevision) =>
  * the request asked for, with a revision that agrees with `changed`, else its
  * effect is unknown.
  */
-async function changeProjectRole(credential: AccountAdminCredential, operation: "role.grant" | "role.revoke", input: RoleChangeInput, key: string, signal?: AbortSignal) {
+async function changeProjectRole(credential: OperationCredential, operation: "role.grant" | "role.revoke", input: RoleChangeInput, key: string, signal?: AbortSignal) {
   const body: RoleChangeInput = {
     projectId: checkedProject(input.projectId), accountId: checkedAccount(input.accountId),
     role: isProjectRole(input.role) ? input.role : (() => { throw new TypeError("Invalid project role."); })(),
@@ -621,7 +469,7 @@ async function changeProjectRole(credential: AccountAdminCredential, operation: 
 }
 
 /** The installation `admin` role of one account; the answer must name no project and that account, with a revision that agrees with `changed`. */
-async function changeAdminRole(credential: AccountAdminCredential, operation: "admin_role.grant" | "admin_role.revoke", input: AdminRoleChangeInput, key: string, signal?: AbortSignal) {
+async function changeAdminRole(credential: OperationCredential, operation: "admin_role.grant" | "admin_role.revoke", input: AdminRoleChangeInput, key: string, signal?: AbortSignal) {
   const body: AdminRoleChangeInput = { accountId: checkedAccount(input.accountId), expectedRevision: checkedRevision(input.expectedRevision) };
   const granted = operation === "admin_role.grant";
   return send<RoleChangeResult>(credential, operation, body, {
@@ -645,7 +493,7 @@ async function changeAdminRole(credential: AccountAdminCredential, operation: "a
  * request never reached it, or its record expired) runs as a new issue and
  * replaces whichever token is active then.
  */
-async function issueToken(credential: AccountAdminCredential, input: AccountTokenIssueInput, key: string, signal: AbortSignal | undefined, mode: "new" | "retry") {
+async function issueToken(credential: OperationCredential, input: AccountTokenIssueInput, key: string, signal: AbortSignal | undefined, mode: "new" | "retry") {
   const accountId = checkedAccount(input.accountId);
   let label: string | undefined;
   if (input.label !== undefined) {
@@ -673,7 +521,7 @@ async function issueToken(credential: AccountAdminCredential, input: AccountToke
  * it) of the named account, never "the active one"; the answer must name both,
  * else its effect is unknown. `changed: false` means it was already revoked.
  */
-async function revokeToken(credential: AccountAdminCredential, input: AccountTokenRevokeInput, key: string, signal?: AbortSignal) {
+async function revokeToken(credential: OperationCredential, input: AccountTokenRevokeInput, key: string, signal?: AbortSignal) {
   const accountId = checkedAccount(input.accountId);
   const tokenId = input.tokenId;
   if (typeof tokenId !== "string" || !TOKEN_ID.test(tokenId)) throw new TypeError("Invalid token ID.");
@@ -690,7 +538,7 @@ async function revokeToken(credential: AccountAdminCredential, input: AccountTok
  * TypeError, naming the field and never its value, before anything is sent.
  * The receipt must name this account, else its effect is unknown.
  */
-async function enroll(credential: AccountAdminCredential, input: AccountEnrollInput, key: string, signal?: AbortSignal) {
+async function enroll(credential: OperationCredential, input: AccountEnrollInput, key: string, signal?: AbortSignal) {
   const accountId = checkedAccount(input.accountId);
   const { email, name, password } = input;
   if (typeof email !== "string" || email !== enrollmentEmail(email) || emailProblem(email)) throw new TypeError("Invalid enrollment email.");
@@ -706,7 +554,7 @@ async function enroll(credential: AccountAdminCredential, input: AccountEnrollIn
  * factor choice. The receipt must name this account, else its effect is
  * unknown.
  */
-async function recover(credential: AccountAdminCredential, input: AccountRecoverInput, key: string, signal?: AbortSignal) {
+async function recover(credential: OperationCredential, input: AccountRecoverInput, key: string, signal?: AbortSignal) {
   const accountId = checkedAccount(input.accountId);
   const { newPassword, factors } = input;
   if (typeof newPassword !== "string" || passwordProblem(newPassword)) throw new TypeError("Invalid password.");
@@ -717,7 +565,7 @@ async function recover(credential: AccountAdminCredential, input: AccountRecover
 export type AccountOperations = ReturnType<typeof accountOperations>;
 
 export const isAbort = (cause: unknown) => cause instanceof DOMException && cause.name === "AbortError";
-export const isOperationError = (cause: unknown): cause is AccountOperationError => cause instanceof AccountOperationError;
+const isOperationError = (cause: unknown): cause is OperationError => cause instanceof OperationError;
 /** The credential is no longer valid (expired, revoked, signed out or a disabled account). */
 export const isUnauthenticated = (cause: unknown) => isOperationError(cause) && cause.category === "unauthenticated";
 /** Open and token installations: account administration is disabled by mode, not by the caller's rights. */

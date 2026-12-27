@@ -8,7 +8,7 @@ import { decodeKnowledgeBase64, knowledgeSha256Hex } from "./knowledge-attachmen
 type Client = typeof import("./knowledge-client");
 type Tabs = typeof import("@/features/coordination/tab-coordination");
 type Reads = typeof import("@/features/projects/project-reads-client");
-type Credential = import("@/features/projects/project-reads-client").ProjectReadCredential;
+type Credential = import("@/features/operations/operation-client").OperationCredential;
 
 const INSTALLATION_TOKEN = `wsi_${"0123abcd-".repeat(4)}_${"a".repeat(64)}`;
 const AGENT_TOKEN = `wts_${"4567cdef-".repeat(4)}_${"b".repeat(64)}`;
@@ -350,7 +350,6 @@ describe("knowledge client: routing", () => {
         expect(error, operation).toBeInstanceOf(client.KnowledgeClientError);
         expect(error, operation).not.toBeInstanceOf(client.KnowledgeWriteOutcomeError);
         expect(error, operation).toMatchObject({ status: 0, reason: "unsupported_operation", failure: { code: "unsupported_operation" } });
-        expect(client.isKnowledgeSessionLoss(error)).toBe(false);
       }
       // No binding is opened for them and nothing reaches any route.
       expect(server.fetch).not.toHaveBeenCalled();
@@ -430,7 +429,6 @@ describe("knowledge client: tab coordination", () => {
     const input = { projectId: "alpha", idempotencyKey: KEY, title: "Title", body: "Body" };
     const error = await rejection(client.knowledgeRequest(token, "create_thread", input));
     expect(error).toMatchObject({ status: 0, failure: { code: "coordination_lost" } });
-    expect(client.isKnowledgeSessionLoss(error)).toBe(false);
     expect(client.isKnowledgeAccessError(error)).toBe(false);
     expect(lost).not.toHaveBeenCalled();
     expect(server.writes("knowledge.create_thread")).toBe(1);
@@ -455,7 +453,6 @@ describe("knowledge client: tab coordination", () => {
     server.overrides.push(call => call.op === "knowledge.task" && call.headers.get("coordination-session") === secretOf(1) ? stale("not_started") : undefined);
     const error = await rejection(client.knowledgeRequest(token, "task", { projectId: "alpha", taskId: "t" }));
     expect(error).toMatchObject({ status: 401, reason: "malformed_error", failure: { code: "invalid_credential" } });
-    expect(client.isKnowledgeSessionLoss(error)).toBe(true);
     expect(lost).toHaveBeenCalledTimes(1);
     expect(server.presented()).toEqual([["coordination.open", null], ["knowledge.task", secretOf(1)]]);
   });
@@ -515,7 +512,6 @@ describe("knowledge client: session loss", () => {
     ]);
     for (const error of results) {
       expect(error).toMatchObject({ status: 401, failure: { code: "invalid_credential" } });
-      expect(client.isKnowledgeSessionLoss(error)).toBe(true);
     }
     expect(lost).toHaveBeenCalledTimes(1);
   });
@@ -544,9 +540,9 @@ describe("knowledge client: session loss", () => {
 
   it("refuses a forged credential and an agent credential locally", async () => {
     const { server, client, tab } = await setup("token");
-    expect(await rejection(client.knowledgeRequest({ access: "installation" }, "tasks", { projectId: "alpha" }))).toMatchObject({ status: 401 });
+    expect(await rejection(client.knowledgeRequest({ kind: "installation" }, "tasks", { projectId: "alpha" }))).toMatchObject({ status: 401 });
     const agent = client.createKnowledgeSession({ kind: "agent", token: AGENT_TOKEN }, tab);
-    expect(agent.credential.access).toBeNull();
+    expect(agent.credential.kind).toBeNull();
     expect(await rejection(client.knowledgeRequest(agent.credential, "tasks", { projectId: "alpha" }))).toMatchObject({ status: 401 });
     expect(server.fetch).not.toHaveBeenCalled();
   });
@@ -554,11 +550,12 @@ describe("knowledge client: session loss", () => {
 
 describe("knowledge client: identity", () => {
   it("derives the actor and authority from session.describe with the session's credential", async () => {
-    for (const [mode, access, id, kind, authority] of [
-      ["open", "open", "installation", "installation", true], ["token", "installation", "installation", "installation", true], ["account", "account", "ada", "human", false],
+    for (const [mode, credential, id, kind, authority] of [
+      ["open", "open", "installation", "installation", true], ["token", "installation", "installation", "installation", true], ["account", "session", "ada", "human", false],
     ] as const) {
       const { server, client, token } = await setup(mode);
-      const identity = await client.knowledgeIdentity(token, access);
+      const identity = await client.knowledgeIdentity(token);
+      expect(token.kind).toBe(credential);
       expect(identity.principal).toEqual({ id, kind });
       expect(identity.installationAuthority).toBe(authority);
       expect(identity.description.mode).toBe(mode === "account" ? "better-auth" : mode);
@@ -567,16 +564,10 @@ describe("knowledge client: identity", () => {
     }
   });
 
-  it("refuses an access that does not name the session's view, without a request", async () => {
-    const { server, client, token } = await setup("token");
-    expect(await rejection(client.knowledgeIdentity(token, "account"))).toMatchObject({ status: 401 });
-    expect(server.fetch).not.toHaveBeenCalled();
-  });
-
   it("treats another described account as a lost login", async () => {
     const { server, client, token, lost } = await setup("account");
     server.account = "bob";
-    const error = await rejection(client.knowledgeIdentity(token, "account"));
+    const error = await rejection(client.knowledgeIdentity(token));
     expect(error).toMatchObject({ status: 401, reason: "account_changed" });
     expect(lost).toHaveBeenCalledTimes(1);
   });
@@ -584,9 +575,9 @@ describe("knowledge client: identity", () => {
   it("maps a refused description to an access error and an untrustworthy one to a load failure", async () => {
     const { server, client, token, lost } = await setup("token");
     server.overrides.push(() => refusal("forbidden", 403, "forbidden", "none"));
-    expect(await rejection(client.knowledgeIdentity(token, "installation"))).toMatchObject({ status: 403, failure: { code: "invalid_credential" } });
+    expect(await rejection(client.knowledgeIdentity(token))).toMatchObject({ status: 403, failure: { code: "invalid_credential" } });
     server.overrides.splice(0, 1, () => json(200, { ...fullDescription("open") }));
-    expect(await rejection(client.knowledgeIdentity(token, "installation"))).toMatchObject({ status: 0, failure: { code: "load_failed" } });
+    expect(await rejection(client.knowledgeIdentity(token))).toMatchObject({ status: 0, failure: { code: "load_failed" } });
     expect(lost).not.toHaveBeenCalled();
   });
 });
@@ -675,7 +666,6 @@ describe("knowledge client: effects of a submitted write", () => {
       expect(error).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
       expect(error).not.toBeInstanceOf(client.KnowledgeClientError);
       expect(error).toMatchObject({ effect, reason: "coordination_lost", status: 0 });
-      expect(client.isKnowledgeSessionLoss(error)).toBe(false);
       expect(client.isKnowledgeAccessError(error)).toBe(false);
       expect(lost).not.toHaveBeenCalled();
       expect(server.ops()).toEqual(["coordination.open", "knowledge.create_thread"]);
@@ -765,7 +755,6 @@ describe("knowledge client: effects of a submitted write", () => {
     server.overrides.splice(0, server.overrides.length, call => call.op === "knowledge.create_task" ? lostLogin("not_started") : undefined);
     const released = await rejection(client.knowledgeRequest(token, "create_task", { projectId: "alpha", idempotencyKey: KEY, title: "T", description: "D" }));
     expect(released).toBeInstanceOf(client.KnowledgeClientError);
-    expect(client.isKnowledgeSessionLoss(released)).toBe(true);
   });
 
   it("never gives an unsent write the effect of its failed binding establishment", async () => {
@@ -1012,7 +1001,7 @@ describe("knowledge client: account reads take turns", () => {
   it("sends the identity, discovery, header and selection reads of an account session one at a time, in the order made", async () => {
     const { server, client, token } = await setup("account");
     const held = hold(server, "session.describe");
-    const identity = client.knowledgeIdentity(token, "account");
+    const identity = client.knowledgeIdentity(token);
     const page = client.knowledgeProjects(token, 0);
     const header = client.knowledgeProject(token, "alpha");
     const rows = client.knowledgeRequest(token, "tasks", tasks);
@@ -1065,7 +1054,7 @@ describe("knowledge client: account reads take turns", () => {
     waiting.abort(reason);
     // Both settle while the read holding the turn is still unanswered.
     expect(await rejection(header)).toBe(reason);
-    expect(await rejection(client.knowledgeIdentity(token, "account", before.signal))).toBe(before.signal.reason);
+    expect(await rejection(client.knowledgeIdentity(token, before.signal))).toBe(before.signal.reason);
     await flush();
     expect(server.ops()).toEqual(["coordination.open", "session.describe", "project.list"]);
     held.answer(listed());
@@ -1096,24 +1085,23 @@ describe("knowledge client: account reads take turns", () => {
     const held = hold(server, "project.list");
     const page = rejection(client.knowledgeProjects(token, 0));
     const rows = rejection(client.knowledgeRequest(token, "tasks", tasks));
-    const identity = rejection(client.knowledgeIdentity(token, "account"));
+    const identity = rejection(client.knowledgeIdentity(token));
     await held.arrived;
     held.answer(lostLogin());
     expect(await page).toMatchObject({ status: 401, failure: { code: "invalid_credential" } });
     for (const error of [await rows, await identity]) {
       expect(error).toMatchObject({ status: 401, reason: "session_lost", failure: { code: "invalid_credential" } });
-      expect(client.isKnowledgeSessionLoss(error)).toBe(true);
     }
     expect(lost).toHaveBeenCalledTimes(1);
     expect(server.ops()).toEqual(["coordination.open", "session.describe", "project.list"]);
-    await expect(client.knowledgeIdentity(token, "account")).resolves.toMatchObject({ principal: { id: "ada" } });
+    await expect(client.knowledgeIdentity(token)).resolves.toMatchObject({ principal: { id: "ada" } });
     expect(server.ops().at(-1)).toBe("session.describe");
   });
 
   it("never sends a waiting read after the identity read found another account", async () => {
     const { server, client, token, lost } = await setup("account");
     const held = hold(server, "session.describe");
-    const identity = rejection(client.knowledgeIdentity(token, "account"));
+    const identity = rejection(client.knowledgeIdentity(token));
     const page = rejection(client.knowledgeProjects(token, 0));
     await held.arrived;
     held.answer(json(200, humanDescription("bob")));
@@ -1130,11 +1118,11 @@ describe("knowledge client: account reads take turns", () => {
     const held = hold(server, "project.list");
     const page = client.knowledgeProjects(token, 0);
     const rows = rejection(client.knowledgeRequest(token, "tasks", tasks));
-    const identity = rejection(client.knowledgeIdentity(token, "account"));
+    const identity = rejection(client.knowledgeIdentity(token));
     await held.arrived;
     expect(listeners.added()).toBe(1);
     const input = { projectId: "alpha", idempotencyKey: KEY, title: "T", description: "D", priority: "now" as const };
-    expect(client.isKnowledgeSessionLoss(await rejection(client.knowledgeRequest(token, "create_task", input)))).toBe(true);
+    expect(await rejection(client.knowledgeRequest(token, "create_task", input))).toMatchObject({ status: 401 });
     // Both waiting reads are refused while project.list is still unanswered, and the loss is reported once.
     for (const error of [await settledNow(rows), await settledNow(identity)]) {
       expect(error).toMatchObject({ status: 401, reason: "session_lost", failure: { code: "invalid_credential" } });
@@ -1160,9 +1148,9 @@ describe("knowledge client: account reads take turns", () => {
     const { server, client, reads, tabs, tab, token, lost } = await setup("account");
     const listeners = endListeners(reads, tab);
     const held = hold(server, "session.describe");
-    const identity = rejection(client.knowledgeIdentity(token, "account"));
+    const identity = rejection(client.knowledgeIdentity(token));
     const page = rejection(client.knowledgeProjects(token, 0));
-    const again = rejection(client.knowledgeIdentity(token, "account"));
+    const again = rejection(client.knowledgeIdentity(token));
     await held.arrived;
     tabs.endTabCoordination();
     expect(await settledNow(page)).toMatchObject({ status: 0, failure: { code: "coordination_ended" } });
@@ -1201,7 +1189,7 @@ describe("knowledge client: account reads take turns", () => {
     await expect(client.knowledgeRequest(token, "create_thread", { projectId: "alpha", idempotencyKey: KEY, title: "Title", body: "Body" })).resolves.toEqual({ value: thread });
     const other = client.createKnowledgeSession(credential, tab);
     other.activate();
-    await expect(client.knowledgeIdentity(other.credential, "account")).resolves.toMatchObject({ principal: { id: "ada" } });
+    await expect(client.knowledgeIdentity(other.credential)).resolves.toMatchObject({ principal: { id: "ada" } });
     expect(server.ops()).toEqual(["coordination.open", "session.describe", "project.list", "knowledge.create_task", "knowledge.create_thread", "session.describe"]);
     held.answer(listed());
     await page;

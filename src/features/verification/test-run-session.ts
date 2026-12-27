@@ -3,9 +3,8 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
-import {
-  isKeyedTestRunMutation, testRunOperation, type DashboardTestRunMutationId, type DashboardTestRunReadId, type ProjectReadCredential,
-} from "@/features/projects/project-reads-client";
+import type { OperationCredential } from "@/features/operations/operation-client";
+import { isKeyedTestRunMutation, testRunOperation, type DashboardTestRunMutationId, type DashboardTestRunReadId } from "@/features/projects/project-reads-client";
 import { classifyMutationFailure, classifyReadFailure, IntentKeys, type ReadFailure } from "@/features/projects/project-management-model";
 import type { TranslationKey } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";
@@ -49,7 +48,7 @@ export interface TestRunSession {
 }
 
 export interface TestRunSessionOptions {
-  credential: ProjectReadCredential | null;
+  credential: OperationCredential | null;
   tab: TabCoordination | null;
   notify: (message: string) => void;
   /** Runs or the queue changed (or may have): read them again. */
@@ -59,7 +58,7 @@ export interface TestRunSessionOptions {
 
 export type Notice<N extends DashboardTestRunMutationId> = string | ((result: TestRunResult<N>) => string);
 
-interface Scope { credential: ProjectReadCredential; tab: TabCoordination; keys: IntentKeys }
+interface Scope { credential: OperationCredential; tab: TabCoordination; keys: IntentKeys }
 
 /**
  * What a success under a held key says instead of the caller's notice: the runner answers the same key with the run
