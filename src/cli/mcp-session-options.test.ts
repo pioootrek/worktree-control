@@ -100,7 +100,7 @@ describe.each(["linux", "darwin"] as const)("a unit installed with the retired o
       expect(readFileSync(f.path, "utf8")).toBe(f.definition);
       expect(f.calls.at(-1)).toEqual(platform === "linux" ? ["--user", "start", "worktree-control.service"] : ["kickstart", "gui/123/dev.worktree-control.controller"]);
       // The restored unit runs whatever the entry point now holds, so the new CLI meets the old arguments.
-      expect(retiredMcpSessionFlags(f.manager.readInstallStartArguments())).toEqual(flags);
+      expect(retiredMcpSessionFlags(f.manager.readInstallStartArguments()!)).toEqual(flags);
     } finally { rmSync(f.root, { recursive: true, force: true }); }
   });
 
