@@ -384,6 +384,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     // durably. A refusal fails startup here, with the store closed and the lock released.
     await activateCoordinationSessions(store, authentication.mode());
     logs = new FileLogWriter(paths.logDirectory);
+    store.observeSecurityFence((state, latch) => logs.controller(`security_fence.${state}`, { ...latch }));
   } catch (error) {
     store.close();
     controllerLock.release();

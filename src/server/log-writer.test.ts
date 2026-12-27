@@ -72,6 +72,42 @@ it("surfaces write failures during finalization and releases the writer", async 
   }
 });
 
+it("goes on with the controller log after the lines that found no space, each later line whole", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "switcher-log-space-"));
+  directories.push(directory);
+  const path = join(directory, "controller.log"), open = fsPromises.open;
+  const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  let full = false;
+  const opened = vi.spyOn(fsPromises, "open").mockImplementation(async (...parameters) => {
+    const file = await open(...parameters), write = file.writeFile.bind(file);
+    file.writeFile = async (data, ...rest) => {
+      if (!full) return write(data, ...rest);
+      await write(String(data).slice(0, 30));
+      throw Object.assign(new Error("fixture: no space"), { code: "ENOSPC" });
+    };
+    return file;
+  });
+  try {
+    const logs = new FileLogWriter(directory);
+    await vi.waitFor(() => expect(readFileSync(path, "utf8")).toContain("controller.started"));
+    full = true;
+    logs.controller("lost.first");
+    await vi.waitFor(() => expect(errors).toHaveBeenCalledOnce());
+    logs.controller("lost.second");
+    await vi.waitFor(() => expect(readFileSync(path, "utf8").split("\n").filter(Boolean)).toHaveLength(3));
+    full = false;
+    logs.controller("written.again");
+    // The last line was written, so closing reports nothing of the earlier ones.
+    await logs.close();
+    const lines = readFileSync(path, "utf8").trimEnd().split("\n");
+    expect(lines.slice(-2)).toEqual([expect.stringMatching(/^\S+Z written\.again \{\}$/), expect.stringMatching(/^\S+Z controller\.stopped \{\}$/)]);
+    expect(errors).toHaveBeenCalledOnce();
+  } finally {
+    opened.mockRestore();
+    errors.mockRestore();
+  }
+});
+
 it("prunes only owned regular UUID logs and protects retained, open, foreign and symlinked files", async () => {
   const directory = mkdtempSync(join(tmpdir(), "switcher-log-prune-"));
   directories.push(directory);

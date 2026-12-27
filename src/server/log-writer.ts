@@ -20,27 +20,41 @@ class RotatingLogFile {
   private size = 0;
   private pending: Promise<void> = Promise.resolve();
   private failure: unknown = null;
+  /** A line without space may have been written in part: the next one starts on a line of its own. */
+  private torn = false;
   private readonly queued: Array<{ content: string; bytes: number }> = [];
   private flushing = false;
   private closing: Promise<void> | null = null;
 
-  constructor(private readonly path: string) {}
+  /** `resumes`: lines that found no space are lost, and the log goes on with the next one. Any other failure ends it. */
+  constructor(private readonly path: string, private readonly resumes = false) {}
 
   write(line: string): void {
-    if (this.closing || this.failure) return;
+    if (this.closing || (this.failure && !this.lostForSpace())) return;
     const content = `${new Date().toISOString()} ${line}\n`;
     this.queued.push({ content, bytes: Buffer.byteLength(content) });
     if (this.flushing) return;
     this.flushing = true;
     // One drain owns the queue. Bursts do not create a promise chain per line.
-    this.pending = Promise.resolve().then(async () => {
+    this.pending = Promise.resolve().then(() => this.drain());
+  }
+
+  private lostForSpace(): boolean {
+    return this.resumes && (this.failure as NodeJS.ErrnoException | null)?.code === "ENOSPC";
+  }
+
+  private async drain(): Promise<void> {
+    while (this.queued.length) {
       try {
         while (this.queued.length) {
+          // Taken before anything can fail: every attempt consumes a line, so a full disk never repeats one.
+          const first = this.queued.shift()!;
           if (!this.file) {
             this.file = await open(this.path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
-            this.size = (await this.file.stat()).size;
+            const { size } = await this.file.stat();
+            this.torn &&= size > this.size;
+            this.size = size;
           }
-          const first = this.queued.shift()!;
           if (this.size && this.size + first.bytes > MAX_FILE_BYTES) {
             await this.file.close();
             this.file = null;
@@ -56,18 +70,25 @@ class RotatingLogFile {
             batch.push(next.content);
             bytes += next.bytes;
           }
-          await this.file.writeFile(batch.join(""));
+          await this.file.writeFile(`${this.torn ? "\n" : ""}${batch.join("")}`);
           this.size += bytes;
+          this.torn = false;
+          this.failure = null;
         }
       } catch (error: unknown) {
+        const repeated = this.failure !== null;
         this.failure = error;
-        this.queued.length = 0;
-        console.error(`Nie udało się zapisać logu ${this.path}: ${String(error)}`);
-      } finally {
-        // Clear ownership in the same continuation as the final queue check.
-        this.flushing = false;
+        if (!repeated) console.error(`Nie udało się zapisać logu ${this.path}: ${String(error)}`);
+        if (!this.lostForSpace()) { this.queued.length = 0; break; }
+        // The size is read again when the file is opened for the next line.
+        this.torn = true;
+        const file = this.file;
+        this.file = null;
+        await file?.close().catch(() => undefined);
       }
-    });
+    }
+    // Clear ownership in the same continuation as the final queue check.
+    this.flushing = false;
   }
 
   close(): Promise<void> {
@@ -96,7 +117,7 @@ export class FileLogWriter implements LogWriter {
     mkdirSync(join(directory, "projects"), { recursive: true, mode: 0o700 });
     mkdirSync(join(directory, "tests"), { recursive: true, mode: 0o700 });
     if (!lstatSync(join(directory, "tests")).isDirectory()) throw new Error("Katalog logów testów musi być zwykłym katalogiem.");
-    this.controllerFile = new RotatingLogFile(join(directory, "controller.log"));
+    this.controllerFile = new RotatingLogFile(join(directory, "controller.log"), true);
     this.controller("controller.started");
   }
 

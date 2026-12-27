@@ -364,6 +364,35 @@ describe("a storage that ran out of space while its owner lives", () => {
     }
   });
 
+  it("tells its observer once that it latched and once that it regained, whatever the observer does", () => {
+    const f = installation(), told: unknown[] = [];
+    f.store.observeSecurityFence((state, latch) => { told.push([state, latch]); throw new Error("fixture: the log found no space either"); });
+    fillWitnessStorage(f, 1);
+    const before = Date.now();
+    expect(() => f.db.prepare(principal("tx-a")).run()).toThrowError(latched);
+    for (let refused = 0; refused < 5; refused++) expect(() => read(f)).toThrowError(latched);
+    const latch = { code: "security_fence_pending", phase: "announce", outOfSpace: true, since: expect.any(String) };
+    expect(told).toEqual([["latched", latch]]);
+    const { since } = (told[0] as [string, { since: string }])[1];
+    expect(Date.parse(since)).toBeGreaterThanOrEqual(before);
+    vi.restoreAllMocks();
+    read(f); read(f);
+    expect(told).toEqual([["latched", latch], ["regained", { ...latch, since }]]);
+    f.close();
+    expect(start(f.paths)).toBe("admitted");
+  });
+
+  it("tells an observer named later of a latch that no space explains, and of no recovery", () => {
+    const f = installation(), told: unknown[] = [];
+    fillWitnessStorage(f, 1, "EIO");
+    expect(() => f.db.prepare(principal("tx-a")).run()).toThrowError(latched);
+    vi.restoreAllMocks();
+    f.store.observeSecurityFence((state, latch) => { told.push([state, latch]); });
+    expect(() => read(f)).toThrowError(latched);
+    expect(told).toEqual([["latched", { code: "security_fence_pending", phase: "announce", outOfSpace: false, since: expect.any(String) }]]);
+    f.close();
+  });
+
   it("latches for good when putting the prepared witness back meets another fault than the confirmation did", () => {
     const f = installation(), open = fs.openSync;
     let publications = 0;
