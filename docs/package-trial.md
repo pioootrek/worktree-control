@@ -408,7 +408,7 @@ directories:
 
 Follow
 [Upgrade an installation from 0.2.0](authentication.md#upgrade-an-installation-from-020).
-It has the whole path, from releasing claims to reconnecting MCP clients. The
+It has the whole path, from the package build to reconnecting MCP clients. The
 fence is already trusted, so there is no establishment step.
 
 ### After a restore

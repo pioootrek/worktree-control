@@ -2071,16 +2071,9 @@ moves the MCP endpoint. Plan the change with the people whose agents connect.
    reports version `0.2.0`, like the release, so `--version` cannot tell them
    apart.
 
-2. **Release every claim on `0.2.0`, while it runs.** Let the agents finish.
-   Have each one release its claim with `release_project_claim`, or use
-   **Release** or **Force release** in the dashboard, then stop the agents. In
-   account mode, each holder releases their own claim. An expired claim still
-   counts until the running controller reads its project again, so open the
-   dashboard after expiry. In `legacy` mode, also
+2. **Let the agents finish** on `0.2.0` and stop them. The upgrade releases
+   every claim that is still active, also an expired one. In `legacy` mode,
    [move to token mode](#move-a-legacy-installation-to-token-mode) now.
-
-   An unreleased claim makes `upgrade apply` fail in this build with
-   `upgrade_outcome_uncertain`. Recovery from that revokes every credential.
 
 3. **Stop the service and back up** with `0.2.0`. Stop a foreground controller
    with `Ctrl-C` instead. The parent of the new backup directory must be private
@@ -2110,11 +2103,8 @@ moves the MCP endpoint. Plan the change with the people whose agents connect.
 
    It must report `state: "upgrade_needed"`. Read `planHash`,
    [`review.accounts`](#owner-accounts-at-upgrade) and
-   `review.authority.reservations`. Continue only if
-   `review.authority.reservations.active` is `0`. If it is not, the database is
-   still at schema 49. Install `worktree-control@0.2.0` into the same prefix,
-   start the service, release the claims and repeat from step 3 with a new
-   backup directory.
+   `review.authority.reservations`, which counts the claims that the upgrade
+   will release.
 
 6. **Apply the plan** that you read:
 
@@ -2170,7 +2160,8 @@ verification brokers and workers must be upgraded together. See
 #### If apply fails
 
 After `upgrade_outcome_uncertain`, the database is fenced and no ordinary start
-works. With the service still stopped, resume the fence with your mode (`token`,
+works. `details` name the refusal that stopped the upgrade, when there was one.
+With the service still stopped, resume the fence with your mode (`token`,
 `open` or `better-auth`), then inspect and apply again. Skip the apply if the
 inspection reports `state: "current"`.
 
@@ -3004,9 +2995,10 @@ Git or Knowledge.
    ```
 
    Stop a foreground controller with `Ctrl-C`, and skip `service stop` if no
-   service is installed. The inspection must report `security_fence_current`. A new installation that no command has opened yet
-   reports `security_fence_pending`. Run `worktree-control auth status`, then
-   inspect again.
+   service is installed. The inspection must report `security_fence_current`.
+   A new installation that no command has opened yet reports
+   `security_fence_pending`. Run `worktree-control auth status`, then inspect
+   again.
 3. **Back up.** Check that the printed `state` is `succeeded`. The parent of
    the new directory must be private (mode `0700`) or not exist yet.
 
