@@ -212,7 +212,7 @@ function heldBy(session: CoordinationSessionRef | null, owner: CoordinationSessi
   return session !== null && owner !== null && sameSession(session, owner);
 }
 
-function predicateHolds(name: PredicateName, authority: CurrentAuthority, resource: ResolvedResource): Denial | null {
+function predicateHolds(name: PredicateName, authority: CurrentAuthority, resource: ResolvedResource, permissions: EffectivePermissions): Denial | null {
   const session = authority.coordinationSession;
   const relation = resource.relation;
   switch (name) {
@@ -227,7 +227,9 @@ function predicateHolds(name: PredicateName, authority: CurrentAuthority, resour
       return relation?.kind === "schedule" ? null : deny("forbidden", "relation_unavailable");
     case "request_submitter":
       if (relation?.kind !== "remote_request") return deny("forbidden", "relation_unavailable");
-      return samePrincipal(relation.submitter, durablePrincipal(authority)) ? null : deny("forbidden", "not_submitter");
+      // Owner decision 2026-12-27: whoever manages the workers may end anyone's request, so one never outlives its submitter's rights for good.
+      return samePrincipal(relation.submitter, durablePrincipal(authority)) || permissions.installation.has("workers:manage")
+        ? null : deny("forbidden", "not_submitter");
     case "intent_origin": {
       if (relation?.kind !== "test_intent") return deny("forbidden", "relation_unavailable");
       const { digest, digestVersion, ...origin } = relation.origin;
@@ -284,7 +286,7 @@ function evaluate(requirement: Requirement, input: PermittedDecisionInput, permi
     case "predicate": {
       const resource = slot(resources, requirement.resource);
       if (!resource) return notFound();
-      return predicateHolds(requirement.predicate, authority, resource);
+      return predicateHolds(requirement.predicate, authority, resource, permissions);
     }
     case "all":
       for (const part of requirement.of) {
@@ -318,10 +320,10 @@ function evaluate(requirement: Requirement, input: PermittedDecisionInput, permi
  * well.
  *
  * Full authority passes permissions, `any_project`, the human-only flag and
- * fresh login, and manages every schedule. It does not pass resource
+ * fresh login, manages every schedule and, like an administrator, may cancel
+ * every submitted request (`request_submitter`). It does not pass resource
  * resolution or the predicates that protect foreign claims (including
- * `claim_holder_if_claimed`), runs, assignments, submitted requests and
- * intents.
+ * `claim_holder_if_claimed`), runs, assignments and intents.
  */
 export function decide(input: DecisionInput): Decision {
   const { authority, requirement, resources, grants, now, projects, credential } = input;
