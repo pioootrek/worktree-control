@@ -241,8 +241,12 @@ jobs:
   ui-tests:
     needs: build
     runs-on: ubuntu-24.04
-    # Browser dependencies have downloaded for over ten minutes from a slow APT mirror, before a suite of about seven minutes.
+    # Browser dependencies have downloaded for over ten minutes from a slow APT mirror, before a third of a suite of about 35 minutes.
     timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -287,12 +291,14 @@ jobs:
             grep -H '' "$sources" "$mirrors" 2>/dev/null || true
           fi
       - run: pnpm exec playwright install --with-deps chromium
-      - run: pnpm test:ui
+      # The number of parts comes from the matrix, so a changed list leaves no test out.
+      - name: Run UI test shard ${{ matrix.shard }} of ${{ strategy.job-total }}
+        run: pnpm test:ui --shard=${{ matrix.shard }}/${{ strategy.job-total }}
       - name: Retain failed browser diagnostics
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: browser-failure-diagnostics-ui
+          name: browser-failure-diagnostics-ui-${{ matrix.shard }}
           path: test-results/
           retention-days: 7
           if-no-files-found: ignore
