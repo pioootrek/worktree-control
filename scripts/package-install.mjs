@@ -31,7 +31,7 @@ export async function installedSqlite(packageRoot) {
 function check(value, message) { if (!value) throw new Error(message); }
 
 const REMOVED_MCP_BODY = JSON.stringify({ jsonrpc: "2.0", error: { code: -32000,
-  message: "The MCP address /mcp was removed. Use /mcp/operations on the same host and port." }, id: null });
+  message: "The MCP address /mcp was removed. Add /operations to its end: /mcp/operations on the same host and port." }, id: null });
 const MCP_INITIALIZE = { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "removed-address", version: "1" } } };
 /**
  * One request to the removed MCP address of `listener` (its origin), which must get the one terminal answer: 410 with

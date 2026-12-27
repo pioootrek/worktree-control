@@ -50,7 +50,7 @@ function send(port: number, path: string, options: RequestOptions & { body?: str
   });
 }
 
-const REMOVED = { jsonrpc: "2.0", id: null, error: { code: -32000, message: "The MCP address /mcp was removed. Use /mcp/operations on the same host and port." } };
+const REMOVED = { jsonrpc: "2.0", id: null, error: { code: -32000, message: "The MCP address /mcp was removed. Add /operations to its end: /mcp/operations on the same host and port." } };
 const initialize = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize",
   params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "old-client", version: "1" } } });
 const json = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };

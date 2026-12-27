@@ -158,7 +158,7 @@ export function createKnowledgeAcceptance(ctx) {
 
   /**
    * The two former addresses of the Knowledge operations, for one authenticated caller. Each of the 37 operations is the
-   * fixed 404 of the retired /api/knowledge route and, as a tool call, the fixed 410 of the removed MCP address. The
+   * fixed 404 of the retired /api/knowledge route; a former tool call is the fixed 410 of the removed MCP address. The
    * same credential reads its session on /mcp/operations, so neither answer is about the credential. The three lifecycle
    * names are sent with the project's current revision and a key, the input that would have archived, restored or linked
    * before D3-3b: the project keeps its status and revision, no legacy idempotency record is retained, and nothing is
@@ -174,12 +174,13 @@ export function createKnowledgeAcceptance(ctx) {
         ...(name === "link_runtime" ? { runtimeProjectId: "installed-retired-registration" } : {}) } : { projectId };
       // The route is retired before any parsing, so one envelope serves every name and input.
       assert.deepEqual(await call(name, input), RETIRED_HTTP, `${label}: /api/knowledge ${name} is a retired route`);
-      await removedMcpRequest(listener, { credential: secret, message: { jsonrpc: "2.0", id: 62, method: "tools/call", params: { name: `knowledge_${name}`, arguments: input } } });
     }
+    // The removed address reads no message, so one former tool call stands for every name.
+    await removedMcpRequest(listener, { credential: secret, message: { jsonrpc: "2.0", id: 62, method: "tools/call", params: { name: "knowledge_project", arguments: { projectId } } } });
     assert.deepEqual(projectRow(projectId), project, `${label}: the project is neither archived, restored nor revised`);
     assert.equal(legacyRecords(key), 0, `${label}: no legacy idempotency record was retained`);
     assert.deepEqual(knowledgeState(), before, `${label}: the probes wrote nothing`);
-    evidence.legacy.push({ label, authority, retired: RETIRED_LEGACY_KNOWLEDGE.length, http: "404 not_found (retired route)", mcp: "410 (removed address)",
+    evidence.legacy.push({ label, authority, retired: RETIRED_LEGACY_KNOWLEDGE.length, http: "404 not_found (retired route)", mcp: "410 (removed address, one probe)",
       positiveControl: "session_describe of the same credential on /mcp/operations; the lifecycle names with the current revision left the project unchanged", written: false });
   }
 
