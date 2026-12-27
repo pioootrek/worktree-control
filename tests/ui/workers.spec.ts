@@ -681,7 +681,7 @@ test.describe("a change", () => {
     await question.getByRole("button", { name: en("workers.exists.take"), exact: true }).click();
     // The same machine: it has a file for its other project, and lacks the new token and this project.
     await expect(page.getByText(en("workers.setup.taken"))).toBeVisible();
-    await expect(page.locator("[data-worker-stage]")).toHaveCount(5);
+    await expect(page.locator("[data-worker-stage]")).toHaveCount(6);
     await expect(guide(page)).toContainText(en("workers.setup.tokenReplace"));
     await expect(guide(page)).not.toContainText("install -m 600");
     expect(workers.calls.map(({ body }) => (body as { replaceExecutor?: boolean }).replaceExecutor)).toEqual([undefined, undefined, true]);

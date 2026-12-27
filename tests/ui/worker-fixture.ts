@@ -52,9 +52,9 @@ export interface FixtureWorkers {
 
 export const createWorkers = (): FixtureWorkers => ({ calls: [], stored: [], now: () => Date.now(), override: null });
 
-/** One worker of a project, reporting a moment ago unless `change` says otherwise. */
+/** One worker of a project, reporting a moment ago unless `change` says otherwise, which stays as it is when the store changes. */
 export const storedWorker = (workerId: string, projectId: string, change: Partial<StoredWorker> = {}): StoredWorker =>
-  ({ workerId, name: workerId, accountId: null, generation: 1, lastContactAt: new Date().toISOString(), projects: { [projectId]: ["node:test"] }, ...change });
+  ({ workerId, name: workerId, accountId: null, generation: 1, lastContactAt: new Date().toISOString(), projects: { [projectId]: ["node:test"] }, ...structuredClone(change) });
 
 /** The worker reports now. */
 export function contact(state: FixtureWorkers, workerId: string): void {
