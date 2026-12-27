@@ -261,6 +261,10 @@ and the address `192.0.2.10` as placeholders. Add your own `--data-dir` and
    directories (`0700`), canonical paths without symlinks and safe parent
    permissions.
 3. Choose a workspace root for the per-run clones.
+4. Give the worker's own controller a credential. A first start in an
+   interactive terminal prints its installation token. Before a start without a
+   terminal, run `worktree-control auth token generate` and keep the output
+   private, or [select another mode](authentication.md#modes).
 
 ### Choose the credential
 
@@ -320,6 +324,12 @@ modes ignore the field.
 worktree-control start --remote-verification-config /srv/wtc-broker/remote.json
 ```
 
+Give the broker a disk space alarm. Routine work writes protected rows, such as
+the last use of a credential. If the disk fills during such a write, the broker
+may then open only after
+[explicit recovery](authentication.md#after-an-unclean-stop-or-a-storage-failure),
+which revokes every credential, grant and worker registration.
+
 ### Register the worker
 
 Register on the broker, with its controller running. Use the broker's project
@@ -353,6 +363,7 @@ uncertain.
 | `worker_account_required` | In `better-auth`, add `--account AGENT_ID`. |
 | `worker_account_not_supported` | In `open` and `token` mode, omit `--account`. |
 | `worker_account_unavailable` | Name an active agent account. |
+| `worker_unavailable` | `--no-presets` names a worker without a registration, for example one that a fence recovery revoked. It has no access, so there is nothing to withdraw. |
 | `worker_executor_differs` | The worker is registered for another account or mode. Check which, then add `--replace-executor`. |
 | `project_archived` | Restore the project first. |
 | `worker_project_limit`, `project_worker_limit`, `installation_worker_limit` | A worker serves at most 16 projects, a project has at most 16 workers, an installation at most 64 registered workers with a project. Revoked workers and workers without a project do not count. |
@@ -413,7 +424,10 @@ file again for every request, so replacing its content needs no restart.
 workers, and so does the project's workers view. `connected` means a contact
 within the last 30 seconds. `ready: false` means the worker cannot take work of
 the project: the project is archived, the mode changed since registration or, in
-`better-auth`, its account is disabled or lacks `executor`.
+`better-auth`, its account is disabled or lacks `executor`. `ready` says nothing
+about the worker's own state. A worker blocked by an
+[unconfirmed cleanup](#offline-recovery-on-linux) still shows `ready: true`, and
+its new requests end with `admission_failed`.
 
 ```bash
 worktree-control remote-verification submit BROKER_PROJECT_ID --worker build-worker --commit FULL_COMMIT_SHA --preset node:test --idempotency-key KEY
@@ -423,8 +437,9 @@ worktree-control remote-verification cancel REQUEST_ID
 ```
 
 Use a full 40 or 64 character commit ID. A repeated submission with the same
-key and input returns the original request. A correction uses a new SHA and a
-new key. MCP clients use `remote_verification_submit`,
+key and input returns the first answer, with the same request ID and
+`phase: pending`; read the current state with `status`. A correction uses a new
+SHA and a new key. MCP clients use `remote_verification_submit`,
 `remote_verification_get`, `remote_verification_get_logs` and
 `remote_verification_cancel` on `/mcp/operations`.
 
@@ -432,7 +447,9 @@ Submitting and reading need `tests:run` on the project. Only the submitter can
 cancel, and full authority is no exception. In `better-auth` the CLI acts as the
 local operator, so it cancels only what the CLI submitted. In `open` and `token`
 mode the CLI and the installation are one submitter: each cancels the requests of
-the other.
+the other. A pending request of a disabled account therefore stays pending: it
+is not assigned, nobody else can cancel it, and a disabled account cannot be
+enabled again.
 
 A submission is refused with `worker_unavailable` when the worker is not
 registered for the project, with `preset_unavailable` when its registration
@@ -452,6 +469,7 @@ The codes carry no token, address or path.
 | `remote_verification.worker_exchange_restored` | The broker answers again. | Nothing. |
 | `remote_verification.worker_report_refused` | The broker refused a report. The line names the attempt and the reason, once per attempt and process. | See below. |
 | `remote_verification.worker_assignment_not_accepted` | The worker did not store an assignment. The line names the attempt and the reason. | `worker_receipt_capacity_exhausted`: 1,000 receipts and none can be replaced; [recover](#offline-recovery-on-linux) the uncertain attempts. Other reasons: check the worker ID and the worker's database. |
+| `test_queue.admission_blocked` | This installation runs no new tests, because it cannot confirm that an earlier execution was cleaned up. | See [offline recovery](#offline-recovery-on-linux). |
 
 | Reason of a refused poll | What to do |
 | --- | --- |
@@ -460,6 +478,8 @@ The codes carry no token, address or path.
 | `credential_not_accepted_here` | The broker is in `token` mode. Use its installation token, not an account token or an old worker token. |
 | `installation_token_in_account_mode` | Use the token of the worker's agent account. |
 | `invalid_credential` | The token was revoked, replaced or has expired, or the account is disabled. Issue a new one. |
+| `unrecognized_credential` | The file does not hold a token of a known form, for example a cut one or one with extra characters. Put the whole token there, and nothing else. |
+| `credential_no_longer_valid` | The token stopped being valid during the request. A broker with a full disk can also answer this for a valid token, so check its disk before you replace the token. |
 | `worker_not_registered` | [Register the worker](#register-the-worker) again, with the account it now signs in with. |
 
 A worker whose account lacks `executor` polls successfully and gets no work. It
@@ -467,10 +487,15 @@ logs nothing; the project status shows `ready: false`.
 
 A refused report stays in the worker's database. The worker tries it again,
 waiting longer after each definite refusal, up to five minutes. A restart tries
-at once. `403` means that the account lost `executor` or that the registration
-of the attempt was replaced. `409` names a report the broker cannot accept for
-that attempt, such as `report_conflict` or `stale_report`; keep the reason and
-read the request's status before submitting again.
+at once. The log line gives the status and reason:
+
+- `404` `resource_not_found`: the account has no role left on the project.
+- `403` `permission_denied`: the account lost `executor` and kept another role
+  there.
+- `403` `not_assigned`: the registration of the attempt was replaced.
+- `409`, such as `report_conflict` or `stale_report`: the broker cannot accept
+  this report for the attempt. Keep the reason and read the request's status
+  before submitting again.
 
 ### Stop or replace a worker
 
@@ -505,9 +530,13 @@ project it names.
   any report stays assigned and is delivered again, under all current checks.
 - **Worker.** It reports the results it saved. A run whose process cleanup it
   cannot confirm becomes `uncertain` and blocks new tests on the worker. After a
-  reboot, use [offline recovery](#offline-recovery-on-linux).
+  reboot, start the controller, then use
+  [offline recovery](#offline-recovery-on-linux) for what is still blocked.
 - **Network loss.** Accepted work continues. Results and cancellation requests
   are exchanged after the connection returns.
+- **Loss of power.** A leftover lock file can
+  [refuse the start](authentication.md#a-start-refused-by-a-lock-file) of either
+  controller.
 
 ### Upgrade an existing worker (integration branch)
 
@@ -520,10 +549,10 @@ run on each installation:
 
 - revokes worker tokens, worker and principal grants and owner sessions, and
   cancels pending remote work;
-- keeps the old requests. A request of an old project that the plan maps to a
-  project is readable with `tests:run` there. One without a mapping is for full
-  authority only: its logs are readable, and its status answers
-  `remote_request_unmapped`;
+- keeps the old requests. The plan gives every old remote project a project: the
+  one a `bindings` decision names, otherwise a new one of its own. Its requests
+  are readable with `tests:run` there, so grant roles on a new project before
+  other accounts can read them;
 - does not replay old idempotency keys: repeating an old submission creates a
   new request;
 - keeps the worker's receipts. One with unconfirmed cleanup still blocks new
@@ -531,27 +560,56 @@ run on each installation:
 
 To register the worker again:
 
-1. Stop both controllers. On each, run `upgrade inspect` and review the plan. A
-   `bindings` decision joins an old remote project with the project of its
-   registration. Then run `upgrade apply`. The upgrade refuses an ID used by
-   both an old remote project and a Knowledge project
-   (`upgrade_mapping_collision`).
-2. Start the broker. Find the project ID with `projects list`.
-3. [Choose the credential](#choose-the-credential) for the broker's mode.
-4. [Register the worker](#register-the-worker). The old worker ID can be used.
-5. On the worker, replace the content of the token file, or remove `tokenFile`
+1. Stop submitting and wait until the worker has finished its queue and
+   delivered the results. Stop the worker's controller normally, with `Ctrl-C`
+   or `SIGTERM`, never with `SIGKILL`. Then stop the broker's.
+2. On each installation, run `upgrade inspect` and review the plan. A
+   [`bindings` decision](authentication.md#upgrade-decisions) joins an old remote
+   project with the project of its registration. Then run `upgrade apply`. The
+   upgrade refuses an ID used by both an old remote project and a Knowledge
+   project (`upgrade_mapping_collision`).
+3. Start the broker. Find the project ID with `projects list`.
+4. [Choose the credential](#choose-the-credential) for the broker's mode.
+5. [Register the worker](#register-the-worker). The old worker ID can be used.
+6. On the worker, replace the content of the token file, or remove `tokenFile`
    for an `open` broker. Set each `mappings[].projectId` to the broker's project
    ID. `localProjectId` stays.
-6. Start the worker with the same option, and submit again the work that was
+7. Start the worker with the same option, and submit again the work that was
    cancelled.
 
 The worker can log `remote_verification.worker_report_refused` for an attempt
 from before the upgrade. The report stays in its database.
 
+#### A worker that was killed with work waiting
+
+An earlier release saved no recovery evidence for a request that still waited in
+the worker's queue. If its controller was killed then, the receipt blocks all
+tests on that installation for good: `inspect` shows `recovery_provenance_missing` with
+`recoverable: false`, and `reconcile` refuses it. The way out is a new
+installation for this worker:
+
+1. Reboot the machine, so that no process of the old installation is left.
+2. Do not start the old installation again. Keep its directories.
+3. [Prepare the worker installation](#prepare-the-worker-installation) again,
+   with a new data directory, state directory, source clone and workspace root.
+4. Continue with step 4 above. Use the same worker ID, and set `localProjectId`
+   to the new registration ID.
+
+The broker keeps its projects and the old requests; the upgrade already
+cancelled the unfinished ones. The worker's configuration and credential files
+can be used again, with the new paths and registration ID. Nothing in the old
+database moves: the worker's projects,
+registrations and settings, its own token and mode, run history, and reports it
+had not delivered.
+
 ### Results and delivery
 
-Status distinguishes setup failure, execution failure and uncertainty. The
-reported result includes requested/executed SHA, local run/attempt identity,
+Status distinguishes setup failure, execution failure and uncertainty. A worker
+that reports an attempt as `uncertain` sends nothing more about it. The request
+then stays `assigned` with `executionUncertain: true`, and neither `cancel` nor
+recovery ends it; submit the work again with a new key.
+
+The reported result includes requested/executed SHA, local run/attempt identity,
 preset/environment fingerprints, source observations, exit and cleanup evidence.
 Logs are the last uploaded tail, at most 200 lines of 2,000 characters, further
 trimmed so the serialized report envelope stays within 512 KiB. Live
@@ -720,7 +778,8 @@ one attempt with sufficient evidence; all other unresolved attempts retain the
 block. Do not delete receipts or assume a PID/port proves process ownership.
 Work for which the worker had not started a process yet does not block, even when
 it waited in the test queue. It ends as `failed` with `run_not_started`; submit it
-again.
+again. This does not cover a receipt that
+[an earlier release left behind](#a-worker-that-was-killed-with-work-waiting).
 
 ### Offline recovery on Linux
 
@@ -731,6 +790,20 @@ at that PID. Recovery never signals a saved process, retries an assignment or
 changes its execution outcome. A reboot is an operator prerequisite, not an
 action performed by this command. This fragment does not provide a same-boot
 recovery procedure.
+
+Start the worker's controller before you recover anything, with its remote
+configuration. The start can finish an interrupted fence write, and it records
+the results of runs whose cleanup the run history confirms. `inspect` does
+neither. Right after a crash it can therefore refuse with
+`security_fence_recovery_required`, or show `blocked: true` for an attempt that
+a start would clear. Do not resume the fence for that refusal. Follow
+[after an unclean stop](authentication.md#after-an-unclean-stop-or-a-storage-failure)
+only if the start refuses too.
+
+Recover only if that start logs `test_queue.admission_blocked`. Each
+reconciliation excludes the attempt's source cache for good. While tests are
+blocked, a request that the worker takes ends with `admission_failed`; submit it
+again.
 
 With the controller stopped, run the commands as the account that owns the
 installation, with its normal data/state options. The controller lock is the
