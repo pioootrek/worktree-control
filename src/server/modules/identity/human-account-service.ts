@@ -7,11 +7,9 @@ export class HumanAccountError extends Error {
   }
 }
 /**
- * Legacy Knowledge memberships of human accounts, retained for the reads of
- * families that have not moved to project roles yet. No production
- * administration writes through this port: the accounts are managed by the
- * shared account operations (D3-1a) and project roles by role.list, grant and
- * revoke (D3-1b), and the former local-operator facade is removed.
+ * Knowledge memberships of human accounts as earlier releases stored them. No
+ * request reads or writes them: the account operations manage accounts, and
+ * role.list, role.grant and role.revoke manage what an account may do.
  */
 export interface HumanAccountStore {
   listHumanMemberships(page: HumanMembershipPage): { items: HumanKnowledgeMembership[]; nextAfter: string | null };

@@ -44,7 +44,7 @@ export function trustFixturePeer(server: Server, peer: string): void {
 export async function browserFixture(faults: ProofFaultInjection = {}, options = {}, maxInFlight = 8, factors?: ProviderFactorOptions, transport: typeof TRANSPORT_LIMITS = TRANSPORT_LIMITS, unreleasedSessions?: number, sessionPolicy?: typeof SESSION_POLICY) {
   const f = await strictProof(faults, options, factors, unreleasedSessions, sessionPolicy);
   const { subject } = await f.runtime.provisionLocal({ principalId: f.human.principalId, email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD, actor: "test" });
-  // Open is the stored boot mode of the legacy routers and `/api/auth/status`. No production selector, env switch
+  // Open is the stored boot mode `/api/auth/status` names. No production selector, env switch
   // or alternate product mode exists; the isolated operations runtime below carries its own better-auth snapshot.
   await f.run(() => new AuthenticationService(f.store).setMode("open", "local-cli"));
   const authentication = await f.run(() => new AuthenticationService(f.store));

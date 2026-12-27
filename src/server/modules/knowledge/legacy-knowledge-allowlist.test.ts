@@ -24,7 +24,7 @@ import { LegacyKnowledgeContentService } from "./legacy-content-fixture";
  * imports. Transport refusal probes of the retired routes and tools belong to
  * the transport suites. The identity administration dispatcher, whose last
  * action `create-knowledge-project` is `project.create`, is gone with its
- * route and with the identity service behind it.
+ * route.
  */
 
 const RETIRED = ["archive_project", "restore_project", "link_runtime"];

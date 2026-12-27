@@ -25,10 +25,10 @@ const FINGERPRINT_VERSION = "wtc-agent-token-credential-v1";
 
 /**
  * Only committed agent_token credentials belonging to active agent principals
- * authorize. verify hashes the entire wire token as the old hashToken does.
- * Every throw, thenable, malformed row or non-finite clock is no answer.
- * Credential-ID existence may still be observable through lookup timing, as in
- * authenticateBearer; defending against that is outside this verifier's scope.
+ * authorize. verify hashes the entire wire token, the form every stored
+ * verifier has. Every throw, thenable, malformed row or non-finite clock is no
+ * answer. Credential-ID existence may still be observable through lookup
+ * timing; defending against that is outside this verifier's scope.
  *
  * current rechecks eligibility and returns the recomputed identity, even if
  * its fingerprint changed; the boundary compares it with the mint baseline.

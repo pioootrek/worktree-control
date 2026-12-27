@@ -68,7 +68,7 @@ for (const run of revocationRuns) {
 for (const run of [...identityRuns, ...revocationRuns]) assert.ok(!`${run.stdout}${run.stderr}`.includes(installationToken));
 const checks: string[] = ["CLI initializes token mode; the removed identity and remote-verification revoke-token commands are refused for every credential"];
 // The Hub import runs as the CLI's `knowledge execute-import` does (row 7.41): as the reserved operator with
-// `local_lock`, under this real held controller lock, with no credential, identity service or grant. The logical
+// `local_lock`, under this real held controller lock, with no credential or grant. The logical
 // transfer below names the installation as its author.
 const lock = acquireControllerLock(join(root, "state/controller.lock"));
 let store = new SqliteStateStore(database);

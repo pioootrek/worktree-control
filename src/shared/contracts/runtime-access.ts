@@ -1,7 +1,6 @@
 /**
- * Scoped agent runtime actions delivered by A2. Each is granted only explicitly;
- * none implies another and no role bundle grants profiles, configuration or
- * finite test execution. Diagnostics require their own explicit grants; ENV stays separate.
+ * The runtime actions in the delegations, credential ceilings and memberships
+ * that earlier releases stored. No decision grants anything from them.
  */
 export const runtimeActions = ["projects:read", "claims:manage", "runtime:control", "profiles:select", "config:write", "tests:run", "logs:read", "storage:read", "capacity:read"] as const;
 export type RuntimeAction = typeof runtimeActions[number];
@@ -14,7 +13,7 @@ export function isRuntimeAction(value: unknown): value is RuntimeAction {
 export interface RuntimeDelegation {
   principalId: string;
   projectId: string;
-  /** Derived from the authenticated owner session; never supplied by the request. */
+  /** The owner whose session delegated it. */
   sponsorId: string;
   actions: RuntimeAction[];
   revision: number;
@@ -23,11 +22,7 @@ export interface RuntimeDelegation {
   revokedAt: string | null;
 }
 
-/**
- * Immutable per-credential ceiling, fixed when an earlier release issued or
- * rotated the credential. Its issue and rotation were removed (D3-1c, rows
- * 11.21 and 11.22); stored ceilings are still read.
- */
+/** Immutable per-credential ceiling, fixed when an earlier release issued or rotated the credential. */
 export interface RuntimeCredentialScope {
   credentialId: string;
   projectId: string;

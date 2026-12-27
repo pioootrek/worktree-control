@@ -57,6 +57,12 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   counts requests to the old address. The test sandbox creates no agent,
   refuses `--permissions` and prints `worktree-control-sandbox/2`. See
   [Move MCP clients from `/mcp`](docs/authentication.md#move-mcp-clients-from-mcp-integration-branch).
+- **Breaking: an unknown path under `/api/` answers `404` to every caller on the
+  authorization integration branch.** The body is `{"code":"not_found"}` for
+  every method, with or without a credential. A script that used such a path to
+  test a token should call `POST /api/operations/session.describe`, which names
+  the reason of a refusal. The fixed `401` for a cookie or a credential of
+  another mode still comes first.
 - **Breaking: remote verification uses the shared operations on the
   authorization integration branch.** Workers have no token or grants of their
   own. An administrator registers each one for a project and its presets, with

@@ -22,7 +22,7 @@ describe("D3-4/D3-5: provider session claims and runtime on the mounted operatio
       // With the session cookie: the fixed cookie refusal of a path the browser boundary does not own.
       expect(await operator!.call(route, { operation: "claim", projectId: REGISTRATION, worktreePath: WORKTREE, idempotencyKey: "legacy" }), route)
         .toMatchObject({ status: 401, body: { code: "invalid_credential" } });
-      // Without any credential: the terminal not-found of a retired path, before legacy authentication.
+      // Without any credential: the terminal not-found of an unknown path.
       expect(await operator!.call(route, {}, {}, false), route).toMatchObject({ status: 404, body: { code: "not_found" } });
     }
     expect(await f.slot()).toBeNull();

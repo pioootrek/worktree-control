@@ -18,7 +18,7 @@ afterEach(cleanupStrictRoots);
  * The bearer route these proofs hold in admission is the operation `backup.create`, whose effect is synchronous
  * inside core admission. The legacy routes they held before were retired: `/api/knowledge` in D3-3b, whose own
  * proof below shows it answers before admission and never reaches a handler, `/api/user-backups` in D3-10 and
- * `/api/backups` in D3-11. The legacy router reads no body any more.
+ * `/api/backups` in D3-11. The API router reads no body itself.
  */
 const CREATE = "/api/operations/backup.create";
 const JOB = { operationId: "11111111-1111-4111-8111-111111111111", backupId: "backup-22222222-2222-4222-8222-222222222222", state: "queued", createdAt: "2026-12-26T10:00:00.000Z", finishedAt: null, error: null } as const;

@@ -244,7 +244,7 @@ async function credentialRejected(url, token, reason, message = "A revoked or pr
 }
 /**
  * The retired legacy knowledge route for one bearer (D3-3b): the fixed 404 not_found for every credential, valid,
- * revoked or pre-upgrade, because the route is retired before legacy authentication. The request is the one that
+ * revoked or pre-upgrade, because an unknown path is answered before any credential is read. The request is the one that
  * archived a project before D3-3b, with the project's stored revision and a key: the project keeps its status and
  * revision and no legacy idempotency record is retained. That the credential itself is refused is shown by the
  * surfaces that still authenticate it (`credentialRejected`, the operations surfaces).
@@ -432,7 +432,7 @@ const repositoryEvidence = [];
 const resourceEvidence = [], removedAddressEvidence = [];
 /**
  * D3-1e (#28), D3-3b, D3-7, D3-8a, D3-8b, D3-9 and D3-10: the removed client routes and the operations that replace them. Each route is a terminal 404,
- * answered after the fixed cookie, credential and boundary refusals and before legacy authentication, admission or any
+ * answered after the fixed cookie, credential and boundary refusals and before admission or any
  * handler, whatever else the request carries. With a provider session it is the authentication boundary's 401 for an
  * unknown route, and in better-auth an installation bearer is the fixed 401 for a credential of another mode. None
  * falls back to another route or returns its old DTO. Each body is the request that wrote before D3-3b and names
@@ -6288,7 +6288,7 @@ try {
       notCovered: "access changes during an open wait, waiter limits, cancellation and shutdown stay with the unit and end-to-end wait tests", ...projectWaitEvidence },
     removedMcpAddress: { address: "/mcp", replacement: "/mcp/operations", formerTools: REMOVED_LEGACY_TOOLS, callers: removedAddressEvidence },
     retiredClientRoutes: { removed: RETIRED_CLIENT_ROUTES.map(({ path, method, replacement }) => ({ path, method, replacement })),
-      withoutCookie: "404 after the fixed cookie, credential and boundary refusals, before legacy authentication", providerSession: "401, the unknown-route refusal",
+      withoutCookie: "404 after the fixed cookie, credential and boundary refusals, before any credential is read", providerSession: "401, the unknown-route refusal",
       installationBearerInBetterAuth: "401 invalid_credential, the fixed refusal of another mode's credential", answers: RETIRED_ROUTE_ANSWERS, probes: retiredRouteEvidence },
     fenceRecovery: { baselinePreFence: !fresh, ...fenceRecovery },
     operatorProvenance: { author: OPERATOR, methods: { socket: "local_socket", offline: "local_lock" }, ...operatorProvenance },

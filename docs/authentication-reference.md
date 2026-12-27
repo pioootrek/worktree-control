@@ -17,8 +17,9 @@ status: "reference"
 > slice, not `0.2.0`: the A5 integration made account mode selectable after
 > validated readiness, mounts the closed routes in an account-mode boot and
 > ships the account dashboard. Constraints that still hold are repeated in the
-> operator guide. On the authorization integration branch D3-3b also
-> retires the `ProviderKnowledgeApplication` shown below.
+> operator guide. The authorization integration branch has neither the
+> `ProviderKnowledgeApplication` nor the `IdentityService` shown below: the
+> operation runner decides who a caller is and what they may do.
 > See the [current transport contract](authentication.md#transport-contract)
 > before adapting a client.
 

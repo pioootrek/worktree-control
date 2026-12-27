@@ -401,7 +401,7 @@ describe("raw operations namespace", () => {
 });
 
 describe("real API and unix acceptance", () => {
-  it.each(["open", "token", "better-auth", "legacy"])("full wire matrix in %s, with no old authentication or usage write", async mode => {
+  it.each(["open", "token", "better-auth", "legacy"])("full wire matrix in %s, with no credential use recorded", async mode => {
     const f = await fixture(mode);
     const rows = ["none", "installation", "agent", "stored-worker", "unknown-machine", "unknown", "cookie", "header", "old-header",
       "installation-header", "installation-old-header", "agent-header", "agent-old-header", "two-headers"];
@@ -1855,7 +1855,7 @@ function holdFinalRelease(f: Fixture) {
 }
 
 describe("MCP listener boundary conformance", () => {
-  it.each(["open", "token", "better-auth", "legacy"])("stored matrix in %s on every method; unchanged legacy authentication", async mode => {
+  it.each(["open", "token", "better-auth", "legacy"])("stored matrix in %s on every method", async mode => {
     const f = await mcpFixture(mode), mint = vi.spyOn(f.runtime, "mint");
     for (const message of [mcpInitialize, mcpNotification, mcpList, mcpCall]) {
       for (const row of ["none", "installation", "agent", "worker", "unknown-machine", "unknown", "header", "cookie"]) {
