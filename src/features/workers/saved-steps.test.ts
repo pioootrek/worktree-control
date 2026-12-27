@@ -1,21 +1,23 @@
 import { describe, expect, it } from "vitest";
 
-import { readStep, saveStep, type Step } from "./saved-steps";
+import { readStep, saveStep, type Step, type TabStorage } from "./saved-steps";
 
-function memory(): Pick<Storage, "getItem" | "setItem" | "removeItem"> & { all: Map<string, string> } {
+function memory(): (() => TabStorage) & { all: Map<string, string> } {
   const all = new Map<string, string>();
-  return { all, getItem: key => all.get(key) ?? null, setItem: (key, value) => { all.set(key, value); }, removeItem: key => { all.delete(key); } };
+  const storage: TabStorage = { getItem: key => all.get(key) ?? null, setItem: (key, value) => { all.set(key, value); }, removeItem: key => { all.delete(key); } };
+  return Object.assign(() => storage, { all });
 }
 const OWNER = "account:acct-1", PROJECT = "p-web";
-const draft = { name: "Office", workerId: "office", ownId: false, presetIds: ["node:test"], accountId: "agent-ci" };
-const form: Step = { kind: "form", editing: null, draft, sent: null };
+const draft = { name: "Office", workerId: "office", ownId: false, suffix: "k7x2", presetIds: ["node:test"], accountId: "agent-ci" };
+const form: Step = { kind: "form", editing: null, draft, sent: null, refusal: null };
 const sent: Step = { ...form, sent: { key: "a".repeat(48), input: { projectId: PROJECT, workerId: "office", name: "Office", presetIds: ["node:test"], accountId: "agent-ci" }, reason: "new" } };
+const refused: Step = { ...form, refusal: { kind: "conflict", reason: "installation_worker_limit" } };
 const setup: Step = { kind: "setup", workerId: "office", reason: "first" };
 
 describe("the kept step of a worker", () => {
   it("comes back to the same owner and project, and to nobody else", () => {
     const storage = memory();
-    for (const step of [form, sent, setup]) {
+    for (const step of [form, sent, refused, setup]) {
       saveStep(storage, OWNER, PROJECT, step);
       expect(readStep(storage, OWNER, PROJECT)).toEqual(step);
     }
@@ -39,17 +41,23 @@ describe("the kept step of a worker", () => {
     saveStep(storage, OWNER, PROJECT, form);
     const [name] = [...storage.all.keys()];
     const read = (step: unknown) => { storage.all.set(name!, JSON.stringify({ owner: OWNER, steps: { [PROJECT]: step } })); return readStep(storage, OWNER, PROJECT); };
-    for (const wrong of [null, 7, [], {}, { kind: "list" }, { kind: "setup" }, { kind: "form" }, { ...form, draft: { ...draft, presetIds: [1] } }, { ...form, draft: { ...draft, name: null } },
+    for (const wrong of [null, 7, [], {}, { kind: "list" }, { kind: "setup" }, { kind: "form" }, { ...form, draft: { ...draft, presetIds: [1] } }, { ...form, draft: { ...draft, name: null } }, { ...form, draft: { ...draft, suffix: "<b>" } },
       { ...sent, sent: { key: "a".repeat(48), input: { workerId: "office" }, reason: "new" } }]) expect(read(wrong), JSON.stringify(wrong)).toBeNull();
     expect(read({ ...setup, reason: "toString" })).toEqual({ ...setup, reason: null });
+    for (const refusal of [undefined, "conflict", { kind: "session", reason: null }, { kind: "toString" }]) expect(read({ ...form, refusal })).toEqual(form);
+    expect(read({ ...form, refusal: { kind: "access", reason: 7 } })).toEqual({ ...form, refusal: { kind: "access", reason: null } });
     storage.all.set(name!, "{");
     expect(readStep(storage, OWNER, PROJECT)).toBeNull();
     expect(readStep(storage, OWNER, "__proto__")).toBeNull();
   });
 
   it("only loses the step where the browser keeps nothing", () => {
-    const blocked = { getItem: () => { throw new Error("blocked"); }, setItem: () => { throw new Error("full"); }, removeItem: () => {} };
-    expect(() => saveStep(blocked, OWNER, PROJECT, form)).not.toThrow();
-    expect(readStep(blocked, OWNER, PROJECT)).toBeNull();
+    const full = () => ({ getItem: () => { throw new Error("blocked"); }, setItem: () => { throw new Error("full"); }, removeItem: () => {} });
+    // With its site data blocked, a browser refuses the storage itself.
+    const blocked = () => { throw new Error("blocked"); };
+    for (const storage of [full, blocked]) {
+      expect(() => saveStep(storage, OWNER, PROJECT, form)).not.toThrow();
+      expect(readStep(storage, OWNER, PROJECT)).toBeNull();
+    }
   });
 });

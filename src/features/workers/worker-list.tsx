@@ -1,6 +1,6 @@
 "use client";
 
-import { CircleAlert, CircleCheck, CircleSlash, Hourglass, Pencil, RefreshCw, Trash2, TriangleAlert, Unplug, UserCog, Wrench, type LucideIcon } from "lucide-react";
+import { Archive, CircleAlert, CircleCheck, CircleSlash, Hourglass, Pencil, RefreshCw, Trash2, TriangleAlert, Unplug, UserCog, Wrench, type LucideIcon } from "lucide-react";
 import { useCallback, useRef, useState } from "react";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -18,7 +18,7 @@ import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import type { ProjectWorker } from "@/shared/contracts/remote-results";
 import { WorkersFailure, type WorkersSession } from "./use-workers-session";
-import { standingOf, withdrawable, withdrawalInput, type RegisterInput, type Standing, type WorkerMode } from "./worker-model";
+import { standingOf, withdrawable, withdrawalInput, type RegisterInput, type Standing, type WorkersPlace } from "./worker-model";
 import { hindranceText } from "./worker-texts";
 import { RegistrationFailure, useKept, WRAPS_SMALL, type WorkerPlaces } from "./worker-parts";
 
@@ -26,29 +26,28 @@ const STANDINGS = {
   working: { icon: CircleCheck, key: "workers.state.working", className: "text-success-foreground" },
   silent: { icon: Unplug, key: "workers.state.silent", className: "text-warning-foreground" },
   waiting: { icon: Hourglass, key: "workers.state.waiting", className: "text-muted-foreground" },
+  archived: { icon: Archive, key: "workers.state.archived", className: "text-muted-foreground" },
   role: { icon: CircleAlert, key: "workers.state.stopped", className: "text-destructive" },
   register: { icon: CircleAlert, key: "workers.state.stopped", className: "text-destructive" },
   blocked: { icon: CircleSlash, key: "workers.state.stopped", className: "text-destructive" },
 } as const satisfies Record<Standing, { icon: LucideIcon; key: TranslationKey; className: string }>;
 
 /** Whether the worker can take work, in a word; one that fell silent says since when. */
-export function WorkerStanding({ worker, mode, now }: { worker: ProjectWorker; mode: WorkerMode; now: number }) {
+export function WorkerStanding({ worker, place, now }: { worker: ProjectWorker; place: WorkersPlace; now: number }) {
   const { t, locale } = useI18n();
-  const { icon, key, className } = STANDINGS[standingOf(worker, mode)];
+  const { icon, key, className } = STANDINGS[standingOf(worker, place)];
   return <State icon={icon} className={className}>{t(key, { age: worker.lastContactAt === null ? "" : formatAge(locale, Date.parse(worker.lastContactAt), now) })}</State>;
 }
 
 /** A withdrawal that was not confirmed; the same request is sent again while its outcome is open. */
 interface Withdrawal { worker: ProjectWorker; input: RegisterInput; key: string; failure: WorkersFailure }
 
-export function WorkerList({ session, workers, projectId, mode, manage, editable, places, onWithdrawn, onChanged, onEdit, onSetup }: {
+export function WorkerList({ session, workers, projectId, place, manage, places, onWithdrawn, onChanged, onEdit, onSetup }: {
   session: WorkersSession;
   workers: readonly ProjectWorker[];
   projectId: string;
-  mode: WorkerMode;
+  place: WorkersPlace;
   manage: boolean;
-  /** An archived project only lets its workers go. */
-  editable: boolean;
   places: WorkerPlaces;
   /** The last one takes this list with it, so what follows is up to the view. */
   onWithdrawn: (worker: ProjectWorker) => void;
@@ -58,10 +57,14 @@ export function WorkerList({ session, workers, projectId, mode, manage, editable
 }) {
   const { t } = useI18n();
   const now = useNow();
+  const { mode } = place;
+  // An archived project only lets its workers go.
+  const editable = manage && !place.archived;
   const [asked, setAsked] = useState<ProjectWorker | null>(null);
   const question = useKept(asked);
   const [pending, setPending] = useState<string | null>(null);
   const [failed, setFailed] = useState<Withdrawal | null>(null);
+  const renews = question !== null && withdrawalInput(question, projectId, mode).replaceExecutor === true;
   const opener = useRef<HTMLElement | null>(null);
 
   const withdraw = useCallback(async (worker: ProjectWorker, input: RegisterInput, key: string) => {
@@ -96,7 +99,7 @@ export function WorkerList({ session, workers, projectId, mode, manage, editable
       )}
       <ul className="min-w-0 divide-y rounded-lg border" aria-label={t("workers.title")} data-worker-list>
         {workers.map(worker => {
-          const standing = standingOf(worker, mode);
+          const standing = standingOf(worker, place);
           const why = hindranceText(standing, worker.accountId, mode, t);
           const { workerId, name } = worker;
           return (
@@ -104,7 +107,7 @@ export function WorkerList({ session, workers, projectId, mode, manage, editable
               <div className={cn("grid min-w-0 grid-cols-1 gap-x-6 gap-y-3 @3xl:items-start", manage ? "@3xl:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)_20rem]" : "@3xl:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)]")}>
                 <div className="grid min-w-0 grid-cols-1 gap-1">
                   <h2 className="font-medium wrap-anywhere">{name}</h2>
-                  <WorkerStanding worker={worker} mode={mode} now={now} />
+                  <WorkerStanding worker={worker} place={place} now={now} />
                   <Value kind="id" value={workerId} label={t("workers.id")} hideLabel className="text-muted-foreground" />
                   {typeof worker.accountId === "string" && <p className="flex min-w-0 items-start gap-1.5 text-xs text-muted-foreground"><UserCog aria-hidden className="mt-px size-3.5 shrink-0" /><span className="min-w-0 wrap-anywhere">{t("workers.signsInAs", { account: worker.accountId })}</span></p>}
                 </div>
@@ -133,9 +136,17 @@ export function WorkerList({ session, workers, projectId, mode, manage, editable
           );
         })}
       </ul>
-      <ConfirmDialog open={asked !== null} onOpenChange={open => { if (!open) setAsked(null); }} title={t("workers.withdraw.title", { name: question?.name ?? "" })} description={t("workers.withdraw.explain")} confirmLabel={t("workers.withdraw.confirm")}
+      <ConfirmDialog open={asked !== null} onOpenChange={open => { if (!open) setAsked(null); }} title={t("workers.withdraw.title", { name: question?.name ?? "" })} description={t(renews ? "workers.withdraw.renews" : "workers.withdraw.explain")} confirmLabel={t("workers.withdraw.confirm")}
         onConfirm={() => { if (asked) void withdraw(asked, withdrawalInput(asked, projectId, mode), randomKey()); }}
-        onCloseAutoFocus={event => { event.preventDefault(); if (opener.current?.isConnected) opener.current.focus(); }} />
+        onCloseAutoFocus={event => { event.preventDefault(); if (opener.current?.isConnected) opener.current.focus(); }}>
+        {renews && (
+          <ul className="grid list-disc gap-1.5 pl-5 text-sm" data-worker-withdraw-renews>
+            <li>{t(mode === "open" ? "workers.withdraw.renewsOpen" : "workers.withdraw.renewsToken")}</li>
+            <li>{t("workers.replace.ends")}</li>
+            <li>{t(mode === "open" ? "workers.replace.refusedOpen" : "workers.replace.refused")}</li>
+          </ul>
+        )}
+      </ConfirmDialog>
     </div>
   );
 }

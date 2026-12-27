@@ -20,7 +20,7 @@ import { useWorkers, type ObserveWorkers } from "./use-workers";
 import { useWorkersSession } from "./use-workers-session";
 import { WorkerForm } from "./worker-form";
 import { WorkerList } from "./worker-list";
-import { draftOf, NEW_WORKER, workersVerdict, type WorkerMode } from "./worker-model";
+import { draftOf, newWorker, workersVerdict, type WorkerMode } from "./worker-model";
 import { PLACES, WRAPS, type KnownPresets, type WorkerPlaces } from "./worker-parts";
 import { WorkerSetup } from "./worker-setup";
 
@@ -47,7 +47,9 @@ export function WorkersView({ credential, coordination, onSessionLost, owner, mo
   const { projectId } = project;
   const session = useWorkersSession({ credential, tab: coordination, onSessionLost });
   const observer = useRef<ObserveWorkers | null>(null);
-  const { value, receivedAt, failure, loading, refresh } = useWorkers(session, projectId, observer);
+  /** Whose first contact the page on screen waits for. */
+  const awaited = useRef<string | null>(null);
+  const { value, askedAt, receivedAt, failure, refresh } = useWorkers(session, projectId, observer, awaited);
   const workers = value ?? NO_WORKERS;
   const { move } = useFocusPlace();
 
@@ -59,15 +61,18 @@ export function WorkersView({ credential, coordination, onSessionLost, owner, mo
   const registration = useRegistration({ session, owner, projectId, workers, onAccepted: accepted, onOpen: refresh });
   const { step, edit, close, showSetup, observe } = registration;
   useEffect(() => { observer.current = observe; }, [observe]);
-  const editable = manage && !project.archived;
+  const { archived } = project;
+  const editable = manage && !archived;
   const shown = editable ? step : null;
+  const connecting = shown?.kind === "setup" ? shown.workerId : null;
+  useEffect(() => { awaited.current = connecting; }, [connecting]);
   const agents = useAgents(projectId, onSessionLost, editable && mode === "account" && shown !== null);
 
   const full = workers.length >= PROJECT_MAX_WORKERS;
   const blocked = full ? t("workers.full", { most: PROJECT_MAX_WORKERS }) : null;
-  const create = useCallback(() => { edit(null, NEW_WORKER); move(PLACES.heading); }, [edit, move]);
+  const create = useCallback(() => { edit(null, newWorker()); move(PLACES.heading); }, [edit, move]);
   const change = useCallback((worker: ProjectWorker) => { edit(worker.workerId, draftOf(worker, mode)); move(PLACES.heading); }, [edit, mode, move]);
-  const setup = useCallback((worker: ProjectWorker) => { showSetup(worker.workerId); move(PLACES.heading); }, [move, showSetup]);
+  const setup = useCallback((worker: ProjectWorker) => { showSetup(worker); refresh(); move(PLACES.heading); }, [move, refresh, showSetup]);
   const withdrawn = useCallback(({ name }: ProjectWorker) => {
     notify(t("workers.withdrawn", { name }));
     move(PLACES.register);
@@ -95,7 +100,8 @@ export function WorkersView({ credential, coordination, onSessionLost, owner, mo
   const register = editable && (
     <Button type="button" className={WRAPS} onClick={create} disabled={blocked !== null} aria-describedby={blocked === null ? undefined : "workers-full"} data-worker-register><ServerCog aria-hidden />{t("workers.register")}</Button>
   );
-  const verdict = workersVerdict(value, mode);
+  const place = { mode, archived };
+  const verdict = workersVerdict(value, place);
 
   let content;
   if (shown?.kind === "form") {
@@ -103,20 +109,19 @@ export function WorkersView({ credential, coordination, onSessionLost, owner, mo
       <WorkerForm key={shown.editing ?? "new"} registration={registration} step={shown} projectId={projectId} mode={mode} workers={value} presets={presets} agents={agents} places={places} onClose={back} />
     );
   } else if (shown?.kind === "setup") {
-    content = <WorkerSetup worker={value.find(({ workerId }) => workerId === shown.workerId) ?? null} reason={shown.reason} current={failure === null && !loading} project={project} mode={mode} agents={agents} places={places} onClose={back} />;
+    content = <WorkerSetup worker={value.find(({ workerId }) => workerId === shown.workerId) ?? null} reason={shown.reason} current={askedAt >= registration.began} project={project} mode={mode} agents={agents} places={places} onClose={back} />;
   } else if (value.length === 0) {
     content = (
       <ViewEmpty title={t("workers.none")} action={register}
-        description={<>{t("workers.what")}{!editable && <span className="mt-1 block">{t(manage ? "workers.archivedEmpty" : "workers.askAdministrator")}</span>}</>} />
+        description={<>{t("workers.what")}{!editable && <span className="mt-1 block">{t(archived ? "workers.archivedEmpty" : "workers.askAdministrator")}</span>}</>} />
     );
   } else {
     content = (
       <>
-        <Verdict tone={verdict.tone} text={t(`workers.verdict.${verdict.text}`, { working: verdict.working, count: value.length, name: value[0]!.name })}
+        <Verdict tone={verdict.tone} text={archived ? `${t("workers.archived")}${manage ? ` ${t("workers.archivedManage")}` : ""}` : t(`workers.verdict.${verdict.text}`, { working: verdict.working, count: value.length, name: value[0]!.name })}
           action={<div className="flex min-w-0 flex-wrap items-center gap-2"><Button type="button" variant="ghost" size="icon" aria-label={t("workers.refresh")} title={t("workers.refresh")} onClick={refresh}><RefreshCw aria-hidden /></Button>{register}</div>} />
         {blocked !== null && editable && <p id="workers-full" className="max-w-prose text-sm text-muted-foreground">{blocked}</p>}
-        {manage && project.archived && <p className="max-w-prose text-sm text-muted-foreground">{t("workers.archived")}</p>}
-        <WorkerList session={session} workers={value} projectId={projectId} mode={mode} manage={manage} editable={editable} places={places} onWithdrawn={withdrawn} onChanged={refresh} onEdit={change} onSetup={setup} />
+        <WorkerList session={session} workers={value} projectId={projectId} place={place} manage={manage} places={places} onWithdrawn={withdrawn} onChanged={refresh} onEdit={change} onSetup={setup} />
         <p className="max-w-prose text-xs text-pretty text-muted-foreground">{t("workers.what")}</p>
       </>
     );

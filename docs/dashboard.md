@@ -155,24 +155,32 @@ view shows those options.
 ## Workers
 
 A worker is another machine that runs the tests of a project on the commit you
-pushed. **Workers** appears when you may run tests in a project
-(`tests:run`). Registering, changing and withdrawing a worker needs
+pushed. **Workers** appears when you may run tests in a project (`tests:run`) or
+manage workers (`workers:manage`). It shows the workers of the projects in which
+you may run tests. Registering, changing and withdrawing a worker needs
 `workers:manage` and a recent sign-in.
 
 The list says which workers can take a test now, since when a silent one has not
-reported, and what is missing when one cannot work.
+reported, and what is missing when one cannot work. The workers of an archived
+project get no work and can only be withdrawn.
 
 - **Register a worker** (`n`) asks for a name and for the presets the worker may
   run. With accounts it also asks for the agent account the worker signs in with,
-  which needs the `executor` role in the project.
+  which needs the `executor` role in the project. The suggested ID has a random
+  end, because an ID belongs to one machine in the whole installation. If the
+  machine already works for another project, enter the ID it has.
 - The next page says what to do on the other machine and gives the configuration
   to copy, with marked places to fill in. It never shows or asks for a token. It
-  notices the first contact by itself. **Setup** opens it again later.
+  notices the first contact by itself, and says where to look when none comes.
+  [Connect a worker](remote-verification-plan.md#connect-a-worker-integration-branch)
+  has the details. **Setup** opens the page again later.
 - **Edit** changes the name and the presets. After a change of presets, change
   them in the configuration on the other machine too. Another account has to be
   confirmed, because it ends the test the worker has under way.
 - **Withdraw…** ends the worker's work for this project. Its other projects stay
-  as they are.
+  as they are, except after a change of the way of signing in: withdrawing then
+  also registers the worker for the installation in all its projects. The page
+  says so before you confirm.
 
 A form you have begun waits in the tab when you open another view or sign in
 again. If the answer to a registration was lost, send the same one again; it is

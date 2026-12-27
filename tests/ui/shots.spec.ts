@@ -6,6 +6,7 @@ import { quiet } from "./event-fixture";
 import { systemRefusal } from "./system-fixture";
 import { executionId, scheduleId } from "./user-backup-fixture";
 import { FAILED_RUN, MEMORY, mountWorld, STOREFRONT, TASK, WEB, type SessionName } from "./shots-world";
+import { storedWorker } from "./worker-fixture";
 
 /**
  * Pictures of every view for a person to look at: both kinds of session, a wide and a narrow screen, both themes, and Polish once.
@@ -409,7 +410,7 @@ for (const session of ["installation", "administrator"] as const) for (const wid
     };
     await page.setViewportSize({ width, height: width > 700 ? 1000 : 844 });
     await dress(page, theme, locale);
-    const { workers, errors } = await mountWorld(page, session);
+    const { workers, errors, archive } = await mountWorld(page, session);
     const visit = async (change: () => void = () => {}) => {
       await open(page, `?view=logs&project=${WEB}`, t("project.logs"));
       change();
@@ -452,11 +453,17 @@ for (const session of ["installation", "administrator"] as const) for (const wid
     await save.click();
     await expect(page.locator('[data-worker-failure="unknown"]')).toBeVisible();
     await shoot("form-lost-answer");
+    await page.locator("[data-worker-cancel]").click();
+    await expect(page.getByRole("alertdialog")).toBeVisible();
+    await shoot("form-leave", false);
+    await page.keyboard.press("Escape");
     workers.override = null;
     await save.click();
     await expect(guide).toBeVisible();
     await expect(reached).toHaveAttribute("data-worker-contact", "waiting");
     await shoot("setup-waiting");
+    await page.locator("[data-worker-help]").getByRole("button").click();
+    await shoot("setup-no-contact");
     workers.stored[0]!.lastContactAt = new Date(Date.now() + 3_600_000).toISOString();
     await expect(reached).toHaveAttribute("data-worker-contact", "working", { timeout: 10_000 });
     await shoot("setup-connected");
@@ -468,6 +475,12 @@ for (const session of ["installation", "administrator"] as const) for (const wid
     await save.click();
     await expect(guide).toBeVisible();
     await shoot("setup-presets");
+    await page.locator("[data-worker-every-step]").getByRole("button").first().click();
+    await shoot("setup-every-step");
+    await page.locator("[data-worker-done]").click();
+    await page.locator("[data-worker-setup]").click();
+    await expect(guide).toBeVisible();
+    await shoot("setup-known");
     await page.locator("[data-worker-done]").click();
 
     await visit(() => { workers.stored = all; });
@@ -479,6 +492,13 @@ for (const session of ["installation", "administrator"] as const) for (const wid
     await expect(page.locator("[data-worker-withdraw-failure]")).toBeVisible();
     await shoot("withdraw-lost-answer");
     workers.override = null;
+    if (session === "installation") {
+      await page.locator('[data-worker="old-laptop"] [data-worker-withdraw]').click();
+      await expect(page.locator("[data-worker-withdraw-renews]")).toBeVisible();
+      await shoot("withdraw-renews", false);
+      await page.keyboard.press("Escape");
+      await expect(page.getByRole("alertdialog")).toHaveCount(0);
+    }
     if (session === "administrator") {
       await page.locator('[data-worker="office-rack"] [data-worker-edit]').click();
       await account("agent-trial");
@@ -493,6 +513,7 @@ for (const session of ["installation", "administrator"] as const) for (const wid
     // A machine that already works for another project.
     await register.click();
     await name.fill("Render farm");
+    await page.getByLabel(t("workers.id"), { exact: true }).fill("render-farm");
     await choose("node:test");
     if (session === "administrator") await account("agent-ci");
     await save.click();
@@ -500,6 +521,24 @@ for (const session of ["installation", "administrator"] as const) for (const wid
     await shoot("setup-joined");
     await page.locator("[data-worker-done]").click();
     await shoot("list-of-many");
+    // An ID that somebody else's worker has: another one comes first.
+    workers.stored.push(storedWorker("build-box", "elsewhere", { name: "Build box", accountId: "agent-other" }));
+    await register.click();
+    await name.fill("Build box");
+    await page.getByLabel(t("workers.id"), { exact: true }).fill("build-box");
+    await choose("node:test");
+    if (session === "administrator") await account("agent-ci");
+    await save.click();
+    await expect(page.getByRole("alertdialog")).toBeVisible();
+    await shoot("id-taken", false);
+    await page.getByRole("button", { name: t("workers.exists.take"), exact: true }).click();
+    await expect(guide).toBeVisible();
+    await shoot("setup-taken");
+    await page.locator("[data-worker-done]").click();
+    archive(STOREFRONT);
+    await page.reload();
+    await expect(page.locator('[data-standing="archived"]').first()).toBeVisible();
+    await shoot("archived");
     expect.soft(errors, "requests the fixture refused").toEqual([]);
   });
 }

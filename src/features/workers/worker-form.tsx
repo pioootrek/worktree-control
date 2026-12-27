@@ -60,6 +60,8 @@ export function WorkerForm({ registration, step, projectId, mode, workers, prese
   const [replacing, setReplacing] = useState<RegisterInput | null>(null);
   const accountTrigger = useRef<HTMLButtonElement>(null);
   const { keep } = useFocusPlace();
+  /** Asks before the open registration is dropped. */
+  const [leaving, setLeaving] = useState(false);
 
   const locked = open || sending;
   const update = (part: Partial<WorkerDraft>) => { if (!locked) change({ ...draft, ...part }); };
@@ -73,7 +75,9 @@ export function WorkerForm({ registration, step, projectId, mode, workers, prese
   // The page fills in the ID from the name, so without one the name is all that is missing.
   const idProblem = draft.workerId === "" && draft.name.trim() === "" ? null : problem("id", "idTaken");
   const input = draftInput(current, projectId, mode);
-  const unchanged = stored !== null && changesNothing(stored, input);
+  // A worker the installation registered has to name an account before anything else.
+  const unchanged = stored !== null && changesNothing(stored, input) && problems.length === 0;
+  const renews = stored !== null && (changesExecutor(stored, input) || (mode === "account" && stored.accountId === null));
 
   // The controller knows of another executor the page could not: one registered for another project, or a moment ago.
   const differs = failure?.reason === "worker_executor_differs";
@@ -111,8 +115,11 @@ export function WorkerForm({ registration, step, projectId, mode, workers, prese
     setTyped("");
     setFilter("");
   };
+  // A new worker met an ID that exists: most likely another machine, which needs an ID of its own.
+  const exists = editing === null;
   const presetsProblem = problem("presets", "presetsMany") ?? (draft.presetIds.length > WORKER_MAX_PRESETS ? problemText("presetsMany", t) : null);
   const question = useKept(replacing);
+  const executor = question?.accountId === undefined ? t("workers.replace.installation") : t("workers.replace.account", { account: question.accountId });
 
   return (
     <form aria-labelledby={`${id}-heading`} className="grid min-w-0 grid-cols-1 max-w-3xl content-start gap-6" onSubmit={submit} noValidate data-worker-form={editing ?? "new"}>
@@ -124,7 +131,7 @@ export function WorkerForm({ registration, step, projectId, mode, workers, prese
       <div className="grid min-w-0 grid-cols-1 gap-6 rounded-lg border p-4 sm:p-5">
         <Field label={t("workers.name")} htmlFor={`${id}-name`} noteId={`${id}-name-note`} problem={problem("name", "nameLong", "nameControl")} hint={t("workers.nameHint")}>
           <Input id={`${id}-name`} value={draft.name} readOnly={locked} autoComplete="off" placeholder={t("workers.namePlaceholder")} aria-invalid={problem("name", "nameLong", "nameControl") !== null || undefined} aria-describedby={`${id}-name-note`} className="max-w-md"
-            onChange={event => update({ name: event.target.value, ...(draft.ownId ? {} : { workerId: suggestedId(event.target.value, others) }) })} />
+            onChange={event => update({ name: event.target.value, ...(draft.ownId ? {} : { workerId: suggestedId(event.target.value, draft.suffix) }) })} />
         </Field>
 
         {editing !== null ? <Value kind="id" value={editing} label={t("workers.id")} /> : (
@@ -170,20 +177,28 @@ export function WorkerForm({ registration, step, projectId, mode, workers, prese
       {failure !== null && !(differs && replacing !== null) && <RegistrationFailure failure={failure} earlier={open} onReauthenticate={places.reauthenticate} />}
       <FormActions>
         {unchanged && <p className="mr-auto text-sm text-muted-foreground">{t("workers.nothingChanged")}</p>}
-        <Button type="button" variant="ghost" className={WRAPS} disabled={sending} onClick={onClose}>{t(open ? "workers.backToList" : "common.cancel")}</Button>
-        <Button type="submit" className={WRAPS} aria-disabled={sending || undefined} disabled={!sending && !open && unchanged} data-worker-save>{sending && <Busy />}{t(open ? "workers.sendAgain" : editing === null ? "workers.register" : stored !== null && !stored.ready ? "workers.registerAgain" : "workers.save")}</Button>
+        <Button type="button" variant="ghost" className={WRAPS} disabled={sending} onClick={() => { if (open) setLeaving(true); else onClose(); }} data-worker-cancel>{t(open ? "workers.backToList" : "common.cancel")}</Button>
+        <Button type="submit" className={WRAPS} aria-disabled={sending || undefined} disabled={!sending && !open && unchanged} data-worker-save>{sending && <Busy />}{t(open ? "workers.sendAgain" : editing === null ? "workers.register" : renews ? "workers.registerAgain" : "workers.save")}</Button>
       </FormActions>
 
-      <ConfirmDialog open={replacing !== null} onOpenChange={next => { if (!next) setReplacing(null); }} title={t("workers.replace.title", { name: question?.name ?? "" })}
-        description={question?.accountId === undefined ? t("workers.replace.installation") : t("workers.replace.account", { account: question.accountId })} confirmLabel={t("workers.replace.confirm")}
+      <ConfirmDialog open={replacing !== null} onOpenChange={next => { if (!next) setReplacing(null); }} title={exists ? t("workers.exists.title", { id: question?.workerId ?? "" }) : t("workers.replace.title", { name: question?.name ?? "" })}
+        description={exists ? t("workers.exists.explain") : executor} confirmLabel={t(exists ? "workers.exists.take" : "workers.replace.confirm")} {...(exists ? { instead: t("workers.exists.change") } : {})}
         onConfirm={() => { if (replacing) deliver(replacing); }}
-        onCloseAutoFocus={event => { event.preventDefault(); document.querySelector<HTMLElement>(PLACES.save)?.focus(); }}>
+        onCloseAutoFocus={event => {
+          event.preventDefault();
+          const field = exists && !sending ? document.getElementById(`${id}-id`) : null;
+          if (field instanceof HTMLInputElement) { field.focus(); field.select(); } else document.querySelector<HTMLElement>(PLACES.save)?.focus();
+        }}>
+        {exists && <p className="text-sm">{t("workers.exists.same")}</p>}
         <ul className="grid list-disc gap-1.5 pl-5 text-sm" data-worker-replace>
+          {exists && <li>{executor}</li>}
           <li>{t("workers.replace.ends")}</li>
-          <li>{t("workers.replace.refused")}</li>
+          <li>{t(mode === "open" ? "workers.replace.refusedOpen" : "workers.replace.refused")}</li>
           <li>{t("workers.replace.projects")}</li>
         </ul>
       </ConfirmDialog>
+      <ConfirmDialog open={leaving} onOpenChange={setLeaving} title={t("workers.leave.title")} description={t("workers.leave.explain")} confirmLabel={t("workers.backToList")} onConfirm={onClose}
+        onCloseAutoFocus={event => { event.preventDefault(); document.querySelector<HTMLElement>("[data-worker-cancel]")?.focus(); }} />
     </form>
   );
 }
@@ -209,7 +224,7 @@ function AccountField({ id, agents, accountId, chosen, locked, problem, places, 
   const unknown = accountId !== null && agent === null && state === "read" && !more;
   return (
     <div className="grid min-w-0 grid-cols-1 gap-2" data-worker-account>
-      <Field label={t("workers.account")} {...(unlisted ? { htmlFor: `${id}-account` } : {})} noteId={`${id}-account-note`} problem={problem} hint={t(!chosen && accountId !== null ? "workers.accountOnly" : "workers.accountHint")}>
+      <Field label={t("workers.account")} {...(unlisted ? { htmlFor: `${id}-account` } : {})} noteId={`${id}-account-note`} problem={problem} announced={items.length === 0 && !unlisted} hint={t(!chosen && accountId !== null ? "workers.accountOnly" : "workers.accountHint")}>
         {state === "loading" ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Busy />{t("workers.accountsLoading")}</p> : (
           <>
             {items.length > 0 && (
@@ -236,16 +251,22 @@ function Hint({ text, action }: { text: string; action: { label: string; run: ()
   );
 }
 
-function Note({ id, problem, children }: { id: string; problem: string | null; children: ReactNode }) {
-  return <p id={id} className={cn("max-w-prose text-xs", problem === null ? "text-muted-foreground" : "text-destructive")}>{problem ?? children}</p>;
+function Note({ id, problem, announced = false, children }: {
+  id: string;
+  problem: string | null;
+  /** The field has nothing that takes the focus, so the problem is not read out with it. */
+  announced?: boolean;
+  children: ReactNode;
+}) {
+  return <p id={id} className={cn("max-w-prose text-xs", problem === null ? "text-muted-foreground" : "text-destructive")}>{problem !== null && announced ? <span role="alert">{problem}</span> : problem ?? children}</p>;
 }
 
-function Field({ label, htmlFor, problem, noteId, hint, children }: { label: string; htmlFor?: string; problem: string | null; noteId: string; hint: string; children: ReactNode }) {
+function Field({ label, htmlFor, problem, announced = false, noteId, hint, children }: { label: string; htmlFor?: string; problem: string | null; announced?: boolean; noteId: string; hint: string; children: ReactNode }) {
   return (
     <div className="grid min-w-0 grid-cols-1 gap-1.5">
       {htmlFor === undefined ? <p className="text-sm font-medium">{label}</p> : <Label htmlFor={htmlFor}>{label}</Label>}
       {children}
-      <Note id={noteId} problem={problem}>{hint}</Note>
+      <Note id={noteId} problem={problem} announced={announced}>{hint}</Note>
     </div>
   );
 }

@@ -211,8 +211,8 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
             current={paletteWorktree} openProjectDialog={manageable ? openProjectDialog : null} mayCreateProject={creatable} theme={theme} onSignOut={signOut} />
           <AppSidebar views={sidebarViews} view={view} onOpen={openView}
             scope={!current.ofProjects ? t(current.label) : all ? t("projectSwitcher.all") : selected?.project.name ?? t("projectSwitcher.none")} />
-          {/* The notice lies over the end of the page: the last control has to come out from under it. */}
-          <main className={cn("min-w-0 flex-1", workspace.notice && !workspace.error && "pb-28")}>
+          {/* On a phone the notice lies over the end of the page: the last control has to come out from under it. */}
+          <main className={cn("min-w-0 flex-1", workspace.notice && !workspace.error && "max-sm:pb-28")}>
             <AppHeader title={t(current.label)} titleRef={heading} open={session.kind === "open"} failure={restoring ? null : refreshFailure} restoring={restoring}
               project={current.ofProjects && projects.length > 0 && (
                 <ProjectCombobox projects={projects} groups={registryProjects} views={registryViews} value={all ? ALL_PROJECTS : selected?.project.id ?? null} triggerRef={projectTrigger}

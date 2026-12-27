@@ -3,14 +3,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { randomKey } from "@/features/projects/project-management-model";
+import { useI18n } from "@/i18n/provider";
 import type { ProjectWorker } from "@/shared/contracts/remote-results";
-import { readStep, saveStep, type SentRegistration, type Step } from "./saved-steps";
+import { readStep, saveStep, type SentRegistration, type Step, type TabStorage } from "./saved-steps";
 import type { ObserveWorkers } from "./use-workers";
 import { WorkersFailure, type WorkersSession } from "./use-workers-session";
 import { setupOnceListed, showsRegistered, type RegisterInput, type SetupReason, type WorkerDraft } from "./worker-model";
+import { registrationFailureText } from "./worker-texts";
 
 type FormStep = Extract<Step, { kind: "form" }>;
 type Outcome = { accepted: true } | { accepted: false; failure: WorkersFailure };
+/** The browser may refuse it, so it is asked for where that is caught. */
+const tab = (): TabStorage => window.sessionStorage;
 /** What is on its way, by its key: a view that opens again waits for the same answer instead of asking anew. */
 const flights = new Map<string, Promise<Outcome>>();
 /** The controller stopped while it handled the request and says so under that key from then on. */
@@ -21,6 +25,8 @@ const UNDECIDED = new Set(["session", "freshLogin", "access", "retryable", "fail
 export interface Registration {
   /** Null while the list is shown. */
   step: Step | null;
+  /** When the step began; 0 for one the tab had kept. */
+  began: number;
   sending: boolean;
   /** The outcome of the registration in the form is open: only the same one can be sent again. */
   open: boolean;
@@ -30,8 +36,7 @@ export interface Registration {
   send: (input: RegisterInput, reason: SetupReason | null) => void;
   /** Sends the open one again under the key it has. */
   repeat: () => void;
-  forgetFailure: () => void;
-  showSetup: (workerId: string) => void;
+  showSetup: (worker: ProjectWorker) => void;
   close: () => void;
   /** Takes every answer about the workers, with the moment it was asked for. */
   observe: ObserveWorkers;
@@ -51,27 +56,36 @@ export function useRegistration({ session, owner, projectId, workers, onAccepted
   /** An answer was lost, which a new read of the list may settle. */
   onOpen: () => void;
 }): Registration {
-  const [step, setStep] = useState<Step | null>(() => readStep(window.sessionStorage, owner, projectId));
+  const { t } = useI18n();
+  const [kept] = useState(() => readStep(tab, owner, projectId));
+  const refusal = kept?.kind === "form" ? kept.refusal : null;
+  const [step, setStep] = useState<Step | null>(() => (kept?.kind === "form" ? { ...kept, refusal: null } : kept));
+  const [began, setBegan] = useState(0);
   const [flight, setFlight] = useState<Promise<Outcome> | null>(() => (step?.kind === "form" && step.sent !== null ? flights.get(step.sent.key) ?? null : null));
-  const [failure, setFailure] = useState<WorkersFailure | null>(null);
+  /** At first the refusal that came while this view was closed. */
+  const [failure, setFailure] = useState<WorkersFailure | null>(() => (refusal === null ? null : new WorkersFailure(registrationFailureText(refusal.kind, refusal.reason, t), { write: refusal.kind, reason: refusal.reason })));
   /** Since when nobody knows the outcome of what was sent; a reload cut its answer off. */
   const [openSince, setOpenSince] = useState<number | null>(() => (step?.kind === "form" && step.sent !== null && flight === null ? Date.now() : null));
   const told = useRef({ onAccepted, onOpen });
   useEffect(() => { told.current = { onAccepted, onOpen }; }, [onAccepted, onOpen]);
 
+  // It is told once.
+  useEffect(() => { if (kept?.kind === "form" && kept.refusal !== null) saveStep(tab, owner, projectId, { ...kept, refusal: null }); }, [kept, owner, projectId]);
+
   const put = useCallback((next: Step | null) => {
-    saveStep(window.sessionStorage, owner, projectId, next);
+    saveStep(tab, owner, projectId, next);
     setStep(next);
   }, [owner, projectId]);
   const settle = useCallback((sent: SentRegistration, reason = sent.reason) => {
     setOpenSince(null);
     setFailure(null);
+    setBegan(Date.now());
     put(reason === null ? null : { kind: "setup", workerId: sent.input.workerId, reason });
     told.current.onAccepted(sent);
   }, [put]);
 
   const launch = useCallback((form: FormStep, sent: SentRegistration, earlier: boolean) => {
-    const save = (next: Step | null) => saveStep(window.sessionStorage, owner, projectId, next);
+    const save = (next: Step | null) => saveStep(tab, owner, projectId, next);
     put({ ...form, sent });
     setFailure(null);
     const answer = session.register(sent.input, sent.key).then<Outcome, Outcome>(() => {
@@ -80,7 +94,7 @@ export function useRegistration({ session, owner, projectId, workers, onAccepted
       return { accepted: true };
     }, (cause: unknown) => {
       if (!(cause instanceof WorkersFailure)) throw cause;
-      if (!cause.open && !(earlier && UNDECIDED.has(cause.write!))) save({ ...form, sent: null });
+      if (!cause.open && !(earlier && UNDECIDED.has(cause.write!))) save({ ...form, sent: null, refusal: cause.write === null || cause.write === "session" ? null : { kind: cause.write, reason: cause.reason } });
       return { accepted: false, failure: cause };
     }).finally(() => { flights.delete(sent.key); });
     flights.set(sent.key, answer);
@@ -135,8 +149,8 @@ export function useRegistration({ session, owner, projectId, workers, onAccepted
 
   const start = useCallback((next: Step | null) => { setFailure(null); setOpenSince(null); put(next); }, [put]);
   return {
-    step, sending: flight !== null, open: openSince !== null && form !== null && form.sent !== null, failure, observe,
-    edit: useCallback((editing, draft) => { setFailure(null); setOpenSince(null); setStep({ kind: "form", editing, draft, sent: null }); }, []),
+    step, began, sending: flight !== null, open: openSince !== null && form !== null && form.sent !== null, failure, observe,
+    edit: useCallback((editing, draft) => { setFailure(null); setOpenSince(null); setStep({ kind: "form", editing, draft, sent: null, refusal: null }); }, []),
     change: useCallback(draft => { if (form !== null) { setFailure(null); put({ ...form, draft }); } }, [form, put]),
     send: useCallback((input, reason) => {
       if (form === null || flight !== null) return;
@@ -146,8 +160,8 @@ export function useRegistration({ session, owner, projectId, workers, onAccepted
       launch(form, next, false);
     }, [flight, form, launch, workers]),
     repeat: useCallback(() => { if (form?.sent && flight === null) launch(form, form.sent, true); }, [flight, form, launch]),
-    forgetFailure: useCallback(() => setFailure(null), []),
-    showSetup: useCallback(workerId => start({ kind: "setup", workerId, reason: null }), [start]),
+    // A machine that has reported has everything; its page says so, and no later contact changes what the page shows.
+    showSetup: useCallback(({ workerId, lastContactAt }) => { setBegan(Date.now()); start({ kind: "setup", workerId, reason: lastContactAt === null ? "first" : null }); }, [start]),
     close: useCallback(() => start(null), [start]),
   };
 }

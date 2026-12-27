@@ -362,7 +362,7 @@ const workersWorld = (accounts: boolean): FixtureWorkers["stored"] => {
 };
 
 /** What a picture may change afterwards, and what the fixture found wrong with the page's requests. */
-interface World { errors: string[]; vault: FixtureVault; userBackups: FixtureUserBackups; backups: FixtureBackups; workers: FixtureWorkers }
+interface World { errors: string[]; vault: FixtureVault; userBackups: FixtureUserBackups; backups: FixtureBackups; workers: FixtureWorkers; archive: (projectId: string) => void }
 
 async function mountInstallation(page: Page): Promise<World> {
   const all = places();
@@ -372,9 +372,10 @@ async function mountInstallation(page: Page): Promise<World> {
     const result = knowledge(name, input);
     return result === undefined ? undefined : { result };
   });
+  const projects = PROJECTS.map(project => ({ ...project, registrationIds: all.filter(({ projectId }) => projectId === project.projectId).map(({ id }) => id), status: "active" as "active" | "archived" }));
   const fixture = await mountDashboard(page, { ...dashboardFixture(), projects: all.map(snapshotOf), capacity: CAPACITY, testQueue: { limit: 1, running: 1, queued: 1 } }, {
     registry: {
-      projects: PROJECTS.map(project => ({ ...project, registrationIds: all.filter(({ projectId }) => projectId === project.projectId).map(({ id }) => id) })),
+      projects,
       claims: Object.fromEntries(all.flatMap(({ id, claim }) => (claim ? [[id, claim]] : []))),
     },
     // Account administration is off in token mode.
@@ -386,7 +387,7 @@ async function mountInstallation(page: Page): Promise<World> {
   Object.assign(fixture.backups, backupsWorld());
   fixture.workers.stored = workersWorld(false);
   operations.report(fixture.errors);
-  return fixture;
+  return { ...fixture, archive: projectId => { projects.find(project => project.projectId === projectId)!.status = "archived"; } };
 }
 
 async function mountMaintainer(page: Page, installationPermissions: readonly InstallationPermission[] = [], administrator = false): Promise<World> {
@@ -433,7 +434,7 @@ async function mountMaintainer(page: Page, installationPermissions: readonly Ins
   Object.assign(fixture.userBackups, exportsWorld());
   Object.assign(fixture.backups, backupsWorld());
   fixture.workers.stored = workersWorld(true);
-  return fixture;
+  return { ...fixture, archive: projectId => { fixture.projects.find(project => project.projectId === projectId)!.status = "archived"; } };
 }
 
 /** Mounts the invented installation for one session. */

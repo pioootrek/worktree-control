@@ -38,5 +38,6 @@ export const problemText = (problem: WorkerProblem, t: Translate): string => t(P
 export function hindranceText(standing: Standing, accountId: string | null | undefined, mode: WorkerMode, t: Translate): string | null {
   if (standing === "role") return t("workers.why.role", { account: accountId ?? "" });
   if (standing === "register") return t(mode === "account" ? "workers.why.registerAccount" : "workers.why.registerInstallation");
+  // An archived project is named once, above its workers.
   return standing === "blocked" ? t("workers.why.blocked") : null;
 }

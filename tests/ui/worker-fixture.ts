@@ -71,7 +71,7 @@ export function workersOf(state: FixtureWorkers, projectId: string, store: Worke
   return state.stored.filter(worker => (worker.projects[projectId] ?? []).length > 0).sort((a, b) => (a.workerId < b.workerId ? -1 : 1)).map(worker => projectWorkerSchema.parse({
     workerId: worker.workerId, name: worker.name, presetIds: worker.projects[projectId], lastContactAt: worker.lastContactAt,
     connected: worker.lastContactAt !== null && state.now() - Date.parse(worker.lastContactAt) <= WORKER_CONTACT_MS,
-    ready: servesNow(worker, projectId, store), ...(store.manages ? { accountId: worker.accountId } : {}),
+    ready: store.status(projectId) === "active" && servesNow(worker, projectId, store), ...(store.manages ? { accountId: worker.accountId } : {}),
   }));
 }
 

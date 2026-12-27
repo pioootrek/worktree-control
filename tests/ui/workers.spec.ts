@@ -65,11 +65,26 @@ async function openWorkers(page: Page, { registration = "Fixture Web", locale = 
   if (registration !== null && await view(page).count() === 0 && await page.getByText(en("workers.chooseHint")).count() > 0) await chooseRegistration(page, registration);
   await expect(view(page)).toBeVisible();
 }
-/** Fills in a new worker with the preset the project has. */
-async function fill(page: Page, name = "Office computer") {
+/** Fills in a new worker with the preset the project has; answers with its ID, the suggested one unless `workerId` is typed in. */
+async function fill(page: Page, name = "Office computer", workerId?: string): Promise<string> {
   await page.locator("[data-worker-register]").click();
   await nameField(page).fill(name);
+  if (workerId !== undefined) await idField(page).fill(workerId);
   await preset(page, "node:test").check();
+  return idField(page).inputValue();
+}
+/** The user leaves the tab, or comes back to it. */
+const hide = (page: Page, hidden: boolean) => page.evaluate(value => {
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => value });
+  document.dispatchEvent(new Event("visibilitychange"));
+}, hidden);
+/** Signs in again on the page that asks for it. */
+async function signIn(page: Page) {
+  await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
+  await page.getByLabel("Email address").fill("user@example.com");
+  await page.locator("#account-password").fill("fixture-password");
+  await page.keyboard.press("Enter");
+  await expect(mainNavigation(page)).toBeVisible();
 }
 const sent = ({ calls }: FixtureWorkers) => calls.map(({ body }) => body);
 const keys = ({ calls }: FixtureWorkers) => calls.map(({ idempotencyKey }) => idempotencyKey);
@@ -172,12 +187,48 @@ test.describe("the list", () => {
   test("an archived project only lets its workers go", async ({ page }) => {
     const { workers } = await mountInstallation(page, state => { state.stored = [storedWorker("rack", PROJECT, { name: "Server rack" })]; }, { status: "archived" });
     await openWorkers(page);
-    await expect(page.getByText(en("workers.archived"))).toBeVisible();
-    await expect(view(page).locator("[data-worker-register], [data-worker-edit], [data-worker-setup]")).toHaveCount(0);
+    await expect(page.getByText(`${en("workers.archived")} ${en("workers.archivedManage")}`)).toBeVisible();
+    // The project is the reason, and not anything the worker lacks.
+    await expect(row(page, "rack")).toHaveAttribute("data-standing", "archived");
+    await expect(row(page, "rack")).toContainText(en("workers.state.archived"));
+    await expect(view(page).locator("[data-worker-register], [data-worker-edit], [data-worker-setup], [data-worker-why]")).toHaveCount(0);
     await row(page, "rack").locator("[data-worker-withdraw]").click();
     await button(page, "workers.withdraw.confirm").click();
     await expect(page.getByText(en("workers.archivedEmpty"))).toBeVisible();
     expect(sent(workers)).toMatchObject([{ presetIds: [] }]);
+  });
+
+  test("whoever may only run tests is told that the project is archived too", async ({ page }) => {
+    const fixture = await mountAccount(page, { preAuthenticated: true, projects: configuredProjects({}, {}, rolePermissions("operator")) });
+    setProjectRoles(fixture.accountOperations, "agent-ci", FIXTURE_PROJECT_ID, ["executor"]);
+    fixture.projects.find(({ projectId }) => projectId === FIXTURE_PROJECT_ID)!.status = "archived";
+    fixture.workers.stored = [storedWorker("rack", FIXTURE_PROJECT_ID, { accountId: "agent-ci" })];
+    await page.reload();
+    await openWorkers(page);
+    await expect(page.getByText(en("workers.archived"), { exact: true })).toBeVisible();
+    await expect(row(page, "rack")).toHaveAttribute("data-standing", "archived");
+    await expect(view(page).locator("[data-worker-why]")).toHaveCount(0);
+    fixture.workers.stored = [];
+    await button(page, "workers.refresh").click();
+    await expect(page.getByText(en("workers.archivedEmpty"))).toBeVisible();
+    await expect(page.getByText(en("workers.askAdministrator"))).toHaveCount(0);
+  });
+
+  test("nobody asks while the tab is hidden, and the page catches up when it is shown", async ({ page }) => {
+    const { workers, operations } = await mountInstallation(page, state => { state.stored = [storedWorker("rack", PROJECT, { name: "Rack", lastContactAt: null })]; });
+    await openWorkers(page);
+    await row(page, "rack").locator("[data-worker-setup]").click();
+    await expect(reached(page)).toHaveAttribute("data-worker-contact", "waiting");
+    await hide(page, true);
+    await quiet(page);
+    const reads = () => operations.filter(({ operation }) => operation === "project.status").length;
+    const before = reads();
+    contact(workers, "rack");
+    // Longer than the pace of a page that waits.
+    await page.waitForTimeout(4_000);
+    expect(reads()).toBe(before);
+    await hide(page, false);
+    await expect(reached(page)).toHaveAttribute("data-worker-contact", "working", { timeout: 2_000 });
   });
 });
 
@@ -194,7 +245,8 @@ test.describe("a new worker", () => {
     await expect(heading(page)).toBeFocused();
     await expect(page.locator("[data-worker-account]")).toHaveCount(0);
     await nameField(page).fill("Büro komputer 2");
-    await expect(idField(page)).toHaveValue("buro-komputer-2");
+    await expect(idField(page)).toHaveValue(/^buro-komputer-2-[a-z0-9]{4}$/);
+    const workerId = await idField(page).inputValue();
     // The project's presets are found by the page; another one can be named.
     await preset(page, "node:test").check();
     const other = page.locator("[data-worker-preset-other]");
@@ -209,28 +261,46 @@ test.describe("a new worker", () => {
 
     await expect(guide(page)).toBeVisible();
     await expect(heading(page)).toBeFocused();
-    expect(sent(workers)).toEqual([{ projectId: PROJECT, workerId: "buro-komputer-2", name: "Büro komputer 2", presetIds: ["node:test", "node:build"] }]);
+    expect(sent(workers)).toEqual([{ projectId: PROJECT, workerId, name: "Büro komputer 2", presetIds: ["node:test", "node:build"] }]);
     expect(keys(workers)[0]).toMatch(KEY);
     await expect(shellNotice(page)).toContainText(en("workers.saved.new", { name: "Büro komputer 2" }));
     await expect(page.getByText(en("workers.setup.tokenInstallation"))).toBeVisible();
+    await expect(page.locator('[data-worker-token-note="power"]')).toContainText(en("workers.setup.tokenPower"));
+    // What a first worker needs besides: this controller's own port, and no command that empties a file in use.
+    await expect(page.locator('[data-worker-stage="prepare"]')).toContainText(en("workers.setup.listener"));
+    await expect(page.locator('[data-worker-stage="token"]')).toContainText(en("workers.setup.tokenFile"));
     await button(page, "workers.setup.copy").click();
     const [copied] = await page.evaluate(() => (window as unknown as { copied: string[] }).copied);
     expect(JSON.parse(copied!)).toEqual({ version: 1, worker: {
-      workerId: "buro-komputer-2", origin: "https://CONTROLLER_ADDRESS", tokenFile: "/TOKEN_FILE", workspaceRoot: "/WORKSPACE_DIRECTORY",
+      workerId, origin: "https://CONTROLLER_ADDRESS", tokenFile: "/TOKEN_FILE", workspaceRoot: "/WORKSPACE_DIRECTORY",
       mappings: [{ projectId: PROJECT, localProjectId: "LOCAL_PROJECT_ID", sourceCachePath: "/CLONE_DIRECTORY", sourceRemote: "origin", presetIds: ["node:test", "node:build"] }],
     } });
-    await expect(page.locator("[data-worker-configuration] mark")).toHaveCount(5);
+    await expect(page.locator("[data-worker-configuration] mark")).toHaveText(["CONTROLLER_ADDRESS", "/TOKEN_FILE", "/WORKSPACE_DIRECTORY", "LOCAL_PROJECT_ID", "/CLONE_DIRECTORY"]);
+    await expect(page.locator('[data-worker-stage="start"] mark')).toHaveText(["/CONFIGURATION_FILE"]);
     await expect(page.locator("[data-worker-blanks] dt")).toHaveCount(5);
-    await expect(guide(page)).toContainText(`worktree-control remote-verification submit ${PROJECT} --worker buro-komputer-2 --commit COMMIT_SHA --preset node:test`);
+    await expect(guide(page)).toContainText(`worktree-control remote-verification submit ${PROJECT} --worker ${workerId} --commit COMMIT_SHA --preset node:test`);
 
     // The other machine reports, and the page says so by itself.
     await expect(reached(page)).toHaveAttribute("data-worker-contact", "waiting");
-    contact(workers, "buro-komputer-2");
+    const help = page.locator("[data-worker-help]");
+    await expect(help).not.toContainText("worker_exchange_unreachable");
+    await help.getByRole("button", { name: en("workers.help.title"), exact: true }).click();
+    for (const code of ["worker_exchange_unreachable", "worker_credential_unusable", "worker_exchange_refused"]) await expect(help).toContainText(code);
+    contact(workers, workerId);
     await expect(reached(page)).toHaveAttribute("data-worker-contact", "working", { timeout: 10_000 });
+    await expect(help).toHaveCount(0);
+    // The steps stay until the user leaves them: the last one is still to come.
+    await expect(page.locator("[data-worker-configuration]")).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.outerHTML)).not.toContain(FIXTURE_INSTALLATION_TOKEN);
     await page.locator("[data-worker-done]").click();
-    await expect(row(page, "buro-komputer-2")).toHaveAttribute("data-standing", "working");
-    await expect(row(page, "buro-komputer-2").locator("[data-worker-edit]")).toBeFocused();
+    await expect(row(page, workerId)).toHaveAttribute("data-standing", "working");
+    await expect(row(page, workerId).locator("[data-worker-edit]")).toBeFocused();
+    // Its machine has a token file now: the page of a worker at work does not lead through the steps again.
+    await row(page, workerId).locator("[data-worker-setup]").click();
+    await expect(page.getByText(en("workers.setup.known"))).toBeVisible();
+    await expect(guide(page)).not.toContainText("install -m 600");
+    await button(page, "workers.setup.all").click();
+    await expect(guide(page)).toContainText("install -m 600 /dev/null /TOKEN_FILE");
     expect(errors).toEqual([]);
   });
 
@@ -242,6 +312,7 @@ test.describe("a new worker", () => {
     await expect(page.locator('[data-worker-stage="token"]')).toContainText(en("workers.setup.tokenOpen"));
     await expect(page.locator("[data-worker-configuration]")).not.toContainText("tokenFile");
     await expect(page.locator("[data-worker-blanks]")).not.toContainText("TOKEN_FILE");
+    await expect(page.locator("[data-worker-token-note]")).toHaveCount(0);
     expect(workers.calls.map(({ authorization }) => authorization)).toEqual([null]);
     expect(errors).toEqual([]);
   });
@@ -249,12 +320,12 @@ test.describe("a new worker", () => {
   test("in account mode the only account that fits is chosen, and the token is described by where it is issued", async ({ page }) => {
     const { workers, errors } = await mountAdministrator(page);
     await openWorkers(page);
-    await fill(page);
+    const workerId = await fill(page);
     await expect(page.locator("[data-worker-account]").getByRole("combobox")).toContainText("agent-ci");
     await expect(page.getByText(en("workers.accountOnly"))).toBeVisible();
     await save(page).click();
     await expect(page.getByText(en("workers.setup.tokenAccount", { account: "agent-ci" }))).toBeVisible();
-    expect(sent(workers)).toEqual([{ projectId: FIXTURE_PROJECT_ID, workerId: "office-computer", name: "Office computer", presetIds: ["node:test"], accountId: "agent-ci" }]);
+    expect(sent(workers)).toEqual([{ projectId: FIXTURE_PROJECT_ID, workerId, name: "Office computer", presetIds: ["node:test"], accountId: "agent-ci" }]);
     expect(workers.calls.every(({ authorization, productToken }) => authorization === null && productToken === null)).toBe(true);
     await page.locator('[data-worker-stage="token"]').getByRole("button", { name: en("workers.openAccounts"), exact: true }).click();
     await expect(page.locator("main > header").getByRole("heading", { level: 1 })).toHaveText(en("accountAdmin.title"));
@@ -298,6 +369,11 @@ test.describe("a new worker", () => {
     await openWorkers(page);
     await page.locator("[data-worker-register]").click();
     await expect(page.getByText(en("workers.accountNone"))).toBeVisible();
+    // No field can take the focus here, so the problem is said aloud.
+    await nameField(page).fill("Office computer");
+    await preset(page, "node:test").check();
+    await save(page).click();
+    await expect(page.locator("[data-worker-account]").getByRole("alert")).toHaveText(en("workers.problem.account"));
     await page.locator("[data-worker-account-hint]").getByRole("button", { name: en("workers.openAccounts"), exact: true }).click();
     await expect(page.locator("main > header").getByRole("heading", { level: 1 })).toHaveText(en("accountAdmin.title"));
   });
@@ -314,9 +390,12 @@ test.describe("a new worker", () => {
     await expect(page.getByText(en("workers.problem.name"))).toBeVisible();
     await expect(page.getByText(en("workers.problem.id"))).toHaveCount(0);
     await expect(nameField(page)).toBeFocused();
-    // The suggestion goes around the project's other workers; an ID typed by hand stays.
-    await page.keyboard.type("Office");
-    await expect(idField(page)).toHaveValue("office-2");
+    // The end of the suggestion stays the same while the name changes; an ID typed by hand stays as it is.
+    await page.keyboard.type("Offic");
+    const end = (await idField(page).inputValue()).slice(-5);
+    expect(end).toMatch(/^-[a-z0-9]{4}$/);
+    await page.keyboard.type("e");
+    await expect(idField(page)).toHaveValue(`office${end}`);
     await page.keyboard.press("Tab");
     await page.keyboard.press("Control+a");
     await page.keyboard.type("office");
@@ -337,10 +416,10 @@ test.describe("a new worker", () => {
     expect(sent(workers)).toMatchObject([{ workerId: "office-3", name: "Office upstairs", presetIds: ["node:test"] }]);
   });
 
-  test("a machine that already works for another project only gets this one added", async ({ page }) => {
+  test("a machine that already works for another project, named by its ID, only gets this one added", async ({ page }) => {
     const { workers } = await mountInstallation(page, state => { state.stored = [storedWorker("rack", OTHER, { name: "Rack" })]; });
     await openWorkers(page);
-    await fill(page, "Rack");
+    await fill(page, "Rack", "rack");
     await save(page).click();
     await expect(page.getByText(en("workers.setup.joined"))).toBeVisible();
     await expect(reached(page)).toContainText(en("workers.contact.joined"));
@@ -352,17 +431,80 @@ test.describe("a new worker", () => {
     await page.reload();
     await expect(page.getByText(en("workers.setup.joined"))).toBeVisible();
     expect(Object.keys(workers.stored[0]!.projects).sort()).toEqual([OTHER, PROJECT]);
+    // A new machine under an ID that was used before finds every step here as well.
+    await button(page, "workers.setup.all").click();
+    await expect(page.locator('[data-worker-stage="token"]')).toBeVisible();
+  });
+
+  test("a machine named like one of another project gets a worker of its own", async ({ page }) => {
+    const { workers } = await mountInstallation(page, state => { state.stored = [storedWorker("ci", OTHER, { name: "CI" })]; });
+    await openWorkers(page);
+    const workerId = await fill(page, "CI");
+    await save(page).click();
+    await expect(page.getByText(en("workers.setup.explain"))).toBeVisible();
+    expect(workers.stored.map(worker => [worker.workerId, Object.keys(worker.projects)])).toEqual([["ci", [OTHER]], [workerId, [PROJECT]]]);
+  });
+
+  test("more presets than a worker can have are counted before anything is sent", async ({ page }) => {
+    const { workers } = await mountInstallation(page);
+    await openWorkers(page);
+    await fill(page);
+    const other = page.locator("[data-worker-preset-other]");
+    for (let index = 0; index < 16; index++) { await other.fill(`extra:${index}`); await page.keyboard.press("Enter"); }
+    await expect(page.locator("[data-worker-presets]")).toContainText(en("workers.problem.presetsMany", { most: 16 }));
+    await save(page).click();
+    await expect(form(page)).toBeVisible();
+    expect(workers.calls).toEqual([]);
+    await page.getByLabel(en("workers.presetsFilter"), { exact: true }).fill("extra:15");
+    await preset(page, "extra:15").uncheck();
+    await save(page).click();
+    await expect(guide(page)).toBeVisible();
+  });
+
+  test("an installation with more accounts than the page reads takes the ID typed in", async ({ page }) => {
+    const { workers, accountOperations } = await mountAdministrator(page);
+    const model = accountOperations.accounts.get("agent-ci")!;
+    // Read in the order of their IDs, twenty at a time: the last ones are past the end of what the page asks for.
+    for (let index = 0; index < 520; index++) accountOperations.accounts.set(`agent-${1000 + index}`, { ...model, accountId: `agent-${1000 + index}` as never, kind: "human", roles: { installation: [], projects: [] } });
+    accountOperations.accounts.set("zz-late", { ...structuredClone(model), accountId: "zz-late" as never });
+    await openWorkers(page);
+    await fill(page);
+    const typed = page.locator("[data-worker-account]").getByRole("textbox", { name: en("workers.accountId"), exact: true });
+    await typed.fill("zz-late", { timeout: 20_000 });
+    await save(page).click();
+    await expect(guide(page)).toBeVisible();
+    expect(sent(workers)).toMatchObject([{ accountId: "zz-late" }]);
+  });
+
+  test("accounts that cannot be read leave a field for the ID", async ({ page }) => {
+    const { workers, accountOperations } = await mountAdministrator(page);
+    accountOperations.override = ({ operation }) => (operation === "account.list" ? systemRefusal("unavailable", 503, "database_unavailable", null) : null);
+    await openWorkers(page);
+    await fill(page);
+    const account = page.locator("[data-worker-account]");
+    await expect(account.getByRole("combobox")).toHaveCount(0);
+    await save(page).click();
+    await expect(account.getByRole("textbox")).toBeFocused();
+    await account.getByRole("textbox").fill("agent-ci");
+    await save(page).click();
+    await expect(guide(page)).toBeVisible();
+    expect(sent(workers)).toMatchObject([{ accountId: "agent-ci" }]);
   });
 
   test("the form and the configuration outlast another view and a reload, and the tab keeps no token", async ({ page }) => {
     const { workers } = await mountInstallation(page);
     await openWorkers(page);
-    await fill(page);
+    const workerId = await fill(page);
     await openView(page, "dashboard.navTests");
     await openWorkers(page);
     await expect(nameField(page)).toHaveValue("Office computer");
     await page.reload();
     await expect(nameField(page)).toHaveValue("Office computer");
+    // The name changes the ID again, and its end is the one the form began with.
+    await nameField(page).fill("Office");
+    await expect(idField(page)).toHaveValue(`office${workerId.slice(-5)}`);
+    await nameField(page).fill("Office computer");
+    await expect(idField(page)).toHaveValue(workerId);
     await expect(preset(page, "node:test")).toBeChecked();
     await save(page).click();
     await expect(guide(page)).toBeVisible();
@@ -377,15 +519,23 @@ test.describe("a new worker", () => {
     await expect(page.getByText(en("workers.none"))).toBeVisible();
     await chooseRegistration(page, "Fixture Web");
     await page.locator("[data-worker-back]").click();
-    await expect(row(page, "office-computer")).toBeVisible();
+    await expect(row(page, workerId)).toBeVisible();
     await page.reload();
-    await expect(row(page, "office-computer")).toBeVisible();
+    await expect(row(page, workerId)).toBeVisible();
     // The way to the configuration stays in the list.
-    await row(page, "office-computer").locator("[data-worker-setup]").click();
+    await row(page, workerId).locator("[data-worker-setup]").click();
     await expect(page.locator("[data-worker-configuration]")).toBeVisible();
     // Withdrawn meanwhile by somebody else.
     workers.stored = [];
     await expect(page.getByText(en("workers.setup.gone"))).toBeVisible({ timeout: 10_000 });
+    // The next read asks again, which changes nothing the page knows.
+    let release = () => {};
+    const asked = new Promise<void>(resolve => { release = resolve; });
+    await page.route("**/api/operations/project.status", async route => { await asked; await route.fallback(); });
+    await page.evaluate(() => { Date.now = (now => () => now() + 5_000)(Date.now); window.dispatchEvent(new Event("focus")); });
+    await page.waitForTimeout(300);
+    await expect(page.getByText(en("workers.setup.gone"))).toBeVisible();
+    release();
   });
 });
 
@@ -409,7 +559,10 @@ test.describe("a change", () => {
     await preset(page, "node:lint").uncheck();
     await save(page).click();
     await expect(page.getByText(en("workers.setup.presets"))).toBeVisible();
-    await expect(page.locator("[data-worker-configuration]")).not.toContainText("node:lint");
+    await expect(page.locator("[data-worker-configuration]")).toHaveText('"presetIds": [ "node:test" ]');
+    // Its token file is in use: the command that makes an empty one is out of the way.
+    await expect(page.locator("[data-worker-stage]")).toHaveCount(2);
+    await expect(guide(page)).not.toContainText("install -m 600");
     expect(sent(workers)).toEqual([
       { projectId: PROJECT, workerId: "rack", name: "Rack A", presetIds: ["node:test", "node:lint"] }, { projectId: PROJECT, workerId: "rack", name: "Rack A", presetIds: ["node:test"] },
     ]);
@@ -439,18 +592,55 @@ test.describe("a change", () => {
     expect(errors).toEqual([]);
   });
 
-  test("an ID that belongs to another executor elsewhere is found out by the controller and asked about", async ({ page }) => {
+  test("an account without its role is no change of whom the worker acts as", async ({ page }) => {
+    const { workers } = await mountAdministrator(page, state => { state.stored = [storedWorker("rack", FIXTURE_PROJECT_ID, { name: "Rack", accountId: "agent-ci" })]; }, { agents: { "agent-ci": [] } });
+    await openWorkers(page);
+    await row(page, "rack").locator("[data-worker-edit]").click();
+    await expect(page.getByText(en("workers.nothingChanged"))).toBeVisible();
+    await expect(save(page)).toBeDisabled();
+    await expect(save(page)).toHaveText(en("workers.save"));
+    const other = page.locator("[data-worker-preset-other]");
+    await other.fill("node:build");
+    await page.keyboard.press("Enter");
+    await save(page).click();
+    await expect(page.getByText(en("workers.setup.presets"))).toBeVisible();
+    await expect(page.getByText(en("workers.setup.executor"))).toHaveCount(0);
+    expect(sent(workers)).toEqual([{ projectId: FIXTURE_PROJECT_ID, workerId: "rack", name: "Rack", presetIds: ["node:test", "node:build"], accountId: "agent-ci" }]);
+  });
+
+  test("a worker whose account is gone says so, and another account has to be chosen", async ({ page }) => {
+    const { accountOperations } = await mountAdministrator(page, state => { state.stored = [storedWorker("rack", FIXTURE_PROJECT_ID, { name: "Rack", accountId: "agent-gone" })]; });
+    expect(accountOperations.accounts.has("agent-gone")).toBe(false);
+    await openWorkers(page);
+    await row(page, "rack").locator("[data-worker-edit]").click();
+    await expect(page.locator("[data-worker-account-hint]")).toHaveText(en("workers.accountGone", { account: "agent-gone" }));
+    await page.locator("[data-worker-account]").getByRole("combobox").click();
+    await page.getByRole("option", { name: /^agent-ci/ }).click();
+    await expect(page.locator("[data-worker-account-hint]")).toHaveCount(0);
+    await expect(save(page)).toHaveText(en("workers.registerAgain"));
+  });
+
+  test("an ID that is taken leads to another one first, and only the same machine takes it over", async ({ page }) => {
     const { workers } = await mountInstallation(page, state => { state.stored = [storedWorker("rack", OTHER, { name: "Rack", accountId: "agent-ci" })]; });
     await openWorkers(page);
-    await fill(page, "Rack");
+    await fill(page, "Rack", "rack");
     await save(page).click();
-    const question = page.getByRole("alertdialog", { name: en("workers.replace.title", { name: "Rack" }) });
+    const question = page.getByRole("alertdialog", { name: en("workers.exists.title", { id: "rack" }) });
+    await expect(question).toContainText(en("workers.exists.explain"));
     await expect(question).toContainText(en("workers.replace.installation"));
-    await question.getByRole("button", { name: en("common.cancel"), exact: true }).click();
+    const rename = question.getByRole("button", { name: en("workers.exists.change"), exact: true });
+    await expect(rename).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(idField(page)).toBeFocused();
     await expect(failure(page)).toContainText(en("workers.reason.executorDiffers"));
+    expect(workers.stored).toHaveLength(1);
     await save(page).click();
-    await question.getByRole("button", { name: en("workers.replace.confirm"), exact: true }).click();
-    await expect(guide(page)).toBeVisible();
+    await question.getByRole("button", { name: en("workers.exists.take"), exact: true }).click();
+    // The same machine: it has a file for its other project, and lacks the new token and this project.
+    await expect(page.getByText(en("workers.setup.taken"))).toBeVisible();
+    await expect(page.locator("[data-worker-stage]")).toHaveCount(5);
+    await expect(guide(page)).toContainText(en("workers.setup.tokenReplace"));
+    await expect(guide(page)).not.toContainText("install -m 600");
     expect(workers.calls.map(({ body }) => (body as { replaceExecutor?: boolean }).replaceExecutor)).toEqual([undefined, undefined, true]);
     expect(new Set(keys(workers)).size).toBe(3);
   });
@@ -477,12 +667,34 @@ test.describe("a change", () => {
     await expect(withdraw).toBeFocused();
     expect(workers.calls).toEqual([]);
     await withdraw.click();
+    await expect(page.locator("[data-worker-withdraw-renews]")).toHaveCount(0);
     await question.getByRole("button", { name: en("workers.withdraw.confirm"), exact: true }).click();
     await expect(page.getByText(en("workers.none"))).toBeVisible();
     await expect(shellNotice(page)).toContainText(en("workers.withdrawn", { name: "Rack" }));
     await expect(page.locator("[data-worker-register]")).toBeFocused();
     expect(sent(workers)).toEqual([{ projectId: FIXTURE_PROJECT_ID, workerId: "rack", name: "Rack", presetIds: [], accountId: "agent-ci" }]);
     expect(Object.keys(workers.stored[0]!.projects)).toEqual([OTHER]);
+    expect(errors).toEqual([]);
+  });
+});
+
+test.describe("a withdrawal after the way of signing in has changed", () => {
+  for (const openMode of [false, true]) test(`says that it registers the worker anew in all its projects, in ${openMode ? "open" : "token"} mode`, async ({ page }) => {
+    const { workers, errors } = await mountInstallation(page, state => {
+      state.stored = [storedWorker("rack", PROJECT, { name: "Rack", accountId: "agent-ci", projects: { [PROJECT]: ["node:test"], [OTHER]: ["node:test"] } })];
+    }, { openMode });
+    await openWorkers(page);
+    await row(page, "rack").locator("[data-worker-withdraw]").click();
+    const question = page.getByRole("alertdialog", { name: en("workers.withdraw.title", { name: "Rack" }) });
+    for (const key of ["workers.withdraw.renews", openMode ? "workers.withdraw.renewsOpen" : "workers.withdraw.renewsToken", "workers.replace.ends", openMode ? "workers.replace.refusedOpen" : "workers.replace.refused"] as const) await expect(question).toContainText(en(key));
+    await expect(question).not.toContainText(en("workers.withdraw.explain"));
+    expect(workers.calls).toEqual([]);
+    await question.getByRole("button", { name: en("workers.withdraw.confirm"), exact: true }).click();
+    await expect(page.getByText(en("workers.none"))).toBeVisible();
+    expect(sent(workers)).toEqual([{ projectId: PROJECT, workerId: "rack", name: "Rack", presetIds: [], replaceExecutor: true }]);
+    // What the question said: the other project has a worker of the installation now.
+    await chooseRegistration(page, "Fixture API");
+    await expect(row(page, "rack")).toHaveAttribute("data-standing", "waiting");
     expect(errors).toEqual([]);
   });
 });
@@ -496,12 +708,8 @@ test.describe("a registration that does not go through", () => {
     await expect(failure(page)).toContainText(en("accountAdmin.error.loginStale"));
     await expect(failure(page)).toContainText(en("workers.draftKept"));
     await failure(page).getByRole("button", { name: en("accountAdmin.reauthenticate"), exact: true }).click();
-    await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
     fixture.freshLogin = FRESH;
-    await page.getByLabel("Email address").fill("user@example.com");
-    await page.locator("#account-password").fill("fixture-password");
-    await page.keyboard.press("Enter");
-    await expect(mainNavigation(page)).toBeVisible();
+    await signIn(page);
     await openWorkers(page);
     await expect(nameField(page)).toHaveValue("Office computer");
     await save(page).click();
@@ -510,6 +718,96 @@ test.describe("a registration that does not go through", () => {
     // Nothing changed at the first one, so the second is a request of its own.
     expect(new Set(keys(fixture.workers)).size).toBe(2);
     expect(fixture.workers.stored).toHaveLength(1);
+  });
+
+  test("a login that ended with the request leaves its outcome open, and the same request goes out again after the next one", async ({ page }) => {
+    const fixture = await mountAdministrator(page);
+    await openWorkers(page);
+    await fill(page);
+    fixture.session = null;
+    await save(page).click();
+    await signIn(page);
+    await openWorkers(page);
+    await expect(page.locator("[data-worker-open]")).toContainText(en("workers.open"));
+    await expect(nameField(page)).toHaveAttribute("readonly", "");
+    await expect(save(page)).toHaveText(en("workers.sendAgain"));
+    await save(page).click();
+    await expect(guide(page)).toBeVisible();
+    expect(fixture.workers.calls).toHaveLength(2);
+    expect(new Set(keys(fixture.workers)).size).toBe(1);
+    expect(fixture.workers.stored).toHaveLength(1);
+  });
+
+  test("the first attempt still runs, and later turns out to be lost at the controller: only then the key changes", async ({ page }) => {
+    const { workers } = await mountInstallation(page);
+    await openWorkers(page);
+    await fill(page);
+    once(workers, "abort");
+    await save(page).click();
+    await expect(failure(page)).toContainText(en("workers.open"));
+    once(workers, systemRefusal("conflict", 409, "request_in_progress"));
+    await save(page).click();
+    await expect.poll(() => workers.calls.length).toBe(2);
+    await expect(failure(page)).toContainText(en("workers.open"));
+    once(workers, systemRefusal("conflict", 409, "previous_attempt_outcome_unknown", null, "inspect_first"));
+    await expect(save(page)).not.toHaveAttribute("aria-disabled", "true");
+    await save(page).click();
+    await expect.poll(() => workers.calls.length).toBe(3);
+    await expect(save(page)).not.toHaveAttribute("aria-disabled", "true");
+    await expect(save(page)).toHaveText(en("workers.sendAgain"));
+    await save(page).click();
+    await expect(guide(page)).toBeVisible();
+    const [first, second, third, fourth] = keys(workers);
+    expect([second, third]).toEqual([first, first]);
+    expect(fourth).toMatch(KEY);
+    expect(fourth).not.toBe(first);
+    expect(new Set(sent(workers).map(body => JSON.stringify(body))).size).toBe(1);
+    expect(workers.stored).toHaveLength(1);
+  });
+
+  test("the way back from an open registration asks first", async ({ page }) => {
+    const { workers } = await mountInstallation(page);
+    await openWorkers(page);
+    await fill(page);
+    once(workers, "abort");
+    await save(page).click();
+    await expect(failure(page)).toContainText(en("workers.open"));
+    const back = page.locator("[data-worker-cancel]");
+    await back.click();
+    const question = page.getByRole("alertdialog", { name: en("workers.leave.title") });
+    await expect(question).toContainText(en("workers.leave.explain"));
+    await page.keyboard.press("Escape");
+    await expect(back).toBeFocused();
+    await expect(save(page)).toHaveText(en("workers.sendAgain"));
+    await back.click();
+    await question.getByRole("button", { name: en("workers.backToList"), exact: true }).click();
+    await expect(page.getByText(en("workers.none"))).toBeVisible();
+    await expect(page.locator("[data-worker-register]")).toBeFocused();
+    await page.reload();
+    await expect(page.getByText(en("workers.none"))).toBeVisible();
+  });
+
+  test("a refusal that comes while another view is open is told on the return, once", async ({ page }) => {
+    const { workers } = await mountInstallation(page);
+    await openWorkers(page);
+    await fill(page);
+    let answer = () => {};
+    once(workers, new Promise<Outcome>(resolve => { answer = () => resolve(systemRefusal("conflict", 409, "installation_worker_limit")); }));
+    await save(page).click();
+    await expect(save(page)).toHaveAttribute("aria-disabled", "true");
+    await openView(page, "dashboard.navTests");
+    const refused = page.waitForResponse("**/api/operations/worker.register");
+    answer();
+    await refused;
+    await quiet(page);
+    await openWorkers(page);
+    await expect(failure(page)).toHaveText(en("workers.reason.limit", { most: 64 }));
+    await expect(nameField(page)).toHaveValue("Office computer");
+    await expect(nameField(page)).not.toHaveAttribute("readonly", "");
+    await openView(page, "dashboard.navTests");
+    await openWorkers(page);
+    await expect(nameField(page)).toHaveValue("Office computer");
+    await expect(failure(page)).toHaveCount(0);
   });
 
   test("a full project offers no other worker, and a full installation says so", async ({ page }) => {
@@ -632,16 +930,16 @@ test("on a phone the notice of the last change does not keep the end of a form o
   const [button, notice] = [await save(page).boundingBox(), await shellNotice(page).boundingBox()];
   expect(button!.y + button!.height).toBeLessThanOrEqual(notice!.y);
   await save(page).click();
-  await expect(guide(page)).toHaveAttribute("data-worker-guide", "second-computer");
+  await expect(guide(page)).toHaveAttribute("data-worker-guide", /^second-computer-[a-z0-9]{4}$/);
   expect(errors).toEqual([]);
 });
 
 for (const locale of ["en", "pl"] as const) test(`every part fits any width in both themes, also with text of twice the size, in ${locale}`, async ({ page }) => {
-  test.setTimeout(90_000);
+  test.setTimeout(120_000);
   const { errors } = await mountAdministrator(page, workers => {
     workers.stored = [
       storedWorker("rack", FIXTURE_PROJECT_ID, { name: "Server rack in the basement of the second building", accountId: "agent-ci", projects: { [FIXTURE_PROJECT_ID]: ["node:test", "node:test:a-preset-with-a-very-long-name-that-does-not-break"] } }),
-      storedWorker("laptop", FIXTURE_PROJECT_ID, { lastContactAt: ago(500), accountId: "agent-ci" }), storedWorker("before", FIXTURE_PROJECT_ID), storedWorker("lacks", FIXTURE_PROJECT_ID, { accountId: "agent-new" }),
+      storedWorker("laptop", FIXTURE_PROJECT_ID, { lastContactAt: ago(500), accountId: "agent-ci" }), storedWorker("before", FIXTURE_PROJECT_ID), storedWorker("fresh", FIXTURE_PROJECT_ID, { lastContactAt: null, accountId: "agent-ci" }), storedWorker("lacks", FIXTURE_PROJECT_ID, { accountId: "agent-new" }),
     ];
   }, { agents: { "agent-ci": ["executor"], "agent-new": [] } });
   if (locale === "pl") await selectLanguage(page);
@@ -673,7 +971,13 @@ for (const locale of ["en", "pl"] as const) test(`every part fits any width in b
     await form(page).getByRole("button", { name: translate(locale, "common.cancel"), exact: true }).click();
     await row(page, "laptop").locator("[data-worker-setup]").click();
     await expect(guide(page)).toBeVisible();
+    await page.locator("[data-worker-every-step]").getByRole("button").first().click();
+    await expect(page.locator('[data-worker-stage="token"]')).toBeVisible();
     await fits(width, "setup");
+    await page.locator("[data-worker-back]").click();
+    await row(page, "fresh").locator("[data-worker-setup]").click();
+    await page.locator("[data-worker-help]").getByRole("button").click();
+    await fits(width, "help");
     await page.locator("[data-worker-back]").click();
   }
   expect(await keptByBrowser(page)).not.toContain("wts_");
