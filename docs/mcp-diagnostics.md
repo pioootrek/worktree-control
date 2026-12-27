@@ -284,21 +284,19 @@ The benchmark requires an already available `mcp-remote` 0.8.2 fixture and
 records the proxy entry's SHA-256. It adds no proxy to the production package.
 Use worktree discovery, `list_test_presets`, `run_test` and terminal polling
 for queued verification.
-The script still opens its measured sessions on `/mcp`, which answers 410 on
-the integration branch, so a run there fails until the script moves.
-On the integration branch, version 3 of the report records the probes in
-`probes`. After reconnecting, the client calls `get_server_capacity`.
-A separate SDK client opens a session on `/mcp/operations` and calls
+On the integration branch, version 5 of the report records the probes in
+`probes`. All measured sessions are SDK sessions on `/mcp/operations`,
+counted by `mcp.coordination.live`. After reconnecting, the client presents
+the same session and asks for its tool list; no second session may open.
+A separate SDK client opens another session and calls
 `project_wait` with the fixture's parent project ID and an unissued cursor.
 It reuses the returned cursor in the same session for a 20-second wait.
 The benchmark checks for a timeout with the same cursor and no status,
 checks that the waiter and sampler have stopped, then deletes that session.
-During this wait, expect one waiter and one target in `statusWaits` and
-zero legacy waiter timers. The extra session counts toward
-`mcp.coordination.live`. The `operations-session-deleted` observation
+During this wait, expect one waiter and one target in `statusWaits`.
+The `operations-session-deleted` observation
 records how long cleanup took. Children run with a private home and
 temporary directories and an explicit set of environment variables.
-Version 2 used the former project target of `wait_for_status_change`.
 After the original client exits and the lease expires, a new client
 checks the fixture's capacity
 slot for the `running` phase. Earlier measurements used compact project
@@ -330,13 +328,13 @@ Codex, Claude, T3 or another proxy version.
 
 The report also compares the same controller's idle CPU/RSS with one diagnostic
 read per second and microbenchmarks 10,000 observation updates plus 1,000
-32-session reads/serializations. These measure marginal update/read cost;
+reads/serializations. These measure marginal update/read cost;
 short-window RSS differences alone are not a causal memory-leak result.
 
 ## Recorded measurements — 2026-10-05
 
 These measurements used the legacy project wait. Its call and timer
-counts differ from those of the version 3 probe described above.
+counts differ from those of the version 5 probe described above.
 
 The [raw resource report](measurements/mcp-diagnostics-20261005-resources.json)
 and [queued verification evidence](measurements/mcp-diagnostics-20261005-verification.json)
