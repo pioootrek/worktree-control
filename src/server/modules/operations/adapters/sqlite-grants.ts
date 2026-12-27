@@ -1,6 +1,6 @@
 import { isRole, projectId, type AccountId } from "@/shared/contracts/operations";
 import { OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND } from "@/shared/contracts/operator-provenance";
-import { OperationError } from "../errors";
+import { OperationError, portFailure } from "../errors";
 import type { GrantsSnapshot, StoredGrant } from "../grants";
 import { absorb, isThenable } from "../synchronous";
 
@@ -123,7 +123,7 @@ class StoredGrantsSnapshot implements GrantsSnapshot {
     if (known) return known;
     if (this.#accounts.size >= MAX_SNAPSHOT_ACCOUNTS) throw new OperationError("internal", "grants_snapshot_exhausted");
     let stored: unknown;
-    try { stored = this.#reader.accountGrants(accountId); } catch { throw new OperationError("internal", "grants_read_failed"); }
+    try { stored = this.#reader.accountGrants(accountId); } catch (error) { throw portFailure(error, "grants_read_failed"); }
     if (isThenable(stored)) { absorb(stored); throw new OperationError("internal", "grants_not_synchronous"); }
     const account = accountOf(accountId, stored);
     this.#accounts.set(accountId, account);

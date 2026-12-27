@@ -1,5 +1,5 @@
 import type { TestRunAdministrationAuditEntry, TestRunAdministrationRecord } from "@/server/modules/verification";
-import { SecurityFence } from "./security-fence";
+import { SecurityFence, type FenceObserver } from "./security-fence";
 import { ConfigurationQueries } from "./configuration-queries";
 import type { ConfigurationRequest } from "@/shared/contracts/configuration-operations";
 import type { ProjectLaunchUpdate } from "@/server/state-store";
@@ -169,6 +169,9 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
 
   /** Refuses unadmitted core SQL from now on, even while the connection is idle. */
   requireAdmission(): void { this.connection.requireAdmission(); }
+
+  /** Tells `observer` when the security fence latches and when it regained by itself. */
+  observeSecurityFence(observer: FenceObserver): void { this.securityFence.observe(observer); }
 
   admissionSnapshot(): AdmissionSnapshot { return this.connection.snapshot(); }
 

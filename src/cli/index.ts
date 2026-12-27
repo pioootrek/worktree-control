@@ -384,6 +384,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     // durably. A refusal fails startup here, with the store closed and the lock released.
     await activateCoordinationSessions(store, authentication.mode());
     logs = new FileLogWriter(paths.logDirectory);
+    store.observeSecurityFence((state, latch) => logs.controller(`security_fence.${state}`, { ...latch }));
   } catch (error) {
     store.close();
     controllerLock.release();
@@ -691,6 +692,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   writeCliLine(translate(locale, "cli.logs", { path: paths.logDirectory }));
   if (authenticationMode === "open") writeCliLine(translate(locale, "cli.openMode", { address: `${host}:${port}` }));
   else if (authenticationMode === "token") writeCliLine(translate(locale, "cli.tokenMode"));
+  else if (authenticationMode === "better-auth") writeCliLine(translate(locale, "cli.accountMode"));
   else if (!serviceMode) writeCliLine(translate(locale, "cli.secret"));
   if (mcp) {
     writeCliLine(translate(locale, "cli.mcpListening", { url: mcpEndpoint }));

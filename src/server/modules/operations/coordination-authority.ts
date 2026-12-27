@@ -2,7 +2,8 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import type { AuthenticationMode, ListenerKind } from "@/shared/contracts/operations";
 import type { Actor, CredentialIdentity, CurrentAuthority } from "./authority-types";
 import { copyBinding, type CoordinationBinding, type CoordinationSessionRef } from "./coordination-binding";
-import { OperationError } from "./errors";
+import { databaseUnavailable } from "@/server/database-admission";
+import { classify, OperationError } from "./errors";
 import { absorb, isThenable } from "./synchronous";
 
 /**
@@ -195,10 +196,10 @@ const isTime = (value: unknown): value is number =>
 const isGeneration = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 const isText = (value: unknown): value is string => typeof value === "string" && value.length >= 1 && value.length <= MAX_TEXT;
 
-/** A port answer: a throw or a thenable is no answer. */
+/** A port answer: a throw or a thenable is no answer. A database that cannot answer is refused as that: the session may well be live. */
 function call<T>(effect: () => T): T {
   let value: T;
-  try { value = effect(); } catch { throw unauthenticated("coordination_unavailable"); }
+  try { value = effect(); } catch (error) { throw databaseUnavailable(error) ? classify(error, null) : unauthenticated("coordination_unavailable"); }
   if (isThenable(value)) { absorb(value); throw unauthenticated("coordination_unavailable"); }
   return value;
 }

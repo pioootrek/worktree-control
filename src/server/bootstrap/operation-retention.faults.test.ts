@@ -153,12 +153,12 @@ const summary = (result: RunResult<unknown>) => result.ok ? (result.replayed ? "
 type Recovery = "none" | "automatic" | "explicit";
 const MATRIX: ReadonlyArray<{ point: Point; mode: Mode; first: string; before: string; recovery: Recovery; after: string; retry: string; effects: number; latched: boolean }> = [
   { point: "reserved", mode: "before", first: "internal/not_started", before: "none", recovery: "none", after: "none", retry: "fresh", effects: 1, latched: false },
-  { point: "reserved", mode: "inner", first: "internal/not_started", before: "none", recovery: "explicit", after: "none", retry: "fresh", effects: 1, latched: true },
-  { point: "reserved", mode: "after", first: "internal/not_started", before: "reserved", recovery: "automatic", after: "none", retry: "fresh", effects: 1, latched: true },
+  { point: "reserved", mode: "inner", first: "unavailable/not_started", before: "none", recovery: "explicit", after: "none", retry: "fresh", effects: 1, latched: true },
+  { point: "reserved", mode: "after", first: "unavailable/not_started", before: "reserved", recovery: "automatic", after: "none", retry: "fresh", effects: 1, latched: true },
   { point: "started", mode: "before", first: "internal/not_started", before: "none", recovery: "none", after: "none", retry: "fresh", effects: 1, latched: false },
   // The quarantine's invalidation does not know that a reserved effect never began: it is unknown, never re-run.
-  { point: "started", mode: "inner", first: "internal/not_started", before: "reserved", recovery: "explicit", after: "unknown", retry: "outcome_unknown/unknown", effects: 0, latched: true },
-  { point: "started", mode: "after", first: "internal/not_started", before: "started", recovery: "automatic", after: "unknown", retry: "outcome_unknown/unknown", effects: 0, latched: true },
+  { point: "started", mode: "inner", first: "unavailable/not_started", before: "reserved", recovery: "explicit", after: "unknown", retry: "outcome_unknown/unknown", effects: 0, latched: true },
+  { point: "started", mode: "after", first: "unavailable/not_started", before: "started", recovery: "automatic", after: "unknown", retry: "outcome_unknown/unknown", effects: 0, latched: true },
   { point: "completed", mode: "before", first: "unavailable/cleanup_unconfirmed", before: "unknown", recovery: "none", after: "unknown", retry: "outcome_unknown/unknown", effects: 0, latched: false },
   { point: "completed", mode: "inner", first: "unavailable/cleanup_unconfirmed", before: "started", recovery: "explicit", after: "unknown", retry: "outcome_unknown/unknown", effects: 0, latched: true },
   // The lost acknowledgement of a committed completion: the locked start confirms its prepared E1 and the retry replays.
@@ -269,11 +269,13 @@ async function released(owner: { runner: OperationRunner; store: SqliteStateStor
 const asWritten = (summary: string) => (summary === "fresh" || summary === "replay" ? "commit" : summary);
 const fields = (category: string, status: number, reason: string, retry: string, effect: string) => ({ category, status, reason, retry, effect });
 /** The one write of a matrix row's first answer or retry, five fields and all. */
-function matrixWrite(summary: string, retry: boolean): Written {
+function matrixWrite(summary: string, retry: boolean, mode?: Mode): Written {
   const refuse = (value: object): Written => ({ kind: "refuse", value, active: 1 });
   switch (summary) {
     case "fresh": case "replay": return { kind: "commit", value: { value: 1 }, active: 1 };
-    // A fault of the store, a fence latch or a declared handler's untyped throw, all before the commit point.
+    // A write the fence refused before the commit point; one that landed unconfirmed is not worth an immediate retry.
+    case "unavailable/not_started": return refuse(fields("unavailable", 503, "database_unavailable", mode === "after" ? "none" : "retry", "not_started"));
+    // Any other fault of the store or a declared handler's untyped throw, all before the commit point.
     case "internal/not_started": return refuse(fields("internal", 500, "unexpected_failure", "none", "not_started"));
     case "unavailable/cleanup_unconfirmed": return refuse(fields("unavailable", 503, "finalization_unconfirmed", "inspect_first", "cleanup_unconfirmed"));
     // The first caller saw its own effect fail; a retry is told about the earlier attempt.
@@ -295,7 +297,7 @@ describe("mutationRelease through the real facade: decision Z", () => {
     const answer = await released(first, operation(kind, counters), operator);
     // Each first answer of the matrix is a refusal, written once inside the phase that established it.
     expect(answer.status).toBe("committed");
-    expect(answer.writes).toEqual([matrixWrite(row.first, false)]);
+    expect(answer.writes).toEqual([matrixWrite(row.first, false, row.mode)]);
     expect(answer.summary).toBe(row.first);
     expect(JSON.stringify(answer.writes)).not.toContain("secret");
     expect(injection.fired).toBe(row.mode === "before" ? 0 : 1);

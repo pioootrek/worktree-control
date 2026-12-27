@@ -77,7 +77,8 @@ export function createRemoteVerificationRuntime(config: RemoteVerificationConfig
   }
   const worker = workerConfig ? new RemoteVerificationWorker(workerConfig.workerId, store.remoteConnection, jobs, id => store.getTestRun(id),
     new SystemRemoteWorkerExecution(workerConfig.workerId, workerConfig.mappings, store, lifecycle, git, new ProjectTestCommandResolver(),
-      new SystemRemoteVerificationWorkspacePreparer(workerConfig.workspaceRoot, admission), workerConfig.workspaceRoot, recovery,
+      new SystemRemoteVerificationWorkspacePreparer(workerConfig.workspaceRoot, admission,
+        failure => logs.controller("remote_verification.worker_git_failed", { ...failure })), workerConfig.workspaceRoot, recovery,
       databasePath, failure => logFailure(logs, failure)),
     new HttpRemoteWorkerTransport(workerConfig.origin, workerConfig.workerId, credential, workerConfig.allowLoopbackHttpFixture), receipt => recovery.isReconciled(receipt), store.admission,
     undefined, event => {

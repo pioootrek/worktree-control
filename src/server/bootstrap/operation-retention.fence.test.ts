@@ -218,6 +218,57 @@ describe("a lost confirmation of a committed completion", () => {
   }, 30_000);
 });
 
+describe("a disk that was full while an attempt ended", () => {
+  /** From the write of `state` on, no witness can be written until `space` is called. */
+  function fill(target: Owner, canonical: string, state: IdempotencyRecord["state"]) {
+    const open = fs.openSync, put = target.idempotency.put.bind(target.idempotency);
+    let full = false;
+    const files = vi.spyOn(fs, "openSync").mockImplementation((path, ...rest) => {
+      if (full && String(path).startsWith(join(securityFenceRoot(canonical), ".journal-"))) throw Object.assign(new Error("fixture: no space"), { code: "ENOSPC" });
+      return open(path, ...rest);
+    });
+    const puts = vi.spyOn(target.idempotency, "put").mockImplementation((idempotencyKey, record) => { if (record.state === state) full = true; put(idempotencyKey, record); });
+    return { space: () => { files.mockRestore(); puts.mockRestore(); } };
+  }
+  const unavailable = { ok: false, error: { category: "unavailable", status: 503, reason: "database_unavailable", retry: "retry", effect: "not_started" } };
+
+  it("an attempt that never began gives its key back in the same process, and the key then runs once", async () => {
+    const { paths, world, alice } = scene();
+    // Past the commit point only: a declared handler starts before its commit is refused.
+    let effects = 0;
+    const { operation } = admittedWrite(world, { after: () => { effects++; } });
+    const target = await owner(paths, world), canonical = target.store.canonicalDatabasePath;
+    const disk = fill(target, canonical, "started");
+    const run = (n = 1) => target.runner.run(operation, alice.context, { n }, key("k-1"));
+    expect(await run()).toEqual(unavailable);
+    // Its reservation could not be removed. While the disk is full the key's next use says so, not that a request runs.
+    expect(rowOf(canonical, "k-1")).toMatchObject({ state: "reserved" });
+    expect(await run()).toEqual(unavailable);
+    expect(effects).toBe(0);
+    disk.space();
+    expect(await run()).toEqual(fresh(1));
+    expect(await run()).toEqual(replay(1));
+    expect(effects).toBe(1);
+    expect(rowOf(canonical, "k-1")).toMatchObject({ state: "completed" });
+  }, 30_000);
+
+  it("an attempt whose effect ran is reported as unknown in the same process, never run again", async () => {
+    const { paths, world, alice } = scene(), { operation, counts } = admittedWrite(world);
+    const target = await owner(paths, world), canonical = target.store.canonicalDatabasePath;
+    const disk = fill(target, canonical, "completed");
+    const run = () => target.runner.run(operation, alice.context, { n: 1 }, key("k-1"));
+    expect(await run()).toMatchObject({ ok: false, error: { reason: "finalization_unconfirmed" } });
+    expect(rowOf(canonical, "k-1")).toEqual({ state: "started", expires_at: null });
+    disk.space();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await run()).toMatchObject({ ok: false, error: { category: "outcome_unknown", reason: "previous_attempt_outcome_unknown" } });
+    }
+    expect(counts.runs).toBe(1);
+    // The record the restart's repair would have left.
+    expect(rowOf(canonical, "k-1")).toEqual({ state: "unknown", expires_at: world.clock.now + OPERATION_IDEMPOTENCY_LIMITS.horizonMs });
+  }, 30_000);
+});
+
 describe("an earlier image of the same file after an acknowledged key", () => {
   it.each(["main file", "main file and WAL"] as const)("refuses at every opening when the %s is put back", async image => {
     const { paths, world, alice } = scene();
@@ -276,7 +327,7 @@ describe("incomplete started evidence", () => {
     const stored = writes(first, published);
     armAt(first, "started", published, "confirmed");
     const { operation, counts } = admittedWrite(world);
-    expect(summary(await first.runner.run(operation, alice.context, { n: 1 }, key("k-1")))).toBe("internal/unexpected_failure/not_started");
+    expect(summary(await first.runner.run(operation, alice.context, { n: 1 }, key("k-1")))).toBe("unavailable/database_unavailable/not_started");
     // A declared commit point writes `started` from inside the handler: the handler ran, its commit() failed.
     expect(counts.runs).toBe(1);
     // The owner's release of its attempt meets the latch.

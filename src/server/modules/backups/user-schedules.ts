@@ -1,4 +1,4 @@
-import { admitWithRetry, databaseAdmissionFailure } from "@/server/database-admission";
+import { admitWithRetry, databaseFailure } from "@/server/database-admission";
 import { randomUUID } from "node:crypto";
 import { existsSync, linkSync, lstatSync, rmSync, statfsSync } from "node:fs";
 import { join } from "node:path";
@@ -160,9 +160,9 @@ export class UserSchedules {
   assertRecovery(): void { this.admission(); }
 
   start(): void { if (this.policy.enabled && !this.closed) this.scheduledTick(); }
-  /** Timer work: every tick is its own admitted phase; contention waits for the next second instead of breaking schedules. */
+  /** Timer work: every tick is its own admitted phase; contention, and a database that is out of use for now, wait for the next second instead of breaking schedules. */
   private scheduledTick(): void {
-    void this.backups.admission.detached(() => this.tick()).catch(error => { if (!databaseAdmissionFailure(error)?.retryable) this.broken = true; }).finally(() => this.arm());
+    void this.backups.admission.detached(() => this.tick()).catch(error => { if (!databaseFailure(error)?.retryable) this.broken = true; }).finally(() => this.arm());
   }
   tick(): void {
     if (!this.policy.enabled || this.busy) return;

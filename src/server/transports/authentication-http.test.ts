@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { AuthenticationProviderError, type AuthenticationProviderRuntime, type BrowserRelease } from "@/server/modules/authentication";
 import { directAdmission } from "@/server/database-admission";
+import { SecurityFenceError } from "@/server/infrastructure/sqlite/security-fence";
 import { describe, expect, it, vi } from "vitest";
 import { approvedAuthenticationCookies, AuthenticationHttp } from "./authentication-http";
 import { BoundaryError, COOKIE_POLICY, parseStrictJson, readBoundedBody, requestCookies, validateTransportLimits } from "./authentication-http-boundary";
@@ -90,6 +91,18 @@ describe("authentication request lifetime and socket peer", () => {
     expect(response.status).toBe(503);
     expect(response.body).toMatchObject({ code: "database_unavailable" });
     expect(JSON.stringify(response.body)).not.toContain("private configuration detail");
+    expect(f.browser).not.toHaveBeenCalled();
+    response.emit("finish");
+  });
+
+  it.each([
+    [new SecurityFenceError("security_fence_pending"), "1"],
+    [new SecurityFenceError("security_fence_recovery_required"), undefined],
+    [Object.assign(new Error("private storage detail"), { code: "SQLITE_CORRUPT" }), undefined],
+  ])("reports storage out of use as an unavailable database, to be asked again only if waiting helps: %s", async (error, retryAfter) => {
+    const f = adapter(() => { throw error; }), response = outgoing();
+    await f.value.handle(incoming("127.0.0.1") as never, response as never);
+    expect([response.status, response.body, response.headers.get("retry-after")]).toEqual([503, { code: "database_unavailable" }, retryAfter]);
     expect(f.browser).not.toHaveBeenCalled();
     response.emit("finish");
   });

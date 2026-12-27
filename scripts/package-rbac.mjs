@@ -4129,9 +4129,9 @@ async function preparedRecoveryAcceptance({ agentToken }) {
     // The runner reports the lost acknowledgement of its completion as unavailable/finalization_unconfirmed when its
     // release decision can still read (operation-retention.fence.test.ts resolves the project in memory). Here the
     // release re-reads the project through the installed store, which the failed confirmation latched, so that read
-    // fails first: internal/project_read_failed, classified with the observed effect (cleanup_unconfirmed) and hence
+    // fails first: unavailable/database_unavailable, classified with the observed effect (cleanup_unconfirmed) and hence
     // inspect_first. Either answer tells the caller that the effect may have happened and must be inspected first.
-    assert.deepEqual(uncertain, { status: 500, body: { error: { category: "internal", status: 500, reason: "project_read_failed", retry: "inspect_first", effect: "cleanup_unconfirmed" } } },
+    assert.deepEqual(uncertain, { status: 503, body: { error: { category: "unavailable", status: 503, reason: "database_unavailable", retry: "inspect_first", effect: "cleanup_unconfirmed" } } },
       "The first answer is uncertain: the effect may have committed and must be inspected before a retry.");
     assert.deepEqual(await faultEvidence(evidence), [{ fault, trigger: "temp" }, { fault, armed: true }, { fault, publication: "confirmed", renamed: false }],
       "The TEMP trigger observed this key's completion once and the confirmation's publication failed once.");
@@ -4148,8 +4148,8 @@ async function preparedRecoveryAcceptance({ agentToken }) {
     const witnessBytes = await readFile(witnessFile());
     retainedRecord = idempotencyRecords(key);
     const latched = await write(body, key);
-    // The latched owner cannot read the record either; the refusal is the generic one, before any effect.
-    assert.deepEqual(latched, { status: 500, body: { error: { category: "internal", status: 500, reason: "unexpected_failure", retry: "none", effect: null } } },
+    // The latched owner cannot read the record either; the refusal says that the database is unavailable, before any effect.
+    assert.deepEqual(latched, { status: 503, body: { error: { category: "unavailable", status: 503, reason: "database_unavailable", retry: "retry", effect: null } } },
       "The latched owner refuses the same request.");
     assert.deepEqual(threads(body.title), [threadId], "No second effect."); assert.deepEqual(records(key), ["completed"]);
     assert.deepEqual(threadProvenance(body.title), committedAuthor, "The latched retry added no thread or history entry.");

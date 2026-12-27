@@ -3,6 +3,7 @@
 import { beginTabCoordination, endTabCoordination } from "@/features/coordination/tab-coordination";
 import { endInstallationDraftSession } from "@/features/knowledge/installation-draft-session";
 import { describeSession, ProjectReadError, type SessionDescription } from "@/features/projects/project-reads-client";
+import { START_RETRY_MS } from "@/lib/retry";
 import { readStoredValue, removeStoredValue, writeStoredValue } from "@/lib/browser-storage";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { installationCredential, OPEN_ACCESS } from "./installation-session";
@@ -32,8 +33,11 @@ interface InstallationSessionState {
    * and guards the dialogs of one session with it.
    */
   generation: number;
-  /** Why the sign-in form is shown; null with a session, and until the first probe decided. */
-  accessRequired: "missing" | "invalid" | null;
+  /**
+   * Why the sign-in form is shown; null with a session, and until the first probe decided. `unavailable`: the
+   * installation could not say whether it asks for a credential, and is asked again by itself.
+   */
+  accessRequired: "missing" | "invalid" | "unavailable" | null;
 }
 
 /**
@@ -119,6 +123,25 @@ export function useInstallationSession() {
 
   useEffect(() => {
     const probe = new AbortController();
+    let timer: number | undefined;
+    // Open mode accepts a request without any credential; any other mode asks for a token.
+    const look = () => {
+      const started = generation.current;
+      // An obsolete probe decides nothing: an unmount replaced it, or a token was typed meanwhile.
+      const obsolete = () => probe.signal.aborted || generation.current !== started;
+      void describeSession({ kind: "open" }, probe.signal).then((described) => {
+        // The open-mode session of this tab continues.
+        if (!obsolete()) start(OPEN_ACCESS, false, described);
+      }).catch((cause: unknown) => {
+        if (obsolete()) return;
+        // A current 401: the installation asks for a credential, so the session this tab kept has ended.
+        // Any other failure keeps drafts and stored credentials; the sign-in form does not offer them.
+        const refused = cause instanceof ProjectReadError && cause.status === 401;
+        if (refused) discardKept();
+        setState(current => ({ ...current, accessRequired: refused ? "missing" : "unavailable" }));
+        if (!refused) timer = window.setTimeout(() => { if (!obsolete()) look(); }, START_RETRY_MS);
+      });
+    };
     const bootstrap = window.setTimeout(() => {
       const fragment = new URLSearchParams(window.location.hash.slice(1));
       const linkedToken = fragment.get("token");
@@ -142,21 +165,11 @@ export function useInstallationSession() {
         start(token, true);
         return;
       }
-      // Open mode accepts a request without any credential; any other mode asks for a token.
-      void describeSession({ kind: "open" }, probe.signal).then((described) => {
-        // The open-mode session of this tab continues.
-        if (!probe.signal.aborted) start(OPEN_ACCESS, false, described);
-      }).catch((cause: unknown) => {
-        // An obsolete probe (an unmount replaced it) decides nothing.
-        if (probe.signal.aborted) return;
-        // A current 401: the installation asks for a credential, so the session this tab kept has ended.
-        // Any other failure keeps drafts and stored credentials; the sign-in form does not offer them.
-        if (cause instanceof ProjectReadError && cause.status === 401) discardKept();
-        setState(current => ({ ...current, accessRequired: "missing" }));
-      });
+      look();
     }, 0);
     return () => {
       window.clearTimeout(bootstrap);
+      window.clearTimeout(timer);
       probe.abort();
     };
   }, [discardKept, start]);

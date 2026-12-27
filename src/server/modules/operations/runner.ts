@@ -1,5 +1,5 @@
 import { createHmac, randomUUID } from "node:crypto";
-import { idleWithCompletion, type DatabaseAdmission } from "@/server/database-admission";
+import { databaseUnavailable, idleWithCompletion, type DatabaseAdmission } from "@/server/database-admission";
 import { configurationMutationIds } from "@/shared/contracts/configuration-operations";
 import { projectTransferIds } from "@/shared/contracts/project-transfer";
 import type { EffectState, ListenerKind, ProjectId, PublicOperationError } from "@/shared/contracts/operations";
@@ -86,7 +86,9 @@ export interface IdempotencyRecord {
  * (a malformed record is `internal`/`invalid_idempotency_record`). The SQLite
  * adapter (`adapters/sqlite-idempotency.ts`, D1b) bounds retention and, at each
  * controller start, deletes `reserved` records (their effect never began) and
- * turns `started` records into `unknown`. A typed error a call throws keeps its
+ * turns `started` records into `unknown`. The runner does the same, at the
+ * next use of the key, for an attempt of its own that ended while the storage
+ * was unusable. A typed error a call throws keeps its
  * category and reason: a full store refuses a reservation as
  * `busy`/`idempotency_capacity` with effect `not_started`.
  */
@@ -522,11 +524,11 @@ function readDelivery(options: object, eligible: () => boolean, connected: () =>
 /**
  * Whether a refusal is the operation's own, so it may be staged or written:
  * neither a refusal of this call's release policy (by identity) nor a refused
- * database admission. Never throws.
+ * database admission or an unavailable database. Never throws.
  */
 function operationRefusal(delivery: ReadDelivery, error: unknown): boolean {
   if (typeof error === "object" && error !== null && delivery.policy.has(error)) return false;
-  return !admissionFailureOf(error);
+  return !admissionFailureOf(error) && !databaseUnavailable(error);
 }
 
 /** Whether an admitted phase is still running synchronously; `authorizePrincipal` works only then. */
@@ -869,6 +871,10 @@ function effectPlan(effect: unknown): EffectPlan {
   return { mode, commitPoint: commitPoint ?? "entry", run: (input, scope) => (run as (i: unknown, s: PhaseScope) => unknown).call(effect, input, scope) };
 }
 
+/** The last write of an attempt's record: its reservation removed, or its outcome recorded as `unknown`. */
+type OwedWrite = "release" | "unknown";
+const MAX_OWED_WRITES = 1_024;
+
 /** Validated copy of a record read back from the store; `null` for none. Throws `internal` when malformed. */
 function readRecord(value: unknown): IdempotencyRecord | null {
   if (value === null || value === undefined) return null;
@@ -921,6 +927,12 @@ export class OperationRunner {
   readonly #waiters = new Map<string, number>();
   /** Shared by every `streamRelease`: one of them at a time asks for an event's admission. */
   readonly #eventTurns = new Turnstile();
+  /**
+   * Attempts of this runner that have ended while the storage could not take the last write of their record, and which
+   * write that was. Only the attempt itself adds one, after everything it does is over, so its live record belongs to
+   * no running work. `lookup` makes the write up at the next use of the key; a restart's repair does the same for the rest.
+   */
+  readonly #owed = new Map<string, OwedWrite>();
 
   constructor(private readonly runtime: OperationRuntime) {
     const key: unknown = runtime.fingerprintKey;
@@ -929,6 +941,31 @@ export class OperationRunner {
   }
 
   private get deadline(): number { return this.runtime.completionDeadlineMs ?? 60_000; }
+
+  /** Remembers the write an ended attempt owes. Past the bound the oldest is left to the next start's repair. */
+  private owe(attempt: string, write: OwedWrite): void {
+    if (this.#owed.size >= MAX_OWED_WRITES) this.#owed.delete(this.#owed.keys().next().value!);
+    this.#owed.set(attempt, write);
+  }
+
+  /**
+   * The record of a key as its ended attempt would have left it. A live record (`reserved` or `started`) whose own
+   * attempt owes a write counts as what a restart would make of it: a `reserved` one as removed (`null`), a `started`
+   * one as `unknown` on the resources it holds. A `reserved` one whose effect may have begun after all (a handler that
+   * went on past its refused commit point) is `unknown` as well. With `settle` that write is made first, in this same admitted phase; if it fails, the
+   * request fails with it and nothing is reserved. Any other record is returned as it is stored.
+   */
+  private lookup(store: IdempotencyStore, key: IdempotencyKey, settle: boolean): IdempotencyRecord | null {
+    const record = readRecord(synchronous(store.get({ ...key }), "idempotency_store_not_synchronous"));
+    const owed = record && (record.state === "reserved" || record.state === "started") ? this.#owed.get(record.attempt) : undefined;
+    if (!record || !owed) return record;
+    const left: IdempotencyRecord | null = owed === "release" && record.state === "reserved" ? null : { ...record, state: "unknown" };
+    if (settle) {
+      synchronous(left ? store.put({ ...key }, left) : store.release({ ...key }, record.attempt), "idempotency_store_not_synchronous");
+      this.#owed.delete(record.attempt);
+    }
+    return left;
+  }
 
   /**
    * Keyed digest of an operation's canonical input. The canonical text itself
@@ -1432,8 +1469,7 @@ export class OperationRunner {
     const store = this.runtime.idempotency;
     // As the upload itself: without a store or a fingerprint key no keyed upload exists or can be retried.
     if (!store || !this.#fingerprintKey) throw new OperationError("unavailable", "idempotency_unavailable");
-    const lookup: IdempotencyKey = { operationId: ATTACHMENT_UPLOAD, principal: principalKey(phase.authority), idempotencyKey: key };
-    const record = readRecord(synchronous(store.get({ ...lookup }), "idempotency_store_not_synchronous"));
+    const record = this.lookup(store, { operationId: ATTACHMENT_UPLOAD, principal: principalKey(phase.authority), idempotencyKey: key }, false);
     if (!record) return null;
     // Historical authority first: a caller who lost what the attempt was authorized against learns nothing about it.
     this.decided(phase, gate.requirement, record.resources);
@@ -1927,6 +1963,8 @@ export class OperationRunner {
        * the reservation back (confirmed or not), so `finally` never repeats it.
        */
       givenBack: boolean;
+      /** The last write of this attempt's record that the storage could not take; see `#owed`. */
+      owed?: OwedWrite;
       /** Resources of the phase that admitted the effect (its commit point). */
       resources?: ResolvedResources;
       /** Results the handler reported for its declared transition slots. */
@@ -1975,8 +2013,10 @@ export class OperationRunner {
       const reservation = state.reservation;
       if (!reservation || state.effect !== "not_started" || state.final !== "pending" || state.givenBack) return;
       state.givenBack = true;
-      try { synchronous(reservation.store.release({ ...reservation.key }, reservation.attempt), "idempotency_store_not_synchronous"); } catch {
-        // Unconfirmed: the record may stay `reserved` until the next start's repair; no immediate retry is promised.
+      try { synchronous(reservation.store.release({ ...reservation.key }, reservation.attempt), "idempotency_store_not_synchronous"); } catch (error) {
+        // Unconfirmed: no immediate retry is promised. After a storage fault the next use of the key gives it back;
+        // any other failed release leaves the record `reserved` until the next start's repair.
+        if (databaseUnavailable(error)) state.owed = "release";
       }
     };
     /**
@@ -2001,7 +2041,7 @@ export class OperationRunner {
           // another binding or another session under the same key is an idempotency conflict.
           const bound = this.boundPrint(operation.id, print, gate, prepared.authority);
           const key: IdempotencyKey = Object.freeze({ operationId: operation.id, principal: principalKey(prepared.authority), idempotencyKey });
-          const lookup = () => readRecord(synchronous(store.get({ ...key }), "idempotency_store_not_synchronous"));
+          const lookup = () => this.lookup(store, key, true);
           const existing = (record: IdempotencyRecord, replay: () => P): never | P => {
             if (record.fingerprint !== bound) throw new OperationError("conflict", "idempotency_conflict");
             if (record.state === "completed") return replay();
@@ -2577,8 +2617,9 @@ export class OperationRunner {
             }
             if (failed) throw new OperationError("unavailable", "finalization_unconfirmed", { effect: "cleanup_unconfirmed" });
           });
-        } catch {
+        } catch (error) {
           if (state.effect === "committed") state.effect = "cleanup_unconfirmed";
+          if (state.final === "unconfirmed" && databaseUnavailable(error)) state.owed = "unknown";
         }
       }
       releaseLease();
@@ -2643,10 +2684,14 @@ export class OperationRunner {
               await this.complete(() => { synchronous(reservation.store.put({ ...reservation.key }, finalRecord("unknown", resources)), "idempotency_store_not_synchronous"); });
             }
           }
-        } catch {
-          // The record stays as it was (`reserved` or `started`); later requests see `request_in_progress` until the adapter clears it.
+        } catch (error) {
+          // The record stays as it was (`reserved` or `started`). After a storage fault the next use of the key settles it;
+          // otherwise later requests see `request_in_progress` until the adapter clears it.
+          if (databaseUnavailable(error)) state.owed = state.effect === "not_started" ? "release" : "unknown";
         }
       }
+      // Last of all: from here nothing of this attempt runs any more.
+      if (reservation && state.owed) this.owe(reservation.attempt, state.owed);
     }
   }
 

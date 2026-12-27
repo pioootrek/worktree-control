@@ -178,7 +178,7 @@ export class SystemRemoteWorkerExecution implements RemoteWorkerExecution {
             try {
               // Fetch/checkout is long and SQL-free: wait for it without holding database admission.
               workspace = await idleOwned(async () => {
-                const prepared = await this.preparer.prepare({ requestId: assignment.attemptId, repositoryPath: cache, sourceRemote: mapping.sourceRemote, commitSha: assignment.commitSha, preparation: context!, environment: environment.environment });
+                const prepared = await this.preparer.prepare({ requestId: assignment.attemptId, projectId: assignment.projectId, repositoryPath: cache, sourceRemote: mapping.sourceRemote, commitSha: assignment.commitSha, preparation: context!, environment: environment.environment });
                 // idle() may fail while re-admitting us after checkout succeeded.
                 // Retain cleanup ownership before that boundary can lose the result.
                 workspace = prepared;

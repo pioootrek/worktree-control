@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useI18n } from "@/i18n/provider";
 
-export function AccessTokenForm({ invalid, onSubmit }: { invalid: boolean; onSubmit: (token: string) => void }) {
+export function AccessTokenForm({ problem, onSubmit }: { problem: "invalid" | "unavailable" | null; onSubmit: (token: string) => void }) {
   const { t } = useI18n();
   const [value, setValue] = useState("");
   return <form className="space-y-4" onSubmit={event => {
@@ -17,7 +17,7 @@ export function AccessTokenForm({ invalid, onSubmit }: { invalid: boolean; onSub
   }}>
     <h1 className="text-lg font-semibold">{t("access.title")}</h1>
     <p className="text-sm text-muted-foreground">{t("access.help")}</p>
-    {invalid && <Alert variant="destructive"><AlertDescription>{t("access.invalid")}</AlertDescription></Alert>}
+    {problem && <Alert variant="destructive"><AlertDescription>{t(`access.${problem}`)}</AlertDescription></Alert>}
     <Label htmlFor="access-token">{t("access.token")}</Label>
     <Input id="access-token" type="password" value={value} onChange={event => setValue(event.target.value)} required autoComplete="off" autoFocus />
     <Button type="submit">{t("access.submit")}</Button>

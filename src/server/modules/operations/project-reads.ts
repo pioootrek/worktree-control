@@ -9,7 +9,7 @@ import type { ProjectWorker } from "@/shared/contracts/remote-results";
 import { RUNTIME_LOGS_MAX_BYTES } from "@/shared/contracts/system-results";
 import { boundedLogs } from "../status";
 import { copySession, type CoordinationSessionRef } from "./coordination-binding";
-import { OperationError } from "./errors";
+import { OperationError, portFailure } from "./errors";
 import type { QueryOperation, ReadOperation } from "./operation";
 import type { PhaseScope } from "./operation";
 import { pick, type ReleaseContext } from "./release";
@@ -149,7 +149,7 @@ const tryId = <T>(make: (value: unknown) => T, value: unknown): T | undefined =>
 /** A synchronous port answer; a throw or thenable is `internal`/`reason`. */
 function port<T>(call: () => T, reason: string): T {
   let value: T;
-  try { value = call(); } catch { throw corrupt(reason); }
+  try { value = call(); } catch (error) { throw portFailure(error, reason); }
   if (isThenable(value)) { absorb(value); throw corrupt(reason); }
   return value;
 }

@@ -376,6 +376,17 @@ describe("restarts and restores", () => {
     expect(readFileSync(f.path).equals(before)).toBe(true);
     f.restart(); expect(f.update(id, {}, 1).version).toBe(2);
   });
+  it("goes on by itself after ticks the database refused for now, and stops when it needs a recovery", async () => {
+    const f = fixture(); f.create(); vi.useFakeTimers();
+    try {
+      const admission = f.backups.admission, refusals: unknown[] = [];
+      Object.defineProperty(f.backups, "admission", { value: { ...admission, detached: async (operation: () => unknown) => { if (refusals.length) throw refusals.shift(); return operation(); } } });
+      const ticked = async (...errors: unknown[]) => { refusals.push(...errors); await vi.advanceTimersByTimeAsync(1000 * errors.length); expect(refusals).toEqual([]); return f.schedules.busy; };
+      f.schedules.start(); await vi.advanceTimersByTimeAsync(0);
+      expect(await ticked(...["security_fence_pending", "SQLITE_FULL"].map(code => Object.assign(new Error(code), { code })))).toBe(false);
+      expect(await ticked(Object.assign(new Error("fence"), { code: "security_fence_recovery_required" }))).toBe(true);
+    } finally { vi.useRealTimers(); }
+  });
   it("tells why an enabled schedule exports nothing when the policy no longer allows it", async () => {
     const f = fixture(), { id } = f.create();
     f.restart({}, { minIntervalSeconds: 3600 });

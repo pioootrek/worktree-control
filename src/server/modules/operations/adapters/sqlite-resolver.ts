@@ -3,7 +3,7 @@ import { projectId, registrationId, type ProjectId } from "@/shared/contracts/op
 import { parseTestRunInput, type TestRunInput } from "@/shared/contracts/test-run-operations";
 import { claimInstanceAddress } from "../claim-address";
 import { copySession, type CoordinationSessionRef } from "../coordination-binding";
-import { OperationError } from "../errors";
+import { OperationError, portFailure } from "../errors";
 import { knowledgeRecordAddress, type KnowledgeRecordRefKind } from "../knowledge-record";
 import { canonicalJson } from "../release";
 import type { ResolvedResource, ResourceRef } from "../requirements";
@@ -140,7 +140,7 @@ function own(source: object, key: string): unknown {
 /** A synchronous reader answer; a throw or a thenable (absorbed) is `internal`/`reason`. */
 function read<T>(lookup: () => T, reason: string): T {
   let answer: T;
-  try { answer = lookup(); } catch { throw new OperationError("internal", reason); }
+  try { answer = lookup(); } catch (error) { throw portFailure(error, reason); }
   if (isThenable(answer)) { absorb(answer); throw new OperationError("internal", "resolver_not_synchronous"); }
   return answer;
 }

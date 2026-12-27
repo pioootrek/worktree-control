@@ -10,7 +10,7 @@ import {
 import { AuthenticationHttp } from "../transports/authentication-http";
 import type { ProviderSessionAuthority } from "../modules/identity";
 import type { SqliteStateStore } from "../sqlite-store";
-import { databaseAdmissionFailure } from "../database-admission";
+import { databaseAdmissionFailure, databaseFailure, databaseUnavailable } from "../database-admission";
 import { assertAccountProviderTarget, OperationError, type AccountProviderHooks, type AccountProviderPort } from "../modules/operations";
 import type { LocalAdministrationHooks } from "../modules/authentication";
 import type { AccountEnrollInput, AccountRecoverInput } from "../../shared/contracts/operations";
@@ -61,7 +61,11 @@ export function createControllerOperationEligibility(input: {
         Promise.resolve(runtime).catch(() => undefined); return false;
       }
       return synchronousBoolean(runtime?.isSessionAuthorityEligible()) === true;
-    } catch { return false; }
+    } catch (error) {
+      // A database that cannot answer refuses nobody's session: the caller reports the database.
+      if (databaseUnavailable(error)) throw error;
+      return false;
+    }
   };
   return Object.freeze({ controllerEligible, providerSessionEligible, guard });
 }
@@ -81,6 +85,8 @@ export function accountProviderFailure(error: unknown, signal?: AbortSignal): un
   if (error instanceof OperationError) return error;
   const cancelled = () => new OperationError("unavailable", "request_cancelled", { retry: "retry" });
   const providerUnavailable = () => new OperationError("unavailable", "provider_unavailable");
+  // The security fence's refusal is a provider error by type, but it is the database's state.
+  if (databaseUnavailable(error) && (error as { committed?: unknown }).committed !== true) return signal?.aborted ? cancelled() : error;
   if (error instanceof AuthenticationProviderError) {
     if (error.committed) return new OperationError("internal", "provider_outcome_unconfirmed");
     switch (error.code) {
@@ -226,7 +232,7 @@ export function createControllerAuthentication(d: ControllerAuthenticationOption
           const settled = Promise.all([resolution.settled, delivery]).then(() => undefined);
           settled.catch(() => undefined);
           return { result, settled };
-        } catch (error) { return databaseAdmissionFailure(error) ? failed(error) : refused(); }
+        } catch (error) { return databaseFailure(error) ? failed(error) : refused(); }
       };
       let checked: ProviderSessionEligibility;
       try { checked = providerSessionEligibility(); } catch (error) { return failed(error); }

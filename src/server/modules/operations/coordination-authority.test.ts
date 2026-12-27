@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import type { AuthenticationMode } from "@/shared/contracts/operations";
+import { SecurityFenceError } from "@/server/infrastructure/sqlite/security-fence";
 import {
   createListenerBoundary, currentAuthority, currentAuthorityWithCredential, isListenerClosure, matchesCoordinationPurpose,
   mintOfflineContext, type AuthenticationContext,
@@ -250,6 +251,17 @@ describe("the presentation boundary", () => {
       const { secret } = w.issue();
       change(w);
       expect(failure(() => w.mcp({ kind: "active", secret }))).toBe("unauthenticated:coordination_unavailable");
+    }
+  });
+
+  it("does not call a session unusable when the database cannot answer: the same session goes on afterwards", () => {
+    for (const port of ["read", "policy"] as const) {
+      const w = world(), { secret } = w.issue();
+      const answers = w.store[port];
+      w.store[port] = () => { throw new SecurityFenceError("security_fence_pending"); };
+      expect(failure(() => w.mcp({ kind: "active", secret })), port).toBe("unavailable:database_unavailable");
+      w.store[port] = answers as never;
+      expect(failure(() => w.mcp({ kind: "active", secret })), port).toBe("ok");
     }
   });
 });

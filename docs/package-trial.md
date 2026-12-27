@@ -89,8 +89,8 @@ worktree-control doctor
 
 The `chmod` matters when your umask is `002`, as on Ubuntu. The controller
 refuses a data or state directory below one that group or others can write to,
-with `Unsafe data path or permissions`; the message does not name the directory.
-If it still refuses, check `~/.local/share` and `~/.local/state` too.
+with `Unsafe data path or permissions` and the name of that directory. Remove the
+permission with `chmod go-w` and try again.
 
 Persist the `PATH` addition in the startup file for your shell. Installation
 resolves production dependencies at that time; the tarball checksum does not

@@ -165,7 +165,9 @@ and both are reported rather than hidden:
   any effect began is not reported.
 - A reservation whose own removal fails stays `reserved`. A record whose
   final write and its repair both fail stays `started`, and later requests
-  see `request_in_progress` until the store adapter clears it. If a
+  see `request_in_progress` until the store adapter clears it. When the
+  storage was unusable at that moment, the runner settles the record itself at
+  the next use of the key (see [Idempotency](#idempotency)). If a
   `completed` write landed before the store reported its failure, the record
   stays `completed` (see [Idempotency](#idempotency) and
   [Obligations of later slices](#obligations-of-later-slices)).
@@ -750,7 +752,8 @@ body read also returns retryable `unavailable` / `request_cancelled` (503,
 `Retry-After: 1`); examined input refusals keep their reasons. A session resolution
 that the provider itself rejects (a failed plugin, an unavailable or disposed
 provider) is retryable `unavailable` / `provider_session_unavailable`, never
-`internal`. Storage faults retain `unavailable` / `database_unavailable`. The default ten-second deadline
+`internal`. Storage faults retain `unavailable` / `database_unavailable`, retryable unless only a
+recovery or a repair of the installation ends them. The default ten-second deadline
 aborts provider resolution and admission and answers retryable
 `unavailable` / `request_timed_out` when that timer causes a caught refusal.
 A runner clock deadline refusal is `release_timed_out`.
@@ -3125,7 +3128,8 @@ admits only these keys.
   read port is `internal` (`claim_read_failed`, `claim_slot_read_failed` or
   `project_read_failed`) with effect `not_started`. This includes a clock
   reversal caught while resolving the slot or the claim. In that case the
-  write never starts. Acquire and renew build
+  write never starts. Storage that cannot be used is
+  `unavailable`/`database_unavailable` instead. Acquire and renew build
   and decode their receipt before the commit point. A receipt that the
   decoder refuses is `internal`/`invalid_claim_receipt`. Renew refuses a stored claim the contract cannot express as
   `internal`/`invalid_stored_claim`. The SQLite store repeats
@@ -4006,6 +4010,19 @@ when the `reserved` or `started` write threw after committing. A successful
 release allows a fresh retry. A live reservation still visible to a healthy
 store yields `request_in_progress`. A latched fence blocks access until
 recovery.
+
+A storage fault (a latched fence, a full disk) can refuse the last write of an
+attempt's record. The runner then remembers in memory, after everything the
+attempt does is over, that the attempt still owes this write. The next request
+with the same key makes it up inside its own admitted phase, before it reads the
+record, with the outcome of a restart: a `reserved` record is deleted and the
+request runs fresh; a `started` one becomes `unknown` on its stored resources
+and the effect never runs again. A `reserved` record becomes `unknown` too when
+its handler may have written something after a refused commit point. If this
+write fails as well, the request gets `unavailable`/`database_unavailable` and
+reserves nothing. A record that landed as `completed` or `unknown` is left
+alone. The runner remembers at most 1024 attempts; a record it no longer
+remembers, and a record left by any other failure, wait for the next start.
 
 Decision Z. The completion callback owns the final record of an attempt that
 crossed its commit point. If its write throws or returns a thenable, the same

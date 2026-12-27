@@ -1,10 +1,17 @@
 import { z } from "zod";
+import { databaseUnavailable } from "@/server/database-admission";
 import { absorb, isThenable } from "../synchronous";
 
 /** A synchronous reader or clock answer only. Callers guard throws as well. */
 export function settled<T>(value: T): T | null {
   if (isThenable(value)) { absorb(value); return null; }
   return value;
+}
+
+/** A verifier's answer to a throw: no credential, unless the database could not answer at all. Then nothing is known about it, and the throw passes. */
+export function noAnswer(error: unknown): null {
+  if (databaseUnavailable(error)) throw error;
+  return null;
 }
 
 export const isText = (value: unknown): value is string => typeof value === "string" && value.length > 0;

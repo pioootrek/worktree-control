@@ -512,6 +512,29 @@ const endedMarkers = (access: "open" | "installation") => ({
   ...keptMarkers,
 });
 
+for (const [next, answer] of [["opens", null], ["asks for the token", "refused"]] as const) {
+  test(`a dashboard opened while the installation cannot answer says so, then ${next} by itself`, async ({ page }) => {
+    const data = dashboardFixture();
+    data.listen = "0.0.0.0:47831";
+    let describe: "unavailable" | "refused" | null = "unavailable";
+    const f = await mountDashboard(page, data, { openMode: true, openWithToken: false });
+    await page.route("**/api/operations/session.describe", route => {
+      if (describe === "unavailable") return route.fulfill(unavailable());
+      if (describe === "refused") return route.fulfill(unauthenticated("credential_required"));
+      return route.fallback();
+    });
+    await page.reload();
+    const notice = page.getByText(translate("en", "access.unavailable"));
+    await expect(notice).toBeVisible();
+    describe = answer;
+    // Nothing is clicked or reloaded: the page asks again after five seconds.
+    await expect(notice).toHaveCount(0, { timeout: 15_000 });
+    if (answer === null) await expect(page.getByText(OPEN_BANNER)).toBeVisible();
+    else await expect(page.getByRole("heading", { name: SIGN_IN })).toBeVisible();
+    expect(f.errors).toEqual([]);
+  });
+}
+
 test("an open reload keeps the session through a 503 and ends it on a 401, and a later open reload restores nothing", async ({ page }) => {
   const data = dashboardFixture();
   data.listen = "0.0.0.0:47831";

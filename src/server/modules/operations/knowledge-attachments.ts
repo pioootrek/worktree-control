@@ -7,7 +7,7 @@ import {
 } from "@/shared/contracts/knowledge-attachment-operations";
 import { projectId as contractProjectId, type ListenerKind, type ProjectId, type ProjectPermission } from "@/shared/contracts/operations";
 import { trustedAuthor, verifyAuthorRow } from "./author";
-import { OperationError } from "./errors";
+import { OperationError, portFailure } from "./errors";
 import { attachmentPublicKeys, projectAttachmentResult } from "./knowledge-attachment-projection";
 import { KNOWLEDGE_RECORD_KINDS, knowledgeRecordRef, type KnowledgeRecordRefKind } from "./knowledge-record";
 import type { AdmittedCommitScope, AnyOperation, MutationOperation, PhaseScope, ReadOperation } from "./operation";
@@ -141,7 +141,7 @@ const isRecordObject = (value: unknown): value is object => typeof value === "ob
 /** A synchronous port answer; a throw or thenable is `internal`/`reason`. */
 function port<T>(call: () => T, reason: string): T {
   let value: T;
-  try { value = call(); } catch { throw corrupt(reason); }
+  try { value = call(); } catch (error) { throw portFailure(error, reason); }
   if (isThenable(value)) { absorb(value); throw corrupt(reason); }
   return value;
 }

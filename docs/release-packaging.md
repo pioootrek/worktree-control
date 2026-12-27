@@ -305,9 +305,10 @@ would mask a missing trigger.
 
 The fixture fails one confirmation rename. The controller blocks further
 database access, including the project check before releasing the answer.
-The first caller receives HTTP 500 with reason `project_read_failed`,
+The first caller receives HTTP 503 with reason `database_unavailable`,
 effect `cleanup_unconfirmed` and retry `inspect_first`. A second attempt on
-the blocked controller returns `unexpected_failure` and changes nothing.
+the blocked controller returns `database_unavailable` with no effect and
+retry `retry`, and changes nothing.
 Two offline inspections leave the prepared witness intact. The installed
 controller then starts without the fixture, confirms the committed checkpoint
 and retains authority. The same operator, key and input return the original

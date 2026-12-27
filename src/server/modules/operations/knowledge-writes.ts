@@ -1,6 +1,6 @@
 import { projectId, type KnowledgeCreateThreadResult, type KnowledgeThreadDto, type ProjectId } from "@/shared/contracts/operations";
 import { trustedAuthor, verifyAuthorRow } from "./author";
-import { OperationError } from "./errors";
+import { OperationError, portFailure } from "./errors";
 import type { AdmittedCommitScope, MutationOperation } from "./operation";
 import { pick } from "./release";
 import { allOf, onProject } from "./requirements";
@@ -78,7 +78,7 @@ const own = (source: unknown, key: string): unknown => {
 /** A synchronous port answer; a throw or thenable is `internal`/`reason`. */
 function port<T>(call: () => T, reason: string): T {
   let value: T;
-  try { value = call(); } catch { throw corrupt(reason); }
+  try { value = call(); } catch (error) { throw portFailure(error, reason); }
   if (isThenable(value)) { absorb(value); throw corrupt(reason); }
   return value;
 }

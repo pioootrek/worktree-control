@@ -16,6 +16,7 @@ import { SqliteStateStore } from "@/server/sqlite-store";
 import { SystemGitWorktreeReader } from "@/server/git-worktrees";
 import type { WorktreeGit } from "./adapters/worktree-discovery";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
+import { SecurityFenceError } from "@/server/infrastructure/sqlite/security-fence";
 import { resolveAppPaths } from "@/server/paths";
 import { createOperationsMcp } from "@/server/transports/operations-mcp";
 import { createOperationsHttp } from "@/server/transports/operations-http";
@@ -136,6 +137,21 @@ const inputs = { "project.list": {}, "project.status": { projectId: "project-a" 
 const tools = { "project.list": "project_list", "project.status": "project_status", "project.worktrees": "project_worktrees" } as const;
 
 describe("project reads over every transport (D2a)", () => {
+  it("token: while the security fence waits, every listener answers unavailable, and the same credential goes on afterwards", async () => {
+    const f = await fixture("token"), c = await f.client();
+    const fenced = new SecurityFenceError("security_fence_pending");
+    const run = vi.spyOn(f.admission, "run").mockRejectedValue(fenced), tryRun = vi.spyOn(f.admission, "tryRun").mockImplementation(() => { throw fenced; });
+    const unavailable = refusal("unavailable", 503, "database_unavailable", "retry");
+    for (const listener of ["api", "unix", "worker"] as const) expect(await f.post(listener, "session.describe", {}), listener).toEqual({ status: 503, body: unavailable });
+    const answer = await f.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    expect(answer.status).toBe(503);
+    expect(answer.text).toContain("database_unavailable");
+    await expect(c.callTool({ name: "project_list", arguments: {} })).rejects.toThrow();
+    run.mockRestore(); tryRun.mockRestore();
+    expect((await f.post("api", "project.list", {})).status).toBe(200);
+    expect((await c.callTool({ name: "project_list", arguments: {} })).isError).toBeFalsy();
+  });
+
   it.each(["open", "token"] as const)("%s: API, unix and MCP release the same DTO; the worker listener does not serve project reads", async mode => {
     const f = await fixture(mode), c = await f.client();
     for (const [operation, input] of Object.entries(inputs) as [keyof typeof inputs, Record<string, unknown>][]) {

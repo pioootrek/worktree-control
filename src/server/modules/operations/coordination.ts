@@ -8,7 +8,7 @@ import {
   type CoordinationFacts, type CoordinationKind, type CoordinationRow, type CoordinationStore,
 } from "./coordination-authority";
 import { copyBinding, sameBinding, type CoordinationBinding } from "./coordination-binding";
-import { OperationError } from "./errors";
+import { OperationError, portFailure } from "./errors";
 import { claimCoordinationBranding, type AdmittedCommitScope, type CoordinationTrust, type EffectScope, type MutationOperation, type Receipt } from "./operation";
 import { canonicalJson, pick } from "./release";
 import { authenticated, type OperationRequirement } from "./requirements";
@@ -105,7 +105,7 @@ function own(source: unknown, key: string): unknown {
 /** A synchronous store answer before the commit point; a throw or thenable is `internal`/`reason`. */
 function port<T>(call: () => T, reason: string): T {
   let value: T;
-  try { value = call(); } catch { throw corrupt(reason); }
+  try { value = call(); } catch (error) { throw portFailure(error, reason); }
   if (isThenable(value)) { absorb(value); throw corrupt(reason); }
   return value;
 }

@@ -56,6 +56,21 @@ export interface FenceDiagnostic {
   readonly commit: FenceCommitKnowledge;
   readonly republished?: boolean;
 }
+/**
+ * What an observer of a live fence is told: once when it latches and once when
+ * it regained by itself. Bounded categories and times only. `regained` repeats
+ * the latch, whose own message may have found no space either.
+ */
+export interface FenceLatch {
+  readonly code: SecurityFenceCode | null;
+  /** Null when the failure that latched carried no diagnostic. */
+  readonly phase: FenceFailurePhase | null;
+  /** Whether a lack of space caused it, so that the fence may regain by itself. */
+  readonly outOfSpace: boolean;
+  /** When it was first seen latched, as an ISO instant. */
+  readonly since: string;
+}
+export type FenceObserver = (state: "latched" | "regained", latch: FenceLatch) => void;
 export class SecurityFenceError extends AuthenticationProviderError {
   /** Bounded internal diagnostics; absent on refusals that predate them. */
   readonly diagnostic?: FenceDiagnostic;
@@ -467,6 +482,9 @@ export class SecurityFence implements SqliteExecutionBoundary {
   #committed = false;
   /** Whether a lack of space is what latched this fence. */
   #spaceFault = false;
+  /** The latch as last reported; null while the fence is open. */
+  #reported: FenceLatch | null = null;
+  #observer: FenceObserver | null = null;
   /**
    * After a lack of space, while the fence is latched: the record that the
    * ended transaction allows (E0, or the E1 of a proved COMMIT), and the
@@ -776,7 +794,32 @@ export class SecurityFence implements SqliteExecutionBoundary {
   sessionRecoveryProvenance(provenance:"ordinary"|"restored"|"unconfirmed"):"ordinary"|"restored"|"unconfirmed" {
     return provenance==="restored" && this.#base.state==="confirmed" && this.#base.receipt && this.#base.restore ? "ordinary" : provenance;
   }
-  assert(): void {
+  /** Names the one observer of this fence. A fence that latched before is reported at once. */
+  observe(observer: FenceObserver): void {
+    this.#observer = observer;
+    if (this.#reported) this.#tell("latched", this.#reported);
+  }
+  /** An observer never changes what the fence does: whatever it throws is dropped. */
+  #tell(state: "latched" | "regained", latch: FenceLatch): void {
+    try { this.#observer?.(state, latch); } catch { /* Diagnostics never change the outcome. */ }
+  }
+  /** Runs one call of the boundary and then reports a changed latch, once per change. */
+  #watched<T>(call: () => T): T {
+    let failure: unknown;
+    try { return call(); }
+    catch (error) { failure = error; throw error; }
+    finally { if (this.failed !== (this.#reported !== null) && this.#depth === 0) this.#report(failure); }
+  }
+  #report(failure: unknown): void {
+    const latch = this.#reported;
+    if (latch) { this.#reported = null; this.#tell("regained", latch); return; }
+    const error = failure instanceof SecurityFenceError ? failure : null;
+    this.#reported = Object.freeze({ code: (error?.code as SecurityFenceCode | undefined) ?? null, phase: error?.diagnostic?.phase ?? null,
+      outOfSpace: this.#spaceFault, since: new Date().toISOString() });
+    this.#tell("latched", this.#reported);
+  }
+  assert(): void { this.#watched(() => { this.#assert(); }); }
+  #assert(): void {
     if (this.failed && !this.#regain()) throw new SecurityFenceError("security_fence_pending");
     try {
       const stat = lstatSync(this.path), current = this.readCurrent();
@@ -866,7 +909,9 @@ export class SecurityFence implements SqliteExecutionBoundary {
    * ended inside the outer call.
    */
   execute<T>(operation: () => T, readonly: boolean, kind: SqliteOperation = STATEMENT): T {
-    if (this.#depth > 0) return this.#nested(operation, readonly, kind);
+    return this.#depth > 0 ? this.#nested(operation, readonly, kind) : this.#watched(() => this.#execute(operation, readonly, kind));
+  }
+  #execute<T>(operation: () => T, readonly: boolean, kind: SqliteOperation): T {
     const control = controlOf(kind);
     // A provider's open transaction that found no space for its witness may still be rolled back, and only that ends it.
     // Compiling the statement runs nothing.
@@ -889,6 +934,9 @@ export class SecurityFence implements SqliteExecutionBoundary {
       if (!this.database.inTransaction) throw new FenceTransactionError(this.#owner ? "ended" : "autocommit");
       return this.#nested(() => this.#savepoint(body), true, STATEMENT);
     }
+    return this.#watched(() => this.#transaction(mode, body));
+  }
+  #transaction<T>(mode: SqliteTransactionMode, body: () => T): T {
     this.#enter();
     const owner = this.#owner;
     if (owner?.phase === "commit_failed") throw new FenceTransactionError("commit_failed");
@@ -898,7 +946,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
   }
   /** Admission of an outermost call: the external checks, and no transaction outside an owner. */
   #enter(): void {
-    this.assert();
+    this.#assert();
     const owner = this.#owner;
     if (owner && !this.database.inTransaction) {
       // Only raw use of the connection ends a transaction unobserved.

@@ -1,4 +1,5 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { get } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -50,6 +51,29 @@ afterEach(async () => {
 });
 
 describe("controller access boundary", () => {
+  it("serves the dashboard's files without admission, and nothing of the API", async () => {
+    const run = vi.fn(() => Promise.reject(Object.assign(new Error("fixture fence"), { code: "security_fence_pending" })));
+    const f = await fixture({ admission: { ...directAdmission, run: run as DatabaseAdmission["run"] } });
+    writeFileSync(join(directories.at(-1)!, "app.js"), "void 0;");
+    const page = await fetch(f.base);
+    expect([page.status, page.headers.get("cache-control"), page.headers.get("x-content-type-options")]).toEqual([200, "no-cache", "nosniff"]);
+    expect(page.headers.get("content-security-policy")).toContain("default-src 'self'");
+    const script = await fetch(`${f.base}/app.js`);
+    expect([script.status, script.headers.get("content-type"), await script.text()]).toEqual([200, "text/javascript; charset=utf-8", "void 0;"]);
+    expect((await fetch(`${f.base}/missing.js`)).status).toBe(404);
+    expect((await fetch(`${f.base}/%`)).status).toBe(400);
+    expect((await fetch(f.base, { method: "POST" })).status).toBe(405);
+    expect(run).not.toHaveBeenCalled();
+    // The parsed path decides, so another spelling of an API path is still an API request behind admission.
+    for (const path of [UNKNOWN, "/./api/unknown", "/x/../api/unknown"]) {
+      const answer = await new Promise<unknown[]>((resolve, reject) => {
+        get(f.base, { path }, response => { response.resume(); resolve([response.statusCode, response.headers["retry-after"]]); }).once("error", reject);
+      });
+      expect(answer, path).toEqual([503, "1"]);
+    }
+    expect(run).toHaveBeenCalledTimes(3);
+  });
+
   it("allows the inline bootstrap scripts required by a static Next.js export", async () => {
     const { base } = await fixture();
     const response = await fetch(base);
