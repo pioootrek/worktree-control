@@ -1,7 +1,8 @@
 /**
  * Limits of the MCP session endpoint that no longer exists. A service unit installed while they had
- * an effect still names them, so `start` must accept them or that unit would stop starting after an
- * upgrade. Nothing reads their values.
+ * an effect still names them, and a refresh that fails its health check puts that unit back and starts
+ * it with the new binary. So `start` accepts them for good, or such a service would stay down. Nothing
+ * reads their values.
  */
 export const RETIRED_MCP_SESSION_FLAGS: ReadonlySet<string> = new Set([
   "--mcp-claim-renewal-idle-minutes",

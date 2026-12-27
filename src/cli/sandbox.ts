@@ -1,5 +1,4 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { existsSync, fstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
@@ -10,13 +9,14 @@ import { acquireControllerLock } from "../server/controller-lock";
 import { AuthenticationService, executeAuthenticationCommand, type IssuedInstallationToken } from "../server/modules/authentication";
 import { resolveAppPaths, type AppPaths } from "../server/paths";
 import { SqliteStateStore } from "../server/sqlite-store";
+import { parseProjectMutationResult } from "../shared/contracts/project-mutation-results";
+import { parseProjectMutation, PROJECT_NAME_MAX_LENGTH } from "../shared/contracts/project-mutations";
 import { readServiceAccess } from "./service-access";
 
 /** Consumers check this before reading any other field; it changes only with an incompatible output. */
 export const SANDBOX_FORMAT = "worktree-control-sandbox/2";
 
 const SANDBOX_ACTOR = "local-sandbox";
-const PROJECT_NAME_LIMIT = 120;
 const NOT_FRESH = "The sandbox prepares only a fresh installation in its own empty directories.";
 const PERMISSIONS_REMOVED = "--permissions was removed: it set the grant of an agent the sandbox no longer creates, because no endpoint accepts such an agent in token mode. Use installationToken from the descriptor.";
 const USAGE = "Usage: worktree-control sandbox [--project-name NAME] [--ready-timeout-seconds N]";
@@ -33,7 +33,7 @@ export interface SandboxOptions {
   readyTimeoutMs: number;
 }
 
-/** The single JSON line a sandbox prints once its controller accepts requests. */
+/** The single JSON line a sandbox prints once its controller accepts requests and holds the project. */
 export interface SandboxDescriptor {
   format: typeof SANDBOX_FORMAT;
   version: string;
@@ -79,8 +79,10 @@ export function parseSandboxArgs(args: readonly string[]): SandboxOptions {
     if (value === undefined || value.startsWith("--") || !value.trim() || value.includes("\0")) throw new Error(`Missing value for ${name}. ${USAGE}`);
     values.set(name, value);
   }
-  const projectName = (values.get("--project-name") ?? "Sandbox").trim();
-  if (projectName.length > PROJECT_NAME_LIMIT) throw new Error(`--project-name must have at most ${PROJECT_NAME_LIMIT} characters.`);
+  let projectName: string;
+  // The controller applies the same contract, but only after it has started.
+  try { projectName = parseProjectMutation("project.create", { name: values.get("--project-name") ?? "Sandbox" }).name; }
+  catch { throw new Error(`--project-name must be well-formed text of 1 to ${PROJECT_NAME_MAX_LENGTH} characters.`); }
   const timeout = values.get("--ready-timeout-seconds") ?? "30";
   if (!/^[1-9][0-9]{0,2}$/.test(timeout)) throw new Error("--ready-timeout-seconds must be an integer from 1 to 999.");
   return { projectName, readyTimeoutMs: Number(timeout) * 1000 };
@@ -106,13 +108,11 @@ function assertFreshSandboxDirectories(paths: AppPaths): void {
 }
 
 /**
- * Offline, under the controller lock of the fresh directories: the token-mode installation token and
- * one Knowledge project. The project goes through the store's own writer, which also records it in the
- * audit, because this runs only on a database it has just created: it is not a project administration
- * path. Nothing here can reach another installation, and it refuses any directory that already holds a
- * database or other files.
+ * Offline, under the controller lock of the fresh directories: the token-mode installation token, the
+ * only thing the sandbox writes itself. Everything else goes through the started controller. Nothing here
+ * can reach another installation, and it refuses any directory that already holds a database or other files.
  */
-export function prepareSandboxInstallation(paths: AppPaths, options: Pick<SandboxOptions, "projectName">) {
+export function prepareSandboxInstallation(paths: AppPaths): string {
   assertFreshSandboxDirectories(paths);
   const lock = acquireControllerLock(paths.controllerLockPath);
   let store: SqliteStateStore | null = null;
@@ -121,14 +121,7 @@ export function prepareSandboxInstallation(paths: AppPaths, options: Pick<Sandbo
     if (store.listPrincipals().some(principal => principal.kind !== "installation")) throw new Error(NOT_FRESH);
     const authentication = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
     const { result } = executeAuthenticationCommand(authentication, { command: "token generate" }, SANDBOX_ACTOR);
-    const installationToken = (result as IssuedInstallationToken).token;
-    // The audit names the authority the printed token opens, which this also proves to work.
-    const author = authentication.authenticateInstallation(installationToken);
-    if (!author) throw new Error("The sandbox prepares only a fresh token-mode installation.");
-    const now = new Date().toISOString();
-    const project = { id: randomUUID(), name: options.projectName, status: "active" as const, revision: 1, createdAt: now, updatedAt: now };
-    store.saveKnowledgeProject(project, author.principalId);
-    return { installationToken, project: { id: project.id, name: project.name } };
+    return (result as IssuedInstallationToken).token;
   } finally {
     store?.close();
     lock.release();
@@ -225,25 +218,30 @@ class StartupFailure extends Error {
   constructor(message: string, readonly portConflict: boolean) { super(message); }
 }
 
+/** The failure of a controller that has exited before the sandbox was ready, with its last output. */
+async function exitedDuringStartup(controller: Controller): Promise<StartupFailure> {
+  await within(controller.closed, OUTPUT_CLOSE_MS);
+  const tail = controller.tail();
+  return new StartupFailure(`Sandbox controller exited during startup (${controller.child.exitCode ?? controller.child.signalCode}).\n${tail}`, /EADDRINUSE/.test(tail));
+}
+
+/** `deadline` is when startup as a whole has taken too long. */
+interface StartupLimit { deadline: number; readyTimeoutMs: number }
+
 /**
  * Waits for the record a service-mode controller publishes only after both listeners are bound.
  * Returns null when `stop` aborts first, including when the record is already there: an instance
  * that is stopping is never reported as ready. The caller stops the controller on every outcome.
  */
-async function waitForReady(controller: Controller, paths: AppPaths, options: SandboxOptions, stop: AbortSignal) {
+async function waitForReady(controller: Controller, paths: AppPaths, limit: StartupLimit, stop: AbortSignal) {
   const { child } = controller;
-  const deadline = Date.now() + options.readyTimeoutMs;
   for (;;) {
     if (stop.aborted) return null;
     const access = readServiceAccess(paths.serviceAccessPath);
     const startError = controller.startError();
     if (startError) throw new StartupFailure(`Sandbox controller could not start: ${startError.message}`, false);
     // The record outlives its writer, so a controller that has exited is never ready.
-    if (exited(child)) {
-      await within(controller.closed, OUTPUT_CLOSE_MS);
-      const tail = controller.tail();
-      throw new StartupFailure(`Sandbox controller exited during startup (${child.exitCode ?? child.signalCode}).\n${tail}`, /EADDRINUSE/.test(tail));
-    }
+    if (exited(child)) throw await exitedDuringStartup(controller);
     if (access && access.pid === child.pid && access.mcpEndpoint) {
       const dashboard = access.localDashboardEndpoint ?? access.dashboardEndpoint;
       if (!URL.canParse(dashboard) || !URL.canParse(access.mcpEndpoint)) {
@@ -251,8 +249,41 @@ async function waitForReady(controller: Controller, paths: AppPaths, options: Sa
       }
       return { url: new URL(dashboard).origin, mcpUrl: access.mcpEndpoint };
     }
-    if (Date.now() > deadline) throw new StartupFailure(`Sandbox controller was not ready within ${options.readyTimeoutMs / 1000} seconds.\n${controller.tail()}`, false);
+    if (Date.now() > limit.deadline) throw new StartupFailure(`Sandbox controller was not ready within ${limit.readyTimeoutMs / 1000} seconds.\n${controller.tail()}`, false);
     await delay(50);
+  }
+}
+
+/**
+ * Creates the project through the shared `project.create` operation, as any client would, so its checks,
+ * its audit and its author are the controller's own. It is sent once and accepted only as exactly that
+ * operation's answer to this request. Returns null when `stop` aborts first. No message here repeats the
+ * answer or the request, which carries the installation token.
+ */
+async function createSandboxProject(controller: Controller, url: string, installationToken: string, name: string, limit: StartupLimit, stop: AbortSignal) {
+  if (stop.aborted) return null;
+  const expired = AbortSignal.timeout(Math.max(1, limit.deadline - Date.now()));
+  const input = { name };
+  let answer: { status: number; text: string };
+  try {
+    const response = await fetch(`${url}/api/operations/project.create`, {
+      method: "POST", headers: { Authorization: `Bearer ${installationToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify(input), redirect: "error", signal: AbortSignal.any([stop, expired]),
+    });
+    answer = { status: response.status, text: await response.text() };
+  } catch {
+    if (stop.aborted) return null;
+    if (expired.aborted) throw new StartupFailure(`Sandbox controller did not create the project within the ${limit.readyTimeoutMs / 1000} seconds allowed for startup.\n${controller.tail()}`, false);
+    // A dying controller breaks the connection shortly before its exit is reported.
+    if (await within(controller.exit, OUTPUT_CLOSE_MS)) throw await exitedDuringStartup(controller);
+    throw new StartupFailure(`Sandbox controller did not answer the project creation.\n${controller.tail()}`, false);
+  }
+  if (answer.status !== 200) throw new StartupFailure(`Sandbox controller refused to create the project (HTTP ${answer.status}).\n${controller.tail()}`, false);
+  try {
+    const { project } = parseProjectMutationResult("project.create", input, JSON.parse(answer.text));
+    return { id: project.projectId, name: project.name };
+  } catch {
+    throw new StartupFailure("Sandbox controller answered the project creation with an unexpected result.", false);
   }
 }
 
@@ -268,13 +299,15 @@ export async function runSandbox(options: SandboxOptions, dependencies: SandboxD
     mkdirSync(join(root, "data"), { mode: 0o700 });
     mkdirSync(join(root, "state"), { mode: 0o700 });
     const paths = resolveAppPaths(join(root, "data"), join(root, "state"), { environment: {} });
-    const installation = prepareSandboxInstallation(paths, options);
+    const installationToken = prepareSandboxInstallation(paths);
     let endpoints: Awaited<ReturnType<typeof waitForReady>> = null;
+    let limit: StartupLimit;
     for (let attempt = 1; ; attempt++) {
       if (dependencies.stop.aborted) return;
       controller = await spawnController(paths, root, dependencies);
+      limit = { deadline: Date.now() + options.readyTimeoutMs, readyTimeoutMs: options.readyTimeoutMs };
       try {
-        endpoints = await waitForReady(controller, paths, options, dependencies.stop);
+        endpoints = await waitForReady(controller, paths, limit, dependencies.stop);
         break;
       } catch (error) {
         // Ports are probed, then bound by the child; another process can take one in between.
@@ -283,13 +316,15 @@ export async function runSandbox(options: SandboxOptions, dependencies: SandboxD
         controller = null;
       }
     }
-    // A stop requested while readiness was being confirmed leaves nothing to announce.
-    if (!endpoints || !controller || dependencies.stop.aborted) return;
+    if (!endpoints || !controller) return;
+    const project = await createSandboxProject(controller, endpoints.url, installationToken, options.projectName, limit, dependencies.stop);
+    // A stop requested during startup leaves nothing to announce.
+    if (!project || dependencies.stop.aborted) return;
     const descriptor: SandboxDescriptor = {
       format: SANDBOX_FORMAT, version: dependencies.version, pid: controller.child.pid!,
       url: endpoints.url, mcpUrl: endpoints.mcpUrl,
       dataDirectory: paths.dataDirectory, stateDirectory: paths.stateDirectory,
-      ...installation,
+      installationToken, project,
     };
     dependencies.write(JSON.stringify(descriptor));
     const requested = new Promise<"stop">(resolveStop => {

@@ -43,11 +43,13 @@ function temporary(prefix: string): string {
 }
 
 /**
- * Stands in for `start`: records its pid, publishes the service record after "listening", per FAKE_MODE.
+ * Stands in for `start`: records its pid, publishes the service record once it listens and answers the
+ * project creation, per FAKE_MODE. It keeps every request it received in a file next to the pids.
  * It ignores broken output pipes so that a sandbox which dies without cleanup leaves it running.
  */
 const FAKE_CONTROLLER = `
 import { appendFileSync, writeFileSync, renameSync } from "node:fs";
+import { createServer } from "node:http";
 import { join } from "node:path";
 process.stdout.on("error", () => {});
 process.stderr.on("error", () => {});
@@ -63,13 +65,27 @@ if (mode === "noisy-exit") {
 const record = { pid: process.pid, startedAt: new Date().toISOString(), version: "fake", dashboardEndpoint: "http://127.0.0.1:" + option("--port"),
   localDashboardEndpoint: "http://127.0.0.1:" + option("--port"), mcpEndpoint: "http://127.0.0.1:" + option("--mcp-port") + "/mcp/operations",
   accessUrl: "http://127.0.0.1:" + option("--port") + "/", logDirectory: join(option("--state-dir"), "logs"), authenticationMode: "token" };
+const project = name => ({ project: { projectId: "11111111-1111-4111-8111-111111111111", name, status: "active", revision: 1 }, registration: null });
+const server = createServer(async (request, response) => {
+  let body = "";
+  for await (const chunk of request) body += chunk;
+  const { authorization } = request.headers;
+  appendFileSync(process.env.FAKE_PID_FILE + ".requests", JSON.stringify({ method: request.method, url: request.url, authorization, body: JSON.parse(body) }) + "\\n");
+  if (mode === "project-hangs") return;
+  if (mode === "project-exit") process.exit(6);
+  if (mode === "project-drops") return request.socket.destroy();
+  if (mode === "project-refused") { response.writeHead(403); return response.end(JSON.stringify({ error: { reason: "echo " + authorization } })); }
+  if (mode === "project-not-json") return response.end("echo " + authorization);
+  response.end(JSON.stringify(project(mode === "project-mismatched" ? "echo " + authorization : JSON.parse(body).name)));
+  if (mode === "crash-after-ready") setTimeout(() => process.exit(4), 200);
+});
+await new Promise(resolve => server.listen(Number(option("--port")), "127.0.0.1", resolve));
 if (mode === "bad-record") { record.dashboardEndpoint = "not a url"; delete record.localDashboardEndpoint; }
 if (mode !== "never-ready") {
   writeFileSync(join(option("--state-dir"), "service-access.json.tmp"), JSON.stringify(record));
   renameSync(join(option("--state-dir"), "service-access.json.tmp"), join(option("--state-dir"), "service-access.json"));
 }
 if (mode === "ready-then-exit") process.exit(5);
-if (mode === "crash-after-ready") setTimeout(() => process.exit(4), 200);
 if (mode === "chatty") setInterval(() => console.error("chatty controller"), 20);
 if (mode === "flood") {
   // 32 MiB on standard error, honouring the pipe's backpressure like a real controller, then a marker file.
@@ -108,6 +124,12 @@ function alive(pid: number): boolean {
 
 function fakePids(pidFile: string): number[] {
   try { return readFileSync(pidFile, "utf8").split("\n").filter(Boolean).map(Number); } catch { return []; }
+}
+
+interface RecordedRequest { method: string; url: string; authorization: string; body: unknown }
+
+function requests(pidFile: string): RecordedRequest[] {
+  try { return readFileSync(`${pidFile}.requests`, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line) as RecordedRequest); } catch { return []; }
 }
 
 /** A fake controller script, an empty parent for sandbox directories and a file collecting controller pids. */
@@ -211,7 +233,7 @@ describe("sandbox options", () => {
 
   it.each([
     [["--data-dir", "/tmp/x"]], [["--state-dir", "/tmp/x"]], [["--port", "4000"]], [["--project-name"]],
-    [["--project-name", "a", "--project-name", "b"]], [["--project-name", "a".repeat(121)]],
+    [["--project-name", "a", "--project-name", "b"]], [["--project-name", "a".repeat(121)]], [["--project-name", "\ud800"]], [["--project-name", " "]],
     [["--ready-timeout-seconds", "0"]], [["--ready-timeout-seconds", "1.5"]], [["--project-name", "--ready-timeout-seconds"]],
   ])("rejects %j", args => {
     expect(() => parseSandboxArgs(args)).toThrow();
@@ -229,32 +251,27 @@ describe("sandbox options", () => {
 });
 
 describe("sandbox installation", () => {
-  it("issues an installation token and creates one audited project offline, and no agent, grant or agent credential", () => {
+  it("issues only an installation token offline: no project, agent, grant or agent credential", () => {
     const root = temporary("worktree-control-sandbox-prepare-");
     mkdirSync(join(root, "data"), { mode: 0o700 });
     mkdirSync(join(root, "state"), { mode: 0o700 });
     const paths = resolveAppPaths(join(root, "data"), join(root, "state"), { environment: {} });
-    const installation = prepareSandboxInstallation(paths, { projectName: "Prepared" });
-    expect(Object.keys(installation).sort()).toEqual(["installationToken", "project"]);
+    const installationToken = prepareSandboxInstallation(paths);
     const store = new SqliteStateStore(paths.databasePath);
     try {
       const authentication = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
       expect(authentication.mode()).toBe("token");
-      expect(authentication.authenticateInstallation(installation.installationToken)).toMatchObject({ principalId: "installation", authenticationMethod: "installation_token" });
-      expect(store.getKnowledgeProject(installation.project.id)).toMatchObject({ ...installation.project, name: "Prepared", status: "active", revision: 1 });
+      expect(authentication.authenticateInstallation(installationToken)).toMatchObject({ principalId: "installation", authenticationMethod: "installation_token" });
       expect(store.listPrincipals().map(principal => principal.kind)).toEqual(["installation"]);
     } finally {
       store.close();
     }
     const database = new Database(paths.databasePath, { readonly: true, fileMustExist: true });
     try {
-      for (const table of ["principal_credentials", "knowledge_project_grants"]) expect(database.prepare(`SELECT * FROM ${table}`).all(), table).toEqual([]);
-      expect(database.prepare("SELECT id FROM knowledge_projects").all()).toEqual([{ id: installation.project.id }]);
+      for (const table of ["principal_credentials", "knowledge_project_grants", "knowledge_projects"]) expect(database.prepare(`SELECT * FROM ${table}`).all(), table).toEqual([]);
       const audits = database.prepare("SELECT event_type, actor, details_json FROM controller_audit_events").all() as Array<{ event_type: string; actor: string; details_json: string }>;
-      expect(audits.filter(row => row.event_type === "knowledge.project_saved").map(row => [row.actor, JSON.parse(row.details_json)]))
-        .toEqual([["installation", { projectId: installation.project.id, revision: 1, status: "active" }]]);
       expect(audits.filter(row => row.event_type === "authentication.token_generated").map(row => row.actor)).toEqual(["local-sandbox"]);
-      expect(JSON.stringify(audits)).not.toContain(installation.installationToken);
+      expect(JSON.stringify(audits)).not.toContain(installationToken);
     } finally {
       database.close();
     }
@@ -265,10 +282,10 @@ describe("sandbox installation", () => {
     mkdirSync(join(root, "data"), { mode: 0o700 });
     mkdirSync(join(root, "state"), { mode: 0o700 });
     const paths = resolveAppPaths(join(root, "data"), join(root, "state"), { environment: {} });
-    prepareSandboxInstallation(paths, { projectName: "First" });
+    prepareSandboxInstallation(paths);
     const before = readFileSync(paths.databasePath);
     // A second preparation of the same, now existing, installation.
-    expect(() => prepareSandboxInstallation(paths, { projectName: "Again" })).toThrow("fresh installation");
+    expect(() => prepareSandboxInstallation(paths)).toThrow("fresh installation");
     expect(readFileSync(paths.databasePath).equals(before)).toBe(true);
     expect(existsSync(paths.controllerLockPath)).toBe(false);
 
@@ -278,11 +295,11 @@ describe("sandbox installation", () => {
     mkdirSync(join(other, "state"), { mode: 0o700 });
     writeFileSync(join(other, "data", "unrelated"), "keep");
     const occupied = resolveAppPaths(join(other, "data"), join(other, "state"), { environment: {} });
-    expect(() => prepareSandboxInstallation(occupied, { projectName: "Occupied" })).toThrow("fresh installation");
+    expect(() => prepareSandboxInstallation(occupied)).toThrow("fresh installation");
     expect(readdirSync(join(other, "data"))).toEqual(["unrelated"]);
     expect(readdirSync(join(other, "state"))).toEqual([]);
     const missing = resolveAppPaths(join(other, "absent-data"), join(other, "absent-state"), { environment: {} });
-    expect(() => prepareSandboxInstallation(missing, { projectName: "Missing" })).toThrow("fresh installation");
+    expect(() => prepareSandboxInstallation(missing)).toThrow("fresh installation");
     expect(existsSync(join(other, "absent-data"))).toBe(false);
   });
 });
@@ -300,6 +317,9 @@ describe("sandbox lifecycle", () => {
     expect(harness.output()).toContain("--host 127.0.0.1");
     expect(harness.output()).toContain(`--browse-root ${join(descriptor.dataDirectory, "..")}`);
     expect(alive(descriptor.pid)).toBe(true);
+    // One request, and the descriptor names the project the controller answered with.
+    expect(requests(harness.pidFile)).toEqual([{ method: "POST", url: "/api/operations/project.create", authorization: `Bearer ${descriptor.installationToken}`, body: { name: "Unit" } }]);
+    expect(descriptor.project).toEqual({ id: "11111111-1111-4111-8111-111111111111", name: "Unit" });
     harness.stop.abort();
     await harness.run;
     expect(harness.lines).toHaveLength(1);
@@ -358,6 +378,44 @@ describe("sandbox lifecycle", () => {
       pid: controllerPid, startedAt: new Date().toISOString(), version: "fake", dashboardEndpoint: "http://127.0.0.1:1",
       mcpEndpoint: "http://127.0.0.1:2/mcp/operations", accessUrl: "http://127.0.0.1:1/", logDirectory: "/nonexistent", authenticationMode: "token",
     }));
+    harness.stop.abort();
+    await harness.run;
+    expect(harness.lines).toEqual([]);
+    expectNoLeftovers(harness);
+  }, 30_000);
+
+  it.each([
+    ["project-refused", /refused to create the project \(HTTP 403\)/],
+    ["project-not-json", /unexpected result/],
+    ["project-mismatched", /unexpected result/],
+    ["project-drops", /did not answer the project creation/],
+    ["project-exit", /exited during startup \(6\)/],
+  ])("fails and cleans up without a descriptor or a credential when the project creation fails: %s", async (mode, message) => {
+    const harness = sandboxHarness(mode);
+    const failure = await harness.run.then(() => null, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toMatch(message);
+    expect(harness.lines).toEqual([]);
+    // Never resent, and the token the fake echoes in its answer stays out of the message and the log.
+    const sent = requests(harness.pidFile);
+    expect(sent).toHaveLength(1);
+    const token = sent[0]!.authorization.slice("Bearer ".length);
+    expect(token).toMatch(/^wsi_/);
+    expect(`${(failure as Error).message}${harness.output()}`).not.toContain(token);
+    expectNoLeftovers(harness);
+  }, 30_000);
+
+  it("covers the project creation with the ready timeout", async () => {
+    const harness = sandboxHarness("project-hangs", 2_000);
+    await expect(harness.run).rejects.toThrow(/did not create the project within the 2 seconds/);
+    expect(requests(harness.pidFile)).toHaveLength(1);
+    expect(harness.lines).toEqual([]);
+    expectNoLeftovers(harness);
+  }, 30_000);
+
+  it("stops cleanly when asked to stop during the project creation", async () => {
+    const harness = sandboxHarness("project-hangs");
+    while (!requests(harness.pidFile).length) await delay(20);
     harness.stop.abort();
     await harness.run;
     expect(harness.lines).toEqual([]);
