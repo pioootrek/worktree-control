@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { McpStatus, ServerCapacityStatus, WorktreeStorageSnapshot } from "@/shared/contracts";
 import type { WebExportStatus } from "@/shared/contracts/godot-web";
-import type { McpCoordinationDiagnostics, McpDiagnosticsResponse } from "@/shared/contracts/mcp-diagnostics";
+import type { McpCoordinationDiagnostics, McpDiagnosticsResponse, McpDiagnosticsSnapshot } from "@/shared/contracts/mcp-diagnostics";
 import {
   CAPACITY_HOLDERS_MAX, RUNTIME_LOGS_MAX_BYTES, STORAGE_HISTORY_MAX, STORAGE_TOP_DIRECTORIES_MAX,
 } from "@/shared/contracts/system-results";
@@ -94,7 +94,7 @@ describe("MCP diagnostics", () => {
   });
   const collected = (coordination: McpCoordinationDiagnostics | null): McpDiagnosticsResponse => grown({
     status: "enabled", statusWaits: grown({ waiters: 0, waiterTimers: 0 }),
-    mcp: grown({
+    mcp: grown<McpDiagnosticsSnapshot>({
       schemaVersion: 2, observedAt: at, connections: 3, removedAddressRequests: 5,
       controllerProcess: grown({ sampledAt: at, rssBytes: 1, heapUsedBytes: 1, cpuPercent: null }), processSampleAgeMs: -4, processSampleIntervalMs: 1_000,
       coordination,
