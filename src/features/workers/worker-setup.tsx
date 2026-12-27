@@ -155,7 +155,7 @@ function Steps({ steps, worker, project, mode, agents, places }: { steps: readon
         </Part>
       </>
     ) },
-    repository: { title: "workers.setup.prepareOther", body: repository },
+    repository: { title: "workers.setup.prepareOther", body: <><Text>{t("workers.setup.pathAgain")}</Text><MarkedCommand value={COMMANDS.path} />{repository}</> },
     token: { title: "workers.setup.token", body: mode === "open" ? <Text>{t("workers.setup.tokenOpen")}</Text> : (
       <>{token}<Text>{t("workers.setup.tokenFile")}</Text><MarkedCommand value={COMMANDS.token} /></>
     ) },

@@ -99,12 +99,12 @@ describe.runIf(process.platform === "linux")("the tools of a worker", () => {
 
   it("are named when they are missing, open to everybody or of another version", () => {
     expect(tools({ nodeExecutable: "/nowhere/node" })).toEqual([{ code: "worker_node_unavailable", correction: { use: process.execPath } }]);
-    expect(tools({ mode: 0o666 })).toEqual([{ code: "worker_pnpm_unavailable", correction: { command: "(umask 022 && npm install --prefix PNPM_DIRECTORY pnpm@11.5.2)" } }]);
+    expect(tools({ mode: 0o666 })).toEqual([{ code: "worker_pnpm_unavailable", correction: { command: "(umask 022 && npm install --prefix /PNPM_DIRECTORY pnpm@11.5.2)" } }]);
     expect(tools({ script: "process.exit(1)" })).toEqual([{ code: "worker_pnpm_unavailable", correction: null }]);
     expect(tools({ nodeVersion: "22.0.0", pnpmVersion: "11.6.0" })).toEqual([
-      { code: "worker_node_mismatch", correction: { use: version } }, { code: "worker_pnpm_mismatch", correction: { command: "(umask 022 && npm install --prefix PNPM_DIRECTORY pnpm@11.6.0)" } }]);
+      { code: "worker_node_mismatch", correction: { use: version } }, { code: "worker_pnpm_mismatch", correction: { command: "(umask 022 && npm install --prefix /PNPM_DIRECTORY pnpm@11.6.0)" } }]);
     // A file that npm installed is replaced where it is, and the configuration stays right.
-    expect(tools({ entryPoint: "tools/node_modules/pnpm/bin/pnpm.mjs", script: "console.log('10.0.0')" })).toEqual([
+    for (const file of ["pnpm.mjs", "pnpm.cjs"]) expect(tools({ entryPoint: `tools/node_modules/pnpm/bin/${file}`, script: "process.stdout.write('10.0.0')" })).toEqual([
       { code: "worker_pnpm_mismatch", correction: { command: "(umask 022 && npm install --prefix /ROOT/tools pnpm@11.5.2)" } }]);
   });
 });

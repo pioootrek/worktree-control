@@ -130,8 +130,8 @@ export const NODE_ACCESS = constants.X_OK, PNPM_ACCESS = constants.R_OK;
 
 /** Into the directory the configured file is in, so the configuration stays right; a file from elsewhere has none to name. */
 function pnpmInstall(entryPoint: string, version: string): WorkerCorrection {
-  const prefix = /^(.+)\/node_modules\/pnpm\/bin\/pnpm\.mjs$/.exec(entryPoint)?.[1];
-  return command(`(umask 022 && npm install --prefix ${prefix ? quoted(prefix) : "PNPM_DIRECTORY"} pnpm@${version})`);
+  const prefix = /^(.+)\/node_modules\/pnpm\/bin\/pnpm\.[cm]js$/.exec(entryPoint)?.[1];
+  return command(`(umask 022 && npm install --prefix ${prefix ? quoted(prefix) : "/PNPM_DIRECTORY"} pnpm@${version})`);
 }
 
 /** Runs the two configured tools for their version, outside every repository and without this process's environment. */

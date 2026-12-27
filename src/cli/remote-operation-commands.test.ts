@@ -210,13 +210,31 @@ describe("readable output", () => {
   });
 
   it("escapes control and direction characters of remote output, one line for each", () => {
-    expect(remoteResultText("remote_verification.get_logs", logs)).toBe("ok 1\n\\u001b[31mnot ok 2\\u001b[0m\\u000d\\u202eabc\ntab\there");
+    expect(remoteResultText("remote_verification.get_logs", logs)).toBe("ok 1\nnot ok 2\\u000d\\u202eabc\ntab\there");
     expect(remoteResultText("remote_verification.get_logs", { ...logs, logs: [] })).toBe("No output was reported.");
   });
 
+  it("drops the colours of a line, and shows every other control sequence as its code", () => {
+    expect(remoteResultText("remote_verification.get_logs", { ...logs, logs: ["\u001b[1;38;5;9mred\u001b[39m \u001b[2Kgone \u001b]0;title\u0007"] })).toBe("red \\u001b[2Kgone \\u001b]0;title\\u0007");
+  });
+
+  it("says that a pending request waits for a worker that is not connected", () => {
+    const waiting = (phase: "pending" | "assigned", workerLastContactAt: string | null) => remoteResultText("remote_verification.get", { ...status, phase, attempt: null, report: null, workerLastContactAt });
+    vi.stubEnv("LC_ALL", "C");
+    try {
+      for (const seen of [null, new Date(Date.now() - 60_000).toISOString()]) expect(waiting("pending", seen)).toMatch(/^Waiting: +the worker is not connected now/m);
+      expect(waiting("pending", new Date().toISOString())).not.toContain("Waiting:");
+      expect(waiting("assigned", null)).not.toContain("Waiting:");
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("names an unconfirmed end and a withdrawn project", () => {
+    vi.stubEnv("LC_ALL", "pl_PL.UTF-8");
+    expect(remoteResultText("remote_verification.get", { ...status, executionUncertain: true })).toContain("Warning:      koniec tego testu nie jest potwierdzony");
+    vi.stubEnv("LC_ALL", "C");
     expect(remoteResultText("remote_verification.get", { ...status, attempt: null, report: null, executionUncertain: true, cancellationRequested: true, workerLastContactAt: null }))
       .toMatch(/Worker seen: +never\nCancellation: requested\nWarning: +the end of this execution is not confirmed/);
     expect(remoteResultText("worker.register", { ...registered, presetIds: [], accountId: "agent-1" })).toMatch(/none, the project was withdrawn\nActs as: +agent-1$/);
+    vi.unstubAllEnvs();
   });
 });

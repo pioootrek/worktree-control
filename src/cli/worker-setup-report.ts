@@ -14,6 +14,7 @@ export function workerSetupReport(workerId: string, problems: readonly WorkerSet
       ...(projectId === null ? [] : [`   ${t("cli.workerSetupProject", { project: projectId })}`]),
       ...(path === null ? [] : [`   ${t("cli.workerSetupPath", { path: visible(path) })}`]),
       ...(correction === null ? [] : [`   ${"use" in correction ? t("cli.workerSetupUse", { value: visible(correction.use) }) : t("cli.workerSetupCommand", { command: visible(correction.command) })}`]),
+      ...(correction && "command" in correction ? (/\/?(?:REPOSITORY_ADDRESS|PNPM_DIRECTORY)/.exec(correction.command) ?? []).map(blank => `   ${t("cli.workerSetupFill", { blank })}`) : []),
     ]),
     t(refused ? "cli.workerSetupRestart" : "cli.workerSetupContinues"),
   ].join("\n");

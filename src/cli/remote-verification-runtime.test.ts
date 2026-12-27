@@ -156,6 +156,9 @@ describe("a worker whose machine is not ready", () => {
     expect(f.controller.mock.calls).toEqual([["remote_verification.worker_setup_problem", unsafe]]);
     expect(f.report).toHaveBeenCalledOnce();
     for (const text of ["builder", "[worker_clone_unsafe]", "one", "/srv/clone", "chmod go-w /srv/clone"]) expect(f.report.mock.calls[0]![0]).toContain(text);
+    expect(f.report.mock.calls[0]![0]).not.toContain("replace");
+    const missing = start([{ ...unsafe, code: "worker_clone_missing", correction: { command: "git clone REPOSITORY_ADDRESS /srv/clone" } }]);
+    expect(missing.report.mock.calls[0]![0]).toMatch(/(replace|wstaw).*REPOSITORY_ADDRESS/);
     // The recovery records compare this path by its text.
     expect(f.workspace).toBe(join(f.root, "w"));
   });

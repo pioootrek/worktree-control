@@ -448,6 +448,8 @@ test.describe("a new worker", () => {
     await save(page).click();
     await expect(page.getByText(en("workers.setup.joined"))).toBeVisible();
     await expect(reached(page)).toContainText(en("workers.contact.joined"));
+    // Its terminal of the first time may be closed, and with it the path to the command.
+    await expect(guide(page)).toContainText('export PATH="$HOME/.local/worktree-control/bin:$PATH"');
     await expect(page.locator('[data-worker-stage="token"]')).toHaveCount(0);
     await page.locator("[data-worker-dependencies]").uncheck();
     const entry = JSON.parse((await page.locator("[data-worker-configuration]").textContent())!) as object;

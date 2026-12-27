@@ -1,6 +1,6 @@
 import { resolveAppPaths } from "../server/paths";
 import {
-  parseRemoteInput, REMOTE_INVALID_INPUT, remoteMutationIds, type RemoteInput, type RemoteOperationId,
+  parseRemoteInput, REMOTE_INVALID_INPUT, remoteMutationIds, WORKER_CONTACT_MS, type RemoteInput, type RemoteOperationId,
 } from "../shared/contracts/remote-operations";
 import { decodeRemoteResult, REMOTE_LOGS_BYTES, type RemoteResult } from "../shared/contracts/remote-results";
 import { knowledgeInputRefusal, runLifecycleMutation, runOnlineRead, type RemoteMutationId, type ThreadsCreateOutput } from "./session-describe";
@@ -116,6 +116,9 @@ function sameMembers(expected: readonly unknown[], actual: unknown): boolean {
   return Array.isArray(actual) && actual.length === expected.length && expected.every(member => actual.includes(member));
 }
 
+/** What a test runner paints its output with. Any other control sequence is still shown as its code. */
+const COLOURS = /\u001b\[[0-9;]*m/g;
+
 const table = (rows: readonly (readonly [string, string | number | null | undefined])[]) => rows
   .filter((row): row is readonly [string, string | number] => row[1] !== null && row[1] !== undefined)
   .map(([label, value]) => `${`${label}:`.padEnd(14)}${visible(String(value))}`).join("\n");
@@ -131,7 +134,7 @@ export function remoteResultText<N extends CommandOperation>(operation: N, raw: 
     case "remote_verification.get": return statusText(decodeRemoteResult("remote_verification.get", raw));
     case "remote_verification.get_logs": {
       const { logs } = decodeRemoteResult("remote_verification.get_logs", raw);
-      return logs.length ? logs.map(visible).join("\n") : "No output was reported.";
+      return logs.length ? logs.map(line => visible(line.replace(COLOURS, ""))).join("\n") : "No output was reported.";
     }
     case "remote_verification.cancel": {
       const result = decodeRemoteResult("remote_verification.cancel", raw);
@@ -146,16 +149,18 @@ export function remoteResultText<N extends CommandOperation>(operation: N, raw: 
 }
 
 function statusText(result: RemoteResult<"remote_verification.get">): string {
-  const { attempt, report } = result;
+  const { attempt, report } = result, locale = systemLocale(process.env);
+  const connected = result.workerLastContactAt !== null && Date.now() - Date.parse(result.workerLastContactAt) <= WORKER_CONTACT_MS;
   return table([
     ["Request", result.requestId], ["State", result.phase], ["Project", result.projectId], ["Worker", result.workerId], ["Commit", result.commitSha],
     ["Preset", result.presetId], ["Submitted", result.createdAt], ["Worker seen", result.workerLastContactAt ?? "never"],
     ["Attempt", attempt && `${attempt.phase} (${attempt.attemptId})`], ["Exit code", report?.exitCode], ["Signal", report?.signal],
     ["Error", attempt?.errorCode && `${attempt.failureKind}: ${attempt.errorCode}`],
     // A code from another version of the worker has no sentence here and stands alone.
-    ["Reason", isRemoteFailureCode(attempt?.errorCode) ? translate(systemLocale(process.env), `workers.failure.${attempt.errorCode}`) : null], ["Finished", attempt?.finishedAt],
+    ["Reason", isRemoteFailureCode(attempt?.errorCode) ? translate(locale, `workers.failure.${attempt.errorCode}`) : null], ["Finished", attempt?.finishedAt],
     ["Cancellation", result.cancellationRequested ? "requested" : null],
-    ["Warning", result.executionUncertain ? "the end of this execution is not confirmed; it is never repeated automatically" : null],
+    ["Waiting", result.phase === "pending" && !connected ? translate(locale, "cli.remoteWaits") : null],
+    ["Warning", result.executionUncertain ? translate(locale, "cli.remoteUncertain") : null],
   ]);
 }
 
