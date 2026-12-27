@@ -4,7 +4,7 @@ import type { AuthenticationMode } from "@/server/modules/authentication";
 import type { LogWriter } from "@/server/log-writer";
 import type { ProjectLifecycle } from "@/server/modules/lifecycle";
 import { RemoteVerificationWorker, type RemoteWorkerExchangeEvent, type WorkerRecoveryService } from "@/server/modules/remote-verification";
-import { nothingRuns, SystemRemoteVerificationWorkspacePreparer, SystemRemoteWorkerExecution, workerSetupProblems, type WorkerSetupFailure, type WorkerSetupProblem } from "@/server/infrastructure/git";
+import { nothingRuns, tokenFileProblem, SystemRemoteVerificationWorkspacePreparer, SystemRemoteWorkerExecution, workerSetupProblems, type WorkerSetupFailure, type WorkerSetupProblem } from "@/server/infrastructure/git";
 import type { SqliteStateStore } from "@/server/sqlite-store";
 import { ProjectTestCommandResolver } from "@/server/test-command";
 import type { TestJobManager } from "@/server/test-job-manager";
@@ -12,7 +12,7 @@ import { createRemoteVerificationServer } from "@/server/transports/remote-verif
 import { HttpRemoteWorkerTransport } from "@/server/transports/remote-worker-http";
 import type { OperationsHttpRuntime } from "@/server/transports/operations-http";
 import { readRemoteWorkerToken, type RemoteVerificationConfig } from "./remote-verification";
-import { workerSetupReport } from "./worker-setup-report";
+import { workerExchangeReport, workerSetupReport } from "./worker-setup-report";
 import { assertWorkerListenerExposure } from "./worker-listener-exposure";
 
 const EXCHANGE_LOG_EVENTS = {
@@ -58,7 +58,12 @@ export function createRemoteVerificationRuntime(config: RemoteVerificationConfig
   const workerConfig = config.worker;
   // Read again for every request, so a replaced file takes effect without a restart.
   const credential = () => workerConfig?.tokenFile === undefined ? null : readRemoteWorkerToken(workerConfig.tokenFile);
-  credential();
+  try { credential(); }
+  catch {
+    const problem = tokenFileProblem(workerConfig!.tokenFile!);
+    logProblem(logs, { ...problem });
+    throw new Error(workerSetupReport(workerConfig!.workerId, [problem], true));
+  }
   if (workerConfig) {
     const problems = (dependencies.inspect ?? (({ workspaceRoot, mappings }) => workerSetupProblems({ workspaceRoot, mappings, projects: store.listProjects(), databasePath })))(workerConfig);
     for (const problem of problems) logProblem(logs, { ...problem });
@@ -72,7 +77,11 @@ export function createRemoteVerificationRuntime(config: RemoteVerificationConfig
       new SystemRemoteVerificationWorkspacePreparer(workerConfig.workspaceRoot, admission), workerConfig.workspaceRoot, recovery,
       databasePath, failure => logFailure(logs, failure)),
     new HttpRemoteWorkerTransport(workerConfig.origin, workerConfig.workerId, credential, workerConfig.allowLoopbackHttpFixture), receipt => recovery.isReconciled(receipt), store.admission,
-    undefined, event => logExchange(logs, event)) : null;
+    undefined, event => {
+      logExchange(logs, event);
+      const text = workerExchangeReport(workerConfig, event);
+      if (text) report(text);
+    }) : null;
   return {
     listenerOpen: () => listener?.server.listening === true,
     stopOperations: () => listener?.stopOperations(),

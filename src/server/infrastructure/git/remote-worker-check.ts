@@ -104,6 +104,18 @@ export function workerPathProblems(input: WorkerSetupInput): WorkerSetupProblem[
   ];
 }
 
+/** Why the token file was refused, as far as its place and rights show; its content is never looked at here. */
+export function tokenFileProblem(path: string): WorkerSetupProblem {
+  const problem = (correction: WorkerCorrection | null): WorkerSetupProblem => ({ code: "worker_token_unsafe", projectId: null, path, correction });
+  try {
+    const stat = lstatSync(path), user = process.getuid?.();
+    if (!stat.isFile()) return problem(null);
+    const own = user === undefined || stat.uid === user;
+    if (own && !(stat.mode & 0o077)) return problem(null);
+    return problem(command(own ? `chmod 600 ${quoted(path)}` : `sudo chown ${user} ${quoted(path)} && chmod 600 ${quoted(path)}`));
+  } catch { return problem(null); }
+}
+
 /** A regular file, after links, that this account may use and that not everybody may change. Null when it is none. */
 export function trustedToolFile(path: string, access: number): string | null {
   try {
@@ -116,6 +128,12 @@ export function trustedToolFile(path: string, access: number): string | null {
 /** Node is started itself. pnpm's file is only read by that Node, so it does not have to be executable. */
 export const NODE_ACCESS = constants.X_OK, PNPM_ACCESS = constants.R_OK;
 
+/** Into the directory the configured file is in, so the configuration stays right; a file from elsewhere has none to name. */
+function pnpmInstall(entryPoint: string, version: string): WorkerCorrection {
+  const prefix = /^(.+)\/node_modules\/pnpm\/bin\/pnpm\.mjs$/.exec(entryPoint)?.[1];
+  return command(`(umask 022 && npm install --prefix ${prefix ? quoted(prefix) : "PNPM_DIRECTORY"} pnpm@${version})`);
+}
+
 /** Runs the two configured tools for their version, outside every repository and without this process's environment. */
 function toolProblems({ nodeExecutable, nodeVersion, pnpmEntryPoint, pnpmVersion }: RemoteDependencySetupPolicy): Found[] {
   const node = trustedToolFile(nodeExecutable, NODE_ACCESS), pnpm = trustedToolFile(pnpmEntryPoint, PNPM_ACCESS), found: Found[] = [];
@@ -125,7 +143,7 @@ function toolProblems({ nodeExecutable, nodeVersion, pnpmEntryPoint, pnpmVersion
     return status === 0 ? stdout.trim() : null;
   };
   if (!node) found.push({ code: "worker_node_unavailable", path: nodeExecutable, correction: { use: process.execPath } });
-  if (!pnpm) found.push({ code: "worker_pnpm_unavailable", path: pnpmEntryPoint, correction: command(`npm install --prefix PNPM_DIRECTORY pnpm@${pnpmVersion}`) });
+  if (!pnpm) found.push({ code: "worker_pnpm_unavailable", path: pnpmEntryPoint, correction: pnpmInstall(pnpmEntryPoint, pnpmVersion) });
   if (!node) return found;
   const nodeFound = version(["--version"])?.replace(/^v/, "") ?? null;
   if (nodeFound === null) return [...found, { code: "worker_node_unavailable", path: nodeExecutable, correction: { use: process.execPath } }];
@@ -133,7 +151,7 @@ function toolProblems({ nodeExecutable, nodeVersion, pnpmEntryPoint, pnpmVersion
   if (!pnpm) return found;
   const pnpmFound = version([pnpm, "--version"]);
   if (pnpmFound === null) found.push({ code: "worker_pnpm_unavailable", path: pnpmEntryPoint, correction: null });
-  else if (pnpmFound !== pnpmVersion) found.push({ code: "worker_pnpm_mismatch", path: pnpmEntryPoint, correction: command(`npm install --prefix PNPM_DIRECTORY pnpm@${pnpmVersion}`) });
+  else if (pnpmFound !== pnpmVersion) found.push({ code: "worker_pnpm_mismatch", path: pnpmEntryPoint, correction: pnpmInstall(pnpmEntryPoint, pnpmVersion) });
   return found;
 }
 

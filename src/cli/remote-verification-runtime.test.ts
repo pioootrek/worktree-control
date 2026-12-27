@@ -1,6 +1,6 @@
 // test-tier: heavy (child processes)
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection, createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -66,8 +66,12 @@ it("reads the worker credential again for every request and refuses to start wit
     workerId: "worker", origin: "http://127.0.0.1:9", allowLoopbackHttpFixture: true, workspaceRoot: root, ...extra,
     mappings: [{ projectId: "project", localProjectId: "local", sourceCachePath: root, sourceRemote: "origin", presetIds: ["node:test"] }],
   } }), { mode: "token", logs: { controller }, jobs: { configurePathAdmission() {}, blockAdmission() {} }, store: { remoteConnection: { receipts: () => [] }, markRemoteVerificationAttemptsUncertain() {} }, recovery: {}, inspect: () => [] } as unknown as Parameters<typeof createRemoteVerificationRuntime>[1])!;
-  expect(() => compose({ tokenFile })).toThrow("Worker token file could not be opened as a regular file.");
-  writeFileSync(tokenFile, "first-credential-value\n", { mode: 0o600 });
+  const problem = (correction: object | null) => ["remote_verification.worker_setup_problem", { code: "worker_token_unsafe", projectId: null, path: tokenFile, correction }];
+  expect(() => compose({ tokenFile })).toThrow("[worker_token_unsafe]");
+  writeFileSync(tokenFile, "first-credential-value\n", { mode: 0o600 }); chmodSync(tokenFile, 0o640);
+  expect(() => compose({ tokenFile })).toThrow(`chmod 600 ${tokenFile}`);
+  expect(controller.mock.calls.splice(0)).toEqual([problem(null), problem({ command: `chmod 600 ${tokenFile}` })]);
+  chmodSync(tokenFile, 0o600);
   vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
     authorizations.push(new Headers(init.headers).get("authorization"));
     return new Response(JSON.stringify({ version: 2, assignments: [], cancellations: [] }));
@@ -91,12 +95,12 @@ it("reads the worker credential again for every request and refuses to start wit
 });
 
 it("writes one controller log line per changed state of the worker's exchange, without the token, the origin or an answer's text", async () => {
-  const root = directory(), tokenFile = join(root, "credential"), token = "a-wrong-credential-value", controller = vi.fn();
+  const root = directory(), tokenFile = join(root, "credential"), token = "a-wrong-credential-value", controller = vi.fn(), report = vi.fn();
   writeFileSync(tokenFile, token, { mode: 0o600 });
   const runtime = createRemoteVerificationRuntime(remoteVerificationConfigSchema.parse({ version: 1, worker: {
     workerId: "worker", origin: "http://127.0.0.1:9", allowLoopbackHttpFixture: true, workspaceRoot: root, tokenFile,
     mappings: [{ projectId: "project", localProjectId: "local", sourceCachePath: root, sourceRemote: "origin", presetIds: ["node:test"] }],
-  } }), { mode: "token", logs: { controller }, jobs: { configurePathAdmission() {}, blockAdmission() {} }, store: { remoteConnection: { receipts: () => [] }, markRemoteVerificationAttemptsUncertain() {} }, recovery: {}, inspect: () => [] } as unknown as Parameters<typeof createRemoteVerificationRuntime>[1])!;
+  } }), { mode: "token", logs: { controller }, jobs: { configurePathAdmission() {}, blockAdmission() {} }, store: { remoteConnection: { receipts: () => [] }, markRemoteVerificationAttemptsUncertain() {} }, recovery: {}, report, inspect: () => [] } as unknown as Parameters<typeof createRemoteVerificationRuntime>[1])!;
   const refusal = (status: number, category: string, reason: string) => () => new Response(JSON.stringify({ error: { category, status, reason, retry: "none", effect: null } }), { status });
   let answer: (url: string) => Response = refusal(401, "unauthenticated", "invalid_credential");
   const request = vi.fn(async (url: string) => answer(url));
@@ -108,21 +112,27 @@ it("writes one controller log line per changed state of the worker's exchange, w
     answer = refusal(403, "forbidden", "worker_unregistered"); await vi.advanceTimersByTimeAsync(3000);
     answer = () => new Response(`<p>${token}</p>`, { status: 502 }); await vi.advanceTimersByTimeAsync(3000);
     answer = url => { throw new TypeError(`fetch failed ${url} ${token}`); }; await vi.advanceTimersByTimeAsync(3000);
+    answer = () => { throw new TypeError("fetch failed", { cause: Object.assign(new Error(token), { code: "DEPTH_ZERO_SELF_SIGNED_CERT" }) }); }; await vi.advanceTimersByTimeAsync(3000);
     answer = () => new Response(JSON.stringify({ version: 2, assignments: [], cancellations: [] })); await vi.advanceTimersByTimeAsync(3000);
     // The store of this fixture takes no receipt.
     const assignment = { requestId: "request", attemptId: "attempt", projectId: "project", workerId: "worker", presetId: "node:test", commitSha: "a".repeat(40) };
     answer = () => new Response(JSON.stringify({ version: 2, assignments: [assignment], cancellations: [] })); await vi.advanceTimersByTimeAsync(3000);
   } finally { await runtime.close(); vi.useRealTimers(); vi.unstubAllGlobals(); }
-  expect(request).toHaveBeenCalledTimes(18);
+  expect(request).toHaveBeenCalledTimes(21);
   expect(controller.mock.calls).toEqual([
     ["remote_verification.worker_exchange_refused", { status: 401, category: "unauthenticated", reason: "invalid_credential" }],
     ["remote_verification.worker_exchange_refused", { status: 403, category: "forbidden", reason: "worker_unregistered" }],
     ["remote_verification.worker_exchange_refused", { status: 502, category: null, reason: "unrecognized_answer" }],
     ["remote_verification.worker_exchange_unreachable", {}],
+    ["remote_verification.worker_exchange_unreachable", { reason: "certificate_not_trusted" }],
     ["remote_verification.worker_exchange_restored", {}],
     ["remote_verification.worker_assignment_not_accepted", { attemptId: "attempt", reason: "receipt_not_stored" }],
   ]);
   for (const text of [token, "127.0.0.1", root]) expect(JSON.stringify(controller.mock.calls)).not.toContain(text);
+  // The terminal gets one sentence per change as well, with the broker's address and what to correct.
+  const told = report.mock.calls.map(([text]) => String(text));
+  expect(told).toEqual(["invalid_credential", "worker_unregistered", "unrecognized_answer", "cannot reach", "NODE_EXTRA_CA_CERTS", "is connected"].map(text => expect.stringContaining(text)));
+  for (const text of told) { expect(text).toContain("http://127.0.0.1:9"); expect(text).not.toContain(token); }
 });
 
 describe("a worker whose machine is not ready", () => {

@@ -491,12 +491,13 @@ directory. An exchange line appears when the state changes, not on every poll.
 The codes carry no token, address or path, with one exception:
 `remote_verification.worker_setup_problem` names the paths of this machine and
 the command that corrects them. It stays in this file and on the terminal, and is
-never sent to the broker.
+never sent to the broker. The terminal that started the worker shows the exchange
+lines as sentences too, with the broker's address.
 
 | Code | Meaning | What to do |
 | --- | --- | --- |
 | `remote_verification.worker_exchange_refused` | The broker refused the poll. The line has `status`, `category` and `reason`. | See the reasons below. |
-| `remote_verification.worker_exchange_unreachable` | No valid answer from the broker. | Check that the broker runs, `origin`, the network and the certificate. Check that both run the same release. |
+| `remote_verification.worker_exchange_unreachable` | No valid answer from the broker. `reason: certificate_not_trusted` when the worker does not trust its certificate. | For a certificate of your own, start the worker with `NODE_EXTRA_CA_CERTS`. Otherwise check that the broker runs, `origin` and the network, and that both run the same release. |
 | `remote_verification.worker_credential_unusable` | The credential file cannot be read or used. | Fix its type, owner, mode or content. |
 | `remote_verification.worker_exchange_restored` | The broker answers again. | Nothing. |
 | `remote_verification.worker_report_refused` | The broker refused a report. The line names the attempt and the reason, once per attempt and process. | See below. |
@@ -563,7 +564,9 @@ project it names.
   `executionUncertain` until its worker reports again. An assignment without
   any report stays assigned and is delivered again, under all current checks.
 - **Worker.** It reports the results it saved. A run whose process cleanup it
-  cannot confirm becomes `uncertain` and blocks new tests on the worker. After a
+  cannot confirm becomes `uncertain` and blocks new tests on the worker. A test
+  that an ordinary stop of the worker ended is `failed`, with `run_not_started` or
+  `run_stopped_on_worker`; submit it again. After a
   reboot, start the controller, then use
   [offline recovery](#offline-recovery-on-linux) for what is still blocked.
 - **Network loss.** Accepted work continues. Results and cancellation requests

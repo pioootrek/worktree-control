@@ -30,7 +30,7 @@ interface PublicRefusal { status: number; category: string | null; reason: strin
  */
 export type RemoteWorkerExchangeEvent =
   | { state: "refused" } & PublicRefusal
-  | { state: "unreachable" } | { state: "credential_unusable" } | { state: "restored" }
+  | { state: "unreachable"; reason?: "certificate_not_trusted" } | { state: "credential_unusable" } | { state: "restored" }
   | { state: "report_refused"; attemptId: string } & PublicRefusal
   | { state: "assignment_not_accepted"; attemptId: string; reason: string }
   | { state: "setup_failed"; attemptId: string; reason: string };
@@ -46,11 +46,17 @@ function refusalOf(error: unknown): BrokerRefusal | null {
   const { category, reason, retry, retryAfterSeconds } = error as Error & Partial<BrokerRefusal>;
   return { status: error.status, category: category ?? null, reason: reason ?? null, retry: retry ?? null, retryAfterSeconds: retryAfterSeconds ?? null };
 }
+/** Node's codes for a certificate chain that ends in nothing this process trusts. */
+const UNTRUSTED_CERTIFICATE: ReadonlySet<string> = new Set([
+  "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "UNABLE_TO_GET_ISSUER_CERT", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+]);
 /** Any other error is named by a fixed code alone: its text can hold an address. */
 function exchangeFailure(error: unknown): RemoteWorkerExchangeEvent {
   const refusal = refusalOf(error);
   if (refusal) return { state: "refused", status: refusal.status, category: refusal.category, reason: refusal.reason };
-  return { state: error instanceof Error && "credentialUnusable" in error ? "credential_unusable" : "unreachable" };
+  if (error instanceof Error && "credentialUnusable" in error) return { state: "credential_unusable" };
+  const cause = error instanceof Error ? error.cause as { code?: unknown } | null | undefined : null;
+  return { state: "unreachable", ...(typeof cause?.code === "string" && UNTRUSTED_CERTIFICATE.has(cause.code) ? { reason: "certificate_not_trusted" as const } : {}) };
 }
 /**
  * Repeating this report soon cannot succeed: not a missing or rotated
@@ -321,8 +327,14 @@ export class RemoteVerificationWorker {
     let phase: RemoteWorkerReport["phase"] = run.phase === "passed" ? "succeeded" : "failed";
     if (run.phase === "interrupted" || !["confirmed", "not_required"].includes(run.telemetry.cleanup)) phase = "uncertain";
     if (run.telemetry?.spawnedAt && !executed) phase = "uncertain";
-    if (run.phase === "cancelled") phase = receipt.cancellationRequested && ["confirmed", "not_required"].includes(run.telemetry.cleanup) ? "cancelled" : "uncertain";
-    const reason = run.error && /^[a-z][a-z0-9_]{0,127}$/.test(run.error) ? run.error : null;
+    // Without a request to cancel, the run was stopped on this machine, mostly by a stop of the worker. With its processes
+    // gone nothing about it is unknown: it did not pass, and the broker can let the submitter send it again.
+    const stoppedHere = run.phase === "cancelled" && !receipt.cancellationRequested && phase !== "uncertain";
+    // The broker takes the end of an execution only with confirmed cleanup.
+    if (stoppedHere && executed && run.telemetry.cleanup !== "confirmed") phase = "uncertain";
+    if (run.phase === "cancelled" && receipt.cancellationRequested && phase !== "uncertain") phase = "cancelled";
+    const reason = stoppedHere && phase === "failed" ? executed ? "run_stopped_on_worker" : "run_not_started"
+      : run.error && /^[a-z][a-z0-9_]{0,127}$/.test(run.error) ? run.error : null;
     this.append(receipt, {
       ...(executed ? { executedCommitSha: executed.executedCommitSha, presetFingerprint: executed.presetFingerprint, environmentFingerprint: executed.environmentFingerprint } : {}),
       phase,

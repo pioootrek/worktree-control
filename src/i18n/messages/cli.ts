@@ -50,6 +50,11 @@ const pl = {
   "cli.workerSetupUse": "Wpisz w konfiguracji: {value}",
   "cli.workerSetupRestart": "Popraw to i uruchom to samo polecenie ponownie. Te same powody są w logs/controller.log.",
   "cli.workerSetupContinues": "Do tego czasu testy, których to dotyczy, kończą się błędem. Po poprawce uruchom Worktree Control ponownie.",
+  "cli.workerUnreachable": "Worker {worker} nie łączy się z {origin}. Sprawdź adres, port i zaporę oraz czy Worktree Control tam działa. Worker próbuje dalej.",
+  "cli.workerCertificate": "Worker {worker} nie ufa certyfikatowi {origin}. Przy własnym certyfikacie zatrzymaj ten proces i dodaj na początku polecenia NODE_EXTRA_CA_CERTS=/PLIK_CERTYFIKATU, czyli kopię certyfikatu tamtego kontrolera na tej maszynie.",
+  "cli.workerRefused": "{origin} odrzuca żądania workera {worker}: {reason}. Sprawdź workerId i token w konfiguracji oraz to, czy worker jest zarejestrowany. Worker próbuje dalej.",
+  "cli.workerCredential": "Worker {worker} nie może użyć pliku z tokenem (tokenFile). Popraw go; worker przeczyta go ponownie bez restartu.",
+  "cli.workerConnected": "Worker {worker} ma połączenie z {origin}.",
 } as const;
 
 const en: Record<keyof typeof pl, string> = {
@@ -104,6 +109,11 @@ const en: Record<keyof typeof pl, string> = {
   "cli.workerSetupUse": "Write in the configuration: {value}",
   "cli.workerSetupRestart": "Correct this and run the same command again. The same reasons are in logs/controller.log.",
   "cli.workerSetupContinues": "Until then the tests concerned fail. Restart Worktree Control after the correction.",
+  "cli.workerUnreachable": "Worker {worker} cannot reach {origin}. Check the address, the port and the firewall, and that Worktree Control runs there. The worker keeps trying.",
+  "cli.workerCertificate": "Worker {worker} does not trust the certificate of {origin}. With a certificate of your own, stop this process and put NODE_EXTRA_CA_CERTS=/CERTIFICATE_FILE in front of the command: a copy of that controller's certificate on this machine.",
+  "cli.workerRefused": "{origin} refuses worker {worker}: {reason}. Check workerId and the token in the configuration, and that the worker is registered. The worker keeps trying.",
+  "cli.workerCredential": "Worker {worker} cannot use its token file (tokenFile). Correct it; the worker reads it again without a restart.",
+  "cli.workerConnected": "Worker {worker} is connected to {origin}.",
 };
 
 export const cli = { pl, en };

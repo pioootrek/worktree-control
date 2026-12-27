@@ -7,7 +7,7 @@ export const REMOTE_FAILURE_GROUPS = {
   /** Paths, tools and records of the worker's own machine. The worker checks these when it starts. */
   machine: [
     "worker_clone_missing", "worker_clone_unsafe", "independent_source_cache_required",
-    "worker_workspace_unsafe", "workspace_root_invalid", "worker_paths_overlap", "worker_data_unsafe",
+    "worker_workspace_unsafe", "workspace_root_invalid", "worker_paths_overlap", "worker_data_unsafe", "worker_token_unsafe",
     "worker_project_unknown", "worker_project_missing",
     "worker_toolchain_unavailable", "worker_node_unavailable", "worker_node_mismatch", "worker_pnpm_unavailable", "worker_pnpm_mismatch",
     "worker_platform_unsupported", "worker_identity_unavailable", "worker_recovery_blocked", "worker_disk_full",
@@ -24,7 +24,7 @@ export const REMOTE_FAILURE_GROUPS = {
     "dependency_install_failed", "dependency_policy_invalid", "repository_runtime_install_forbidden", "repository_credentials_forbidden",
     "dependency_config_plugins_unsupported", "fresh_dependencies_required", "dependency_metadata_invalid", "dependency_metadata_changed",
   ],
-  run: ["preparation_timeout", "preparation_failed", "admission_failed", "run_not_started", "test_failed"],
+  run: ["preparation_timeout", "preparation_failed", "admission_failed", "run_not_started", "run_stopped_on_worker", "test_failed"],
 } as const;
 
 export type RemoteFailureGroup = keyof typeof REMOTE_FAILURE_GROUPS;

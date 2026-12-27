@@ -1,6 +1,6 @@
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { nothingRuns, workerPathProblems, workerSetupProblems, type WorkerSetupInput } from "./remote-worker-check";
 
@@ -83,12 +83,13 @@ describe("the paths of a worker", () => {
 
 describe.runIf(process.platform === "linux")("the tools of a worker", () => {
   const version = process.versions.node;
-  function tools(change: { nodeExecutable?: string; nodeVersion?: string; pnpmVersion?: string; mode?: number; script?: string }) {
-    const f = fixture(), pnpm = f.at("pnpm.cjs");
+  function tools(change: { nodeExecutable?: string; nodeVersion?: string; pnpmVersion?: string; mode?: number; script?: string; entryPoint?: string }) {
+    const f = fixture(), pnpm = f.at(change.entryPoint ?? "pnpm.cjs");
+    mkdirSync(dirname(pnpm), { recursive: true });
     writeFileSync(pnpm, change.script ?? "if (process.env.WTC_CHECK_SECRET) process.exit(9); console.log('11.5.2')"); chmodSync(pnpm, change.mode ?? 0o664);
     const dependencySetup = { kind: "pnpm" as const, nodeExecutable: change.nodeExecutable ?? process.execPath, nodeVersion: change.nodeVersion ?? version, pnpmEntryPoint: pnpm,
       pnpmVersion: change.pnpmVersion ?? "11.5.2", scripts: "ignore" as const };
-    return workerSetupProblems({ ...f.input, mappings: [{ ...f.input.mappings[0]!, dependencySetup }] }).map(({ code, correction }) => ({ code, correction }));
+    return workerSetupProblems({ ...f.input, mappings: [{ ...f.input.mappings[0]!, dependencySetup }] }).map(({ code, correction }) => ({ code, correction: JSON.parse(JSON.stringify(correction).replaceAll(f.at("."), "/ROOT")) as typeof correction }));
   }
 
   it("may be a pnpm file that only Node reads, and get nothing of this process's environment", () => {
@@ -98,9 +99,12 @@ describe.runIf(process.platform === "linux")("the tools of a worker", () => {
 
   it("are named when they are missing, open to everybody or of another version", () => {
     expect(tools({ nodeExecutable: "/nowhere/node" })).toEqual([{ code: "worker_node_unavailable", correction: { use: process.execPath } }]);
-    expect(tools({ mode: 0o666 })).toEqual([{ code: "worker_pnpm_unavailable", correction: { command: "npm install --prefix PNPM_DIRECTORY pnpm@11.5.2" } }]);
+    expect(tools({ mode: 0o666 })).toEqual([{ code: "worker_pnpm_unavailable", correction: { command: "(umask 022 && npm install --prefix PNPM_DIRECTORY pnpm@11.5.2)" } }]);
     expect(tools({ script: "process.exit(1)" })).toEqual([{ code: "worker_pnpm_unavailable", correction: null }]);
     expect(tools({ nodeVersion: "22.0.0", pnpmVersion: "11.6.0" })).toEqual([
-      { code: "worker_node_mismatch", correction: { use: version } }, { code: "worker_pnpm_mismatch", correction: { command: "npm install --prefix PNPM_DIRECTORY pnpm@11.6.0" } }]);
+      { code: "worker_node_mismatch", correction: { use: version } }, { code: "worker_pnpm_mismatch", correction: { command: "(umask 022 && npm install --prefix PNPM_DIRECTORY pnpm@11.6.0)" } }]);
+    // A file that npm installed is replaced where it is, and the configuration stays right.
+    expect(tools({ entryPoint: "tools/node_modules/pnpm/bin/pnpm.mjs", script: "console.log('10.0.0')" })).toEqual([
+      { code: "worker_pnpm_mismatch", correction: { command: "(umask 022 && npm install --prefix /ROOT/tools pnpm@11.5.2)" } }]);
   });
 });
