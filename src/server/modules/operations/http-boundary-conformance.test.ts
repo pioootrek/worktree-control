@@ -481,8 +481,8 @@ describe("real API and unix acceptance", () => {
       expect(reply.status).toBe(401); expect(reply.body).toEqual(refusal("invalid_credential"));
     }
     for (const result of mint.mock.results) expect(await result.value).not.toHaveProperty("context");
-    // The legacy MCP endpoint, unchanged, does not accept it either.
-    await expect(m.client(true, secret)).rejects.toThrow();
+    // An MCP client cannot open a session with it either.
+    await expect(m.client(secret)).rejects.toThrow();
     expect(m.usage).not.toHaveBeenCalled(); expect(w.usage).not.toHaveBeenCalled();
     expect(await stored()).toEqual(before);
   }, 60_000);
@@ -1700,8 +1700,8 @@ const jsonRpcRefusal = (reason: string) => ({ jsonrpc: "2.0", id: 7, error: { co
 /** The same refusal of an authenticated POST notification: an HTTP 409 operations envelope, exact reason, no retry, no effect. */
 const notificationConflict = (reason: string) => refusal(reason, "conflict", 409, "none");
 
-async function mcpFixture(mode = "open", fault?: "early_release") {
-  const f = await fixture(mode), usage = vi.spyOn(f.store, "recordCredentialUsed");
+async function mcpFixture(mode = "open", fault?: "early_release", base?: Fixture) {
+  const f = base ?? await fixture(mode), usage = vi.spyOn(f.store, "recordCredentialUsed");
   const mcpOptions = { port: 0, operations: f.runtime };
   const mcp = createMcpControllerServer(mcpOptions);
   await new Promise<void>(r => mcp.server.listen(0, "127.0.0.1", r));
@@ -1765,7 +1765,7 @@ function initializeOn(f: McpFixture, secret?: string, refill = true) {
 }
 /** A fresh `/mcp/operations` binding: the handle of a successful initialize and its session ID. */
 async function openBinding(f: McpFixture, secret?: string, refill = true) {
-  const reply = await initializeOn(f, "/mcp/operations", secret, refill);
+  const reply = await initializeOn(f, secret, refill);
   const handle = reply.headers["mcp-session-id"];
   // Never print a handle: the failure names the answer only.
   if (reply.status !== 200 || typeof handle !== "string" || !SESSION_SECRET.test(handle)) throw new Error(`initialize answered ${reply.status} without a handle: ${JSON.stringify(reply.body)}`);
@@ -1861,7 +1861,7 @@ function holdFinalRelease(f: Fixture) {
 }
 
 describe("MCP listener boundary conformance", () => {
-  it.each(["open", "token", "better-auth", "legacy"])("stored matrix in %s on every method", async mode => {
+  it.each(["open", "token", "better-auth", "legacy"])("stored matrix in %s on every method; unchanged legacy authentication", async mode => {
     const f = await mcpFixture(mode), mint = vi.spyOn(f.runtime, "mint");
     for (const message of [mcpInitialize, mcpNotification, mcpList, mcpCall]) {
       for (const row of ["none", "installation", "agent", "worker", "unknown-machine", "unknown", "header", "cookie"]) {
@@ -3119,7 +3119,7 @@ it("mounted responses and diagnostic sinks never disclose stored session or cred
   await cookieHeld.entered.promise; f.state.maintenance = true; cookieHeld.release.done();
   const cookieRelease = remember(await cookiePending.reply); cookieHeld.restore(); f.state.maintenance = false;
   expect(cookieRelease.status).toBe(401); expect(cookieRelease.body).toEqual(refusal("listener_closed"));
-  const sdk = await mcp.client(false, f.agent);
+  const sdk = await mcp.client(f.agent);
   responses.push(await sdk.listTools(), await sdk.callTool({ name: "session_describe", arguments: {} }));
   for (const message of [mcpInitialize, mcpList]) {
     const reply = remember(await mcp.driver.send({ headers: mcpHeaders(f.agent), body: JSON.stringify(message) }).reply);
@@ -3171,7 +3171,7 @@ it("mounted responses and diagnostic sinks never disclose stored session or cred
   responses.push(snapshot);
   for (const id of [f.credentialId, f.session.sessionId]) {
     expect(disclosureStrings(responses).join("\n")).not.toContain(id);
-    expect(disclosureStrings([f.logs.controller.mock.calls, mcp.diagnostics, snapshot, adapterLogs.map(log => log.mock.calls)]).join("\n")).not.toContain(id);
+    expect(disclosureStrings([f.logs.controller.mock.calls, snapshot, adapterLogs.map(log => log.mock.calls)]).join("\n")).not.toContain(id);
   }
 }, 30_000);
 

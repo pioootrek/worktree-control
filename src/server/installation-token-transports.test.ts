@@ -268,7 +268,7 @@ describe("installation token mode across transports", () => {
     const anonymous = f.authentication.anonymousInstallation()!;
     f.authentication.setMode("token", "test");
     expect(await runtimeStatus(f.base)).toBe(404);
-    await f.web.close();
+    await f.web.close(); f.store.close();
     const nextStore = new SqliteStateStore(f.databasePath);
     cleanups.push(() => nextStore.close());
     const nextAuth = new AuthenticationService(nextStore);
