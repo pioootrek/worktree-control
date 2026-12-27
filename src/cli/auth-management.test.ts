@@ -58,7 +58,7 @@ describe("auth administration CLI", () => {
   it("keeps the active mode when Better Auth or an unknown mode is requested", async () => {
     const appPaths = paths();
     await expect(runAuthCommand(["mode", "set", "better-auth"], appPaths)).rejects.toThrow("Protected provider configuration is missing.");
-    await expect(runAuthCommand(["mode", "set", "legacy"], appPaths)).rejects.toThrow("Dostępne tryby");
+    await expect(runAuthCommand(["mode", "set", "legacy"], appPaths, { locale: "en" })).rejects.toThrow("Available modes");
     expect((await run(["status"], appPaths)).mode).toBe("token");
     expect((await run(["mode", "set", "open"], appPaths)).mode).toBe("open");
     await expect(runAuthCommand(["mode", "set", "better-auth"], appPaths)).rejects.toThrow("Protected provider configuration is missing.");
@@ -88,6 +88,23 @@ describe("auth administration CLI", () => {
     } finally {
       lock.release();
     }
+  });
+
+  it("refuses in the language of the system, offline and through a running controller, with the code unchanged", async () => {
+    const appPaths = paths(), refused = (args: string[], locale: "en" | "pl") => expect(runAuthCommand(args, appPaths, { locale })).rejects;
+    const missing = { en: "Token mode requires an installation token. Use auth token generate.", pl: "Tryb token wymaga tokena instalacji. Użyj auth token generate." };
+    const absent = { en: "There is no installation token. Use auth token generate.", pl: "Brak tokena instalacji. Użyj auth token generate." };
+    for (const locale of ["en", "pl"] as const) {
+      await refused(["mode", "set", "token"], locale).toMatchObject({ code: "installation_token_missing", message: missing[locale] });
+      await refused(["token", "rotate"], locale).toMatchObject({ code: "installation_token_missing", message: absent[locale] });
+    }
+    const lock = acquireControllerLock(appPaths.controllerLockPath);
+    const admin = await listenAdminSocket(appPaths.adminSocketPath, () => { throw Object.assign(new Error(missing.pl), { code: "installation_token_missing" }); });
+    try {
+      for (const locale of ["en", "pl"] as const) await refused(["mode", "set", "token"], locale).toMatchObject({ code: "installation_token_missing", message: missing[locale] });
+    } finally { await admin.close(); lock.release(); }
+    await run(["token", "generate"], appPaths);
+    await refused(["token", "generate"], "en").toThrow("An installation token already exists. Use auth token rotate to replace it.");
   });
 
   it("keeps a new installation unusable until a token exists and then authenticates offline callers with it", async () => {

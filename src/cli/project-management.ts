@@ -4,8 +4,9 @@ import { promisify } from "node:util";
 
 import { localizeServerMessage } from "../i18n/server-errors";
 import { type Locale, translate } from "../i18n/messages";
-import { acquireControllerLock, ControllerAlreadyRunningError, type ControllerLock } from "../server/controller-lock";
+import { ControllerAlreadyRunningError, type ControllerLock } from "../server/controller-lock";
 import type { AppPaths } from "../server/paths";
+import { acquireCommandLock } from "./command-lock";
 import { projectRead, releaseOffline, replyDecoder, requestLockOwner, SessionDescribeError, withOfflineRuntime, type ProjectReadResults } from "./session-describe";
 import { controllerAccessToken, localDashboardEndpoint, readServiceAccess, type ServiceAccessRecord } from "./service-access";
 
@@ -36,7 +37,7 @@ async function withProjectReads<T>(paths: AppPaths, locale: Locale, work: (reads
 
   let lock: ControllerLock;
   try {
-    lock = acquireControllerLock(paths.controllerLockPath);
+    lock = await acquireCommandLock(paths);
   } catch (error) {
     if (error instanceof ControllerAlreadyRunningError) {
       throw new Error(translate(locale, "cli.project.controllerUnavailable"));

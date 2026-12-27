@@ -1,9 +1,10 @@
 import type { AppPaths } from "../server/paths";
 import { requestAdminSocket } from "../server/admin-socket";
-import { acquireControllerLock, ControllerAlreadyRunningError } from "../server/controller-lock";
+import { ControllerAlreadyRunningError } from "../server/controller-lock";
 import { AuthenticationService } from "../server/modules/authentication";
 import { loadOrCreateSecret } from "../server/secret-file";
 import { SqliteStateStore } from "../server/sqlite-store";
+import { acquireCommandLock } from "./command-lock";
 import { readServiceAccess } from "./service-access";
 import { readProductEnvironment } from "../server/product-environment";
 
@@ -29,7 +30,7 @@ async function currentMode(paths: AppPaths, dependencies: McpConfigDependencies)
   if (access && processExists(access.pid)) return access.authenticationMode ?? "legacy";
   let lock;
   try {
-    lock = acquireControllerLock(paths.controllerLockPath);
+    lock = await acquireCommandLock(paths);
   } catch (error) {
     if (!(error instanceof ControllerAlreadyRunningError)) throw error;
     const requestStatus = dependencies.requestStatus ?? (() => requestAdminSocket(paths.adminSocketPath, { command: "status" }));

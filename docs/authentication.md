@@ -3409,12 +3409,21 @@ and refuses every request until it can:
   session of the older `/mcp` endpoint gets an MCP error with the same reason. A
   valid credential is never called invalid because of it, so do not replace
   tokens; sessions stay.
-- The dashboard still opens. It says that the installation cannot answer now and
-  goes on by itself later.
+- The dashboard still opens. It says that the controller cannot use its data now
+  and goes on by itself later. A dashboard that was already open says the same,
+  keeps what it showed, marked as out of date, and asks again every few seconds.
+- A command of the CLI passes on the answer of the running controller. Without a
+  controller, `auth fence` and `auth provider` commands and the commands that
+  answer in JSON name the full disk with `database_unavailable`.
 - A remote worker keeps its work and tries again.
 - `logs/controller.log` gets one line `security_fence.latched`, with the phase
   and with `outOfSpace: true` when space was the cause. If the disk has no room
-  for this line either, only `security_fence.regained` appears, later.
+  for this line either, only `security_fence.regained` appears, later. Other
+  lines that a full disk causes, such as `test_summary.retention_failed`, say that
+  the controller continues by itself once there is space.
+- `auth fence inspect` needs a little space itself. On a full disk it answers
+  `database_unavailable` and says so. Do not establish or resume the fence because
+  of a full disk.
 
 Free some space while the controller is still running, then send any request, for
 example open the dashboard. The running controller knows how its last write
@@ -3549,6 +3558,9 @@ unrelated process, a lock file with unrecognized content, and an empty
 [The controller does not start after a loss of power](user-service.md#the-controller-does-not-start-after-a-loss-of-power)
 describes the messages and what to remove. For the last two cases offline
 commands answer `offline_lock_unavailable`.
+
+Two commands at the same moment are no such case. The second one waits up to
+five seconds for the first, and it uses a running controller at once.
 
 First check that nothing of Worktree Control runs on these directories:
 `worktree-control service status`, and

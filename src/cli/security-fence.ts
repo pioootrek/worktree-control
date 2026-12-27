@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import packageJson from "../../package.json";
 import { ProviderAdminError } from "../server/modules/authentication";
 import type { AppPaths } from "../server/paths";
+import { diskFullRefusal } from "./storage-space";
 import { establishSecurityFenceWithBackup, maintainSecurityFence, type SecurityMaintenanceCommand } from "../server/bootstrap/security-maintenance";
 import { OPERATOR_COLLISION_NEXT_STEP, OWNER_CONTINUITY_GUIDANCE, OWNER_CONTINUITY_NEXT_STEP, OWNER_CONTINUITY_OPENING_GUIDANCE, SecurityFenceOwnerContinuityError,
   SecurityFenceOwnerContinuityOpeningError } from "../server/infrastructure/sqlite";
@@ -82,6 +83,9 @@ export async function runSecurityFenceCommand(args: readonly string[], paths: Ap
   else if (action==="resume" && expect && /^[0-9a-f]{64}$/.test(expect) && (mode==="token"||mode==="open"||mode==="better-auth")) command={action,expect,mode};
   else throw new ProviderAdminError("invalid_input");
   let result: ReturnType<typeof maintainSecurityFence>;
-  try { result=maintainSecurityFence(paths,command); } catch (error) { throw fenceFailure(error); }
+  try { result=maintainSecurityFence(paths,command); } catch (error) {
+    // An inspection changes nothing, so one that found no space names the disk. Any other failure keeps its own refusal, however full the disk is.
+    throw (command.action==="inspect" ? diskFullRefusal(error) : null) ?? fenceFailure(error);
+  }
   write(JSON.stringify({...result,nextStep:nextStep(result)},null,2));
 }

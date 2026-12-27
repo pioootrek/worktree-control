@@ -73,9 +73,11 @@ const refusesCredential = (cause: unknown) => cause instanceof ProjectReadError
  *   keep;
  * - `stale`: the same failure, or a failed read of the installation's own
  *   status, while the last successful read stays shown;
+ * - `dataUnavailable`: the controller said that it cannot use its data for now, such as on a full disk, while the last
+ *   successful read stays shown;
  * - `connectionLost`: no event stream is open, because it dropped or was refused for load; shown data may be stale.
  */
-export type RefreshFailure = "refused" | "unavailable" | "untrusted" | "notLoaded" | "stale" | "connectionLost";
+export type RefreshFailure = "refused" | "unavailable" | "untrusted" | "notLoaded" | "stale" | "dataUnavailable" | "connectionLost";
 
 const HIDING_FAILURES: ReadonlySet<RefreshFailure> = new Set(["refused", "unavailable", "untrusted", "notLoaded"]);
 /** True when the failure left no project data on screen; false when the last successful read is still shown. */
@@ -84,6 +86,11 @@ function registryFailure(cause: ProjectReadError): RefreshFailure {
   if (cause.status >= 500 || cause.status === 429 || cause.retry === "retry") return "unavailable";
   return cause.category === null ? "untrusted" : "refused";
 }
+/**
+ * The controller cannot use its data for now and says that it will: nothing about the session or its projects was
+ * refused, so what is shown stays, as it does when the controller does not answer.
+ */
+const waitsForData = (cause: ProjectReadError) => cause.reason === "database_unavailable" && cause.retry === "retry";
 /** A failure that hides projects keeps its explanation until a listing succeeds; a weaker one does not replace it. */
 const keepHiding = (current: RefreshFailure | null, next: RefreshFailure | null) =>
   current !== null && HIDING_FAILURES.has(current) && (next === null || !HIDING_FAILURES.has(next) || next === "notLoaded") ? current : next;
@@ -173,9 +180,11 @@ export function useWorkspace(session: WorkspaceSession | null, view: Pick<Demand
   const [observedAt, setObservedAt] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [readFailure, setRefreshFailure] = useState<RefreshFailure | null>(null);
-  /** No event stream is open, until the next `ready`. A read that succeeds meanwhile does not make the page live again. */
-  const [streamLost, setStreamLost] = useState(false);
-  const refreshFailure = readFailure ?? (streamLost ? "connectionLost" : null);
+  /** Why no event stream is open, until the next `ready`. A read that succeeds meanwhile does not make the page live again. */
+  const [streamLost, setStreamLost] = useState<"connection" | "data" | null>(null);
+  const lost: RefreshFailure | null = streamLost === "data" ? "dataUnavailable" : streamLost && "connectionLost";
+  // The stream may know the reason of a refresh that only failed.
+  const refreshFailure = readFailure === null || (readFailure === "stale" && streamLost === "data") ? lost : readFailure;
   /** Whether a registry read of the current session succeeded and its projects are still shown. */
   const projectsLoaded = useRef(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -220,7 +229,7 @@ export function useWorkspace(session: WorkspaceSession | null, view: Pick<Demand
     setMcpDiagnostics(NO_DIAGNOSTICS);
     setLoading(true);
     setRefreshFailure(null);
-    setStreamLost(false);
+    setStreamLost(null);
     setError(null);
     setNotice(null);
   }
@@ -255,7 +264,7 @@ export function useWorkspace(session: WorkspaceSession | null, view: Pick<Demand
 
   /**
    * Handles a failure that ended a pass. A refused credential ends the session; an untrustworthy or refused registry
-   * hides the projects; anything else keeps what is shown and says so.
+   * hides the projects; anything else, also a controller without its data for now, keeps what is shown and says so.
    */
   const settleFailure = useCallback((owner: WorkspaceSession, cause: unknown) => {
     if (live.current !== owner || isAbort(cause)) return;
@@ -267,7 +276,8 @@ export function useWorkspace(session: WorkspaceSession | null, view: Pick<Demand
     }
     // Without a trustworthy registry answer nothing is known about the projects: show none, and not as an empty installation.
     // Installation status (mode banner, MCP, queue) of this same session stays; project data and holder names go.
-    const refused = isRegistryRefusal(cause);
+    const waits = projectsLoaded.current && isRegistryRefusal(cause) && waitsForData(cause);
+    const refused = !waits && isRegistryRefusal(cause);
     if (refused) {
       projectsLoaded.current = false;
       registry.current = [];
@@ -283,7 +293,7 @@ export function useWorkspace(session: WorkspaceSession | null, view: Pick<Demand
       setRegistryProjects(NO_PROJECTS);
     }
     // Fixed, localized text only: a cause's message may carry a raw reason or a controller string.
-    const failure: RefreshFailure = refused ? registryFailure(cause) : projectsLoaded.current ? "stale" : "notLoaded";
+    const failure: RefreshFailure = refused ? registryFailure(cause) : waits ? "dataUnavailable" : projectsLoaded.current ? "stale" : "notLoaded";
     if (HIDING_FAILURES.has(failure)) setProjectsUnavailable(true);
     setRefreshFailure(current => keepHiding(current, failure));
     setLoading(false);
@@ -667,12 +677,12 @@ export function useWorkspace(session: WorkspaceSession | null, view: Pick<Demand
         reconcile(session, planFor(frame));
       },
       onReady() {
-        if (owned()) setStreamLost(false);
+        if (owned()) setStreamLost(null);
         readEverything();
       },
       onDenied: readEverything,
-      onLost() {
-        if (owned()) setStreamLost(true);
+      onLost(reason) {
+        if (owned()) setStreamLost(reason);
       },
       onUnauthorized: () => loseSession(session),
     });

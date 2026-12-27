@@ -7,5 +7,6 @@ export const REFRESH_FAILURE_TEXT: Record<RefreshFailure, TranslationKey> = {
   untrusted: "dashboard.refresh.untrusted",
   notLoaded: "dashboard.refresh.notLoaded",
   stale: "dashboard.refresh.stale",
+  dataUnavailable: "dashboard.refresh.dataUnavailable",
   connectionLost: "dashboard.connectionLost",
 };

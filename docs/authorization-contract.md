@@ -321,6 +321,7 @@ families. Local connection failures below use category `unavailable`, status
 | Response above ceiling | admin_response_limit | 1 |
 | Invalid JSON/UTF-8, wrong shape/status, extra fields | admin_invalid_response | 1 |
 | Valid operations error, including maintenance/release refusal | Exact public category, reason and retry retained | 1 |
+| No space for the lock or the database, and no controller to ask | database_unavailable, with retry `retry` | 1 |
 | Other acquisition refusal | offline_lock_unavailable | 1 |
 | Stdout unavailable before commit, or stream error during asynchronous drain | output_unavailable; silent if stderr is also closed | 1 |
 | Unexpected offline initialization/read failure | offline_unavailable; details suppressed | 1 |

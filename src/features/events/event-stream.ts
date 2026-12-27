@@ -1,4 +1,5 @@
 import { openEventStream, type ProjectReadCredential } from "@/features/projects/project-reads-client";
+import { START_RETRY_MS } from "@/lib/retry";
 import { decodeEventFrame, type EventFrame } from "@/shared/contracts/event-operations";
 
 const MAX_EVENT_BYTES = 64 * 1024;
@@ -7,6 +8,9 @@ const STABLE_CONNECTION_MS = 30_000;
 /** After a refusal for load, for too many streams or for missing authority: nothing is urgent. */
 const REFUSED_RETRY_DELAY_MS = 15_000;
 const MAX_REFUSED_RETRY_DELAY_MS = 60_000;
+/** What a refusal's body may take: a small one that arrives with its status. */
+const REFUSAL_BYTES = 4 * 1024;
+const REFUSAL_BODY_MS = 2_000;
 /** A tab hidden this long gives its stream back; an account may hold only a few. */
 export const HIDDEN_STREAM_LIMIT_MS = 60_000;
 /** The controller sends a heartbeat every 20 s. A stream silent for longer than three of them is gone without a word. */
@@ -83,6 +87,36 @@ export async function consumeEventStream(
   }
 }
 
+/**
+ * Whether a 503 says that the controller cannot use its data for now, such as on a full disk. It then answers again as
+ * soon as it can, unlike a controller with too much to do, which is asked slowly.
+ */
+async function withoutData(response: Response): Promise<boolean> {
+  if (!response.body || !response.headers.get("content-type")?.toLowerCase().startsWith("application/json")) return false;
+  const reader = response.body.getReader();
+  const release = () => { void reader.cancel().catch(() => undefined); };
+  // A body that does not end is not waited for: cancelled, it reads as cut short.
+  const limit = setTimeout(release, REFUSAL_BODY_MS);
+  try {
+    const decoder = new TextDecoder();
+    let text = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      text += decoder.decode(value, { stream: !done });
+      if (text.length > REFUSAL_BYTES) return false;
+      if (done) break;
+    }
+    const { error } = JSON.parse(text) as { error?: { reason?: unknown; retry?: unknown } };
+    return error?.reason === "database_unavailable" && error.retry === "retry";
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(limit);
+    release();
+    reader.releaseLock();
+  }
+}
+
 /** Releases a body this client will not read, without waiting for its source to acknowledge. */
 function releaseBody(response: Response): void {
   void response.body?.cancel().catch(() => undefined);
@@ -115,8 +149,11 @@ export interface EventSubscription {
    * left; the subscription goes on. Reported once until the stream opens again.
    */
   onDenied: () => void;
-  /** There is no live stream: it broke, fell silent, could not be made or was refused for load. Another attempt follows. */
-  onLost: () => void;
+  /**
+   * There is no live stream: it broke, fell silent, could not be made or was refused for load. Another attempt follows.
+   * `data`: the controller refused it because it cannot use its data for now.
+   */
+  onLost: (reason: "connection" | "data") => void;
   /**
    * A rejected credential cannot recover by retrying; the subscription stops and reports it once.
    * No callback runs after `close()`, including for a response or frame that arrives later.
@@ -129,8 +166,10 @@ export interface EventSubscription {
 /**
  * The one event stream of a tab's session (`events.subscribe`). It holds one connection at a time and opens the next
  * after a bounded delay. A stream the controller ends in order is only opened again; a broken, silent or failed one is
- * also reported. A refusal for load, for too many streams or for missing authority is reported and retried slowly. A tab hidden for
- * `HIDDEN_STREAM_LIMIT_MS` closes its connection and opens another when it is shown.
+ * also reported. A refusal for load, for too many streams or for missing authority is reported and retried slowly; one
+ * by a controller that cannot use its data is retried every few seconds. An attempt that gets no answer at all ends like
+ * a silent stream, so another one always follows. A tab hidden for `HIDDEN_STREAM_LIMIT_MS` closes its connection and
+ * opens another when it is shown.
  */
 export function subscribeEvents({
   credential, onChange, onReady, onDenied, onLost, onUnauthorized, retryDelayMs = 500, page = document,
@@ -177,6 +216,7 @@ export function subscribeEvents({
       const { signal } = connection;
       let openedAt: number | null = null;
       let refused = false;
+      let dataMissing = false;
       let silent = false;
       let silence: ReturnType<typeof setTimeout> | undefined;
       const heard = () => {
@@ -187,6 +227,7 @@ export function subscribeEvents({
         }, SILENT_STREAM_LIMIT_MS);
       };
       try {
+        heard();
         const response = await openEventStream(credential, signal);
         // A request may still answer although it was aborted.
         if (signal.aborted) {
@@ -202,8 +243,10 @@ export function subscribeEvents({
         }
         refused = response.status === 403 || response.status === 429 || response.status === 503;
         if (refused) {
+          dataMissing = response.status === 503 && await withoutData(response);
+          if (signal.aborted) continue;
           releaseBody(response);
-          if (response.status !== 403) onLost();
+          if (response.status !== 403) onLost(dataMissing ? "data" : "connection");
           else if (!denied) {
             denied = true;
             onDenied();
@@ -228,11 +271,17 @@ export function subscribeEvents({
           }, signal);
         }
       } catch {
-        if (!signal.aborted) onLost();
+        if (!signal.aborted) onLost("connection");
+      } finally {
+        // Its timer must not outlive an attempt: it would abort the next one.
+        clearTimeout(silence);
+        if (silent && !closed && !paused) onLost("connection");
       }
-      clearTimeout(silence);
-      if (silent && !closed && !paused) onLost();
       if (signal.aborted) continue;
+      if (dataMissing) {
+        await waitForRetry(START_RETRY_MS, signal);
+        continue;
+      }
       if (refused) {
         await waitForRetry(refusedDelay, signal);
         refusedDelay = Math.min(refusedDelay * 2, MAX_REFUSED_RETRY_DELAY_MS);

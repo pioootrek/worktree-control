@@ -82,8 +82,11 @@ export function providerAdminFailure(error: unknown): ProviderAdminError {
   if (error instanceof ProviderAdminError) return error;
   if (error instanceof AuthenticationProviderError) {
     const code = error.code in messages ? error.code as ProviderAdminErrorCode : "provider_failed";
-    return new ProviderAdminError(code, error.committed ? true : undefined,
+    const failure = new ProviderAdminError(code, error.committed ? true : undefined,
       error.code === "disposal_unconfirmed" ? false : undefined);
+    // A fence that waits only for space on the disk has its own fixed advice; the code's would send to a recovery.
+    if (code === "security_fence_pending" && (error as { waitsForSpace?: unknown }).waitsForSpace === true) failure.message = error.message;
+    return failure;
   }
   const admission = databaseAdmissionFailure(error);
   if (admission) return new ProviderAdminError(admission.code);

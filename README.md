@@ -1030,7 +1030,8 @@ same key resumes. A running controller answers `backup_offline_required`.
 | `backup_changed` | The copy changed while it was checked |
 | `backup_request_conflict`, `idempotency_conflict` | The key was used for something else. Use a new one |
 | `backup_failed`, `backups_unavailable` | The work could not finish, which says nothing about the copy. Check the files, the space and the log |
-| `offline_lock_unavailable` | The command could not take the lock of the installation, for example because the disk is full |
+| `offline_lock_unavailable` | The command could not take the lock of the installation, for example because another command held it for longer than a few seconds |
+| `database_unavailable` | The controller, or a command without one, cannot use its data now, for example because the disk is full. Free some space and try again |
 | `request_in_progress` | The first request with this key is still being handled. Ask by key |
 | `previous_attempt_outcome_unknown` | The controller stopped while it handled this key. Ask by key what was recorded; for a new attempt use a new key |
 | `release_not_eligible` | The controller is draining or stopping |

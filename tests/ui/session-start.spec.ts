@@ -1,6 +1,7 @@
 import { expect, test, type Route } from "@playwright/test";
 import { translate } from "../../src/i18n/messages";
-import { dashboardFixture, emitChange, FIXTURE_INSTALLATION_TOKEN, mountDashboard, openedStreams, openStreams, quiet } from "./dashboard-fixture";
+import { dashboardFixture, emitChange, endStreams, FIXTURE_INSTALLATION_TOKEN, mountDashboard, openedStreams, openStreams, quiet } from "./dashboard-fixture";
+import { publicError } from "./account-operations-fixture";
 import { openPreferences, openView, selectLanguage, shellNotice } from "./shell-actions";
 import { en, lifecycleCalls, settle, refusal, extraSnapshot } from "./dashboard-support";
 
@@ -373,6 +374,48 @@ for (const [kind, answer] of [
       expect(errors).toEqual([]);
     });
   }
+}
+
+for (const locale of ["en", "pl"] as const) {
+  test(`a controller without room for its data keeps the projects shown, says why and recovers by itself (${locale})`, async ({ page }) => {
+    const { events, errors } = await mountDashboard(page, undefined, { beforeGoto: () => page.clock.install() });
+    const card = page.locator('[data-project-id="web"]');
+    await expect(card).toBeVisible();
+    if (locale === "pl") await selectLanguage(page);
+    await quiet(page);
+    const full = refusal("unavailable", 503, "database_unavailable", "retry");
+    let refuse = true;
+    await page.route("**/api/operations/project.list", route => refuse ? route.fulfill(full) : route.fallback());
+
+    // The read alone says it first; the stream is still open.
+    await emitChange(page, ["topology"], ["web"]);
+    const failure = page.locator("[data-refresh-failure]");
+    await expect(failure).toHaveAttribute("data-refresh-failure", "dataUnavailable");
+    await expect(failure).toContainText(translate(locale, "dashboard.refresh.staleTitle"));
+    await expect(failure).toContainText(translate(locale, "dashboard.refresh.dataUnavailable"));
+    await expect(page.locator("header").getByText(translate(locale, "shell.outOfDate"), { exact: true })).toBeVisible();
+    await expect(card).toBeVisible();
+
+    // The stream goes too, and is asked for every five seconds.
+    events.refusal = publicError("unavailable", 503, "database_unavailable", "retry", null);
+    const before = events.calls.length;
+    await endStreams(page);
+    await page.clock.runFor(1_000);
+    await expect.poll(() => events.calls.length).toBeGreaterThanOrEqual(before + 1);
+    await quiet(page);
+    await page.clock.runFor(5_000);
+    await expect.poll(() => events.calls.length).toBeGreaterThanOrEqual(before + 2);
+    await expect(failure).toHaveAttribute("data-refresh-failure", "dataUnavailable");
+    await expect(card).toBeVisible();
+
+    refuse = false;
+    events.refusal = null;
+    await quiet(page);
+    await page.clock.runFor(5_000);
+    await expect(failure).toHaveCount(0);
+    await expect(card).toBeVisible();
+    expect(errors).toEqual([]);
+  });
 }
 
 test("a transport failure keeps the last read as stale, a session without any read shows none, and no message outlives its credential", async ({ page }) => {

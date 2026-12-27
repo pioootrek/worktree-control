@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveAppPaths, type AppPaths } from "../../paths";
 import { acquireControllerLock, type ControllerLock } from "../../controller-lock";
 import { maintainSecurityFence } from "../../bootstrap/security-maintenance";
+import { providerAdminFailure } from "../../modules/authentication";
 import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { OwnedSqliteDatabase } from "./owned-database";
@@ -292,6 +293,9 @@ describe("the prepared publication of an ordinary transaction", () => {
 describe("a storage that ran out of space while its owner lives", () => {
   const full = (code: "ENOSPC" | "SQLITE_FULL") => Object.assign(new Error("fixture: no space"), { code });
   const latched = expect.objectContaining({ code: "security_fence_pending" });
+  /** What the log and a command print. Only a fence that waits for space may promise to go on by itself. */
+  const waits = expect.objectContaining({ code: "security_fence_pending", message: expect.stringMatching(/disk .* is full\. Free some space\. A running controller then continues by itself/) });
+  const broken = expect.objectContaining({ message: expect.stringContaining("Use protected offline auth fence inspect, then establish or resume") });
   const read = (f: Installation) => f.db.prepare("SELECT epoch FROM security_checkpoint WHERE singleton=1").pluck().get();
   /** No witness can be written from the publication number `from` on, until the mocks are restored. */
   function fillWitnessStorage(f: Installation, from: number, code = "ENOSPC") {
@@ -331,9 +335,9 @@ describe("a storage that ran out of space while its owner lives", () => {
     for (const [name, from, body] of [["announcement", 1, write], ["preparation", 2, write], ["confirmation of a rollback", 2, undone]] as const) {
       const f = installation(), e0 = payloadOf(f.path).epoch as string;
       fillWitnessStorage(f, from);
-      expect(() => body(f), name).toThrowError(latched);
+      expect(() => body(f), name).toThrowError(waits);
       // Nothing is served while the witness cannot be settled.
-      for (let attempt = 0; attempt < 3; attempt++) expect(() => read(f), name).toThrowError(latched);
+      for (let attempt = 0; attempt < 3; attempt++) expect(() => read(f), name).toThrowError(waits);
       vi.restoreAllMocks();
       const rename = fs.renameSync, sizes: number[] = [];
       vi.spyOn(fs, "renameSync").mockImplementation((source, target) => { if (String(target) === witnessFile(f.path)) sizes.push(logSize(f)); rename(source, target); });
@@ -448,9 +452,9 @@ describe("a storage that ran out of space while its owner lives", () => {
           sync(fd);
         });
       } else vi.spyOn(Database.prototype, "pragma").mockImplementation(() => { throw Object.assign(new Error("fixture"), { code: "SQLITE_IOERR_WRITE" }); });
-      expect(() => read(f), fault).toThrowError(latched);
+      expect(() => read(f), fault).toThrowError(broken);
       vi.restoreAllMocks();
-      expect(() => read(f), fault).toThrowError(latched);
+      expect(() => read(f), fault).toThrowError(broken);
       f.close();
       expect(start(f.paths), fault).toEqual(refused("unprepared"));
     }
@@ -667,6 +671,21 @@ describe("startup recovery of a prepared E1", () => {
       expect(start(f.paths)).toBe("admitted");
       expect(payloadOf(f.path)).toMatchObject({ state: "confirmed", epoch: prepared.nextEpoch });
     }
+  });
+
+  it("says that a start stopped by a full disk needs space alone, also through the administration's own error", () => {
+    const f = installation(), rename = fs.renameSync;
+    commitUnconfirmed(f);
+    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (String(to) === witnessFile(f.path)) throw Object.assign(new Error("fixture: no space"), { code: "ENOSPC" });
+      return rename(from, to);
+    });
+    const refusal = opening(f.paths);
+    vi.restoreAllMocks();
+    for (const error of [refusal, providerAdminFailure(refusal)]) {
+      expect(error).toMatchObject({ code: "security_fence_pending", message: expect.stringMatching(/disk .* is full\. Free some space.*Do not establish or resume/) });
+    }
+    expect(start(f.paths)).toBe("admitted");
   });
 
   it("refuses a prepared E1 below the schema target or with a pending upgrade marker in SecurityFence.recoverPrepared itself", () => {

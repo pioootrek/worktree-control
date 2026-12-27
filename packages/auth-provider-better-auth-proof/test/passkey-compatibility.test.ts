@@ -295,7 +295,9 @@ describe("A3-I14 pinned real passkey proof, nonauthorizing",() => {
     const before=await passkeyState(f);await f.runtime.dispose();const loaded=await loadPasskey(f,f.control);f.runtime=loaded.runtime;f.evidence=loaded.evidence;
     expect((await passkeyState(f)).evidence).toEqual(before.evidence);
     const proof=before.evidence.find(e=>e.method==="passkey_uv")!;
-    expect(proof.originalDeadline-proof.authenticatedAt).toBe(8*60*60_000);
+    // The library reads the clock for the end of a session first and once more for its start, so the start may be a moment later.
+    const lifetime=proof.originalDeadline-proof.authenticatedAt;
+    expect(lifetime).toBeLessThanOrEqual(8*60*60_000);expect(lifetime).toBeGreaterThan(8*60*60_000-1_000);
     const entries=f.control.entries.length;denial(await complete(new Browser(f),a.response));expect(f.control.entries.length).toBe(entries);
     expect(await observePasskeySession(f,a.browser.cookieHeader())).toEqual({method:"passkey_uv",originalDeadline:proof.originalDeadline,authorizing:false});
     vi.useFakeTimers({toFake:["Date"]});vi.setSystemTime(proof.originalDeadline);

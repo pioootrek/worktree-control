@@ -147,7 +147,7 @@ const pl = {
   "projectManage.reason.unconfirmed": "Odpowiedzi kontrolera nie udało się potwierdzić.",
   "projectManage.read.access": "Nie masz dostępu do tych danych albo już nie istnieją.",
   "projectManage.read.busy": "Kontroler jest zajęty. Odśwież za chwilę.",
-  "projectManage.read.unavailable": "Kontroler jest niedostępny. Odśwież za chwilę.",
+  "projectManage.read.unavailable": "Kontroler nie odpowiada albo nie może teraz korzystać ze swoich danych, na przykład dlatego, że na jego dysku brakuje miejsca. Odśwież za chwilę.",
   "projectManage.read.failed": "Nie udało się odczytać projektów.",
 
   "add.trigger": "Dodaj projekt",
@@ -317,7 +317,7 @@ const en: Record<keyof typeof pl, string> = {
   "projectManage.reason.unconfirmed": "The controller's answer could not be confirmed.",
   "projectManage.read.access": "You lack access to this data, or it no longer exists.",
   "projectManage.read.busy": "The controller is busy. Refresh shortly.",
-  "projectManage.read.unavailable": "The controller is unavailable. Refresh shortly.",
+  "projectManage.read.unavailable": "The controller does not answer or cannot use its data right now, for example because its disk is full. Refresh shortly.",
   "projectManage.read.failed": "The projects could not be read.",
 
   "add.trigger": "Add project",

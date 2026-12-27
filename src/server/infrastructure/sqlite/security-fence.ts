@@ -85,6 +85,20 @@ export class SecurityFenceError extends AuthenticationProviderError {
   }
 }
 /**
+ * A publication that only a full disk prevented (`FenceLatch.outOfSpace`). It has the code of every unconfirmed
+ * publication and changes no decision; only its advice differs, because an owner that is still alive regains by
+ * itself, and a resume would revoke credentials for nothing.
+ */
+export class SecurityFenceSpaceError extends SecurityFenceError {
+  /** Lets a caller that knows only the code keep this message. */
+  readonly waitsForSpace = true;
+  constructor(committed?: true, diagnostic?: FenceDiagnostic, cause?: unknown) {
+    super("security_fence_pending", committed, diagnostic, cause);
+    this.message = "security_fence_pending: The disk that holds the controller's data is full. Free some space. A running controller then continues by itself; "
+      + "otherwise start it, or run the command, again. Do not establish or resume the security fence because of a full disk.";
+  }
+}
+/**
  * Establishment refused because its pre-establishment backup failed, did not
  * validate or is not this run's copy of the source. The database and its WAL
  * are unchanged and nothing is pending (what ownership and a read-only open may
@@ -643,7 +657,8 @@ export class SecurityFence implements SqliteExecutionBoundary {
     catch (first) {
       let republished = true;
       try { publish(path, payload); } catch { republished = false; }
-      throw new SecurityFenceError("security_fence_pending", undefined, { phase: "recovery", reason: "publication", commit: "committed", republished }, first);
+      const diagnostic = { phase: "recovery", reason: "publication", commit: "committed", republished } as const;
+      throw outOfSpace(first, "ENOSPC") ? new SecurityFenceSpaceError(undefined, diagnostic, first) : new SecurityFenceError("security_fence_pending", undefined, diagnostic, first);
     }
     try {
       const current = readWitness(path);
@@ -820,7 +835,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
   }
   assert(): void { this.#watched(() => { this.#assert(); }); }
   #assert(): void {
-    if (this.failed && !this.#regain()) throw new SecurityFenceError("security_fence_pending");
+    if (this.failed && !this.#regain()) throw this.#pendingError();
     try {
       const stat = lstatSync(this.path), current = this.readCurrent();
       if (stat.dev !== this.inode.dev || stat.ino !== this.inode.ino || imageStamp(this.path)!==this.images || !current || hash(current) !== hash(this.#published)
@@ -887,6 +902,14 @@ export class SecurityFence implements SqliteExecutionBoundary {
       this.#attempted.clear(); this.#spaceFault = false;
       return published;
     } catch (error) { this.#spaceFault = outOfSpace(error, "ENOSPC"); throw error; }
+  }
+  /**
+   * The refusal of an unconfirmed publication. It says that only space is missing while that is so: in the transaction
+   * the lack of space failed, and after it as long as `#regain` may still settle it.
+   */
+  #pendingError(committed?: true, diagnostic?: FenceDiagnostic, cause?: unknown): SecurityFenceError {
+    return this.#spaceFault && (this.#settlement !== null || this.#owner !== null) ? new SecurityFenceSpaceError(committed, diagnostic, cause)
+      : new SecurityFenceError("security_fence_pending", committed, diagnostic, cause);
   }
   /** After a latched transaction ended: `#regain` may settle it as `target` if only space was missing. */
   #awaitSpace(target: Record): void {
@@ -1015,7 +1038,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
       // after a COMMIT inside the body that committed keeps its own committed error.
       if (this.failed) {
         this.#abort(owner);
-        throw this.#committedFault ?? new SecurityFenceError("security_fence_pending", undefined, { phase: "commit", reason: "publication", commit: "not_committed" }, this.#latch);
+        throw this.#committedFault ?? this.#pendingError(undefined, { phase: "commit", reason: "publication", commit: "not_committed" }, this.#latch);
       }
       // The body caught a failed nested COMMIT, or a statement of the body ended
       // the transaction: the call fails, and an active transaction is rolled back
@@ -1099,7 +1122,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
   }
   #nested<T>(operation: () => T, readonly: boolean, kind: SqliteOperation): T {
     // A latched fence (a failed publication or rollback the body caught) runs nothing more in this call.
-    if (this.failed) throw new SecurityFenceError("security_fence_pending");
+    if (this.failed) throw this.#pendingError();
     if (kind.kind === "batch" && batchHasTransactionControl(kind.source)) throw new FenceTransactionError("batch_control");
     const control = controlOf(kind), before = this.database.inTransaction;
     // Inside one outer call nothing writes or opens a transaction once none is
@@ -1220,7 +1243,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
       this.failed = true;
       // SQLite itself ends a transaction whose COMMIT finds no space. What the database then holds is read later, never inferred.
       if (outOfSpace(owner.cause, "SQLITE_FULL")) { this.#spaceFault = true; this.#awaitSpace(this.#base); }
-      throw new SecurityFenceError("security_fence_pending", undefined,
+      throw this.#pendingError(undefined,
         { phase: "commit", reason: owner.prepared ? "commit_unknown" : "unobserved_end", commit: "unknown" }, owner.cause);
     }
     this.#confirm(this.#prove(owner.outcome, owner));
@@ -1234,7 +1257,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
    * Below step 54 the historical pending record is published instead.
    */
   #epochFor(observed: unknown, legacy: boolean): string {
-    if (this.failed) throw new SecurityFenceError("security_fence_pending");
+    if (this.failed) throw this.#pendingError();
     const owner = this.#owner;
     if (this.#depth === 0 || !owner || !this.database.inTransaction) throw new FenceTransactionError(owner ? "ended" : "unowned");
     if (owner.phase !== "open") throw new FenceTransactionError(owner.phase === "ended" ? "ended" : owner.phase);
@@ -1258,7 +1281,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
         this.#published = this.#epochTriggers
           ? this.#publish(announcementSchema.parse({ format: 3, purpose: "ordinary", state: "announced", base: this.#base, nextEpoch: epoch, nonce }))
           : this.#publish({ ...this.#base, state: "pending" });
-      } catch (error) { this.failed=true; throw new SecurityFenceError("security_fence_pending", undefined, { phase: "announce", reason: "publication", commit: "not_committed" }, error); }
+      } catch (error) { this.failed=true; throw this.#pendingError(undefined, { phase: "announce", reason: "publication", commit: "not_committed" }, error); }
     }
     return owner.epoch;
   }
@@ -1311,7 +1334,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
       prepared = this.#publish(preparationSchema.parse({ ...fields, digest: preparedDigest(fields) }));
     } catch (error) {
       this.failed = true;
-      throw new SecurityFenceError("security_fence_pending", undefined, { phase: "prepare", reason, commit: "not_committed" }, error);
+      throw this.#pendingError(undefined, { phase: "prepare", reason, commit: "not_committed" }, error);
     }
     this.#published = prepared; owner.prepared = prepared;
   }
@@ -1379,7 +1402,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
         republished = false; // Keep the original uncertainty; never announce success.
         if (!outOfSpace(second, "ENOSPC")) this.#settlement = null;
       }
-      throw new SecurityFenceError("security_fence_pending", committed, { phase: "confirm", reason: "publication", commit: committed ? "committed" : commit, republished }, first);
+      throw this.#pendingError(committed, { phase: "confirm", reason: "publication", commit: committed ? "committed" : commit, republished }, first);
     }
     this.#base = next; this.#published = next; this.pending = false;
   }
