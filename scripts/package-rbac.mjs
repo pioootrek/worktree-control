@@ -3542,15 +3542,19 @@ async function remoteVerificationRoles(admin, { roleless, installationToken }) {
       await change(name, "grant");
     }
     assert.equal(remoteAttempts(held), 0, `${label}: nothing was assigned`);
+    // What a submitter without its role left behind, an administrator ends.
+    const left = testRunValue(await submitter("remote_verification.submit", input), `${label}: submit another`).requestId;
+    await change("submitter", "revoke");
+    const ending = testRunValue(await human("remote_verification.cancel", { requestId: left }, "installed-remote-admin-cancel"), `${label}: an administrator cancels`);
+    assert.deepEqual(ending, { requestId: left, phase: "cancelled", cancellationRequested: true });
+    await change("submitter", "grant");
     const hidden = { status: 404, body: operationRefusal("resource_not_found", "not_found", 404, "none") };
     for (const requestId of [held, MISSING_TOKEN]) assert.deepEqual(await bearerRead(roleless)("remote_verification.get", { requestId }), hidden, `${label}: without a role an existing and a missing request answer alike`);
 
-    // 4. With both roles back the installed worker takes the waiting request; its submitter alone cancels it.
+    // 4. With both roles back the installed worker takes the waiting request; another submitter cannot cancel it, its submitter and an administrator can.
     await withRemoteWorker(agents.executor.token, async () => {
       const running = await remoteStatus(submitter, held, label, status => status.attempt?.phase === "running");
-      for (const refused of [await other("remote_verification.cancel", { requestId: held }), await human("remote_verification.cancel", { requestId: held })]) {
-        assert.deepEqual(refused, forbidden("not_submitter"), `${label}: neither another submitter nor an administrator cancels it`);
-      }
+      assert.deepEqual(await other("remote_verification.cancel", { requestId: held }), forbidden("not_submitter"), `${label}: another submitter does not cancel it`);
       assert.equal(testRunValue(await submitter("remote_verification.cancel", { requestId: held }, "installed-remote-cancel"), `${label}: cancel`).cancellationRequested, true);
       const ended = await remoteStatus(submitter, held, label);
       assert.deepEqual([ended.phase, ended.attempt.phase, ended.attempt.attemptId, ended.report.execution.cleanup, ended.executionUncertain],
@@ -3569,7 +3573,7 @@ async function remoteVerificationRoles(admin, { roleless, installationToken }) {
     worker: "installed process, token of an agent with the executor role", outcome: "succeeded", executions: 1,
     registrationRefusals: ["human_only", "worker_account_required", "worker_executor_differs", "worker_account_unavailable"],
     pollRefusals: ["credential_required", "invalid_credential", "installation_token_in_account_mode", "worker_not_registered"],
-    withdrawnRole: { executor: "no assignment", submitter: "no assignment" }, cancel: { submitter: "cancelled, cleanup confirmed", others: "not_submitter" }, foreignReport: "permission_denied", withoutRole: "resource_not_found" };
+    withdrawnRole: { executor: "no assignment", submitter: "no assignment" }, cancel: { submitter: "cancelled, cleanup confirmed", others: "not_submitter", administrator: "cancelled while waiting" }, foreignReport: "permission_denied", withoutRole: "resource_not_found" };
 }
 /**
  * D3-7, the roles of a project's test runs in better-auth: three new agents (none, reader, operator on this project),

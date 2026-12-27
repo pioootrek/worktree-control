@@ -446,14 +446,13 @@ SHA and a new key. MCP clients use `remote_verification_submit`,
 `remote_verification_get`, `remote_verification_get_logs` and
 `remote_verification_cancel` on `/mcp/operations`.
 
-Submitting and reading need `tests:run` on the project. Only the submitter can
-cancel, and full authority is no exception. In `better-auth` the CLI acts as the
-local operator, so it cancels only what the CLI submitted. In `open` and `token`
-mode the CLI and the installation are one submitter: each cancels the requests of
-the other. An unfinished request therefore outlives its submitter's rights. If the
-account loses `tests:run`, a request the worker has not reported on is not
-delivered and nobody can cancel it. It goes on when the account gets the role
-back. A disabled account cannot be enabled again, so its request stays pending.
+Submitting and reading need `tests:run` on the project. A request can be
+cancelled by its submitter, by an administrator and by the local operator, who
+uses the CLI. Another account gets `not_submitter`. If the submitter loses
+`tests:run`, a request the worker has not reported on is not delivered. It goes
+on when the account gets the role back. A disabled account cannot be enabled
+again, so an administrator should cancel what it left:
+`worktree-control remote-verification cancel <request-id>`.
 
 A submission is refused with `worker_unavailable` when the worker is not
 registered for the project, with `preset_unavailable` when its registration

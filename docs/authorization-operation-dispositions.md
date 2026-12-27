@@ -91,7 +91,8 @@ coordination session and excludes the worker and offline listeners
 ([contract](authorization-contract.md#live-session-requirement-d3-4a)). Full authority
 (`installation`, `operator`) passes permissions and flags. It does not pass
 resource resolution or the predicates, which protect foreign claims, runs,
-assignments and owned schedules.
+assignments and owned schedules. `request_submitter` also holds for whoever has
+installation `workers:manage`, full authority included.
 
 `Needs` column. Empty (`-`) means the row can be expressed in the vocabulary
 and execution shapes of the first contract pull request. Otherwise it names the
@@ -755,7 +756,7 @@ result.
 | Phase | Operation | Authorization |
 | --- | --- | --- |
 | Submit | `remote_verification.submit` | `tests:run` on the project; the submitter is stored |
-| Read, cancel | `remote_verification.get`, `get_logs`, `cancel` | `tests:run` on the request (kind `remote_request`, resolves to its project and version); cancel adds `request_submitter` (the caller is the stored submitter) |
+| Read, cancel | `remote_verification.get`, `get_logs`, `cancel` | `tests:run` on the request (kind `remote_request`, resolves to its project and version); cancel adds `request_submitter` (the caller is the stored submitter, or holds installation `workers:manage`: owner decision of 2026-12-27) |
 | Assign new work | `worker.poll` | two evaluations: the executor's own context (in better-auth, an authenticated agent account holding `executor`; in open and token mode, the installation actor on the worker listener; in every mode bound to an active registration and its generation, not to a session; `worker:execute` on the request's project; project and preset compatibility) and, separately, the stored submitter's current grants (`tests:run`) through an application authorization interface, without replacing the executor's context; the assignment is recorded; each item is released on its own |
 | Deliver cancellation | within the worker exchange (`worker.poll`, `worker.report`) | the persisted cancellation intent is delivered to the assignment's worker; it is not authorization to start new work |
 | Report, finalize, clean up | `worker.report` | `worker_assignment` and `worker:execute` on the attempt; exact assignment, sequence, immutable commit and cleanup checks; work already begun is finished and cleaned up on the worker, and no new assignment is made. The broker refuses the report of an executor that lost `worker:execute` |
@@ -1203,7 +1204,7 @@ full authority.
 | 12.1 | remote_verification.submit: MCP only | REPLACED BY `remote_verification.submit` | Needs `tests:run`; the per-principal submit grant written by `provision` disappears. Now on HTTP and CLI. Built in D3-12; `submit_remote_verification` on `/mcp` is removed and `remote_verification_submit` on `/mcp/operations` replaces it. |
 | 12.2 | remote_verification.get: MCP only | REPLACED BY `remote_verification.get` | Request resource of kind `remote_request` (OPEN-6). Built in D3-12; `get_remote_verification` is removed. |
 | 12.3 | remote_verification.get_logs: MCP only | REPLACED BY `remote_verification.get_logs` | As 12.2. Built in D3-12; `get_remote_verification_logs` is removed. |
-| 12.4 | remote_verification.cancel: MCP only | REPLACED BY `remote_verification.cancel` | `request_submitter` (OPEN-5). Built in D3-12; `cancel_remote_verification` is removed. |
+| 12.4 | remote_verification.cancel: MCP only | REPLACED BY `remote_verification.cancel` | `request_submitter` (OPEN-5), which an administrator also passes. Built in D3-12; `cancel_remote_verification` is removed. |
 | 12.5 | remote_worker.poll: worker listener | REPLACED BY `worker.poll` | Worker listener only. Two evaluations at assignment: the executor's and the stored submitter's (OPEN-5); `workerId` selects, never authenticates (`575a4fe8` answer f). Built in D3-12 as protocol 2; `POST /remote-verification/v1/poll` is removed. |
 | 12.6 | remote_worker.report: worker listener | REPLACED BY `worker.report` | Worker listener only. Built in D3-12 as protocol 2; `POST /remote-verification/v1/report` is removed. |
 | 12.7 | remote_verification.provision: CLI offline | REPLACED BY `worker.register` | Worker token file and `callerPrincipalIds` are gone (separate worker tokens removed, accepted target point 2). Becomes an online operation for a human `admin` (owner decision `17802524`). Built in D3-12; `provision` is removed. |
@@ -1714,7 +1715,7 @@ decision is in the sections it names.
 | OPEN-2 | `coordination.open`, `renew`, `close`. MCP transport opens and closes, browser per tab, CLI online private file. Durable identity, expiry and restart rules in [D1c](auth-phase-p-sessions-plan.md). A new session never adopts a claim. | agent | `29cf8fa5` |
 | OPEN-3 | No hard delete of a project; removal is `registration.detach` under `project:manage`; Knowledge is preserved, not archived; `projects:remove` dropped | agent | `e06943b7`, corrected by `29cf8fa5`; agreed in `ce8aa214` |
 | OPEN-4 | `capacity.read` and `test_queue.read` need `any_project(project:read)`; holders filtered by `claims:manage`; `capacity.detail_read` (`capacity:read`) works on an empty installation | agent | `e06943b7`, corrected by `ce8aa214` F7 and `29cf8fa5` delta 4 |
-| OPEN-5 | `request_submitter` for cancel; `worker.poll` evaluates the executor and, separately, the stored submitter's current grants | agent | `e06943b7`, corrected by `ce8aa214` F8 and `29cf8fa5` delta 6 |
+| OPEN-5 | `request_submitter` for cancel, extended to `workers:manage` by the owner on 2026-12-27; `worker.poll` evaluates the executor and, separately, the stored submitter's current grants | agent | `e06943b7`, corrected by `ce8aa214` F8 and `29cf8fa5` delta 6 |
 | OPEN-6 | New resource kind `remote_request`, implemented before the family mounts | agent | `e06943b7`, `29cf8fa5` delta 6 |
 | OPEN-7 | Structure and literal values are separate operations, reads and writes, for development and test profiles | agent | `e06943b7`, completed by `ce8aa214` required change 5 and `29cf8fa5` delta 8 |
 | OPEN-8 | `directory.browse` (a query) needs `installation projects:create`; a maintainer without it types the TLS path | agent | `e06943b7`, `ce8aa214`, `29cf8fa5` delta 1 |

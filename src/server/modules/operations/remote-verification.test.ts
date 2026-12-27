@@ -498,7 +498,7 @@ describe("the two principals in account mode", () => {
     expect(await f.register({ accountId: "other", presetIds: [] })).toMatchObject({ presetIds: [], generation: 2 });
   });
 
-  it("shows a request to those who run tests on its project, and lets only its submitter cancel it", async () => {
+  it("shows a request to those who run tests on its project, and refuses its cancellation by another of them", async () => {
     const f = fixture("better-auth"), bob = f.agent("bob", "api", "operator"), reader = f.human("rita", "reader"), stranger = f.human("zoe");
     await f.register();
     const { requestId } = await f.submit();
@@ -509,8 +509,23 @@ describe("the two principals in account mode", () => {
     }
     expect(await f.ok("remote_verification.get", bob, { requestId })).toMatchObject({ own: false });
     expect(JSON.stringify(await f.ok("remote_verification.get", bob, { requestId }))).not.toMatch(/"(?:sam|exe)"/);
-    for (const caller of [bob, f.admin, { context: f.world.operator() }]) await unchanged(f, () => f.call("remote_verification.cancel", caller, { requestId }), refusal("forbidden", "not_submitter"));
+    await unchanged(f, () => f.call("remote_verification.cancel", bob, { requestId }), refusal("forbidden", "not_submitter"));
     await unchanged(f, () => f.call("remote_verification.submit", reader, f.submission()), refusal("forbidden", "permission_denied"));
+  });
+
+  it("lets an administrator and the operator end a request whose submitter lost the role or the account", async () => {
+    const f = fixture("better-auth"), operator = { context: f.world.operator() };
+    await f.register();
+    const running = await f.assigned(), waiting = await f.submit(), { attemptId } = running;
+    f.world.grants.revokeAll(A("sam"));
+    // Without the role the waiting request is not delivered, and stays unfinished until somebody ends it.
+    expect((await f.polled()).assignments.some(({ requestId }) => requestId === waiting.requestId)).toBe(false);
+    expect(await f.ok("remote_verification.cancel", f.admin, { requestId: waiting.requestId })).toEqual({ requestId: waiting.requestId, phase: "cancelled", cancellationRequested: true });
+    f.world.grants.kinds.delete(A("sam"));
+    expect(await f.ok("remote_verification.cancel", operator, { requestId: running.requestId })).toEqual({ requestId: running.requestId, phase: "assigned", cancellationRequested: true });
+    expect(await f.polled()).toMatchObject({ cancellations: [attemptId] });
+    expect(await f.report(reports(attemptId).cancelled)).toMatchObject({ ok: true });
+    expect(await f.ok("remote_verification.get", f.admin, { requestId: running.requestId })).toMatchObject({ phase: "cancelled", own: false });
   });
 });
 
