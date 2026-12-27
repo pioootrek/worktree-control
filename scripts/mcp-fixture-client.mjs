@@ -7,7 +7,8 @@ async function connect() {
     sessionId, requestInit: { headers: { Authorization: `Bearer ${process.env.MCP_FIXTURE_TOKEN}` } },
   });
   client = new Client({ name: 'owned-resource-fixture', version: '1' });
-  await client.connect(transport); await client.listTools(); sessionId = transport.sessionId;
+  // A tool call is the session's first use; without one it would expire before the measurement ends.
+  await client.connect(transport); await client.callTool({ name: 'session_describe', arguments: {} }); sessionId = transport.sessionId;
 }
 process.on('message', message => { void (async () => {
   let result;
@@ -16,8 +17,7 @@ process.on('message', message => { void (async () => {
   else if (message.command === 'delete') { await transport.terminateSession(); await client.close(); }
   else if (message.command === 'open-operations') {
     // The crash must drop both clients. Only the parent keeps their handles for DELETE.
-    const endpoint = new URL('/mcp/operations', process.env.MCP_FIXTURE_ENDPOINT);
-    const connection = new StreamableHTTPClientTransport(endpoint, {
+    const connection = new StreamableHTTPClientTransport(new URL(process.env.MCP_FIXTURE_ENDPOINT), {
       requestInit: { headers: { Authorization: `Bearer ${process.env.MCP_FIXTURE_TOKEN}` } },
     });
     operations = new Client({ name: 'owned-resource-operations', version: '1' });

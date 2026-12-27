@@ -71,11 +71,11 @@ const EXPIRY_MARGIN_MS = 5_000;
 /** D1c-3: the proxies started together, and how long the startup barrier waits for all of their first initializes. */
 const STARTUP_PROXIES = Object.freeze(['stale', 'positive', 'lost', 'fourth']), BARRIER_MS = 20_000;
 const CHECKPOINTS = Object.freeze(['ready', 'startup', 'limited', 'afterIdle', 'final']);
-const COORDINATION_KEYS = Object.freeze(['observedAt', 'slots', 'limit', 'ownerLimit', 'largestOwnerSlots', 'legacy', 'pending', 'live', 'unused',
+const COORDINATION_KEYS = Object.freeze(['observedAt', 'slots', 'limit', 'ownerLimit', 'largestOwnerSlots', 'pending', 'live', 'unused',
   'draining', 'oldestUnusedSeconds', 'firstUseSeconds', 'limiter', 'attempts']);
 const LIMITER_KEYS = Object.freeze(['trackedOwners', 'maxOwners', 'ownerBurst', 'ownerRefillMs', 'globalBurst', 'globalRefillMs']);
 const ATTEMPT_KEYS = Object.freeze(['admitted', 'rateRefused', 'ownerRefused', 'globalRefused']);
-const COUNT_KEYS = Object.freeze(['slots', 'limit', 'ownerLimit', 'largestOwnerSlots', 'legacy', 'pending', 'live', 'unused', 'draining', 'firstUseSeconds']);
+const COUNT_KEYS = Object.freeze(['slots', 'limit', 'ownerLimit', 'largestOwnerSlots', 'pending', 'live', 'unused', 'draining', 'firstUseSeconds']);
 const HANDLE_PATTERN = /wcs_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_[0-9a-f]{64}/;
 const TOKEN_PATTERN = /wsi_[0-9a-f-]{36}_[0-9a-f]{64}/;
 /** D1c-3: the cancellation's request ID. Every request of the stale session uses a numeric ID, so this one is absent. */
@@ -480,13 +480,12 @@ async function coordinationCheckpoint(label, apiPort, token) {
     observedAtIso: Number.isFinite(observed) && new Date(observed).toISOString() === c.observedAt
       && observed >= read.wallBefore - 1_000 && observed <= read.wallAfter + 1_000,
     settled: c.pending === 0 && c.draining === 0,
-    slotsAreHolders: c.slots === c.legacy + c.pending + c.live + c.draining,
+    slotsAreHolders: c.slots === c.pending + c.live + c.draining,
     oneBudgetOwner: c.largestOwnerSlots === c.slots,
     withinBounds: c.slots <= c.limit && c.largestOwnerSlots <= c.ownerLimit,
     configuredLimits: c.limit === EXPECTED.limit && c.ownerLimit === EXPECTED.ownerLimit && c.firstUseSeconds === EXPECTED.firstUseSeconds
       && LIMITER_KEYS.filter(key => key !== 'trackedOwners').every(key => c.limiter[key] === EXPECTED.limiter[key]),
     noAccountBuckets: c.limiter.trackedOwners === EXPECTED.limiter.trackedOwners,
-    noLegacy: c.legacy === 0,
     liveMatchesRelays: c.live >= sessions.liveMin && c.live <= sessions.liveMax,
     unusedMatchesRelays: c.unused >= sessions.unusedMin && c.unused <= sessions.unusedMax && c.unused <= c.live,
     oldestUnused: c.unused === 0 ? c.oldestUnusedSeconds === null
