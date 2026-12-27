@@ -3,9 +3,10 @@ import { describe, expect, it } from "vitest";
 import { WORKER_MAX_PRESETS } from "@/shared/contracts/remote-operations";
 import type { ProjectWorker } from "@/shared/contracts/remote-results";
 import { remoteVerificationConfigSchema } from "@/cli/remote-verification";
+import { assertWorkerListenerExposure } from "@/cli/worker-listener-exposure";
 import {
-  BLANKS, DEPENDENCY_BLANKS, changesExecutor, changesNothing, draftInput, draftOf, draftProblems, newWorker, nextReadIn, presetOffers, randomSuffix, rereadIn, setupAfter, setupOnceListed, showsRegistered, standingOf,
-  suggestedId, withBlanks, withdrawable, withdrawalInput, workerConfiguration, workerDependencies, workerMapping, workerPresets, workersVerdict, type WorkerDraft,
+  BLANKS, COMMANDS, DEPENDENCY_BLANKS, changesExecutor, changesNothing, draftInput, draftOf, draftProblems, listenerConfiguration, newWorker, nextReadIn, presetOffers, randomSuffix, rereadIn, setupAfter, setupOnceListed, showsRegistered, standingOf,
+  suggestedId, withBlanks, withdrawable, withdrawalInput, workerConfiguration, workerMapping, workerPresets, workersVerdict, type WorkerDraft,
 } from "./worker-model";
 
 const AT = "2026-12-26T10:00:00.000Z", PROJECT = "p-web";
@@ -159,36 +160,44 @@ describe("a change of a worker", () => {
 });
 
 describe("the configuration of the other machine", () => {
-  const filled = (text: string) => BLANKS.reduce((json, blank) => json.replaceAll(blank, blank === "CONTROLLER_ADDRESS" ? "build.example.test:8443" : blank.toLowerCase()), text);
+  const VALUES: Record<string, string> = { CONTROLLER_ADDRESS: "build.example.test:8443", LOCAL_PROJECT_ID: "local-1", NODE_VERSION: "24.15.0", "/PNPM_DIRECTORY": "/opt/tools", PNPM_VERSION: "11.5.2" };
+  const filled = (text: string) => [...BLANKS, ...DEPENDENCY_BLANKS].reduce((json, blank) => json.replaceAll(blank, VALUES[blank] ?? blank.toLowerCase()), text);
 
-  it("is one the worker starts with, once the blanks are filled in", () => {
-    for (const mode of ["account", "token", "open"] as const) {
-      const text = workerConfiguration(worker(), PROJECT, mode);
+  it("is one finished file that the worker starts with, with or without dependencies, once the blanks are filled in", () => {
+    for (const mode of ["account", "token", "open"] as const) for (const dependencies of [true, false]) {
+      const text = workerConfiguration(worker(), PROJECT, mode, dependencies);
       for (const blank of BLANKS) expect(text.includes(blank), `${blank} in ${mode}`).toBe(mode !== "open" || blank !== "/TOKEN_FILE");
+      for (const blank of DEPENDENCY_BLANKS) expect(text.includes(blank)).toBe(dependencies);
       const parsed = remoteVerificationConfigSchema.safeParse(JSON.parse(filled(text)));
-      if (mode !== "open") expect(parsed.success, JSON.stringify(parsed.error?.issues)).toBe(true);
+      expect(parsed.success, JSON.stringify(parsed.error?.issues)).toBe(true);
+      const setup = parsed.data!.worker!.mappings[0]!.dependencySetup;
+      // The policy to start with runs no script of a package. The file is pnpm's own, and not a command or a stub.
+      expect(setup === undefined ? null : [setup.scripts, setup.pnpmEntryPoint]).toEqual(dependencies ? ["ignore", "/opt/tools/node_modules/pnpm/bin/pnpm.mjs"] : null);
     }
   });
 
   it("is one entry for a machine that has a file, the same as in the whole", () => {
-    const whole = JSON.parse(workerConfiguration(worker(), PROJECT, "token")) as { worker: { mappings: unknown[] } };
-    expect(whole.worker.mappings).toEqual([JSON.parse(workerMapping(worker(), PROJECT))]);
+    for (const dependencies of [true, false]) {
+      const whole = JSON.parse(workerConfiguration(worker(), PROJECT, "token", dependencies)) as { worker: { mappings: unknown[] } };
+      expect(whole.worker.mappings).toEqual([JSON.parse(workerMapping(worker(), PROJECT, dependencies))]);
+    }
     expect(JSON.parse(`{${workerPresets(worker())}}`)).toEqual({ presetIds: ["node:test", "node:lint"] });
   });
 
-  it("has a setting for dependencies that the worker takes in that entry, and that runs no script of a package", () => {
-    const values = { "/NODE_PROGRAM": "/opt/node", NODE_VERSION: "24.15.0", "/PNPM_PROGRAM": "/opt/pnpm.cjs", PNPM_VERSION: "11.5.2" };
-    expect(withBlanks(workerDependencies).flatMap(piece => (piece.blank ? [piece.text] : []))).toEqual([...DEPENDENCY_BLANKS]);
-    const setting = JSON.parse(`{${DEPENDENCY_BLANKS.reduce((text, blank) => text.replaceAll(blank, values[blank]), workerDependencies)}}`) as { dependencySetup: { scripts: string } };
-    expect(setting.dependencySetup.scripts).toBe("ignore");
-    const whole = JSON.parse(filled(workerConfiguration(worker(), PROJECT, "token"))) as { worker: { mappings: object[] } };
-    Object.assign(whole.worker.mappings[0]!, setting);
-    const parsed = remoteVerificationConfigSchema.safeParse(whole);
-    expect(parsed.success, JSON.stringify(parsed.error?.issues)).toBe(true);
+  it("has a file for the controller too, which an open installation can only start with its eyes open", () => {
+    for (const mode of ["account", "token", "open"] as const) {
+      const { listener } = remoteVerificationConfigSchema.parse(JSON.parse(listenerConfiguration(mode)));
+      expect(assertWorkerListenerExposure(listener!, mode === "account" ? "better-auth" : mode)).toBe(mode === "open" ? "acknowledged" : "closed");
+    }
+  });
+
+  it("starts the worker without its dashboard on the network, and quotes a project's name for the shell", () => {
+    for (const command of [COMMANDS.start, COMMANDS.startTrusting, COMMANDS.listen]) expect(command).toContain(" --host 127.0.0.1 ");
+    expect(COMMANDS.register("Bob's $HOME")).toContain(`--name 'Bob'\\''s $HOME' --repository`);
   });
 
   it("is shown in pieces that make the same text, each blank on its own", () => {
-    const text = workerConfiguration(worker(), PROJECT, "token");
+    const text = workerConfiguration(worker(), PROJECT, "token", false);
     const pieces = withBlanks(text);
     expect(pieces.map(piece => piece.text).join("")).toBe(text);
     expect(pieces.flatMap(piece => (piece.blank ? [piece.text] : []))).toEqual([...BLANKS]);

@@ -125,7 +125,7 @@ async function fixture(realCommands = false) {
     reader.close();
   });
   const mappings = [{ projectId: "remote-project", localProjectId: local.id, sourceCachePath: cache, sourceRemote: "origin", presetIds: ["node:test"] }];
-  const execution = new SystemRemoteWorkerExecution("worker", mappings, workerStore, lifecycle, reader, new ProjectTestCommandResolver([realCommands ? new NodeTestCommandAdapter() : new FixtureNodeAdapter()]), new SystemRemoteVerificationWorkspacePreparer(workspaces, admission), workspaces, new WorkerRecoveryService(workerStore.remoteConnection, new LinuxWorkerRecoveryHost(join(root, "worker.sqlite3"))));
+  const execution = new SystemRemoteWorkerExecution("worker", mappings, workerStore, lifecycle, reader, new ProjectTestCommandResolver([realCommands ? new NodeTestCommandAdapter() : new FixtureNodeAdapter()]), new SystemRemoteVerificationWorkspacePreparer(workspaces, admission), workspaces, new WorkerRecoveryService(workerStore.remoteConnection, new LinuxWorkerRecoveryHost(join(root, "worker.sqlite3"))), join(root, "worker.sqlite3"));
   let disconnected = false;
   let pollDisconnected = false;
   let loseAck = false;

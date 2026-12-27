@@ -31,7 +31,8 @@ const processes = new ProcessManager(() => undefined, nullLogWriter);
 const lifecycle = new ProjectLifecycle(store, processes);
 const runtime = createRemoteVerificationRuntime(remoteVerificationConfigSchema.parse(JSON.parse(readFileSync(configPath, "utf8"))), {
   store, mode: store.getAuthenticationPolicy().mode, logs: nullLogWriter, jobs, lifecycle, git, admission,
-  recovery,
+  // A crash fixture may start without its clone; the start check has its own tests.
+  recovery, databasePath, report: () => undefined, inspect: () => [],
 });
 await runtime!.start();
 process.send?.({ ready: true, admissionBlockReason: jobs.status().admissionBlockReason ?? null });

@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { acquireControllerLock } from "../server/controller-lock";
 import { resolveAppPaths } from "../server/paths";
 import { REMOTE_INVALID_INPUT, remoteOperationIds, workerProtocolIds } from "../shared/contracts/remote-operations";
@@ -186,11 +186,23 @@ describe("remote verification and worker commands on the private socket", () => 
 });
 
 describe("readable output", () => {
+  it("adds the sentence of a known failure code, and shows a code of another version as it came", () => {
+    const text = (errorCode: string) => remoteResultText("remote_verification.get", { ...status, attempt: { ...status.attempt, failureKind: "setup", errorCode } });
+    vi.stubEnv("LC_ALL", "pl_PL.UTF-8");
+    expect(text("dependency_lockfile_outdated")).toContain("Error:        setup: dependency_lockfile_outdated\nReason:       pnpm-lock.yaml nie zgadza się");
+    vi.stubEnv("LC_ALL", "C");
+    expect(text("dependency_lockfile_outdated")).toContain("Reason:       pnpm-lock.yaml does not match package.json.");
+    expect(text("a_newer_code")).toContain("Error:        setup: a_newer_code");
+    expect(text("a_newer_code")).not.toContain("Reason:");
+    vi.unstubAllEnvs();
+  });
+
   it("prints a summary instead of JSON with --text", async () => {
     const f = fixture(); await answerAll(f);
     for (const { args } of cases) await f.run(...args, "--text");
     expect(f.lines[0]).toBe(["Request:      request-1", "State:        pending", "Project:      project-1", "Worker:       worker-1", `Commit:       ${SHA}`, "Preset:       node:test"].join("\n"));
     for (const text of ["Attempt:      failed (attempt-1)", "Exit code:    1", "Error:        execution: test_failed", `Finished:     ${AT}`]) expect(f.lines[1]).toContain(text);
+    expect(f.lines[1]).toMatch(/^Reason: {7}(The test ran and failed|Test ruszył)/m);
     expect(f.lines[1]).not.toMatch(/Warning|Cancellation|Signal/);
     expect(f.lines[3]).toContain("Cancellation: requested");
     expect(f.lines[4]).toContain("Presets:      node:build, node:test");
@@ -198,13 +210,31 @@ describe("readable output", () => {
   });
 
   it("escapes control and direction characters of remote output, one line for each", () => {
-    expect(remoteResultText("remote_verification.get_logs", logs)).toBe("ok 1\n\\u001b[31mnot ok 2\\u001b[0m\\u000d\\u202eabc\ntab\there");
+    expect(remoteResultText("remote_verification.get_logs", logs)).toBe("ok 1\nnot ok 2\\u000d\\u202eabc\ntab\there");
     expect(remoteResultText("remote_verification.get_logs", { ...logs, logs: [] })).toBe("No output was reported.");
   });
 
+  it("drops the colours of a line, and shows every other control sequence as its code", () => {
+    expect(remoteResultText("remote_verification.get_logs", { ...logs, logs: ["\u001b[1;38;5;9mred\u001b[39m \u001b[2Kgone \u001b]0;title\u0007"] })).toBe("red \\u001b[2Kgone \\u001b]0;title\\u0007");
+  });
+
+  it("says that a pending request waits for a worker that is not connected", () => {
+    const waiting = (phase: "pending" | "assigned", workerLastContactAt: string | null) => remoteResultText("remote_verification.get", { ...status, phase, attempt: null, report: null, workerLastContactAt });
+    vi.stubEnv("LC_ALL", "C");
+    try {
+      for (const seen of [null, new Date(Date.now() - 60_000).toISOString()]) expect(waiting("pending", seen)).toMatch(/^Waiting: +the worker is not connected now/m);
+      expect(waiting("pending", new Date().toISOString())).not.toContain("Waiting:");
+      expect(waiting("assigned", null)).not.toContain("Waiting:");
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("names an unconfirmed end and a withdrawn project", () => {
+    vi.stubEnv("LC_ALL", "pl_PL.UTF-8");
+    expect(remoteResultText("remote_verification.get", { ...status, executionUncertain: true })).toContain("Warning:      koniec tego testu nie jest potwierdzony");
+    vi.stubEnv("LC_ALL", "C");
     expect(remoteResultText("remote_verification.get", { ...status, attempt: null, report: null, executionUncertain: true, cancellationRequested: true, workerLastContactAt: null }))
       .toMatch(/Worker seen: +never\nCancellation: requested\nWarning: +the end of this execution is not confirmed/);
     expect(remoteResultText("worker.register", { ...registered, presetIds: [], accountId: "agent-1" })).toMatch(/none, the project was withdrawn\nActs as: +agent-1$/);
+    vi.unstubAllEnvs();
   });
 });

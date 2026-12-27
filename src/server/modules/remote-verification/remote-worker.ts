@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { TestRun } from "@/shared/contracts";
 import { REMOTE_REPORT_MAX_ENVELOPE_BYTES, REMOTE_VERIFICATION_PROTOCOL, remoteAssignmentSchema, remoteReportSchema, type RemoteAssignment, type RemotePollResult, type RemoteWorkerReport } from "@/shared/contracts/remote-verification";
+import type { RemoteFailureCode } from "@/shared/contracts/remote-setup-failures";
 import type { EnqueueTestInput, VerificationJobs } from "@/server/modules/verification";
 import { admitWithRetry, directAdmission, type DatabaseAdmission } from "@/server/database-admission";
 import { summarizeReceipt, type RemoteConnectionStore, type WorkerReceipt, type WorkerReceiptSummary } from "./connection-contracts";
@@ -24,18 +25,20 @@ interface PublicRefusal { status: number; category: string | null; reason: strin
  * `unreachable` (no valid answer), `credential_unusable` and `restored` are
  * told once per change of state; `report_refused` once per attempt, and
  * `assignment_not_accepted` once per attempt and reason: the broker offers such
- * an assignment again on every poll.
+ * an assignment again on every poll. `setup_failed` names the reason of a test
+ * that did not run, with the code that its report carries.
  */
 export type RemoteWorkerExchangeEvent =
   | { state: "refused" } & PublicRefusal
-  | { state: "unreachable" } | { state: "credential_unusable" } | { state: "restored" }
+  | { state: "unreachable"; reason?: "certificate_not_trusted" } | { state: "credential_unusable" } | { state: "restored" }
   | { state: "report_refused"; attemptId: string } & PublicRefusal
-  | { state: "assignment_not_accepted"; attemptId: string; reason: string };
+  | { state: "assignment_not_accepted"; attemptId: string; reason: string }
+  | { state: "setup_failed"; attemptId: string; reason: string };
 /** Why this worker stored no receipt. The text of any other error stays here. */
 const ACCEPTANCE_REFUSALS: ReadonlySet<string> = new Set(["worker_receipt_capacity_exhausted", "assignment_conflict", "assignment_forbidden"]);
 const MAX_ACCEPTANCES_TOLD = 1000;
 /** What a report may name of a failure before the queue took the run; any other is `admission_failed`. */
-const ADMISSION_FAILURES: ReadonlySet<string> = new Set(["local_mapping_forbidden"]);
+const ADMISSION_FAILURES: ReadonlySet<string> = new Set<RemoteFailureCode>(["local_mapping_forbidden", "worker_project_unknown", "dependency_policy_invalid"]);
 /** What the loop reads of a transport's error when the broker answered and refused. Anything else is a lost answer. */
 interface BrokerRefusal extends PublicRefusal { retry: string | null; retryAfterSeconds: number | null }
 function refusalOf(error: unknown): BrokerRefusal | null {
@@ -43,11 +46,17 @@ function refusalOf(error: unknown): BrokerRefusal | null {
   const { category, reason, retry, retryAfterSeconds } = error as Error & Partial<BrokerRefusal>;
   return { status: error.status, category: category ?? null, reason: reason ?? null, retry: retry ?? null, retryAfterSeconds: retryAfterSeconds ?? null };
 }
+/** Node's codes for a certificate chain that ends in nothing this process trusts. */
+const UNTRUSTED_CERTIFICATE: ReadonlySet<string> = new Set([
+  "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "UNABLE_TO_GET_ISSUER_CERT", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+]);
 /** Any other error is named by a fixed code alone: its text can hold an address. */
 function exchangeFailure(error: unknown): RemoteWorkerExchangeEvent {
   const refusal = refusalOf(error);
   if (refusal) return { state: "refused", status: refusal.status, category: refusal.category, reason: refusal.reason };
-  return { state: error instanceof Error && "credentialUnusable" in error ? "credential_unusable" : "unreachable" };
+  if (error instanceof Error && "credentialUnusable" in error) return { state: "credential_unusable" };
+  const cause = error instanceof Error ? error.cause as { code?: unknown } | null | undefined : null;
+  return { state: "unreachable", ...(typeof cause?.code === "string" && UNTRUSTED_CERTIFICATE.has(cause.code) ? { reason: "certificate_not_trusted" as const } : {}) };
 }
 /**
  * Repeating this report soon cannot succeed: not a missing or rotated
@@ -93,6 +102,8 @@ export class RemoteVerificationWorker {
     private readonly admission: DatabaseAdmission = directAdmission,
     private readonly now: () => number = () => performance.now(),
     private readonly observe: (event: RemoteWorkerExchangeEvent) => void = () => undefined,
+    /** This machine can run no test now: it asks for none, so requests wait at the broker, and sends the reports it has saved. */
+    private readonly deliversOnly = false,
   ) {
     const savedReceipts = connection.receipts();
     if (hasUnconfirmedRemoteExecution(savedReceipts, run, reconciled)) jobs.blockAdmission("remote_execution_cleanup_unconfirmed");
@@ -137,13 +148,13 @@ export class RemoteVerificationWorker {
       }
     });
     if (this.now() < this.pausedUntil) return;
-    const poll = await this.transport.poll().catch((error: unknown) => {
+    const poll: Pick<RemotePollResult, "cancellations" | "assignments"> = this.deliversOnly ? { cancellations: [], assignments: [] } : await this.transport.poll().catch((error: unknown) => {
       this.follow(exchangeFailure(error));
       const seconds = refusalOf(error)?.retryAfterSeconds;
       if (seconds) this.pausedUntil = this.now() + Math.min(seconds * 1000, MAX_BACKOFF_MS);
       throw error;
     });
-    this.follow(null);
+    if (!this.deliversOnly) this.follow(null);
     for (const attemptId of poll.cancellations) {
       const receipt = await this.admitted(() => {
         const current = this.receipts.has(attemptId) ? this.connection.receipt(attemptId) : null;
@@ -186,7 +197,9 @@ export class RemoteVerificationWorker {
         uploads++;
         try {
           await this.transport.report(report);
+          if (this.deliversOnly) this.follow(null);
         } catch (error) {
+          if (this.deliversOnly) this.follow(exchangeFailure(error));
           // Keep rejected evidence immutable and ordered, but retry other attempts too.
           this.postpone(report.attemptId, error);
           failure ??= error;
@@ -318,8 +331,14 @@ export class RemoteVerificationWorker {
     let phase: RemoteWorkerReport["phase"] = run.phase === "passed" ? "succeeded" : "failed";
     if (run.phase === "interrupted" || !["confirmed", "not_required"].includes(run.telemetry.cleanup)) phase = "uncertain";
     if (run.telemetry?.spawnedAt && !executed) phase = "uncertain";
-    if (run.phase === "cancelled") phase = receipt.cancellationRequested && ["confirmed", "not_required"].includes(run.telemetry.cleanup) ? "cancelled" : "uncertain";
-    const reason = run.error && /^[a-z][a-z0-9_]{0,127}$/.test(run.error) ? run.error : null;
+    // Without a request to cancel, the run was stopped on this machine, mostly by a stop of the worker. With its processes
+    // gone nothing about it is unknown: it did not pass, and the broker can let the submitter send it again.
+    const stoppedHere = run.phase === "cancelled" && !receipt.cancellationRequested && phase !== "uncertain";
+    // The broker takes the end of an execution only with confirmed cleanup.
+    if (stoppedHere && executed && run.telemetry.cleanup !== "confirmed") phase = "uncertain";
+    if (run.phase === "cancelled" && receipt.cancellationRequested && phase !== "uncertain") phase = "cancelled";
+    const reason = stoppedHere && phase === "failed" ? executed ? "run_stopped_on_worker" : "run_not_started"
+      : run.error && /^[a-z][a-z0-9_]{0,127}$/.test(run.error) ? run.error : null;
     this.append(receipt, {
       ...(executed ? { executedCommitSha: executed.executedCommitSha, presetFingerprint: executed.presetFingerprint, environmentFingerprint: executed.environmentFingerprint } : {}),
       phase,
@@ -336,6 +355,7 @@ export class RemoteVerificationWorker {
     const report = boundReport(this.workerId, remoteReportSchema.parse({ ...wellFormed(evidence), attemptId: receipt.assignment.attemptId, localRunId: receipt.localRunId, sequence: receipt.reports.length + 1 }));
     this.save({ ...receipt, reports: [...receipt.reports, report] });
     receipt.reports.push(report);
+    if (report.failureKind === "setup") this.tell({ state: "setup_failed", attemptId: report.attemptId, reason: report.errorCode ?? "preparation_failed" });
   }
   private save(receipt: WorkerReceipt): void {
     this.connection.saveReceipt(receipt);
@@ -345,6 +365,12 @@ export class RemoteVerificationWorker {
 }
 
 export function fingerprint(value: unknown): string { return createHash("sha256").update(JSON.stringify(value)).digest("hex"); }
+
+/** Whether a worker still has something to tell its broker: a report without an answer, or an attempt whose end it has yet to report. */
+export function owesReports(receipts: readonly WorkerReceiptSummary[], workerId: string): boolean {
+  return receipts.some(({ assignment, acknowledgedSequence, reportCount, lastPhase }) =>
+    assignment.workerId === workerId && (acknowledgedSequence < reportCount || !lastPhase || !settled.has(lastPhase)));
+}
 
 /** The receipt itself says that no process was started for it, and nothing in it contradicts that. */
 function neverStarted(receipt: WorkerReceiptSummary): boolean {

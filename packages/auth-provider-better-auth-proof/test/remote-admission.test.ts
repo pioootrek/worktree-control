@@ -353,7 +353,7 @@ describe("strict remote protocol and worker persistence", () => {
     const lifecycle = new ProjectLifecycle(f.store, new ProcessManager());
     const execution = new SystemRemoteWorkerExecution("worker", [mapping], f.store,
       lifecycle, { observe: vi.fn() } as never, { resolve: resolveCommand } as never, preparer, workspaces,
-      new WorkerRecoveryService(f.store.remoteConnection, new LinuxWorkerRecoveryHost(f.path)));
+      new WorkerRecoveryService(f.store.remoteConnection, new LinuxWorkerRecoveryHost(f.path)), f.path);
     const input = await f.run(() => execution.resolve(assignment, receipt, vi.fn()));
     const preparing = input.preparation!.prepare();
     const denied = failure === "mapping" ? expect(preparing).rejects.toThrow("local_mapping_forbidden")
