@@ -19,7 +19,7 @@ import { cn } from "@/lib/utils";
 import { WORKER_MAX_PRESETS } from "@/shared/contracts/remote-operations";
 import type { ProjectWorker } from "@/shared/contracts/remote-results";
 import type { Step } from "./saved-steps";
-import type { Agents } from "./use-agents";
+import { namedAccount, type Agents } from "./use-agents";
 import type { Registration } from "./use-registration";
 import {
   changesExecutor, changesNothing, draftInput, draftProblems, presetOffers, setupAfter, suggestedId, validPreset, type RegisterInput, type WorkerDraft, type WorkerMode, type WorkerProblem,
@@ -119,7 +119,7 @@ export function WorkerForm({ registration, step, projectId, mode, workers, prese
   const exists = editing === null;
   const presetsProblem = problem("presets", "presetsMany") ?? (draft.presetIds.length > WORKER_MAX_PRESETS ? problemText("presetsMany", t) : null);
   const question = useKept(replacing);
-  const executor = question?.accountId === undefined ? t("workers.replace.installation") : t("workers.replace.account", { account: question.accountId });
+  const executor = question?.accountId === undefined ? t("workers.replace.installation") : t("workers.replace.account", { account: namedAccount(agents, question.accountId) });
 
   return (
     <form aria-labelledby={`${id}-heading`} className="grid min-w-0 grid-cols-1 max-w-3xl content-start gap-6" onSubmit={submit} noValidate data-worker-form={editing ?? "new"}>
@@ -229,7 +229,7 @@ function AccountField({ id, agents, accountId, chosen, locked, problem, places, 
           <>
             {items.length > 0 && (
               <Combobox label={t("workers.accountShort")} value={accountId} placeholder={accountId ?? t("workers.accountChoose")} disabled={locked} triggerRef={triggerRef} describedBy={`${id}-account-note`} className="max-w-md sm:max-w-md"
-                items={items.map(({ accountId: value, executor }) => ({ value, label: value, ...(executor === null ? {} : { state: <Badge variant={executor ? "secondary" : "outline"}>{t(executor ? "workers.accountFits" : "workers.accountLacks")}</Badge> }) }))} onValueChange={onChoose} />
+                items={items.map(({ accountId: value, label, executor }) => ({ value, label: value, ...(label === null ? {} : { detail: label }), ...(executor === null ? {} : { state: <Badge variant={executor ? "secondary" : "outline"}>{t(executor ? "workers.accountFits" : "workers.accountLacks")}</Badge> }) }))} onValueChange={onChoose} />
             )}
             {unlisted && <Input id={`${id}-account`} value={accountId ?? ""} readOnly={locked} autoComplete="off" autoCapitalize="none" spellCheck={false} placeholder={t("workers.accountId")} aria-label={t("workers.accountId")} aria-describedby={`${id}-account-note`} className="max-w-md font-mono" onChange={event => onChoose(event.target.value.trim() || null)} />}
           </>

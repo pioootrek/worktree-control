@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { FIXTURE_PROJECT_ID, mountAccount, rolePermissions, type AccountFixtureOptions } from "./account-fixture";
-import { accountOperationsFixture, setProjectRoles } from "./account-operations-fixture";
+import { accountOperationsFixture, LONG_LABEL, setProjectRoles } from "./account-operations-fixture";
 import { chooseRegistration, configuredProjects, PRESETS } from "./account-projects-support";
 import { administrator } from "./account-support";
 import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard, quiet } from "./dashboard-fixture";
@@ -8,6 +8,7 @@ import { mainNavigation, openView, selectLanguage, shellNotice } from "./shell-a
 import { systemRefusal } from "./system-fixture";
 import { accessibilityFaults, keptByBrowser } from "./view-checks";
 import { contact, storedWorker, type FixtureWorkers } from "./worker-fixture";
+import { REMOTE_FAILURE_GROUPS } from "../../src/shared/contracts/remote-setup-failures";
 import { translate, type Locale, type TranslationKey, type TranslationValues } from "../../src/i18n/messages";
 
 /**
@@ -16,6 +17,8 @@ import { translate, type Locale, type TranslationKey, type TranslationValues } f
  */
 
 const en = (key: TranslationKey, values?: TranslationValues) => translate("en", key, values);
+/** An account has no name of its own; the label of its token stands before the ID. */
+const CI = `${LONG_LABEL} (agent-ci)`;
 const PROJECT = "p-web", OTHER = "p-api";
 const FRESH = { state: "satisfied", validUntil: "2030-01-01T00:00:00.000Z" } as const;
 const KEY = /^[a-f0-9]{48}$/;
@@ -145,7 +148,7 @@ test.describe("the list", () => {
     }, { agents: { "agent-ci": [] } });
     await openWorkers(page);
     await expect(row(page, "rack")).toHaveAttribute("data-standing", "role");
-    await expect(row(page, "rack")).toContainText(en("workers.why.role", { account: "agent-ci" }));
+    await expect(row(page, "rack")).toContainText(en("workers.why.role", { account: CI }));
     // Registered by the installation: the operation would have to name an account to withdraw it.
     await expect(row(page, "before")).toContainText(en("workers.why.registerAccount"));
     await expect(row(page, "before").locator("[data-worker-withdraw]")).toHaveCount(0);
@@ -269,36 +272,50 @@ test.describe("a new worker", () => {
     // What a first worker needs besides: this controller's own port, and no command that empties a file in use.
     await expect(page.locator('[data-worker-stage="prepare"]')).toContainText(en("workers.setup.listener"));
     await expect(page.locator('[data-worker-stage="token"]')).toContainText(en("workers.setup.tokenFile"));
-    await button(page, "workers.setup.copy").click();
-    const [copied] = await page.evaluate(() => (window as unknown as { copied: string[] }).copied);
-    expect(JSON.parse(copied!)).toEqual({ version: 1, worker: {
-      workerId, origin: "https://CONTROLLER_ADDRESS", tokenFile: "/TOKEN_FILE", workspaceRoot: "/WORKSPACE_DIRECTORY",
-      mappings: [{ projectId: PROJECT, localProjectId: "LOCAL_PROJECT_ID", sourceCachePath: "/CLONE_DIRECTORY", sourceRemote: "origin", presetIds: ["node:test", "node:build"] }],
-    } });
+    // One finished file. The box decides whether it installs dependencies, and the pnpm file in it is pnpm's own.
+    const dependencies = page.locator("[data-worker-dependencies]"), copy = button(page, "workers.setup.copyFile", { name: "worker.json" });
+    const entry = { projectId: PROJECT, localProjectId: "LOCAL_PROJECT_ID", sourceCachePath: "/CLONE_DIRECTORY", sourceRemote: "origin", presetIds: ["node:test", "node:build"] };
+    const file = (mapping: object) => ({ version: 1, worker: { workerId, origin: "https://CONTROLLER_ADDRESS", tokenFile: "/TOKEN_FILE", workspaceRoot: "/WORKSPACE_DIRECTORY", mappings: [mapping] } });
+    const copied = async () => JSON.parse((await page.evaluate(() => (window as unknown as { copied: string[] }).copied)).at(-1)!) as unknown;
+    await expect(dependencies).toBeChecked();
+    await copy.click();
+    expect(await copied()).toEqual(file({ ...entry, dependencySetup: { kind: "pnpm", nodeExecutable: "/NODE_PROGRAM", nodeVersion: "NODE_VERSION",
+      pnpmEntryPoint: "/PNPM_DIRECTORY/node_modules/pnpm/bin/pnpm.mjs", pnpmVersion: "PNPM_VERSION", scripts: "ignore" } }));
+    await expect(page.locator("[data-worker-blanks] dt")).toHaveCount(9);
+    await expect(page.locator('[data-worker-stage="file"]')).toContainText("npm install --prefix /PNPM_DIRECTORY pnpm@PNPM_VERSION");
+    await page.getByLabel(en("workers.setup.dependencies"), { exact: true }).press("Space");
+    await expect(dependencies).not.toBeChecked();
+    await copy.click();
+    expect(await copied()).toEqual(file(entry));
     await expect(page.locator("[data-worker-configuration] mark")).toHaveText(["CONTROLLER_ADDRESS", "/TOKEN_FILE", "/WORKSPACE_DIRECTORY", "LOCAL_PROJECT_ID", "/CLONE_DIRECTORY"]);
-    await expect(page.locator('[data-worker-stage="start"] mark')).toHaveText(["/CONFIGURATION_FILE"]);
     await expect(page.locator("[data-worker-blanks] dt")).toHaveCount(5);
-    // A project with dependencies needs one more setting, and a project without them is not bothered with it.
-    const dependencies = page.locator("[data-worker-dependencies]");
-    await expect(page.locator('[data-worker-stage="dependencies"]')).toContainText("dependency_setup_disabled");
-    await expect(dependencies.locator("mark")).toHaveCount(0);
-    await button(page, "workers.setup.dependenciesShow").click();
-    await expect(dependencies.locator("mark")).toHaveText(["/NODE_PROGRAM", "NODE_VERSION", "/PNPM_PROGRAM", "PNPM_VERSION"]);
-    await expect(dependencies.locator("dt")).toHaveCount(4);
-    await button(page, "workers.setup.dependenciesShow").click();
-    await expect(guide(page)).toContainText(`worktree-control remote-verification submit ${PROJECT} --worker ${workerId} --commit COMMIT_SHA --preset node:test`);
+    await expect(page.locator('[data-worker-stage="file"]')).not.toContainText("pnpm@PNPM_VERSION");
+    // The worker's own dashboard stays off the network, also with a certificate of a private authority.
+    await expect(page.locator('[data-worker-stage="start"] mark')).toHaveText(["/CONFIGURATION_FILE", "/CERTIFICATE_FILE", "/CONFIGURATION_FILE"]);
+    await expect(page.locator('[data-worker-stage="start"] code').filter({ hasText: "worktree-control start --host 127.0.0.1 " })).toHaveCount(2);
+    // The port of this controller, for whom it is the first worker.
+    await expect(guide(page)).not.toContainText("listener.json");
+    await button(page, "workers.setup.listenerShow").click();
+    await expect(page.locator('[data-worker-configuration="listener.json"]')).toContainText('"port": 8443');
+    await button(page, "workers.setup.listenerShow").click();
+    await expect(guide(page)).toContainText(`worktree-control remote-verification submit ${PROJECT} --worker ${workerId} --commit COMMIT_SHA --preset node:test --text`);
+    await expect(guide(page)).toContainText("worktree-control remote-verification status REQUEST_ID --text");
+    // What a code of the result means, for every code.
+    await button(page, "workers.failures.show").click();
+    await expect(page.locator('[data-worker-disclosure="failures"] dt')).toHaveCount(Object.values(REMOTE_FAILURE_GROUPS).flat().length);
+    await expect(page.locator('[data-worker-disclosure="failures"]')).toContainText(en("workers.failure.dependency_lockfile_outdated"));
 
     // The other machine reports, and the page says so by itself.
     await expect(reached(page)).toHaveAttribute("data-worker-contact", "waiting");
     const help = page.locator("[data-worker-help]");
     await expect(help).not.toContainText("worker_exchange_unreachable");
     await help.getByRole("button", { name: en("workers.help.title"), exact: true }).click();
-    for (const code of ["worker_exchange_unreachable", "worker_credential_unusable", "worker_exchange_refused"]) await expect(help).toContainText(code);
+    for (const code of ["worker_setup_problem", "worker_exchange_unreachable", "worker_credential_unusable", "worker_exchange_refused"]) await expect(help).toContainText(code);
     contact(workers, workerId);
     await expect(reached(page)).toHaveAttribute("data-worker-contact", "working", { timeout: 10_000 });
     await expect(help).toHaveCount(0);
     // The steps stay until the user leaves them: the last one is still to come.
-    await expect(page.locator("[data-worker-configuration]")).toBeVisible();
+    await expect(page.locator('[data-worker-configuration="worker.json"]')).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.outerHTML)).not.toContain(FIXTURE_INSTALLATION_TOKEN);
     await page.locator("[data-worker-done]").click();
     await expect(row(page, workerId)).toHaveAttribute("data-standing", "working");
@@ -306,9 +323,9 @@ test.describe("a new worker", () => {
     // Its machine has a token file now: the page of a worker at work does not lead through the steps again.
     await row(page, workerId).locator("[data-worker-setup]").click();
     await expect(page.getByText(en("workers.setup.known"))).toBeVisible();
-    await expect(guide(page)).not.toContainText("install -m 600");
+    await expect(guide(page)).not.toContainText("umask 077 && read");
     await button(page, "workers.setup.all").click();
-    await expect(guide(page)).toContainText("install -m 600 /dev/null /TOKEN_FILE");
+    await expect(guide(page)).toContainText("(umask 077 && read -rs token && printf %s \"$token\" > /TOKEN_FILE)");
     expect(errors).toEqual([]);
   });
 
@@ -332,7 +349,7 @@ test.describe("a new worker", () => {
     await expect(page.locator("[data-worker-account]").getByRole("combobox")).toContainText("agent-ci");
     await expect(page.getByText(en("workers.accountOnly"))).toBeVisible();
     await save(page).click();
-    await expect(page.getByText(en("workers.setup.tokenAccount", { account: "agent-ci" }))).toBeVisible();
+    await expect(page.getByText(en("workers.setup.tokenAccount", { account: CI }))).toBeVisible();
     expect(sent(workers)).toEqual([{ projectId: FIXTURE_PROJECT_ID, workerId, name: "Office computer", presetIds: ["node:test"], accountId: "agent-ci" }]);
     expect(workers.calls.every(({ authorization, productToken }) => authorization === null && productToken === null)).toBe(true);
     await page.locator('[data-worker-stage="token"]').getByRole("button", { name: en("workers.openAccounts"), exact: true }).click();
@@ -431,7 +448,10 @@ test.describe("a new worker", () => {
     await save(page).click();
     await expect(page.getByText(en("workers.setup.joined"))).toBeVisible();
     await expect(reached(page)).toContainText(en("workers.contact.joined"));
+    // Its terminal of the first time may be closed, and with it the path to the command.
+    await expect(guide(page)).toContainText('export PATH="$HOME/.local/worktree-control/bin:$PATH"');
     await expect(page.locator('[data-worker-stage="token"]')).toHaveCount(0);
+    await page.locator("[data-worker-dependencies]").uncheck();
     const entry = JSON.parse((await page.locator("[data-worker-configuration]").textContent())!) as object;
     expect(entry).toEqual({ projectId: PROJECT, localProjectId: "LOCAL_PROJECT_ID", sourceCachePath: "/CLONE_DIRECTORY", sourceRemote: "origin", presetIds: ["node:test"] });
     // A later contact does not turn it into the page of a new machine, nor does a reload.
@@ -568,9 +588,9 @@ test.describe("a change", () => {
     await save(page).click();
     await expect(page.getByText(en("workers.setup.presets"))).toBeVisible();
     await expect(page.locator("[data-worker-configuration]")).toHaveText('"presetIds": [ "node:test" ]');
-    // Its token file is in use: the command that makes an empty one is out of the way.
+    // Its token file is in use: the command that writes one is out of the way.
     await expect(page.locator("[data-worker-stage]")).toHaveCount(2);
-    await expect(guide(page)).not.toContainText("install -m 600");
+    await expect(guide(page)).not.toContainText("umask 077 && read");
     expect(sent(workers)).toEqual([
       { projectId: PROJECT, workerId: "rack", name: "Rack A", presetIds: ["node:test", "node:lint"] }, { projectId: PROJECT, workerId: "rack", name: "Rack A", presetIds: ["node:test"] },
     ]);
@@ -616,7 +636,7 @@ test.describe("a change", () => {
   test("another account is confirmed with what it ends, and the question can be left", async ({ page }) => {
     const { workers, errors } = await mountAdministrator(page, state => { state.stored = [storedWorker("rack", FIXTURE_PROJECT_ID, { name: "Rack", accountId: "agent-ci" })]; }, { agents: { "agent-ci": ["executor"], "agent-new": ["executor"] } });
     await openWorkers(page);
-    await expect(row(page, "rack")).toContainText(en("workers.signsInAs", { account: "agent-ci" }));
+    await expect(row(page, "rack")).toContainText(en("workers.signsInAs", { account: CI }));
     await row(page, "rack").locator("[data-worker-edit]").click();
     await page.locator("[data-worker-account]").getByRole("combobox").click();
     await page.getByRole("option", { name: /^agent-new/ }).click();
@@ -681,9 +701,9 @@ test.describe("a change", () => {
     await question.getByRole("button", { name: en("workers.exists.take"), exact: true }).click();
     // The same machine: it has a file for its other project, and lacks the new token and this project.
     await expect(page.getByText(en("workers.setup.taken"))).toBeVisible();
-    await expect(page.locator("[data-worker-stage]")).toHaveCount(6);
+    await expect(page.locator("[data-worker-stage]")).toHaveCount(5);
     await expect(guide(page)).toContainText(en("workers.setup.tokenReplace"));
-    await expect(guide(page)).not.toContainText("install -m 600");
+    await expect(guide(page)).toContainText("read -rs token");
     expect(workers.calls.map(({ body }) => (body as { replaceExecutor?: boolean }).replaceExecutor)).toEqual([undefined, undefined, true]);
     expect(new Set(keys(workers)).size).toBe(3);
   });
@@ -1016,6 +1036,7 @@ for (const locale of ["en", "pl"] as const) test(`every part fits any width in b
     await expect(guide(page)).toBeVisible();
     await page.locator("[data-worker-every-step]").getByRole("button").first().click();
     await expect(page.locator('[data-worker-stage="token"]')).toBeVisible();
+    for (const name of ["listener", "failures"]) await page.locator(`[data-worker-every-step] [data-worker-disclosure="${name}"]`).getByRole("button").first().click();
     await fits(width, "setup");
     await page.locator("[data-worker-back]").click();
     await row(page, "fresh").locator("[data-worker-setup]").click();

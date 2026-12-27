@@ -164,37 +164,72 @@ export const presetOffers = (known: readonly string[], workers: readonly Project
 
 // The configuration of the other machine --------------------------------------------
 
+const LISTENER_PORT = 8443;
 /** What only the person at the other machine knows; the slash belongs to the path that takes the place of the word. */
 export const BLANKS = ["CONTROLLER_ADDRESS", "/TOKEN_FILE", "/WORKSPACE_DIRECTORY", "LOCAL_PROJECT_ID", "/CLONE_DIRECTORY"] as const;
 /** The same for a project with dependencies. */
-export const DEPENDENCY_BLANKS = ["/NODE_PROGRAM", "NODE_VERSION", "/PNPM_PROGRAM", "PNPM_VERSION"] as const;
+export const DEPENDENCY_BLANKS = ["/NODE_PROGRAM", "NODE_VERSION", "/PNPM_DIRECTORY", "PNPM_VERSION"] as const;
 export type Blank = (typeof BLANKS)[number] | (typeof DEPENDENCY_BLANKS)[number];
 /** The same in the commands, where the words above them explain it. */
-const COMMAND_BLANKS = ["/CONFIGURATION_FILE", "COMMIT_SHA"] as const;
+const COMMAND_BLANKS = [
+  "/CONFIGURATION_FILE", "COMMIT_SHA", "REQUEST_ID", "REPOSITORY_ADDRESS", "/REPOSITORY_DIRECTORY", "INSTALLED_VERSION", "/CERTIFICATE_FILE",
+  "CONTROLLER_NAME", "/LISTENER_DIRECTORY",
+] as const;
 
 type Configured = Pick<ProjectWorker, "workerId" | "presetIds">;
-const mapping = ({ presetIds }: Configured, projectId: string) => ({ projectId, localProjectId: "LOCAL_PROJECT_ID", sourceCachePath: "/CLONE_DIRECTORY", sourceRemote: "origin", presetIds });
+/**
+ * What a project with dependencies needs besides (`remoteDependencySetupSchema`): without it the worker refuses to
+ * prepare one. It starts with the policy that runs no script of a package. The worker runs pnpm's own file with Node.
+ */
+const dependencySetup = {
+  kind: "pnpm", nodeExecutable: "/NODE_PROGRAM", nodeVersion: "NODE_VERSION", pnpmEntryPoint: "/PNPM_DIRECTORY/node_modules/pnpm/bin/pnpm.mjs", pnpmVersion: "PNPM_VERSION", scripts: "ignore",
+};
+const mapping = ({ presetIds }: Configured, projectId: string, dependencies: boolean) =>
+  ({ projectId, localProjectId: "LOCAL_PROJECT_ID", sourceCachePath: "/CLONE_DIRECTORY", sourceRemote: "origin", presetIds, ...(dependencies ? { dependencySetup } : {}) });
 /** What a machine that already has a configuration adds to its `mappings`. */
-export const workerMapping = (worker: Configured, projectId: string): string => JSON.stringify(mapping(worker, projectId), null, 2);
+export const workerMapping = (worker: Configured, projectId: string, dependencies: boolean): string => JSON.stringify(mapping(worker, projectId, dependencies), null, 2);
 /** The file the worker starts with (`remoteVerificationConfigSchema`). An open installation gives it no token file. */
-export const workerConfiguration = (worker: Configured, projectId: string, mode: WorkerMode): string => JSON.stringify({
+export const workerConfiguration = (worker: Configured, projectId: string, mode: WorkerMode, dependencies: boolean): string => JSON.stringify({
   version: 1,
   worker: {
     workerId: worker.workerId, origin: "https://CONTROLLER_ADDRESS", ...(mode === "open" ? {} : { tokenFile: "/TOKEN_FILE" }), workspaceRoot: "/WORKSPACE_DIRECTORY",
-    mappings: [mapping(worker, projectId)],
+    mappings: [mapping(worker, projectId, dependencies)],
+  },
+}, null, 2);
+/** The file this controller starts with to wait for workers. In open mode it has to say that nobody signs in there. */
+export const listenerConfiguration = (mode: WorkerMode): string => JSON.stringify({
+  version: 1,
+  listener: {
+    host: "0.0.0.0", port: LISTENER_PORT, keyFile: "/LISTENER_DIRECTORY/worker.key", certFile: "/LISTENER_DIRECTORY/worker.crt", ...(mode === "open" ? { acknowledgeOpenModeExposure: true } : {}),
   },
 }, null, 2);
 
 /** What a change of the presets puts into the worker's entry for the project. */
 export const workerPresets = ({ presetIds }: Configured): string => `"presetIds": ${JSON.stringify(presetIds, null, 2)}`;
 
-/**
- * What the worker's entry for a project with dependencies needs besides (`remoteDependencySetupSchema`): without it the
- * worker refuses to prepare one. It starts with the policy that runs no script of a package.
- */
-export const workerDependencies = `"dependencySetup": ${JSON.stringify({
-  kind: "pnpm", nodeExecutable: "/NODE_PROGRAM", nodeVersion: "NODE_VERSION", pnpmEntryPoint: "/PNPM_PROGRAM", pnpmVersion: "PNPM_VERSION", scripts: "ignore",
-}, null, 2)}`;
+const quoted = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+/** Below the user's own directory, as the installation guide does it. Every directory on the way stays closed to others. */
+const PREFIX = "~/.local/worktree-control";
+const START = "worktree-control start --host 127.0.0.1 --no-open --remote-verification-config";
+/** The commands of the setup page. Each works as printed once its marked places are filled in. */
+export const COMMANDS = {
+  install: `mkdir -p ${PREFIX} ~/.local/share ~/.local/state && chmod go-w ~/.local ${PREFIX} ~/.local/share ~/.local/state && npm install --global --prefix ${PREFIX} worktree-control@INSTALLED_VERSION`,
+  path: `export PATH="$HOME/.local/worktree-control/bin:$PATH"`,
+  repository: "(umask 022 && git clone REPOSITORY_ADDRESS /REPOSITORY_DIRECTORY)",
+  register: (name: string) => `worktree-control projects create --name ${quoted(name)} --repository /REPOSITORY_DIRECTORY --preset none`,
+  clone: "(umask 022 && git clone REPOSITORY_ADDRESS /CLONE_DIRECTORY)",
+  /** The shell reads the token itself, so it is neither shown nor kept in the history. */
+  token: `(umask 077 && read -rs token && printf %s "$token" > /TOKEN_FILE)`,
+  node: `node -p "process.execPath + ' ' + process.versions.node"`,
+  pnpm: "(umask 022 && npm install --prefix /PNPM_DIRECTORY pnpm@PNPM_VERSION)",
+  start: `${START} /CONFIGURATION_FILE`,
+  startTrusting: `NODE_EXTRA_CA_CERTS=/CERTIFICATE_FILE ${START} /CONFIGURATION_FILE`,
+  certificate: "(umask 077 && mkdir -p /LISTENER_DIRECTORY && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 825 -subj /CN=worktree-control -addext subjectAltName=DNS:CONTROLLER_NAME -keyout /LISTENER_DIRECTORY/worker.key -out /LISTENER_DIRECTORY/worker.crt)",
+  listen: `${START} /LISTENER_DIRECTORY/listener.json`,
+  submit: ({ workerId, presetIds }: Configured, projectId: string) => `worktree-control remote-verification submit ${projectId} --worker ${workerId} --commit COMMIT_SHA --preset ${presetIds[0]!} --text`,
+  status: "worktree-control remote-verification status REQUEST_ID --text",
+  logs: "worktree-control remote-verification logs REQUEST_ID --text",
+} as const;
 
 const MARKED: readonly string[] = [...BLANKS, ...DEPENDENCY_BLANKS, ...COMMAND_BLANKS];
 /** `text` in pieces, each blank on its own so that the page can mark it. */

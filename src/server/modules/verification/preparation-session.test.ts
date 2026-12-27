@@ -19,6 +19,18 @@ it("discards setup output without turning noisy installation into a buffer failu
   } finally { session.close(); }
 });
 
+it("names a failure by the last known text of its output, over two chunks too, and keeps the first code for any other", async () => {
+  const session = new PreparationSession(10_000), cwd = directory();
+  const run = (script: string) => session.command({ executable: process.execPath, args: ["-e", script], cwd, environment: {}, maxOutputBytes: 0, errorCode: "install_failed",
+    outputCodes: [["ERR_STALE", "lock_outdated"], ["ELIFECYCLE", "script_failed"]] });
+  try {
+    await expect(run("console.log('ERR_STALE');console.log('ELIFECYCLE secret');process.exitCode=3")).rejects.toMatchObject({ code: "script_failed", message: "script_failed", exitCode: 3 });
+    await expect(run("process.stdout.write('x'.repeat(100000)+'ERR_');setTimeout(()=>{process.stdout.write('STALE\\n');process.exitCode=1},100)")).rejects.toMatchObject({ code: "lock_outdated" });
+    await expect(run("console.log('something else');process.exitCode=1")).rejects.toMatchObject({ code: "install_failed" });
+    await expect(run("console.log('ERR_STALE')")).resolves.toBe("");
+  } finally { session.close(); }
+}, 15_000);
+
 it("applies one preparation deadline across commands and confirms descendant cleanup", async () => {
   const root = directory(), marker = join(root, "child-pid");
   const session = new PreparationSession(1_000);

@@ -32,8 +32,19 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   integration branch, `test_queue.set` and `test_queue.read` carry the setting. See
   [short-run slot](docs/reservations-and-mcp.md#short-run-slot).
 
+- **A remote worker checks its machine when it starts.** It names a wrong path,
+  clone, workspace, Node or pnpm on its terminal and in its `controller.log`,
+  with the command that corrects it, and does not start when no project could be
+  tested. The result of a failed preparation carries a precise code, such as
+  `dependency_lockfile_outdated`; `remote-verification status --text` and the
+  workers view explain each one. See
+  [connect a worker](docs/remote-verification-plan.md#connect-a-worker-integration-branch).
+
 ### Changed
 
+- **pnpm's file for a remote worker no longer has to be executable**, because the
+  worker runs it through Node. It has to be a readable regular file that not
+  everybody can write to.
 - **Breaking: remote verification uses the shared operations on the
   authorization integration branch.** Workers have no token or grants of their
   own. An administrator registers each one for a project and its presets, with
