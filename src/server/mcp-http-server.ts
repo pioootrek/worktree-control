@@ -8,7 +8,7 @@ import { McpDiagnostics } from "./mcp-diagnostics";
 import { fallbackFailure, type OperationsHttpRuntime } from "./transports/operations-http";
 import { createOperationsMcp } from "./transports/operations-mcp";
 
-const REMOVED_ADDRESS = "The MCP address /mcp was removed. Use /mcp/operations on the same host and port.";
+const REMOVED_ADDRESS = "The MCP address /mcp was removed. Add /operations to its end: /mcp/operations on the same host and port.";
 
 export interface McpControllerServer {
   server: Server;

@@ -1688,7 +1688,7 @@ Every request to `/mcp` or `/mcp/`, with or without a query string, gets
 `410 Gone` and this JSON-RPC error:
 
 ```json
-{"jsonrpc":"2.0","error":{"code":-32000,"message":"The MCP address /mcp was removed. Use /mcp/operations on the same host and port."},"id":null}
+{"jsonrpc":"2.0","error":{"code":-32000,"message":"The MCP address /mcp was removed. Add /operations to its end: /mcp/operations on the same host and port."},"id":null}
 ```
 
 The method and the credential make no difference, because the controller

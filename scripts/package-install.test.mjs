@@ -28,7 +28,7 @@ test("reports the real HTTPS recovery failure phase without losing its case", ()
   await assert.rejects(verifyInstalledDriver(path, root, [], root), error => error.message.includes('"failureStep":"source-deleted-HTTPS-restore-with-installed-runtime"') && error.message.includes('"cleanup":"clean"'));
 }));
 
-const REMOVED = { jsonrpc: "2.0", error: { code: -32000, message: "The MCP address /mcp was removed. Use /mcp/operations on the same host and port." }, id: null };
+const REMOVED = { jsonrpc: "2.0", error: { code: -32000, message: "The MCP address /mcp was removed. Add /operations to its end: /mcp/operations on the same host and port." }, id: null };
 async function removedAddress(answer, check) {
   const seen = [];
   const server = createServer((request, response) => {
