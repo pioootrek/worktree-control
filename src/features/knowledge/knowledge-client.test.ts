@@ -656,12 +656,13 @@ describe("knowledge client: effects of a submitted write", () => {
   };
 
   it("keeps the effect of a write refused as stale at its final reply, discards the binding and sends it again only on the person's retry", async () => {
-    for (const [reason, effect] of [
-      ["coordination_session_not_live", "committed"], ["coordination_session_changed", "cleanup_unconfirmed"], ["invalid_coordination_session", "committed"],
+    for (const [reason, effect, retry] of [
+      ["coordination_session_not_live", "committed", "none"], ["coordination_session_changed", "cleanup_unconfirmed", "inspect_first"],
+      ["invalid_coordination_session", "committed", "none"],
     ] as const) {
       const { server, client, token, lost } = await setup("token");
       // The binding closed while the write was staged: the effect stands, the final phase refuses under the closed binding.
-      first(server, "knowledge.create_thread", () => { server.invalidate(); return refusal("unauthenticated", 401, reason, "none", effect); });
+      first(server, "knowledge.create_thread", () => { server.invalidate(); return refusal("unauthenticated", 401, reason, retry, effect); });
       const error = await rejection(client.knowledgeRequest(token, "create_thread", threadInput));
       expect(error).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
       expect(error).not.toBeInstanceOf(client.KnowledgeClientError);
@@ -701,7 +702,7 @@ describe("knowledge client: effects of a submitted write", () => {
     expect(ended).toMatchObject({ effect: "committed", reason: "coordination_ended", status: 0 });
 
     const other = await setup("token");
-    first(other.server, "knowledge.create_task", () => refusal("unauthenticated", 401, "coordination_unavailable", "retry", "committed"));
+    first(other.server, "knowledge.create_task", () => refusal("unauthenticated", 401, "coordination_unavailable", "none", "committed"));
     const refused = await rejection(other.client.knowledgeRequest(other.token, "create_task", { projectId: "alpha", idempotencyKey: KEY, title: "T", description: "D" }));
     expect(refused).toBeInstanceOf(other.client.KnowledgeWriteOutcomeError);
     expect(refused).toMatchObject({ effect: "committed", reason: "coordination_unavailable", status: 0 });

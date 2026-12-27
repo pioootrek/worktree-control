@@ -379,8 +379,7 @@ async function mountInstallation(page: Page, openMode = false): Promise<World> {
       projects,
       claims: Object.fromEntries(all.flatMap(({ id, claim }) => (claim ? [[id, claim]] : []))),
     },
-    // Accounts are not enabled in token and open mode.
-    operationApi: (request, operation) => (operation === "account.list" ? publicError("unavailable", 503, "accounts_not_enabled", "none", null) : operations.serve(request, operation)),
+    operationApi: (request, operation) => operations.serve(request, operation),
   });
   fixture.system.diagnostics = mcpDiagnosticsFixture;
   Object.assign(fixture.vault, vaultWorld());

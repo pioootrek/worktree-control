@@ -1266,6 +1266,21 @@ test("installation dashboard: the Accounts view says how to turn accounts on, wi
   expect(shell.errors).toEqual([]);
 });
 
+test("installation dashboard: an account list that cannot be read is read again from the page", async ({ page }) => {
+  const { ops, shell } = await mountInstallationAccounts(page, { accessToken: INSTALLATION_TOKEN });
+  ops.override = () => publicError("unavailable", 503, "database_unavailable", "retry", null);
+  await openView(page, "accountAdmin.title");
+  const accounts = accountsView(page);
+  await expect(accounts.getByRole("alert")).toBeVisible();
+  // Whether accounts are enabled is not known yet, so the page neither says that they are not nor offers to create one.
+  await expect(accounts.locator("[data-accounts-not-enabled]")).toHaveCount(0);
+  await expect(accounts.getByRole("button", { name: en("accountAdmin.create.open"), exact: true })).toHaveCount(0);
+  ops.override = null;
+  await accounts.getByRole("button", { name: en("accountAdmin.refresh"), exact: true }).click();
+  await expectNotEnabled(page, "accountAdmin.notEnabled.nowToken", "accountAdmin.notEnabled.afterToken");
+  expect(shell.errors).toEqual([]);
+});
+
 test("installation dashboard: open mode sends no credential, not even the open-mode placeholder", async ({ page }) => {
   const open = await mountInstallationAccounts(page, { openMode: true, openWithToken: false });
   await openView(page, "accountAdmin.title");

@@ -134,6 +134,8 @@ export function AccountAdministration({ credential, currentAccountId, onSessionL
   const reload = () => { setLostAfterSave(null); signInOwnsFocus.current = false; admin.reload(); };
   /** While access is not known, the controls are announced only to a session of an account: any other one may never get them. */
   const offers = allowed || (access !== "disabled" && currentAccountId !== null);
+  /** A list that could not be read is read again from here, whoever asked. */
+  const refreshes = offers || (access === "pending" && list.phase === "failed");
   const refusal = access === "denied" || access === "disabled" || access === "unauthenticated" ? access : null;
 
   /**
@@ -287,14 +289,14 @@ export function AccountAdministration({ credential, currentAccountId, onSessionL
           <h2 id="accounts-heading" ref={heading} tabIndex={-1} className="text-lg font-semibold outline-none" data-accounts-focus>{t("accountAdmin.title")}</h2>
           {access !== "disabled" && <p className="max-w-prose text-sm text-muted-foreground">{t("accountAdmin.intro")}{currentAccountId !== null && ` ${t("accountAdmin.introOwn")}`}</p>}
         </div>
-        {offers && <div className="flex flex-wrap gap-2">
+        {refreshes && <div className="flex flex-wrap gap-2">
           <Button type="button" variant="outline" onClick={refusal ? reload : admin.refresh} disabled={access === "pending" && list.phase === "loading"}>
             <RefreshCw aria-hidden />{t("accountAdmin.refresh")}
           </Button>
-          <Button ref={createTrigger} type="button" onClick={() => { setNotice(null); openings.current += 1; setCreating(openings.current); }} disabled={!allowed}
+          {offers && <Button ref={createTrigger} type="button" onClick={() => { setNotice(null); openings.current += 1; setCreating(openings.current); }} disabled={!allowed}
             aria-describedby={allowed ? undefined : "accounts-create-unavailable"}>
             <Plus aria-hidden />{t("accountAdmin.create.open")}
-          </Button>
+          </Button>}
         </div>}
         {offers && !allowed && <p id="accounts-create-unavailable" className="w-full text-xs text-muted-foreground">{t(access === "pending" ? "accountAdmin.create.pending" : "accountAdmin.create.unavailable")}</p>}
       </div>
