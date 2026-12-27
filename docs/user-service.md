@@ -368,6 +368,11 @@ find one, treat it as a security bug.
 
 ## Update the installed service
 
+To move a `0.2.0` service to the unreleased integration build, on disposable
+test data only, follow
+[Upgrade an installation from 0.2.0](authentication.md#upgrade-an-installation-from-020).
+The rest of this section applies to the released versions.
+
 Package upgrades against an existing data directory are not supported by the
 current tarball trial. There is no public consistent-backup command or tested
 rollback path yet. Do not replace the installed package or start a newer controller

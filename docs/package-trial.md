@@ -1,6 +1,6 @@
 ---
 audience: "people installing Worktree Control from the npm registry or a verified tarball"
-last_reviewed: "2026-12-22"
+last_reviewed: "2026-12-27"
 source_of_truth: "release artifact installation, first run, upgrade, and removal"
 status: "active"
 ---
@@ -406,11 +406,10 @@ directories:
 
 ### From `0.2.0` (fenced schema 49)
 
-The fence is already trusted: `auth fence inspect` reports
-`security_fence_current` with `nextStep: "upgrade inspect"`, and `establish`
-or `resume` return without a change or a backup unless the reserved ID
-collides. Continue at step 5. The backup at step 6 is named
-`pre-upgrade-v49-<UUID>` for this source.
+Follow
+[Upgrade an installation from 0.2.0](authentication.md#upgrade-an-installation-from-020).
+It has the whole path, from releasing claims to reconnecting MCP clients. The
+fence is already trusted, so there is no establishment step.
 
 ### After a restore
 
