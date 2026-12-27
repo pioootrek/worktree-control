@@ -31,9 +31,10 @@ worktree-control doctor
 ```
 
 A global install into the system prefix may need elevated rights. To stay
-without `sudo`, use the user-owned prefix shown below with `npm install --global
---prefix "$HOME/.local/worktree-control" worktree-control@0.2.0`. Then continue with
-the first-run steps under [Install without sudo](#install-without-sudo).
+without `sudo`, create the user-owned prefix with the first two commands under
+[Install without sudo](#install-without-sudo), then run `npm install --global
+--prefix "$HOME/.local/worktree-control" worktree-control@0.2.0` and continue
+with the first-run steps there.
 The registry package is named `worktree-control`; the unrelated `worktree-switcher`
 package on npm is a different project.
 
@@ -45,6 +46,7 @@ package on npm is a different project.
 - Installing production dependencies requires registry access. The native
   `better-sqlite3` dependency may need a compatible prebuilt binary or local
   compilation tools; the installer never installs operating-system tools.
+  Allow about 1 GB of free memory for the installation.
 - Managed repositories keep their own runtime and dependency requirements.
 - macOS arm64 and Windows remain unverified for this release.
 
@@ -77,12 +79,18 @@ the system npm prefix:
 
 ```bash
 mkdir -p "$HOME/.local/worktree-control"
+chmod go-w "$HOME/.local" "$HOME/.local/worktree-control"
 npm install --global \
   --prefix "$HOME/.local/worktree-control" \
   ./worktree-control-0.2.0.tgz
 export PATH="$HOME/.local/worktree-control/bin:$PATH"
 worktree-control doctor
 ```
+
+The `chmod` matters when your umask is `002`, as on Ubuntu. The controller
+refuses a data or state directory below one that group or others can write to,
+with `Unsafe data path or permissions`; the message does not name the directory.
+If it still refuses, check `~/.local/share` and `~/.local/state` too.
 
 Persist the `PATH` addition in the startup file for your shell. Installation
 resolves production dependencies at that time; the tarball checksum does not
@@ -380,7 +388,7 @@ directories:
    `nextStep: "auth fence establish"`.
 4. `worktree-control auth fence establish --expect <preflight> --backup-dir <dir>`.
    It writes `pre-establishment-v28-<UUID>` into `<dir>` before it changes
-   anything, migrates the structure to 61 with the upgrade marker `pending`,
+   anything, migrates the structure to 63 with the upgrade marker `pending`,
    and reports `nextStep: "upgrade inspect"`. `--backup-dir` is required.
 5. `worktree-control upgrade inspect`: the plan's hash, the operator's lines
    and the review: which registrations and remote identities map to which
@@ -389,7 +397,7 @@ directories:
    file with the keys `links`, `bindings` and `isolate` and run
    `upgrade inspect --decisions <file>` again.
 6. Review it, then `worktree-control upgrade apply --expect <plan hash> --backup-dir <dir>`.
-   It writes `pre-upgrade-v60-<UUID>` and completes the marker.
+   It writes `pre-upgrade-v63-<UUID>` and completes the marker.
 7. Check the [replacements for retired identity commands](authentication.md#retire-owner-sessions-integration-branch).
    In account mode, enroll or recover the converted human through the provider.
    Use the local operator for account administration. An old owner session

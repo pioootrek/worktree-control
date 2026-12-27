@@ -2102,9 +2102,9 @@ worktree-control upgrade apply --expect <plan hash> --backup-dir /private/backup
 ```
 
 `upgrade inspect` writes nothing except, in "upgrade needed", the plan it
-reports: its hash, the operator's lines and the review. The decisions file is
-JSON with the optional keys `links`, `bindings` and `isolate` of the project
-mapping. `upgrade apply` writes `pre-upgrade-v<source schema>-<UUID>` into
+reports: its hash, the operator's lines and the review. A
+[decisions file](#upgrade-decisions) changes the project mapping.
+`upgrade apply` writes `pre-upgrade-v<source schema>-<UUID>` into
 the backup directory first, then executes exactly the inspected plan. Its
 errors are `UpgradeError` bodies (`code`, `error`, `nextStep`, `state`,
 `committed` and bounded `details` when they apply); see
@@ -2162,6 +2162,24 @@ an ordinary upgrade would preserve. A new credential grants no roles.
 operator removes; the catalogue protects them and never rotates them. A backup
 is never a rollback: restoring one is a fenced restore that needs resume and the
 upgrade again.
+
+#### Upgrade decisions
+
+`upgrade inspect --decisions <file>` reads JSON with these optional keys:
+
+```json
+{
+  "links": [{ "registrationId": "…", "projectId": "…" }],
+  "bindings": [{ "remoteIdentityId": "…", "registrationId": "…" }],
+  "isolate": { "registrations": ["…"], "remoteIdentities": ["…"] }
+}
+```
+
+`links` accepts an existing link of a registration to a Knowledge project.
+`bindings` accepts an existing binding of an old remote project to a
+registration. `isolate` gives the named subject a new project of its own. Take
+the IDs from the review that `upgrade inspect` prints. The
+[decision rules](architecture.md#decisions) say what is refused.
 
 ### Operation idempotency records and their key (integration branch)
 
@@ -2743,7 +2761,9 @@ never arguments, environment variables, chat, Git or Knowledge.
    `worktree-control backup create <new-private-directory>`. On the integration
    branch check that the printed `state` is `succeeded`.
 2. **Check the fence.** `worktree-control auth fence inspect` must report
-   `security_fence_current`. An upgraded `0.1.1` installation first needs the
+   `security_fence_current`. A new installation that no command has opened yet
+   reports `security_fence_pending`; run `worktree-control auth status`, then
+   inspect again. An upgraded `0.1.1` installation first needs the
    [upgrade procedure](package-trial.md#upgrade-from-011-to-020).
 3. **Find the owner.** `worktree-control auth provider status` reports the owner
    state. Use the existing active owner's principal ID throughout. On a fresh
@@ -3482,6 +3502,24 @@ Timing estimates for the earlier two-publication protocol do not describe
 this build. A successful protected transaction now publishes three times.
 The interruption point and the surviving evidence determine whether
 quarantine is necessary.
+
+#### A start refused by a lock file
+
+After a loss of power or a hard reset, a start can be refused although no
+controller runs. This is a known limit. The lock files are `controller.lock` in
+the state directory and `state.sqlite3.owner.lock` in the data directory. First
+check that no controller or command of Worktree Control is running on these
+directories: `worktree-control service status`, and
+`ps ax | grep -E 'worktree-control|dist/cli/index.js'`.
+
+- `Ownership lock is incomplete or unrecognized. Inspect it before removal.`
+  Offline commands can answer `offline_lock_unavailable`. If no controller runs
+  and a lock file has 0 bytes, remove that file.
+- `Worktree Control is already running (PID N). Stop it before starting another
+  controller.` The old lock names a PID that is in use again. Start once more.
+  If the refusal names the same PID, `ps -p N` shows the process that has it.
+  Do not stop an unrelated process. Once you have checked that no controller
+  runs, remove the lock files that name that PID.
 
 ## Verification status and known limitations
 

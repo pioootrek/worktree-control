@@ -3760,8 +3760,9 @@ assigned and is delivered again, under the same checks: after a lost answer or
 a controller restart.
 
 When the installation token rotates or another mode is selected, the pending
-requests that `installation` submitted are cancelled, and an assigned one gets a
-cancellation request. A request submitted between the selection and the restart
+requests that `installation` submitted are cancelled, and an assigned one that
+the worker has not reported on yet gets a cancellation request. A reported run
+goes on. A request submitted between the selection and the restart
 stays and is decided under the new mode. Requests of accounts are decided at
 assignment. The local operator is a submitter of its own only in `better-auth`,
 where its requests stay; in `open` and `token` mode it is the installation.
