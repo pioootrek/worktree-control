@@ -752,7 +752,8 @@ body read also returns retryable `unavailable` / `request_cancelled` (503,
 `Retry-After: 1`); examined input refusals keep their reasons. A session resolution
 that the provider itself rejects (a failed plugin, an unavailable or disposed
 provider) is retryable `unavailable` / `provider_session_unavailable`, never
-`internal`. Storage faults retain `unavailable` / `database_unavailable`. The default ten-second deadline
+`internal`. Storage faults retain `unavailable` / `database_unavailable`, retryable unless only a
+recovery or a repair of the installation ends them. The default ten-second deadline
 aborts provider resolution and admission and answers retryable
 `unavailable` / `request_timed_out` when that timer causes a caught refusal.
 A runner clock deadline refusal is `release_timed_out`.

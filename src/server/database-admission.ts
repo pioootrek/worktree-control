@@ -148,23 +148,27 @@ export function databaseAdmissionFailure(error: unknown): { status: 500 | 503; c
 }
 
 /**
- * The codes of a database that cannot be read or written now, whatever was asked of it: a security fence that waits
- * (for space, or for a recovery), and SQLite's own file faults. A fault of a statement or of its data is none of them.
+ * The codes of a database that cannot be read or written, whatever was asked of it: a security fence that waits, and
+ * SQLite's own file faults. A fault of a statement or of its data is none of them. The second set holds what no later
+ * request outlives: an installation that needs its recovery, or a file that is damaged or may not be written.
  */
-const STORAGE_FAULT = /^(?:security_fence_(?:pending|recovery_required)|SQLITE_(?:FULL|IOERR|CANTOPEN|READONLY|CORRUPT|NOTADB)(?:_[A-Z0-9_]+)?)$/;
+const STORAGE_FAULT = /^(?:security_fence_pending|SQLITE_(?:FULL|IOERR|CANTOPEN)(?:_[A-Z0-9_]+)?)$/;
+const LASTING_STORAGE_FAULT = /^(?:security_fence_recovery_required|SQLITE_(?:READONLY|CORRUPT|NOTADB)(?:_[A-Z0-9_]+)?)$/;
 
 /**
  * What a caller is told about a failure of the database itself: `databaseAdmissionFailure`, or a storage fault as
- * `database_unavailable`, which may be tried again unless the failed work had committed. Decided by the code alone,
- * so no path or message leaves here. It says nothing about the request, and never that a credential is invalid.
- * `null` for any other error. Never throws.
+ * `database_unavailable`, which may be tried again unless the fault lasts or the failed work had committed. Decided by
+ * the code alone, so no path or message leaves here. It says nothing about the request, and never that a credential is
+ * invalid. `null` for any other error. Never throws.
  */
 export function databaseFailure(error: unknown): ReturnType<typeof databaseAdmissionFailure> {
   try {
     const admission = databaseAdmissionFailure(error);
     if (admission || !(error instanceof Error)) return admission;
     const { code, committed } = error as { code?: unknown; committed?: unknown };
-    return typeof code === "string" && STORAGE_FAULT.test(code) ? { status: 503, code: "database_unavailable", retryable: committed !== true } : null;
+    if (typeof code !== "string") return null;
+    const passing = STORAGE_FAULT.test(code);
+    return passing || LASTING_STORAGE_FAULT.test(code) ? { status: 503, code: "database_unavailable", retryable: passing && committed !== true } : null;
   } catch { return null; }
 }
 

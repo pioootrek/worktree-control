@@ -108,6 +108,26 @@ it("goes on with the controller log after the lines that found no space, each la
   }
 });
 
+it("says when another failure ends a log that was only waiting for space", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "switcher-log-ended-"));
+  directories.push(directory);
+  const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  let code = "ENOSPC";
+  const opened = vi.spyOn(fsPromises, "open").mockImplementation(async () => { throw Object.assign(new Error(`fixture ${code}`), { code }); });
+  try {
+    const logs = new FileLogWriter(directory);
+    await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(1));
+    code = "EROFS";
+    logs.controller("lost");
+    await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(2));
+    expect(errors.mock.calls[1]![0]).toContain("fixture EROFS");
+    await expect(logs.close()).rejects.toMatchObject({ errors: [{ code: "EROFS" }] });
+  } finally {
+    opened.mockRestore();
+    errors.mockRestore();
+  }
+});
+
 it("prunes only owned regular UUID logs and protects retained, open, foreign and symlinked files", async () => {
   const directory = mkdtempSync(join(tmpdir(), "switcher-log-prune-"));
   directories.push(directory);

@@ -76,7 +76,8 @@ class RotatingLogFile {
           this.failure = null;
         }
       } catch (error: unknown) {
-        const repeated = this.failure !== null;
+        const code = (value: unknown) => (value as NodeJS.ErrnoException | null)?.code;
+        const repeated = this.failure !== null && code(this.failure) === code(error);
         this.failure = error;
         if (!repeated) console.error(`Nie udało się zapisać logu ${this.path}: ${String(error)}`);
         if (!this.lostForSpace()) { this.queued.length = 0; break; }
