@@ -1320,7 +1320,11 @@ export class SecurityFence implements SqliteExecutionBoundary {
       this.failed = true;
       this.#awaitSpace(next);
       let republished = true;
-      try { publish(this.path, this.#published); } catch { republished = false; /* Keep the original uncertainty; never announce success. */ }
+      try { publish(this.path, this.#published); }
+      catch (second) {
+        republished = false; // Keep the original uncertainty; never announce success.
+        if (!outOfSpace(second, "ENOSPC")) this.#settlement = null;
+      }
       throw new SecurityFenceError("security_fence_pending", committed, { phase: "confirm", reason: "publication", commit: committed ? "committed" : commit, republished }, first);
     }
     this.#base = next; this.#published = next; this.pending = false;

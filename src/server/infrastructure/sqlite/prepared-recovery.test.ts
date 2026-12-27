@@ -364,6 +364,24 @@ describe("a storage that ran out of space while its owner lives", () => {
     }
   });
 
+  it("latches for good when putting the prepared witness back meets another fault than the confirmation did", () => {
+    const f = installation(), open = fs.openSync;
+    let publications = 0;
+    vi.spyOn(fs, "openSync").mockImplementation((path, ...rest) => {
+      if (String(path).startsWith(join(securityFenceRoot(f.path), ".journal-")) && ++publications >= 3)
+        throw Object.assign(new Error("fixture"), { code: publications === 3 ? "ENOSPC" : "EIO" });
+      return open(path, ...rest);
+    });
+    expect(() => f.db.prepare(principal("tx-a")).run()).toThrowError(expect.objectContaining({ code: "security_fence_pending", committed: true }));
+    expect(publications).toBe(4);
+    vi.restoreAllMocks();
+    for (let attempt = 0; attempt < 2; attempt++) expect(() => read(f)).toThrowError(latched);
+    f.close();
+    // The commit was prepared, so the next start still confirms it.
+    expect(start(f.paths)).toBe("admitted");
+    expect(rows(f.path, "tx-a")).toBe(1);
+  });
+
   it("lets a provider roll back the transaction whose announcement found no space, and then regains E0", async () => {
     for (const explicit of [true, false]) {
       const f = installation(), e0 = payloadOf(f.path).epoch as string, storage = f.store.authenticationProviderStorage();
