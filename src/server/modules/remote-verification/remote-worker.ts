@@ -148,8 +148,8 @@ export class RemoteVerificationWorker {
       const receipt = await this.admitted(() => {
         const current = this.receipts.has(attemptId) ? this.connection.receipt(attemptId) : null;
         if (!current) return null;
-        current.cancellationRequested = true;
-        this.save(current);
+        // The broker repeats a cancellation on every poll until the attempt ends.
+        if (!current.cancellationRequested) this.save(Object.assign(current, { cancellationRequested: true }));
         return current;
       });
       if (receipt && this.active.has(attemptId)) await this.jobs.cancel(receipt.localRunId, this.actor());

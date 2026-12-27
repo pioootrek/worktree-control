@@ -423,8 +423,9 @@ file again for every request, so replacing its content needs no restart.
 `worktree-control projects status BROKER_PROJECT_ID` lists the project's
 workers, and so does the project's workers view. `connected` means a contact
 within the last 30 seconds. `ready: false` means the worker cannot take work of
-the project: the project is archived, the mode changed since registration or, in
-`better-auth`, its account is disabled or lacks `executor`. `ready` says nothing
+the project: the project is archived, the installation changed between
+`better-auth` and another mode since registration or, in `better-auth`, its
+account is disabled or lacks `executor`. `ready` says nothing
 about the worker's own state. A worker blocked by an
 [unconfirmed cleanup](#offline-recovery-on-linux) still shows `ready: true`, and
 its new requests end with `admission_failed`.
@@ -447,9 +448,10 @@ Submitting and reading need `tests:run` on the project. Only the submitter can
 cancel, and full authority is no exception. In `better-auth` the CLI acts as the
 local operator, so it cancels only what the CLI submitted. In `open` and `token`
 mode the CLI and the installation are one submitter: each cancels the requests of
-the other. A pending request of a disabled account therefore stays pending: it
-is not assigned, nobody else can cancel it, and a disabled account cannot be
-enabled again.
+the other. An unfinished request therefore outlives its submitter's rights. If the
+account loses `tests:run`, a request the worker has not reported on is not
+delivered and nobody can cancel it. It goes on when the account gets the role
+back. A disabled account cannot be enabled again, so its request stays pending.
 
 A submission is refused with `worker_unavailable` when the worker is not
 registered for the project, with `preset_unavailable` when its registration
@@ -468,7 +470,7 @@ The codes carry no token, address or path.
 | `remote_verification.worker_credential_unusable` | The credential file cannot be read or used. | Fix its type, owner, mode or content. |
 | `remote_verification.worker_exchange_restored` | The broker answers again. | Nothing. |
 | `remote_verification.worker_report_refused` | The broker refused a report. The line names the attempt and the reason, once per attempt and process. | See below. |
-| `remote_verification.worker_assignment_not_accepted` | The worker did not store an assignment. The line names the attempt and the reason. | `worker_receipt_capacity_exhausted`: 1,000 receipts and none can be replaced; [recover](#offline-recovery-on-linux) the uncertain attempts. Other reasons: check the worker ID and the worker's database. |
+| `remote_verification.worker_assignment_not_accepted` | The worker did not store an assignment. The line names the attempt and the reason. | `worker_receipt_capacity_exhausted`: 1,000 receipts and none [can be replaced](#results-and-delivery). Recovery does not free a receipt; [prepare a new installation](#prepare-the-worker-installation) for this worker with new directories. Other reasons: check the worker ID and the worker's database. |
 | `test_queue.admission_blocked` | This installation runs no new tests, because it cannot confirm that an earlier execution was cleaned up. | See [offline recovery](#offline-recovery-on-linux). |
 
 | Reason of a refused poll | What to do |
