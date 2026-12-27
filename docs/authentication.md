@@ -3540,21 +3540,20 @@ quarantine is necessary.
 
 #### A start refused by a lock file
 
-After a loss of power or a hard reset, a start can be refused although no
-controller runs. This is a known limit. The lock files are `controller.lock` in
-the state directory and `state.sqlite3.owner.lock` in the data directory. First
-check that no controller or command of Worktree Control is running on these
-directories: `worktree-control service status`, and
-`ps ax | grep -E 'worktree-control|dist/cli/index.js'`.
+A start after a loss of power, a hard reset or a killed controller recognizes
+the lock that was left and takes it over. A refusal therefore usually means that
+a controller or another command of Worktree Control is running. Three cases still
+need a person: a lock of version 0.2.0 or earlier whose PID now belongs to an
+unrelated process, a lock file with unrecognized content, and an empty
+`….acquiring` directory after a crash in the moment of taking a lock.
+[The controller does not start after a loss of power](user-service.md#the-controller-does-not-start-after-a-loss-of-power)
+describes the messages and what to remove. For the last two cases offline
+commands answer `offline_lock_unavailable`.
 
-- `Ownership lock is incomplete or unrecognized. Inspect it before removal.`
-  Offline commands can answer `offline_lock_unavailable`. If no controller runs
-  and a lock file has 0 bytes, remove that file.
-- `Worktree Control is already running (PID N). Stop it before starting another
-  controller.` The old lock names a PID that is in use again. Start once more.
-  If the refusal names the same PID, `ps -p N` shows the process that has it.
-  Do not stop an unrelated process. Once you have checked that no controller
-  runs, remove the lock files that name that PID.
+First check that nothing of Worktree Control runs on these directories:
+`worktree-control service status`, and
+`ps ax | grep -E 'worktree-control|dist/cli/index.js'`. For a refusal that names
+a PID, `ps -p N` shows the process that has it. Do not stop an unrelated process.
 
 ## Verification status and known limitations
 
