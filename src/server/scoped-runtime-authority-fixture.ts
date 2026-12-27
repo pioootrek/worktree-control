@@ -1,36 +1,25 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 import { runtimeActions, type RuntimeAction, type RuntimeCredentialScope, type RuntimeDelegation } from "@/shared/contracts/runtime-access";
-import { OPERATOR_PRINCIPAL_ID, type IdentityService, type PrincipalCredential } from "./modules/identity";
+import { OPERATOR_PRINCIPAL_ID, type PrincipalCredential } from "./modules/identity";
 import type { SqliteStateStore } from "./sqlite-store";
 
 /**
- * Test-only synthetic scoped runtime authority (D3-1a).
+ * Test-only scoped runtime rows of an earlier release: delegations and scoped
+ * agent credentials. Nothing issues them any more and no caller is decided
+ * by them; the explicit upgrade reads and revokes them, and the store keeps
+ * them as history. The tests of that history need such rows in real SQLite.
  *
- * Runtime delegation and scoped credential administration needed an owner
- * session as sponsor; D3-1a retired owner sessions, and every caller of those
- * operations is now refused (c07403c9). Live issuance is therefore
- * unavailable, but rows written before the cut, or by a later family, are
- * still read by the real runtime authorization: `effectiveRuntimeActions`
- * accepts a delegation whose stored sponsor is an active principal of subject
- * kind `human`. This fixture writes exactly such rows so the scoped tests keep
- * proving credential reading, admission, compare-and-swap, revocation and
- * ongoing scoped behaviour against real SQLite. It proves nothing about how
- * the rows could be issued in production.
- *
- * Every write goes through a store writer, never through raw SQL, an owner row
- * or an identity-service administration method: the sponsor and the agents
- * come from the `account.create` writer attributed to the reserved local
- * operator, delegations from the CAS writer `saveRuntimeDelegation`, scoped
- * credentials and rotations from `issueScopedCredential` and
- * `rotateScopedCredential`, revocations from `revokeCredential` and the
- * `account.disable` writer. The sponsor holds no grant, credential,
- * enrollment or provider session. The writers mirror the old service's
- * preconditions (CAS revision, canonical action order, coverage by an active
- * human-sponsored delegation, rotation narrowing) so a fixture cannot make a
- * state the old issuance would have refused. Explicit upgrade revokes every
- * such delegation and credential on a real installation; this fixture is
- * used only on fresh temporary stores.
+ * Every write goes through a store writer, never through raw SQL: the sponsor
+ * and the agents come from the `account.create` writer attributed to the
+ * reserved local operator, delegations from the CAS writer
+ * `saveRuntimeDelegation`, scoped credentials and rotations from
+ * `issueScopedCredential` and `rotateScopedCredential`, revocations from
+ * `revokeCredential` and the `account.disable` writer. The preconditions here
+ * (CAS revision, canonical action order, coverage by an active human-sponsored
+ * delegation, rotation narrowing) are the released issuer's, so a fixture
+ * cannot make a state it would have refused. Used only on fresh temporary
+ * stores.
  */
 /** Synthetic stored audit author: the reserved operator with the offline provenance `local_lock`. It is a label in the written rows, not a live authorization. */
 const AUTHOR = Object.freeze({ principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_lock" });
@@ -79,20 +68,10 @@ function uniqueScopes(projects: SyntheticIssueInput["projects"]): Array<{ projec
 }
 
 /**
- * Synthetic sponsor, agents and scoped runtime rows on one fresh test store.
- *
- * A scoped credential's verifier is, by default, the plain SHA-256 of the whole
- * token, as earlier releases stored it; that is what an identity service
- * without a mode, or in legacy or better-auth mode, checks. A test whose
- * identity service runs in token mode passes that service as `identity`: the
- * fixture then stores the verifier it expects for an agent token
- * (`syntheticAgentTokenVerifier`, the domain-separated synthetic verifier),
- * because token mode refuses the plain verifier an account token carries
- * (OPEN-19). The test never picks the verifier itself.
+ * Synthetic sponsor, agents and scoped runtime rows on one fresh test store. A
+ * credential's verifier is the SHA-256 of the whole token.
  */
-export function syntheticRuntimeAuthority(store: SqliteStateStore, clock: () => string = () => new Date().toISOString(),
-  identity?: Pick<IdentityService, "syntheticAgentTokenVerifier">) {
-  const verifierOf = (token: string) => identity ? identity.syntheticAgentTokenVerifier(token) : createHash("sha256").update(token, "utf8").digest("hex");
+export function syntheticRuntimeAuthority(store: SqliteStateStore, clock: () => string = () => new Date().toISOString()) {
   const accounts = store.accountAdministration();
   const createAccount = (kind: "human" | "agent", id: string = randomUUID()) => {
     accounts.create(id, kind, clock(), AUTHOR);
@@ -103,7 +82,7 @@ export function syntheticRuntimeAuthority(store: SqliteStateStore, clock: () => 
   const tokenRecord = (principalId: string, label: string, expiresAt: string | null, now: string) => {
     const id = randomUUID(), token = `wts_${id}_${randomBytes(32).toString("hex")}`;
     return { token, record: { id, principalId, kind: "agent_token" as const, label, tokenPrefix: `wts_${id}`,
-      verifierHash: verifierOf(token), status: "active" as const,
+      verifierHash: createHash("sha256").update(token, "utf8").digest("hex"), status: "active" as const,
       expiresAt, createdAt: now, revokedAt: null, lastUsedAt: null } };
   };
   const publicCredential = (record: ReturnType<typeof tokenRecord>["record"]): PrincipalCredential => ({

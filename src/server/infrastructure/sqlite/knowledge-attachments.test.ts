@@ -9,6 +9,7 @@ import { attachmentLimits, runKnowledgeAttachment } from "@/server/modules/knowl
 import { KnowledgeAttachmentService } from "@/server/modules/knowledge/legacy-attachment-fixture";
 import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import { parseKnowledgeAttachment, type KnowledgeAttachmentName } from "@/shared/contracts/knowledge-attachment-operations";
+import { addKnowledgeProject } from "../../../../tests/support/stored-state";
 
 /**
  * Attachments over the real SQLite store and object directory. Uploads,
@@ -25,36 +26,29 @@ function setup() {
   const root = mkdtempSync(join(tmpdir(), "knowledge-attachment-")); cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const store = new SqliteStateStore(join(root, "state.sqlite3")); cleanups.push(() => store.close());
   // The installation token is the writer; the scoped agent below holds an ordinary grant.
-  const accounts = tokenModeIdentity(store), { identity, installation } = accounts;
-  const project = identity.createKnowledgeProject({ name: "Files" }, installation);
+  const accounts = tokenModeIdentity(store), { installation } = accounts;
+  const project = addKnowledgeProject(store, "Files", installation);
   store.createTask({id:"task-1",projectId:project.id,title:"Task",description:"Target",status:"open",priority:"later",revision:1,createdBy:installation.principalId,createdAt:"2026-09-14T00:00:00.000Z",updatedAt:"2026-09-14T00:00:00.000Z"},{actor:installation,projectId:project.id,idempotencyKey:"task",requestHash:"0".repeat(64)});
   const reader = scopedAgent(store, accounts, { id: "attachment-reader", projectId: project.id, permissions: ["knowledge:read", "attachments:read"] }).actor;
-  const attachmentDirectory=join(root,"attachments"); return { store, identity, installation, legacy: accounts.legacy, reader, project, attachmentDirectory, service: new KnowledgeAttachmentService(store, identity, attachmentDirectory, { fileBytes: 12, projectBytes: 20 }, () => "2026-09-14T00:00:00.000Z", (() => { let id=0; return () => `id-${++id}`; })()) };
+  const attachmentDirectory=join(root,"attachments"); return { store, installation, reader, project, attachmentDirectory, service: new KnowledgeAttachmentService(store, attachmentDirectory, { fileBytes: 12, projectBytes: 20 }, () => "2026-09-14T00:00:00.000Z", (() => { let id=0; return () => `id-${++id}`; })()) };
 }
 describe("knowledge attachments", () => {
-  it("uploads, lists and downloads an immutable attachment through the authorized service", () => {
+  it("uploads, lists and downloads an immutable attachment through the legacy service", () => {
     const f=setup(); const data=Buffer.from("evidence"); const saved=f.service.upload(f.project.id,"task","task-1",{filename:"proof.txt",mediaType:"text/plain",data,idempotencyKey:"upload"},f.installation).value;
     expect(f.service.list(f.project.id,"task","task-1",f.installation).items).toEqual([saved]);
     expect(f.service.download(f.project.id,saved.id,f.installation)).toEqual({attachment:saved,data,disposition:"attachment"});
     expect(f.service.upload(f.project.id,"task","task-1",{filename:"proof.txt",mediaType:"text/plain",data,idempotencyKey:"upload"},f.installation)).toEqual({value:saved,replayed:true});
   });
-  it("reads archived attachments while denying writes and callers without the read grant", () => {
+  it("keeps the attachments of an archived project readable", () => {
     const f = setup(), data = Buffer.from("evidence");
     const input = { filename: "proof.txt", mediaType: "text/plain", data, idempotencyKey: "upload" };
     const saved = f.service.upload(f.project.id, "task", "task-1", input, f.installation).value;
     // Archived the way released builds did (test-only fixture; D3-3b retired the production archive path).
-    new LegacyKnowledgeContentService(f.store, f.identity).archiveProject(f.project.id, f.project.revision, { idempotencyKey: "archive" }, f.installation);
+    new LegacyKnowledgeContentService(f.store).archiveProject(f.project.id, f.project.revision, { idempotencyKey: "archive" }, f.installation);
     expect(f.service.list(f.project.id, "task", "task-1", f.installation).items).toEqual([saved]);
     expect(f.service.download(f.project.id, saved.id, f.installation).data).toEqual(data);
-    expect(() => f.service.upload(f.project.id, "task", "task-1", input, f.installation)).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
-    expect(() => f.service.upload(f.project.id, "task", "task-1", { ...input, idempotencyKey: "new-upload" }, f.installation)).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
-    // A scoped reader reads the archived attachment with its grant and nothing once the grant is revoked.
     expect(f.service.list(f.project.id, "task", "task-1", f.reader).items).toEqual([saved]);
     expect(f.service.download(f.project.id, saved.id, f.reader).data).toEqual(data);
-    expect(() => f.service.upload(f.project.id, "task", "task-1", { ...input, idempotencyKey: "reader-upload" }, f.reader)).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
-    f.legacy.revokeGrant(f.reader.principalId, f.project.id);
-    expect(() => f.service.list(f.project.id, "task", "task-1", f.reader)).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
-    expect(() => f.service.download(f.project.id, saved.id, f.reader)).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
   });
 
   it("rejects unsafe names, mismatched hashes and bounded storage", () => {
@@ -84,7 +78,7 @@ describe("knowledge attachments", () => {
   it("retains a durable orphan when metadata persistence fails",()=>{
     const f=setup(), first=Buffer.from("first"); f.service.upload(f.project.id,"task","task-1",{filename:"one",mediaType:"text/plain",data:first,idempotencyKey:"one"},f.installation);
     const data=Buffer.from("second"), hash=createHash("sha256").update(data).digest("hex"), root=f.attachmentDirectory;
-    const ids=()=>"id-1"; const failing=new KnowledgeAttachmentService(f.store,f.identity,root,undefined,undefined,ids);
+    const ids=()=>"id-1"; const failing=new KnowledgeAttachmentService(f.store,root,undefined,undefined,ids);
     expect(()=>failing.upload(f.project.id,"task","task-1",{filename:"two",mediaType:"text/plain",data,idempotencyKey:"two"},f.installation)).toThrow();
     expect(existsSync(join(root,hash.slice(0,2),hash))).toBe(true);
   });
@@ -92,7 +86,7 @@ describe("knowledge attachments", () => {
     const f = setup(), data = Buffer.from("evidence");
     const input = { filename: "proof", mediaType: "text/plain", data, idempotencyKey: "one" };
     const saved = f.service.upload(f.project.id, "task", "task-1", input, f.installation).value;
-    const failing = new KnowledgeAttachmentService(f.store, f.identity, f.attachmentDirectory, undefined, undefined, () => saved.id);
+    const failing = new KnowledgeAttachmentService(f.store, f.attachmentDirectory, undefined, undefined, () => saved.id);
     expect(() => failing.upload(f.project.id, "task", "task-1", { ...input, idempotencyKey: "two" }, f.installation)).toThrow();
     expect(f.service.download(f.project.id, saved.id, f.installation).data).toEqual(data);
     expect(f.store.listAttachments(f.project.id, "task", "task-1", 25, 0).items).toHaveLength(1);

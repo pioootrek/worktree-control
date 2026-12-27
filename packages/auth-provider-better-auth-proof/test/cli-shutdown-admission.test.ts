@@ -19,6 +19,7 @@ import type { ProofFaultInjection } from "../src/index";
 import { readCommitted } from "./fixture";
 import { cleanupStrictRoots, closeStrictProof, gate, pauseProvisioning, pauseThenExpire, strictProof } from "./strict-fixture";
 import { seedAgentKnowledgeGrant, seedAgentWithToken, seedKnowledgeProject } from "./account-seeds";
+import { addRegistration } from "../../../tests/support/stored-state";
 
 afterEach(cleanupStrictRoots);
 async function listen(server: Server, path: string) {
@@ -49,7 +50,7 @@ async function fixture(options = {}) {
     webRoot: f.root });
   const mcp = createMcpControllerServer({ port: 0 });
   const remote = createRemoteVerificationServer({ allowLoopbackHttpFixture: true });
-  const adminProject = await f.run(() => f.store.addProject({ name: "Admin audit", repositoryPath: f.root, port: 3902, executable: "", args: [], launchPreset: "none" }));
+  const adminProject = await f.run(() => addRegistration(f.store, { name: "Admin audit", repositoryPath: f.root, port: 3902, executable: "", args: [], launchPreset: "none" }));
   const adminEffect = vi.fn(() => f.store.recordProjectEvent(adminProject.id, "fixture.admin-completion", "test", {}));
   const adminPath = join(f.root, "admin.sock");
   const admin = await listenAdminSocket(adminPath, () => {

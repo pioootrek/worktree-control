@@ -19,6 +19,7 @@ import { count, PROVIDER_ENTRY, readCommitted } from "./fixture";
 import { seedHuman } from "./account-seeds";
 import { lifetimeOperations } from "./isolated-browser-composition";
 import { request } from "./server-request";
+import { holdsInstallationToken } from "../../../tests/support/stored-state";
 
 const closes: Array<() => Promise<void> | void> = [];
 afterEach(async () => { vi.useRealTimers(); for (const close of closes.splice(0).reverse()) await close(); });
@@ -66,7 +67,7 @@ async function fixture(enrolled = true) {
   }
   await select({ command: "mode set", value: "better-auth" });
   expect(authentication.status()).toMatchObject({ activeMode: "token", configuredMode: "better-auth", restartRequired: true });
-  expect(authentication.authenticateInstallation(installation)).not.toBeNull();
+  expect(holdsInstallationToken(store, installation)).toBe(true);
   await composition.dispose(); await store.closeAfterDrain();
   store = new SqliteStateStore(join(root, "state.sqlite3")); authentication = new AuthenticationService(store);
   composition = createControllerAuthentication({ store, authentication, dataDirectory: root, actor: "local-cli" });
@@ -160,8 +161,6 @@ describe("actual controller production account composition", () => {
     const old = f.cookie!.get("__Secure-wtc.session_token")!;
     expect((await f.call("/api/auth/sign-out", {})).status).toBe(200);
     expect((await f.call("/api/auth/get-session", undefined, { cookie: `__Secure-wtc.session_token=${old}` })).body).toMatchObject({ authenticated: false });
-    expect(f.authentication.authenticateInstallation(f.installation)).toBeNull();
-    expect(() => f.composition.identity.describeIdentity({ principalId: humanId, principalKind: "owner", credentialId: "retired-owner-session", authenticationMethod: "owner_session" } as never)).toThrow();
   });
   it("enforces integrated public TOTP enrollment/login replay and committed failed-guess budgets", async () => {
     const f = await fixture(); if (!f.call) throw new Error("Missing public composition");

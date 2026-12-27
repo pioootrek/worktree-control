@@ -13,6 +13,7 @@ import type { TestRun } from "@/shared/contracts";
 import { OwnedSqliteDatabase, SqliteStateStore } from "./index";
 import { TestSummaryQueries } from "./test-summary-queries";
 import { historyScanSql } from "./test-history-queries";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -21,8 +22,8 @@ function fixture() {
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const path = join(root, "state.sqlite3"), owned = new OwnedSqliteDatabase(path, true, undefined, { ordinary: true }), store = new SqliteStateStore(path, owned);
   cleanup.push(() => store.close());
-  const project = store.addProject({ name: "App", repositoryPath: root, port: 3210, executable: "node", args: [] });
-  const other = store.addProject({ name: "Other", repositoryPath: join(root, "other"), port: 3211, executable: "node", args: [] });
+  const project = addRegistration(store, { name: "App", repositoryPath: root, port: 3210, executable: "node", args: [] });
+  const other = addRegistration(store, { name: "Other", repositoryPath: join(root, "other"), port: 3211, executable: "node", args: [] });
   const now = Date.now(), at = (delta = 0) => new Date(now + delta).toISOString();
   const filter = { projectId: project.id, from: at(-60_000), to: at(60_000) };
   const history = new VerificationHistoryService(store);
@@ -293,7 +294,7 @@ describe("verification history on the existing SQLite owner", () => {
 
   it("bounds read work at representative 5000/project, 50000/global volume using the existing index", () => {
     const f = fixture();
-    const projects = [f.project, f.other, ...Array.from({ length: 8 }, (_, i) => f.store.addProject({ name: `P${i}`, repositoryPath: join(f.root, `p${i}`), port: 3300 + i, executable: "node", args: [] }))];
+    const projects = [f.project, f.other, ...Array.from({ length: 8 }, (_, i) => addRegistration(f.store, { name: `P${i}`, repositoryPath: join(f.root, `p${i}`), port: 3300 + i, executable: "node", args: [] }))];
     // Construct volume offline; the measured query path below uses the real
     // protected store. No runtime permission or authority table is seeded.
     f.store.close();

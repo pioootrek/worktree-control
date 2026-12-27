@@ -7,6 +7,7 @@ import { ConfigurationRefusal } from "@/server/modules/environments";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import type { ConfigurationRequest } from "@/shared/contracts/configuration-operations";
 import { SqliteStateStore } from "./sqlite-state-store";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 const secret = "PRIVATE-LITERAL-6127";
 let store: SqliteStateStore;
@@ -20,7 +21,7 @@ function fixture() {
   root = mkdtempSync(join(tmpdir(), "configuration-"));
   const path = join(root, "store.sqlite3");
   store = new SqliteStateStore(path);
-  const { id: registrationId } = store.addProject({ name: "Synthetic", repositoryPath: "/code/demo",
+  const { id: registrationId } = addRegistration(store, { name: "Synthetic", repositoryPath: "/code/demo",
     port: 3123, executable: "pnpm", args: ["dev"] });
   const db = () => ownedFixtureDatabase(store);
   const commit = vi.fn(() => { expect(db().inTransaction).toBe(false); });

@@ -7,6 +7,7 @@ import { createControllerBackup, restoreControllerBackup } from "@/server/contro
 import { DevVaultService } from "@/server/modules/dev-vault";
 import { resumeFixtureSecurity } from "./fixtures/protected-security";
 import { SqliteStateStore } from "./index";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 const NAME = "FAKE_DEV_KEY_NAME", VALUE = "FAKE_DEV_ONLY_VALUE_987654321";
 const cleanups: (() => void)[] = [];
@@ -16,7 +17,7 @@ function fixture() {
   const root = mkdtempSync(join(tmpdir(), "dev-vault-"));
   const store = new SqliteStateStore(join(root, "state.sqlite3"));
   cleanups.push(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
-  const register = (name: string, port: number) => store.addProject({ name, repositoryPath: join(root, name), port, executable: "node", args: ["dev"] }).id;
+  const register = (name: string, port: number) => addRegistration(store, { name, repositoryPath: join(root, name), port, executable: "node", args: ["dev"] }).id;
   const first = register("first", 3987), second = register("second", 3988), key = randomBytes(32);
   const vault = new DevVaultService(store.devVault, { key: () => key });
   const writer = { actorId: "installation", commit() {} };

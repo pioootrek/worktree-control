@@ -1,6 +1,6 @@
 // test-tier: heavy (durable SQLite migrations)
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
-import { LEGACY_INSTALLATION_ACTOR, TRUSTED_INSTALLATION, legacyOwnerActor, legacyOwnerAuthority, seedLegacyOwnerRecovery } from "./fixtures/legacy-identity";
+import { LEGACY_INSTALLATION_ACTOR, legacyOwnerActor, seedLegacyOwnerRecovery } from "./fixtures/legacy-identity";
 import { establishFixtureSecurity, resumeFixtureSecurity, openProtectedUpgradeFixture } from "./fixtures/protected-security";
 import { createFencedDatabase, openStoreAt, openStoreAt49 } from "./fixtures/released-schema";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
@@ -9,7 +9,6 @@ import { tmpdir } from "node:os";
 import type Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { createControllerBackup, restoreControllerBackup } from "@/server/controller-backup";
-import { IdentityService } from "@/server/modules/identity";
 import { exportKnowledgeProject, importKnowledgeProject } from "@/server/modules/knowledge";
 import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import { initializeSchema } from "./migrations";
@@ -148,8 +147,7 @@ describe("provider session history migration 39", () => {
     establishFixtureSecurity(f.path);
     // The released owner recovers a session (test-only legacy seed of the retired recovery) and writes as it, with its owner-session provenance.
     const store = openStoreAt49(f.path), session = seedLegacyOwnerRecovery(ownedFixtureDatabase(store)), actor = legacyOwnerActor(session);
-    const identity = legacyOwnerAuthority(identityFor(store), session);
-    const knowledge = new LegacyKnowledgeContentService(store, identity);
+    const knowledge = new LegacyKnowledgeContentService(store);
     const task = knowledge.createTask("kept", { title: "New", description: "Kept" }, { idempotencyKey: "new" }, actor);
     // The real-provider suite writes this method through the public application; here verify persistence formats.
     store.close();
@@ -180,4 +178,3 @@ describe("provider session history migration 39", () => {
     } finally { target.close(); }
   });
 });
-const identityFor = (store: SqliteStateStore) => new IdentityService(store, undefined, undefined, undefined, TRUSTED_INSTALLATION);

@@ -10,6 +10,7 @@ import { permissionScope, roleDefinitions, type AccountId } from "@/shared/contr
 import { effectivePermissions, type GrantsSnapshot } from "../grants";
 import { A, P } from "../operations-fixture";
 import { MAX_ACCOUNT_GRANTS, MAX_SNAPSHOT_ACCOUNTS, sqliteGrants, type AccountGrantsReader } from "./sqlite-grants";
+import { humanAccounts } from "../../../../../tests/support/stored-state";
 
 /**
  * C4 of slice 3: the `GrantsSnapshot` adapter over committed SQLite state. A
@@ -43,11 +44,11 @@ function accounts() {
   const install = freshInstall();
   const { store, project, grant } = install;
   const projectA = project("project-a"), projectB = project("project-b");
-  store.humanAccounts().createHumanPrincipal({ id: "admin-h", kind: "human", status: "active" }, "fixture");
-  store.humanAccounts().createHumanPrincipal({ id: "human-a", kind: "human", status: "active" }, "fixture");
-  store.saveRemotePrincipal({ id: "agent-a", kind: "agent", status: "active" }, "fixture");
-  store.saveRemotePrincipal({ id: "agent-r", kind: "agent", status: "revoked" }, "fixture");
-  store.saveRemotePrincipal({ id: "worker-a", kind: "worker", status: "active" }, "fixture");
+  humanAccounts(store).createHumanPrincipal({ id: "admin-h", kind: "human", status: "active" }, "fixture");
+  humanAccounts(store).createHumanPrincipal({ id: "human-a", kind: "human", status: "active" }, "fixture");
+  store.savePrincipal({ id: "agent-a", kind: "agent", status: "active" }, "fixture");
+  store.savePrincipal({ id: "agent-r", kind: "agent", status: "revoked" }, "fixture");
+  store.savePrincipal({ id: "worker-a", kind: "worker", status: "active" }, "fixture");
   grant("admin-h", "admin", null);
   grant("human-a", "operator", projectA); grant("human-a", "reader", projectB);
   grant("agent-a", "executor", projectA);
@@ -105,7 +106,7 @@ describe("SQLite grants adapter: stored kinds", () => {
 
   it("cannot store an owner principal at the current schema, and an owner row a reader still answers fails closed with no authority", () => {
     const { store, grants } = accounts();
-    expect(() => store.saveRemotePrincipal({ id: "legacy-owner", kind: "owner", status: "active" }, "fixture")).toThrow(new Error("Owner principals are historical and cannot be written."));
+    expect(() => store.savePrincipal({ id: "legacy-owner", kind: "owner", status: "active" }, "fixture")).toThrow(new Error("Owner principals are historical and cannot be written."));
     expect(grants().accountKind(A("legacy-owner"))).toBeNull();
     // A database awaiting its upgrade could still answer an owner row with an installation admin grant: it is not a human.
     const legacy = sqliteGrants({ accountGrants: () => ({ kind: "owner", status: "active", grants: [{ role: "admin", scopeKind: "installation", projectId: null }] }) })();
@@ -146,7 +147,7 @@ describe("SQLite grants adapter: snapshot semantics", () => {
     expect(kept.map(row => row.role)).toEqual(["operator", "reader"]);
     expect(first.accountKind(A("agent-a"))).toBe("agent");
     revokeGrant("human-a", "operator");
-    store.saveRemotePrincipal({ id: "agent-a", kind: "agent", status: "revoked" }, "fixture");
+    store.savePrincipal({ id: "agent-a", kind: "agent", status: "revoked" }, "fixture");
     // The same snapshot answers from its reads, kind and grants alike, and reads nothing again.
     expect(first.grantsFor(A("human-a"))).toBe(kept);
     expect(first.accountKind(A("human-a"))).toBe("human");
@@ -174,7 +175,7 @@ describe("SQLite grants adapter: snapshot semantics", () => {
 describe("SQLite grants adapter: refusals", () => {
   it("is structurally the SQLite reader, with the same grant bound; over it the read fails as internal", () => {
     const { reader, database, grants, store, grant } = freshInstall();
-    store.saveRemotePrincipal({ id: "agent-a", kind: "agent", status: "active" }, "fixture");
+    store.savePrincipal({ id: "agent-a", kind: "agent", status: "active" }, "fixture");
     const port: AccountGrantsReader = reader;
     expect(port).toBe(reader);
     expect(MAX_ACCOUNT_GRANTS).toBe(ACCOUNT_GRANTS_READ_LIMIT);

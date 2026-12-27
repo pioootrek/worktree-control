@@ -21,13 +21,13 @@ import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { nullLogWriter } from "@/server/log-writer";
 import { createMcpControllerServer } from "@/server/mcp-http-server";
 import { AuthenticationService, type AuthenticationStatus } from "@/server/modules/authentication";
-import { IdentityService } from "@/server/modules/identity";
 import { resolveAppPaths, type AppPaths } from "@/server/paths";
 import { ProcessManager } from "@/server/process-manager";
 import type { ProofFaultInjection } from "../src/index";
 import { loadProof } from "./fixture";
 import { seedHuman } from "./account-seeds";
 import { pauseProvisioning } from "./strict-fixture";
+import { holdsInstallationToken } from "../../../tests/support/stored-state";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -73,7 +73,6 @@ async function boot(root: string, paths: AppPaths) {
   let authentication: AuthenticationService;
   try { store = new SqliteStateStore(paths.databasePath); authentication = new AuthenticationService(store); authentication.assertStartupPolicy(); }
   catch (error) { store?.close(); controllerLock.release(); throw error; }
-  const identity = new IdentityService(store, undefined, undefined, undefined, authentication, store);
   store.requireAdmission();
   const run = <T>(op: () => T | Promise<T>) => store.admission.run(op);
   const faults: ProofFaultInjection = {}, { runtime, evidence } = await loadProof(store, faults);
@@ -102,7 +101,7 @@ async function boot(root: string, paths: AppPaths) {
     removeServiceAccess: () => removeServiceAccess(paths.serviceAccessPath), controllerLock });
   const rpc = (token: string | undefined, method: string, params = {}, session?: string) => call(mcpPath, "/mcp/operations", token, { jsonrpc: "2.0", id: 1, method, params }, session);
   const initialize = (token?: string) => rpc(token, "initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "mode-proof", version: "1" } });
-  return { root, path: paths.databasePath, paths, store, authentication, identity, runtime, evidence, run, faults, httpPath, mcpPath,
+  return { root, path: paths.databasePath, paths, store, authentication, runtime, evidence, run, faults, httpPath, mcpPath,
     disconnect, closeSessions, publish, shutdown, rpc, initialize, maintenance: () => { maintenance = true; } };
 }
 
@@ -161,7 +160,6 @@ describe("restart-only CLI mode selection across real private/public listeners",
     try {
       const session = await live.initialize(mode === "token" ? f.token : undefined);
       expect(session.status).toBe(200);
-      const actor = await live.run(() => mode === "token" ? live.authentication.authenticateInstallation(f.token!)! : live.authentication.anonymousInstallation()!);
       await cli(f.paths, ["mode", "set", mode === "token" ? "open" : "token"]);
       expect((await live.rpc(mode === "token" ? f.token : undefined, "tools/list", {}, session.session)).status).toBe(200);
       const output: string[] = []; await runAuthCommand(["token", "rotate"], f.paths, { write: line => output.push(line) });
@@ -169,7 +167,6 @@ describe("restart-only CLI mode selection across real private/public listeners",
       // Open mode accepts no credential and stays open without one.
       expect(await describeStatus(live.httpPath, f.token)).toBe(401);
       expect(await describeStatus(live.httpPath, mode === "token" ? rotated.token : undefined)).toBe(200);
-      expect(await live.run(() => live.authentication.isCurrentInstallationActor(actor))).toBe(mode === "open");
       expect(live.closeSessions).toHaveBeenCalledOnce(); expect(live.disconnect).toHaveBeenCalledOnce();
       // The handle belongs to the replaced policy: the new authority cannot continue it.
       const continued = await live.rpc(mode === "token" ? rotated.token : undefined, "tools/list", {}, session.session);
@@ -177,7 +174,7 @@ describe("restart-only CLI mode selection across real private/public listeners",
       expect(continued.body).not.toHaveProperty("result");
       // A later selection rereads and preserves the newly rotated verifier/generation.
       await cli(f.paths, ["mode", "set", mode]);
-      expect(await live.run(() => live.authentication.verifyInstallationToken(rotated.token))).toBe(true);
+      expect(await live.run(() => holdsInstallationToken(live.store, rotated.token))).toBe(true);
       expect(await cli(f.paths, ["status"])).toMatchObject({ generation: 2, restartRequired: false });
     } finally { await live.shutdown(); }
   });
@@ -195,8 +192,8 @@ describe("restart-only CLI mode selection across real private/public listeners",
       hold.resume(); await hold.pending;
       const issued = await rotation;
       expect(await selection).toMatchObject({ activeMode: "token", configuredMode: "open", restartRequired: true, generation: 2 });
-      expect(await live.run(() => live.authentication.verifyInstallationToken(issued.token))).toBe(true);
-      expect(await live.run(() => live.authentication.verifyInstallationToken(f.token!))).toBe(false);
+      expect(await live.run(() => holdsInstallationToken(live.store, issued.token))).toBe(true);
+      expect(await live.run(() => holdsInstallationToken(live.store, f.token!))).toBe(false);
     } finally { hold.resume(); await hold.pending; await live.shutdown(); }
   });
 
@@ -234,7 +231,7 @@ describe("restart-only CLI mode selection across real private/public listeners",
       const issued = await rotation; await refused;
       expect(save).toHaveBeenCalledOnce();
       expect(save.mock.calls[0]?.[1]).toBe("authentication.token_rotated");
-      expect(await live.run(() => live.authentication.verifyInstallationToken(issued.token))).toBe(true);
+      expect(await live.run(() => holdsInstallationToken(live.store, issued.token))).toBe(true);
       expect(await live.run(() => live.authentication.status())).toMatchObject({ mode: "token", configuredMode: "token", generation: 2 });
     } finally { hold.resume(); await hold.pending; await live.shutdown(); }
   });

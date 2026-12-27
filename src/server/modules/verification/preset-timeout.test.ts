@@ -11,6 +11,7 @@ import { TestJobManager } from "@/server/test-job-manager";
 import type { TestRun, Worktree } from "@/shared/contracts";
 import { ProjectLifecycle } from "../lifecycle";
 import { projectTestPreset, VerificationService, type EnqueueTestInput } from "./index";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -29,7 +30,7 @@ function fixture(realJobs = false) {
     writeFileSync(join(path, "scripts/project.sh"), 'exec node -e "setInterval(() => {}, 1000)"\n');
   }
   const worktrees: Worktree[] = paths.map((path) => ({ path, branch: "main", head: "abc123", shortHead: "abc123", detached: false, locked: false, prunable: false, dirty: false }));
-  const projects = [paths[0], paths[2]].map((repositoryPath, i) => store.addProject({ name: `Project ${i}`, repositoryPath, port: 3500 + i, launchPreset: "none", executable: "", args: [] }));
+  const projects = [paths[0], paths[2]].map((repositoryPath, i) => addRegistration(store, { name: `Project ${i}`, repositoryPath, port: 3500 + i, launchPreset: "none", executable: "", args: [] }));
   const lifecycle = new ProjectLifecycle(store, { snapshot: vi.fn() });
   const commands = new ProjectTestCommandResolver();
   const enqueue = vi.fn((input: EnqueueTestInput) => ({ id: "queued", ...input } as unknown as TestRun));

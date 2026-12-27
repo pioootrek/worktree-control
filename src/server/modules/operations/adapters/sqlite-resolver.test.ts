@@ -24,6 +24,7 @@ import type { TestRunResolutionPorts } from "../test-run-ports";
 import type { UserBackupResolutionPorts } from "../user-backup-ports";
 import { KNOWLEDGE_RECORD_KINDS, knowledgeRecordRef, type KnowledgeRecordRefKind } from "../knowledge-record";
 import { KNOWLEDGE_RECORD_VERSION, MAX_LISTED_PROJECTS, PROJECT_VERSION, SqliteResourceResolver, type ProjectDirectoryReader } from "./sqlite-resolver";
+import { addRegistration } from "../../../../../tests/support/stored-state";
 
 /**
  * C4 of slice 3: the `ResourceResolver` adapter for `project` and
@@ -52,7 +53,7 @@ function freshInstall() {
     store.saveKnowledgeProject({ id, name: `Project ${id}`, status, revision: existing ? existing.revision + 1 : 1, createdAt: AT, updatedAt: AT }, "fixture");
     return id;
   };
-  const register = (name: string) => store.addProject({ name, repositoryPath: `/code/${name}`, port: ports++, executable: "node", args: [] }).id;
+  const register = (name: string) => addRegistration(store, { name, repositoryPath: `/code/${name}`, port: ports++, executable: "node", args: [] }).id;
   return { store, database, directory, project, register, resolver: new SqliteResourceResolver(directory) };
 }
 /** A parent change as the mapping acts make it: advance the clock, then stamp the new parent with the clock's value. */
@@ -705,10 +706,10 @@ describe("SQLite resolver: a Hub import relation deleted and recreated", () => {
   it("resolves the relation recreated under the same project, kind and ID with a version it never had, through the product's import", () => {
     const root = mkdtempSync(join(tmpdir(), "sqlite-resolver-hub-")); roots.push(root);
     const store = new SqliteStateStore(join(root, "state.sqlite3")); closers.push(() => store.close());
-    const { identity, installation } = tokenModeIdentity(store);
+    const { installation } = tokenModeIdentity(store);
     const target = "hub-relations";
     const revision = () => store.getKnowledgeProject(target)!.revision;
-    const publish = (plan: HubImportPlan, first = false) => executeHubImport(store, identity, installation,
+    const publish = (plan: HubImportPlan, first = false) => executeHubImport(store, installation,
       { plan, targetProjectId: target, targetProjectName: "Hub relations", ...(first ? {} : { expectedTargetRevision: revision() }) }, () => AT, value => value);
     publish(hubPlan(true, "d".repeat(40)), true);
     const one = store.listTasks(target, 25, 0).items.find(task => task.title === "One")!;

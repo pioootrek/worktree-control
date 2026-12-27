@@ -10,6 +10,7 @@ import { OwnedSqliteDatabase, SqliteStateStore, inspectSchema } from "./index";
 import { initializeSchema } from "./migrations";
 import { verificationProjectChecksum, verificationProjectMigration } from "./verification-project-migration";
 import { WITHOUT_AUTHENTICATION_PROVIDER_STORAGE, rewindClaimSlots, rewindProviderSessionHistory } from "./fixtures/schema-rewind";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -64,7 +65,7 @@ describe("verification projects migration 30", () => {
       expect(owned.database.pragma("foreign_keys", { simple: true })).toBe(1);
       expect(owned.database.prepare("SELECT name,checksum FROM schema_migrations WHERE version=30").get()).toEqual({ name: verificationProjectMigration.name, checksum: verificationProjectChecksum });
       expect(store.getProject("node")?.testEnvironmentProfiles[0].environment).toEqual({ GODOT_BIN: "/fixture/godot" });
-      const project = store.addProject({ name: "Godot", repositoryPath: "/code/godot", port: 3212, launchPreset: "none", executable: "", args: [] });
+      const project = addRegistration(store, { name: "Godot", repositoryPath: "/code/godot", port: 3212, launchPreset: "none", executable: "", args: [] });
       const run = store.getTestRun("node")!;
       store.saveTestRun({ ...run, id: "godot", projectId: project.id, adapter: "godot", presetId: "godot:check" });
       expect(store.getTestRun("godot")?.adapter).toBe("godot");

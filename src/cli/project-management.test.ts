@@ -12,6 +12,7 @@ import { resolveAppPaths, type AppPaths } from "../server/paths";
 import { SqliteStateStore } from "../server/sqlite-store";
 import { findAvailablePort, runDoctorCommand } from "./project-management";
 import { writeServiceAccess, type ServiceAccessRecord } from "./service-access";
+import { addRegistration } from "../../tests/support/stored-state";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -89,7 +90,7 @@ describe("doctor", () => {
   it("offline, reports a registered repository that Git cannot read", async () => {
     const paths = fixture();
     const store = new SqliteStateStore(paths.databasePath);
-    store.addProject({ name: "gone", repositoryPath: join(paths.dataDirectory, "missing-repository"), port: 7411, executable: "node", args: ["server.js"] });
+    addRegistration(store, { name: "gone", repositoryPath: join(paths.dataDirectory, "missing-repository"), port: 7411, executable: "node", args: ["server.js"] });
     store.close();
     const { healthy, lines } = await doctor(paths);
     expect(healthy).toBe(false);

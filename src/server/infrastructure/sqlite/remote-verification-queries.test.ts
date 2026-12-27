@@ -18,6 +18,7 @@ import { RemoteConnectionQueries } from "./remote-connection-queries";
 import { RemoteVerificationQueries } from "./remote-verification-queries";
 import { inspectSchema } from "./schema-inspection";
 import { quarantineAuthority } from "./security-maintenance";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 /**
  * The broker's records: registrations with their projects and generations,
@@ -298,8 +299,8 @@ describe("remote verification requests and attempts", () => {
     try {
       const database = ownedFixtureDatabase(store), old = legacyRemote(database);
       seed(database);
-      const registration = store.addProject({ name: "App", repositoryPath: "/synthetic/app", port: 3210, executable: "node", args: [] }).id;
-      const other = store.addProject({ name: "Other", repositoryPath: "/synthetic/other", port: 3211, executable: "node", args: [] }).id;
+      const registration = addRegistration(store, { name: "App", repositoryPath: "/synthetic/app", port: 3210, executable: "node", args: [] }).id;
+      const other = addRegistration(store, { name: "Other", repositoryPath: "/synthetic/other", port: 3211, executable: "node", args: [] }).id;
       store.saveRemoteWorkerRegistration(worker(), project(), "installation");
       store.createRemoteVerificationRequest(request("new"));
       old.identity("remote-a"); old.identity("remote-b");
@@ -461,7 +462,7 @@ describe("the historical migrations of remote verification", () => {
   it("repairs the launch preset when upgrading a database from the pre-merge remote branch", () => {
     const path = databasePath();
     const store = new SqliteStateStore(path);
-    const projectId = store.addProject({ name: "Local checkout", repositoryPath: "/code/project", port: 3210, executable: "pnpm", args: ["run", "dev"] }).id;
+    const projectId = addRegistration(store, { name: "Local checkout", repositoryPath: "/code/project", port: 3210, executable: "pnpm", args: ["run", "dev"] }).id;
     store.close();
 
     const branchDatabase = unmanagedFixtureDatabase(path);

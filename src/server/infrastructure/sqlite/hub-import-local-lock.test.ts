@@ -73,7 +73,7 @@ type Fixture = ReturnType<typeof fixture>;
 
 const local = (store: SqliteStateStore, lock: unknown, input: ExecuteHubImportInput, verify: (value: HubImportPlan) => HubImportPlan = value => value, read: (value: HubImportPlan, path: string) => Buffer = readSource) =>
   executeLocalHubImport(store, lock as ControllerLock, input, () => NOW, verify, read);
-const historical = (f: Fixture, input: ExecuteHubImportInput) => executeHubImport(f.store, f.identity, f.installation, input, () => NOW, value => value, readSource);
+const historical = (f: Fixture, input: ExecuteHubImportInput) => executeHubImport(f.store, f.installation, input, () => NOW, value => value, readSource);
 const fullInput = (f: Fixture, chunkSize = 500): ExecuteHubImportInput => ({ plan: fullPlan(), targetProjectId: "local", targetProjectName: "Local", attachmentDirectory: f.attachments, chunkSize });
 
 function rows(store: SqliteStateStore) {

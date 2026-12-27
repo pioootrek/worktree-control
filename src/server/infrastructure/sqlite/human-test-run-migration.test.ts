@@ -20,6 +20,7 @@ import { humanTestRunChecksum, humanTestRunMigration } from "./human-test-run-mi
 import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
 import { SqliteStateStore } from "./sqlite-state-store";
+import { addRegistration, humanAccounts } from "../../../../tests/support/stored-state";
 
 function genuine46(db:Database.Database) {
   db.exec(readFileSync(new URL("./fixtures/schema-v41.sql",import.meta.url),"utf8"));db.pragma("foreign_keys=OFF");
@@ -31,8 +32,8 @@ function genuine46(db:Database.Database) {
 }
 function fixture() {
   const root=mkdtempSync(join(tmpdir(),"human-job-store-")),path=join(root,"state.sqlite3");const store=new SqliteStateStore(path);
-  store.humanAccounts().createHumanPrincipal({id:"human",kind:"human",status:"active"},"local-cli");
-  const p=store.addProject({name:"P",repositoryPath:root,port:3700,executable:"node",args:[]});
+  humanAccounts(store).createHumanPrincipal({id:"human",kind:"human",status:"active"},"local-cli");
+  const p=addRegistration(store, {name:"P",repositoryPath:root,port:3700,executable:"node",args:[]});
   const run:TestRun={id:randomUUID(),projectId:p.id,worktreePath:root,worktreeHead:"a",worktreeBranch:"main",worktreeDirty:false,presetId:"node:test",presetName:"test",adapter:"node",actor:"human:test:human",phase:"queued",queuePosition:null,
     executable:"node",args:[],cwd:root,queuedAt:new Date().toISOString(),startedAt:null,finishedAt:null,exitCode:null,signal:null,error:null,logs:[],environmentMode:"clean",environmentProfile:"unit",inheritedServerProfile:null,environmentVariableNames:[],source:legacySourceEvidence()};
   const authority={principalId:"human",sessionKey:"a".repeat(64),evidenceKey:"b".repeat(64),generation:1,deadline:new Date(Date.now()+3600000).toISOString(),membershipRevision:1,permissions:["tests:run" as const]};

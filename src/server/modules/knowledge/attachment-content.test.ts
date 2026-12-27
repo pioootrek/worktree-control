@@ -81,7 +81,7 @@ function fixture() {
     const current = store.getKnowledgeProject(projectId)!;
     store.updateKnowledgeProject({ ...current, status: "archived", revision: current.revision + 1, updatedAt: NOW }, current.revision, context(projectId));
   };
-  const legacy = new KnowledgeAttachmentService(store, { authorizeKnowledge: () => undefined }, objects, LIMITS);
+  const legacy = new KnowledgeAttachmentService(store, objects, LIMITS);
   return { store, database, objects, rows, idempotency, seed, archive, legacy, context };
 }
 

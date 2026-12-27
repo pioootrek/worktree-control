@@ -7,7 +7,6 @@ import { requestAdminSocket } from "@/server/admin-socket";
 import { FileProviderConfiguration } from "@/server/authentication-provider-configuration";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { loadAuthenticationProvider } from "@/server/modules/authentication";
-import { IdentityService } from "@/server/modules/identity";
 import type { PublicOperationError } from "@/shared/contracts/operations";
 import { Client, count, ISSUANCE, HUMAN_EMAIL, HUMAN_PASSWORD, readCommitted, readyIssuance } from "./fixture";
 import { cliFixture, onlineCliFixture, type OnlineCliFixture } from "./cli-provider-fixture";
@@ -15,8 +14,9 @@ import { gate } from "./strict-fixture";
 import type { ProofFaultInjection } from "../src/index";
 import { createControllerServer } from "@/server/http-server";
 import { BrowserClient } from "./browser-authentication-fixture";
-import { providerAuthority } from "./legacy-knowledge-probes";
+import { currentProviderActor } from "./legacy-knowledge-probes";
 import { disableSeededAccount, seedAgent, seedHuman, seedHumanKnowledge, seedKnowledgeProject } from "./account-seeds";
+import { holdsInstallationToken } from "../../../tests/support/stored-state";
 
 afterEach(() => vi.restoreAllMocks());
 const enrollment = { email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD };
@@ -88,7 +88,7 @@ describe("protected CLI provider administration against actual SQLite/Better Aut
       }
       expect(f.loads()).toBe(0); expect(await f.runCore(() => f.authentication.status())).toEqual(pending);
       expect(initial.activeMode).toBe(mode);
-      if (mode === "token") expect(await f.runCore(() => f.authentication.authenticateInstallation(f.token))).not.toBeNull();
+      if (mode === "token") expect(await f.runCore(() => holdsInstallationToken(f.store, f.token!))).toBe(true);
       expect((await f.run(["status", "--principal-id", f.principalId])).principal).toEqual({ id: f.principalId, kind: "human", status: "active", enrollment: "absent" });
       for (const table of ["authentication_ba_user", "authentication_provider_subjects"]) expect(count(f.paths.databasePath, table)).toBe(0);
       expect(() => new SqliteStateStore(f.paths.databasePath)).toThrow();
@@ -150,7 +150,7 @@ describe("protected CLI provider administration against actual SQLite/Better Aut
     } finally { await f.close(); }
   });
 
-  it("recovers >100 actual sessions immediately, preserves IDs/grants/tombstones and keeps provider actors unprivileged", async () => {
+  it("recovers >100 actual sessions immediately, preserves IDs/grants/tombstones and ends the earlier actors", async () => {
     const f = await onlineCliFixture();
     try {
       await f.account(["enroll", f.principalId, ...f.input(enrollment)]);
@@ -159,7 +159,6 @@ describe("protected CLI provider administration against actual SQLite/Better Aut
         const c = client(f); expect((await c.signIn()).status).toBe(200); credentials.push(c.cookieHeader());
       }
       expect(count(f.paths.databasePath, "authentication_ba_session")).toBe(101);
-      const identity = new IdentityService(f.store, undefined, undefined, undefined, undefined, f.store, f.runtime());
       const project = await f.runCore(() => {
         const p = seedKnowledgeProject(f.store, "CLI grant");
         seedHumanKnowledge(f.store, f.principalId, p.id, ["knowledge:read", "knowledge:write"]);
@@ -176,10 +175,7 @@ describe("protected CLI provider administration against actual SQLite/Better Aut
       const current = client(f); expect((await current.signIn(nextPassword)).status).toBe(200);
       const actor = await f.runtime().authenticate(new Headers({ cookie: current.cookieHeader() }));
       expect(actor).toMatchObject({ principalId: f.principalId, credentialId: null, authenticationMethod: "provider_session" });
-      const described = (value: typeof actor) => f.runCore(() => identity.describeIdentity(value!));
-      expect((await described(actor)).knowledgeGrants).toEqual([{ projectId: project.id, permissions: ["knowledge:read", "knowledge:write"] }]);
-      // The legacy writers of agent tokens (D3-1c) and of worker tokens (D3-12) are removed.
-      for (const retired of ["issueAgentToken", "issueRuntimeCredential", "rotateRuntimeCredential", "revokeCredential", "createWorker", "issueWorkerToken", "revokeWorkerToken"]) expect(retired in identity, retired).toBe(false);
+      expect(await currentProviderActor(f.store.admission, f.runtime(), actor!)).toEqual({ principal: { id: f.principalId, kind: "human" } });
       for (const [table, snapshot] of Object.entries(before)) expect(rows(f.paths.databasePath, table)).toEqual(snapshot);
       expect(rows(f.paths.databasePath, "authentication_ba_user")).toEqual(users);
       await f.runCore(() => seedHumanKnowledge(f.store, f.principalId, project.id, "revoke"));
@@ -187,10 +183,9 @@ describe("protected CLI provider administration against actual SQLite/Better Aut
       expect(await f.account(["recover", f.principalId, ...f.input({ newPassword: HUMAN_PASSWORD })])).toEqual(receipt(f.principalId));
       expect(rows(f.paths.databasePath, "knowledge_role_bindings")).toEqual(tombstones);
       expect(rows(f.paths.databasePath, "knowledge_project_grants")).toEqual(grants);
-      const relogin = client(f); await relogin.signIn(); const denied = await f.runtime().authenticate(new Headers({ cookie: relogin.cookieHeader() }));
-      expect((await described(denied)).knowledgeGrants).toEqual([]);
-      // The tombstoned membership leaves no write authority (legacy-knowledge-probes.ts; the legacy status writes are retired).
-      await expect(providerAuthority(f.store.admission, identity, denied!, project.id)).rejects.toMatchObject({ code: "knowledge_forbidden" });
+      const relogin = client(f); await relogin.signIn(); const fresh = await f.runtime().authenticate(new Headers({ cookie: relogin.cookieHeader() }));
+      expect(await currentProviderActor(f.store.admission, f.runtime(), fresh!)).toEqual({ principal: { id: f.principalId, kind: "human" } });
+      await expect(currentProviderActor(f.store.admission, f.runtime(), actor!)).rejects.toMatchObject({ code: "invalid_credential" });
     } finally { await f.close(); }
   });
 

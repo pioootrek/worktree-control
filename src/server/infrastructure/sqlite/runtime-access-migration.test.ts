@@ -1,5 +1,5 @@
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
-import { LEGACY_INSTALLATION_ACTOR, seedLegacyAgent, TRUSTED_INSTALLATION } from "./fixtures/legacy-identity";
+import { LEGACY_INSTALLATION_ACTOR, seedLegacyAgent } from "./fixtures/legacy-identity";
 import { establishFixtureSecurity, resumeFixtureSecurity } from "./fixtures/protected-security";
 import { createFencedDatabase, openStoreAt, openStoreAt49 } from "./fixtures/released-schema";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -9,7 +9,6 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createControllerBackup, restoreControllerBackup } from "@/server/controller-backup";
 import { finishBackupHandoff } from "@/server/modules/backups";
-import { IdentityService } from "@/server/modules/identity";
 import { leaseTokenHash } from "@/server/modules/lifecycle";
 import { legacyAgentTokens } from "@/server/legacy-agent-token-fixture";
 import { syntheticRuntimeAuthority } from "@/server/scoped-runtime-authority-fixture";
@@ -19,6 +18,7 @@ import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
 import { runtimeAccessChecksum, runtimeAccessMigration } from "./runtime-access-migration";
 import { WITHOUT_AUTHENTICATION_PROVIDER_STORAGE, rewindProviderSessionHistory } from "./fixtures/schema-rewind";
+import { addLegacyReservation, addRegistration } from "../../../../tests/support/stored-state";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -29,17 +29,15 @@ function fixture() {
   createFencedDatabase(path, 60);
   const store = openStoreAt(path, 60);
   // The administrator is the installation actor: owner sessions are retired from step 57 (D3-1a), and the agent is seeded as the retired writer left it.
-  const identity = new IdentityService(store, undefined, undefined, undefined, TRUSTED_INSTALLATION, store);
   const owner = LEGACY_INSTALLATION_ACTOR;
-  const project = store.addProject({ name: "Kept", repositoryPath: "/code/kept", port: 3501, executable: "pnpm", args: ["run", "dev"] });
+  const project = addRegistration(store, { name: "Kept", repositoryPath: "/code/kept", port: 3501, executable: "pnpm", args: ["run", "dev"] });
   const agent = { id: seedLegacyAgent(ownedFixtureDatabase(store), owner.principalId) };
-  // A historical generic agent token: `issueAgentToken` was removed (D3-1c).
-  const generic = legacyAgentTokens(store, identity, owner).issue({ principalId: agent.id, label: "generic" }).token;
-  const lease = store.acquireReservation({
+  const generic = legacyAgentTokens(store, owner).issue({ principalId: agent.id, label: "generic" }).credential.id;
+  const lease = addLegacyReservation(store, {
     projectId: project.id, worktreePath: "/code/kept", kind: "agent", owner: "agent:mcp:legacy", reason: "legacy",
     ttlSeconds: 600, maximumLifetimeSeconds: 1200, leaseTokenHash: leaseTokenHash("legacy-secret"), idempotencyKey: "legacy",
   });
-  return { root, path, store, identity, owner, project, agent, generic, lease };
+  return { root, path, store, owner, project, agent, generic, lease };
 }
 
 /** Recreates the exact version-35 shape: no runtime tables and no lease binding columns. */
@@ -85,13 +83,11 @@ describe("runtime access migration 36", () => {
     } finally { db.close(); }
     const reopened = openStoreAt49(f.path);
     try {
-      const identity = new IdentityService(reopened, undefined, undefined, undefined, undefined, reopened);
-      const actor = identity.authenticateBearer(f.generic);
-      expect(() => identity.authorizeRuntime(actor, f.project.id, "projects:read")).toThrow();
+      expect(reopened.getCredentialForAuthentication(f.generic)).toMatchObject({ principalId: f.agent.id, status: "active" });
       // The compatibility lease is still usable by its unbound session, never by a credential-bound caller.
       expect(reopened.authorizeReservation(f.project.id, "agent:mcp:legacy", leaseTokenHash("legacy-secret"))?.id).toBe(f.lease.id);
       expect(() => reopened.authorizeReservation(f.project.id, "agent:mcp:legacy", leaseTokenHash("legacy-secret"),
-        { principalId: f.agent.id, credentialId: actor.credentialId })).toThrow();
+        { principalId: f.agent.id, credentialId: f.generic })).toThrow();
     } finally { reopened.close(); }
   });
 
@@ -122,8 +118,8 @@ describe("runtime access migration 36", () => {
       authority.delegate({ principalId: f.agent.id, projectId: f.project.id, actions: ["projects:read"], expectedRevision: 0 });
       const issued = authority.issue({ principalId: f.agent.id, label: "scoped", projects: [{ projectId: f.project.id, actions: ["projects:read"] }] });
       scopedToken = issued.token; scopes = issued.scopes;
-      // Positive control: before the backup the credential authenticates and its scope authorizes, so the denials below come from the restore.
-      expect(() => f.identity.authorizeRuntime(f.identity.authenticateBearer(scopedToken), f.project.id, "projects:read")).not.toThrow();
+      // Positive control: the credential is active before the backup, so its revocation below comes from the restore.
+      expect(f.store.getCredentialForAuthentication(issued.credential.id)).toMatchObject({ status: "active", revokedAt: null });
       await createControllerBackup(f.store, backup, { applicationVersion: "test", attachmentDirectory: join(f.root, "attachments") });
     } finally { f.store.close(); }
     const path = join(f.root, "restored.sqlite3");
@@ -132,14 +128,10 @@ describe("runtime access migration 36", () => {
     const restored = new SqliteStateStore(path);
     try {
       expect(()=>finishBackupHandoff(path, { authentication: restored.getAuthenticationPolicy() } as unknown as Parameters<typeof finishBackupHandoff>[1], restored)).toThrow(/security_fence/);
-      const identity = new IdentityService(restored, undefined, undefined, undefined, undefined, restored);
       expect(restored.getRuntimeDelegation(f.agent.id, f.project.id)).toMatchObject({ sponsorId, actions: ["projects:read"] });
-      expect(() => identity.authenticateBearer(scopedToken)).toThrow();
-      // Even a forged actor for the surviving scope row is denied: its credential is revoked.
       const credentialId = scopedToken.split("_")[1]!;
+      expect(restored.getCredentialForAuthentication(credentialId)).toMatchObject({ status: "revoked", revokedAt: expect.any(String) });
       expect(restored.listRuntimeCredentialScopes(credentialId)).toEqual(scopes);
-      expect(() => identity.authorizeRuntime({ principalId: f.agent.id, principalKind: "agent", credentialId, authenticationMethod: "agent_token" },
-        f.project.id, "projects:read")).toThrow();
     } finally { restored.close(); }
   });
 });

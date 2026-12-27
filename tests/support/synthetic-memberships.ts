@@ -5,6 +5,7 @@ import { resolveAppPaths } from "../../src/server/paths";
 import { SqliteStateStore } from "../../src/server/sqlite-store";
 import { humanKnowledgeSetSchema, type HumanKnowledgeMembership, type HumanKnowledgeSet } from "../../src/shared/contracts/human-accounts";
 import { runtimeMembershipSetSchema, type RuntimeMembership, type RuntimeMembershipSet } from "../../src/shared/contracts/runtime-memberships";
+import { humanAccounts, runtimeMemberships } from "./stored-state";
 
 /** Stored audit actor of the seeded memberships: the label the retired local-operator action recorded. */
 const FIXTURE_ACTOR = "local-admin";
@@ -69,8 +70,8 @@ export async function writeSyntheticMemberships(paths: { base: string; data: str
     store = SqliteStateStore.open(appPaths.databasePath, lock);
     const owned = store, now = () => new Date().toISOString();
     const result: SyntheticMembershipResult = { runtime: [], knowledge: [] };
-    for (const value of runtime) result.runtime.push(await owned.admission.run(() => owned.runtimeMemberships().saveRuntimeMembership(value, FIXTURE_ACTOR, now())));
-    for (const value of knowledge) result.knowledge.push(await owned.admission.run(() => owned.humanAccounts().saveHumanMembership(value, FIXTURE_ACTOR, now())));
+    for (const value of runtime) result.runtime.push(await owned.admission.run(() => runtimeMemberships(owned).saveRuntimeMembership(value, FIXTURE_ACTOR, now())));
+    for (const value of knowledge) result.knowledge.push(await owned.admission.run(() => humanAccounts(owned).saveHumanMembership(value, FIXTURE_ACTOR, now())));
     return result;
   } finally {
     try { await store?.closeAfterDrain(); } finally { lock.release(); }

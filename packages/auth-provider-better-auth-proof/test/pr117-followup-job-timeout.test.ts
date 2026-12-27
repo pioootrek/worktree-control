@@ -7,6 +7,7 @@ import { nullLogWriter } from "@/server/log-writer";
 import type { RemoteAssignment } from "@/shared/contracts/remote-verification";
 import { readCommitted } from "./fixture";
 import { cleanupStrictRoots, closeStrictProof, gate, strictProof } from "./strict-fixture";
+import { addRegistration } from "../../../tests/support/stored-state";
 
 // Use the actual queue, timeout callback, provider gate and durable receipt.
 // Only process creation and termination are replaced.
@@ -45,7 +46,7 @@ describe("remote job timeout while spawn evidence waits for admission", () => {
         jobs.setLimit(1);
         f.store.remoteConnection.accept({ assignment, localRunId: "local-run", cancellationRequested: false,
           reports: [{ attemptId: assignment.attemptId, localRunId: "local-run", sequence: 1, phase: "preparing", logs: [] }], acknowledgedSequence: 0 });
-        return f.store.addProject({ name: "remote timeout", repositoryPath: f.root, port: 3899, executable: "", args: [], launchPreset: "none" });
+        return addRegistration(f.store, { name: "remote timeout", repositoryPath: f.root, port: 3899, executable: "", args: [], launchPreset: "none" });
       });
       const worktree = { path: f.root, head: assignment.commitSha, shortHead: "aaaaaaa", branch: "main", detached: false, locked: false, prunable: false, dirty: false };
       const command = { preset: { id: "node:test", name: "test", adapter: "node" as const, timeoutMs }, executable: process.execPath, args: [], cwd: f.root };

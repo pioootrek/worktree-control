@@ -21,6 +21,7 @@ import { resolveAppPaths } from "@/server/paths";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import { seedKnowledgeProject } from "./account-seeds";
 import { HUMAN_PASSWORD, ORIGIN, PROVIDER_ENTRY, readCommitted } from "./fixture";
+import { addRegistration } from "../../../tests/support/stored-state";
 
 /**
  * D3-1e: the project reads of a human browser session, `project.list`,
@@ -115,7 +116,7 @@ async function projectsFixture() {
       const database = ownedFixtureDatabase(store);
       const versions = {} as Record<keyof typeof PORTS, number>;
       const register = (name: keyof typeof PORTS, parent: string | null) => {
-        const id = store.addProject({ name, repositoryPath: `/code/${name}`, port: PORTS[name], executable: "node", args: ["server.js"] }).id;
+        const id = addRegistration(store, { name, repositoryPath: `/code/${name}`, port: PORTS[name], executable: "node", args: ["server.js"] }).id;
         database.prepare("UPDATE project_mapping_clock SET value=value+1 WHERE singleton=1").run();
         database.prepare("UPDATE projects SET parent_project_id=?,mapping_version=(SELECT value FROM project_mapping_clock WHERE singleton=1) WHERE id=?").run(parent, id);
         const stamped = database.prepare("SELECT mapping_version v,(SELECT value FROM project_mapping_clock WHERE singleton=1) clock FROM projects WHERE id=?").get(id) as { v: unknown; clock: unknown };

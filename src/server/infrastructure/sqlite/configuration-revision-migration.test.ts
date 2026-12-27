@@ -14,6 +14,7 @@ import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
 import { configurationRevisionChecksum, configurationRevisionMigration } from "./configuration-revision-migration";
 import { WITHOUT_AUTHENTICATION_PROVIDER_STORAGE, rewindProviderSessionHistory } from "./fixtures/schema-rewind";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -22,7 +23,7 @@ function fixture() {
   const root = mkdtempSync(join(tmpdir(), "configuration-revision-migration-")); roots.push(root);
   const path = join(root, "state.sqlite3");
   const store = new SqliteStateStore(path);
-  const project = store.addProject({ name: "Kept", repositoryPath: "/code/kept", port: 3502, executable: "pnpm", args: ["run", "dev"] });
+  const project = addRegistration(store, { name: "Kept", repositoryPath: "/code/kept", port: 3502, executable: "pnpm", args: ["run", "dev"] });
   const config = configurationFixture(store, project.id);
   config.profile("staging", { KEPT: "1" });
   config.timeout("/code/kept", "node:test", 1000);

@@ -42,6 +42,7 @@ import { loadAttachmentLimits } from "../server/modules/knowledge";
 import { knowledgeAttachmentNames } from "../shared/contracts/knowledge-attachment-operations";
 import { PassThrough, Readable } from "node:stream";
 import { initializeOperationRetention } from "../server/bootstrap/operation-retention";
+import { addRegistration, humanAccounts } from "../../tests/support/stored-state";
 
 vi.mock("node:fs", async importOriginal => ({ ...await importOriginal<typeof import("node:fs")>() }));
 
@@ -87,7 +88,7 @@ const options = (store: stores.SqliteStateStore, mode: string) => ({ store, acti
 describe("session describe CLI mount", () => {
   it.each(["open", "token", "better-auth"])("offline %s writes the released DTO admitted, then closes before release", async mode => {
     const f = fixture(mode), seen = observe(), events: string[] = [];
-    const legacy = vi.spyOn(AuthenticationService.prototype, "authenticateInstallation"), usage = vi.spyOn(RealStore.prototype, "recordCredentialUsed");
+    const usage = vi.spyOn(RealStore.prototype, "recordCredentialUsed");
     const close = RealStore.prototype.close;
     vi.spyOn(RealStore.prototype, "close").mockImplementation(function (this: stores.SqliteStateStore) {
       expect(existsSync(f.paths.controllerLockPath)).toBe(true); events.push("closed"); close.call(this);
@@ -103,7 +104,7 @@ describe("session describe CLI mount", () => {
     expect(f.lines).toHaveLength(1); expect(seen.opened).toHaveLength(1);
     expect(seen.acquire.mock.calls.filter(([path]) => path === f.paths.controllerLockPath)).toHaveLength(1);
     expect(seen.acquire.mock.calls.filter(([path]) => path === `${f.paths.databasePath}.owner.lock`)).toHaveLength(1);
-    expect(legacy).not.toHaveBeenCalled(); expect(usage).not.toHaveBeenCalled();
+    expect(usage).not.toHaveBeenCalled();
   });
 
   it("destroyed stdout is a failed admitted commit, then drains/closes before release", async () => {
@@ -266,7 +267,7 @@ describe("session describe CLI mount", () => {
     const f = fixture("better-auth"), now = Date.now(), world = createProviderWorld({ now });
     const session = world.passwordLogin(world.account("fixture-human"));
     const store = new RealStore(f.paths.databasePath);
-    store.humanAccounts().createHumanPrincipal({ id: "fixture-human", kind: "human", status: "active" }, "fixture");
+    humanAccounts(store).createHumanPrincipal({ id: "fixture-human", kind: "human", status: "active" }, "fixture");
     ownedFixtureDatabase(store).prepare("INSERT INTO account_grants(account_id,role,scope_kind,project_id,granted_at) VALUES(?,?,?,?,?)")
       .run("fixture-human", "admin", "installation", null, new Date(now).toISOString());
     store.close(); await f.run(); const offlineDto = JSON.parse(f.lines[0]);
@@ -672,7 +673,7 @@ describe("projects CLI mount (D2a)", () => {
   it.each(["open", "token", "better-auth"])("%s: offline and through the private socket release the same operator DTOs", async mode => {
     const f = fixture(mode), seeded = new stores.SqliteStateStore(f.paths.databasePath);
     seeded.saveKnowledgeProject({ id: "project-a", name: "Alpha", status: "active", revision: 1, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }, "fixture");
-    const registration = seeded.addProject({ name: "alpha", repositoryPath: join(f.root, "missing-repository"), port: 7411, executable: "node", args: ["server.js"] }).id;
+    const registration = addRegistration(seeded, { name: "alpha", repositoryPath: join(f.root, "missing-repository"), port: 7411, executable: "node", args: ["server.js"] }).id;
     const db = ownedFixtureDatabase(seeded);
     db.prepare("UPDATE project_mapping_clock SET value=value+1 WHERE singleton=1").run();
     db.prepare("UPDATE projects SET parent_project_id='project-a',mapping_version=(SELECT value FROM project_mapping_clock WHERE singleton=1) WHERE id=?").run(registration);

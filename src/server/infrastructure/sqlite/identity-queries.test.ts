@@ -10,8 +10,9 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { IdentityService, type CredentialAuthenticationRecord } from "@/server/modules/identity";
+import type { CredentialAuthenticationRecord } from "@/server/modules/identity";
 import { SqliteStateStore } from "./index";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 const directories: string[] = [];
 const NOW = "2026-09-13T12:00:00.000Z";
@@ -48,7 +49,7 @@ describe("identity and knowledge access SQLite persistence", () => {
   it("applies the K1 migration to an existing controller database without replacing principals", () => {
     const path = databasePath();
     const initial = new SqliteStateStore(path);
-    initial.saveRemotePrincipal({ id: "agent-before-k1", kind: "agent", status: "active" }, "bootstrap");
+    initial.savePrincipal({ id: "agent-before-k1", kind: "agent", status: "active" }, "bootstrap");
     initial.close();
 
     const legacy = unmanagedFixtureDatabase(path);
@@ -104,7 +105,7 @@ describe("identity and knowledge access SQLite persistence", () => {
       principalId: "agent-1", projectId: "knowledge-a", permissions: ["knowledge:write", "knowledge:read"], revokedAt: null,
     }, "installation");
 
-    expect(store.getRemotePrincipal("agent-1")).toEqual(store.getPrincipal("agent-1"));
+    expect(store.getPrincipal("agent-1")).toEqual({ id: "agent-1", kind: "agent", status: "active" });
     expect(store.listPrincipals("agent")).toEqual([{ id: "agent-1", kind: "agent", status: "active" }]);
     expect(store.listPrincipalCredentials("agent-1")).toEqual([expect.not.objectContaining({ verifierHash: expect.anything() })]);
     expect(store.getKnowledgeProjectGrant("agent-1", "knowledge-a")?.permissions)
@@ -125,23 +126,13 @@ describe("identity and knowledge access SQLite persistence", () => {
     database.close();
   });
 
-  it("revokes an already authenticated credential without restarting", () => {
+  it("revokes a credential once and keeps its record", () => {
     const store = new SqliteStateStore(databasePath());
     store.savePrincipal({ id: "agent-1", kind: "agent", status: "active" }, "bootstrap");
     store.saveCredential(agentCredential(), "bootstrap");
-    store.saveKnowledgeProject({
-      id: "knowledge-a", name: "Knowledge A", status: "active", revision: 1, createdAt: NOW, updatedAt: NOW,
-    }, "installation");
-    store.saveKnowledgeProjectGrant({
-      principalId: "agent-1", projectId: "knowledge-a", permissions: ["knowledge:read"], revokedAt: null,
-    }, "installation");
-    const service = new IdentityService(store, () => NOW);
-    const actor = service.authenticateBearer(AGENT_TOKEN);
-    service.authorizeKnowledge(actor, "knowledge-a", "knowledge:read");
-
     expect(store.revokeCredential(AGENT_CREDENTIAL_ID, NOW, "installation")).toBe(true);
-    expect(() => service.authorizeKnowledge(actor, "knowledge-a", "knowledge:read"))
-      .toThrowError(expect.objectContaining({ code: "invalid_credential" }));
+    expect(store.getCredentialForAuthentication(AGENT_CREDENTIAL_ID)).toMatchObject({ status: "revoked", revokedAt: NOW });
+    expect(store.revokeCredential(AGENT_CREDENTIAL_ID, NOW, "installation")).toBe(false);
     store.close();
   });
 
@@ -172,7 +163,7 @@ describe("identity and knowledge access SQLite persistence", () => {
 
   it("keeps a knowledge project and records detachment when its runtime project is removed", () => {
     const store = new SqliteStateStore(databasePath());
-    const runtime = store.addProject({
+    const runtime = addRegistration(store, {
       name: "Runtime", repositoryPath: "/code/runtime", port: 3210, executable: "pnpm", args: ["run", "dev"],
     });
     store.saveKnowledgeProject({

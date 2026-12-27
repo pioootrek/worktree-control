@@ -12,6 +12,7 @@ import { TestRunQueries } from "./test-run-queries";
 import { TEST_SUMMARY_POLICY } from "./test-summary-queries";
 import { exact } from "./fixtures/exact-rows";
 import { PENDING_RUNS_SQL, PINNED_RUNS_SQL, predictRecovery, recoveryRefusals, type RecoveryPrediction } from "./test-run-recovery-prediction";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 /**
  * The read-only predictor of the test-run recovery against the recovery
@@ -64,7 +65,7 @@ function populated(variant: "main" | "global" = "main"): { path: string; ids: Id
   const store = new SqliteStateStore(path);
   const ids: Ids = {};
   try {
-    const add = (name: string, port: number) => store.addProject({ name, repositoryPath: join(root, name), port, executable: "node", args: [] }).id;
+    const add = (name: string, port: number) => addRegistration(store, { name, repositoryPath: join(root, name), port, executable: "node", args: [] }).id;
     Object.assign(ids, { a: add("alpha", 4901), b: add("beta", 4902), c: add("gamma", 4903) });
     if (variant === "global") for (let index = 1; index <= 9; index++) ids[`g${index}`] = add(`global-${index}`, 4910 + index);
     const run = (id: string, projectId: string, queuedAt: string, overrides: Partial<TestRun> = {}): TestRun => ({
@@ -289,7 +290,7 @@ describe("test-run recovery: the product's recovery is the base's", () => {
     const store = new SqliteStateStore(path);
     let project: string;
     try {
-      project = store.addProject({ name: "alpha", repositoryPath: join(root, "a"), port: 4901, executable: "node", args: [] }).id;
+      project = addRegistration(store, { name: "alpha", repositoryPath: join(root, "a"), port: 4901, executable: "node", args: [] }).id;
       const run = (id: string, queuedAt: string, overrides: Partial<TestRun>): TestRun => ({
         id, projectId: project, worktreePath: root, worktreeHead: "a".repeat(40), worktreeBranch: "main", worktreeDirty: false, presetId: "node:test", presetName: "test",
         adapter: "node", actor: "local-cli", phase: "passed", queuePosition: null, executable: "pnpm", args: ["test"], cwd: root, queuedAt, startedAt: queuedAt, finishedAt: queuedAt,

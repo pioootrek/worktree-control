@@ -9,9 +9,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { listenAdminSocket } from "../server/admin-socket";
 import { acquireControllerLock } from "../server/controller-lock";
 import { resolveAppPaths } from "../server/paths";
-import { AuthenticationService } from "../server/modules/authentication";
 import { SqliteStateStore } from "../server/sqlite-store";
 import { runAuthCommand } from "./auth-management";
+import { holdsInstallationToken } from "../../tests/support/stored-state";
 
 const directories: string[] = [];
 
@@ -107,20 +107,18 @@ describe("auth administration CLI", () => {
     await refused(["token", "generate"], "en").toThrow("An installation token already exists. Use auth token rotate to replace it.");
   });
 
-  it("keeps a new installation unusable until a token exists and then authenticates offline callers with it", async () => {
+  it("keeps a new installation unusable until a token exists and then stores that token as the current one", async () => {
     const appPaths = paths();
-    const offline = (store: SqliteStateStore) => new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
     await expect(runAuthCommand(["mode", "set", "token"], appPaths)).rejects.toThrow("auth token generate");
     let store = new SqliteStateStore(appPaths.databasePath);
-    expect(offline(store).authenticateInstallation(`wsi_11111111-1111-4111-8111-111111111111_${"a".repeat(64)}`)).toBeNull();
+    expect(store.getAuthenticationPolicy()).toMatchObject({ mode: "token", token: null });
     store.close();
 
     const { token } = await run(["token", "generate"], appPaths) as { token: string };
     expect((await run(["mode", "set", "token"], appPaths)).mode).toBe("token");
     store = new SqliteStateStore(appPaths.databasePath);
     try {
-      expect(offline(store).authenticateInstallation(token)).toMatchObject({ principalId: "installation", authenticationMethod: "installation_token" });
-      expect(offline(store).authenticateInstallation("pairing")).toBeNull();
+      expect(holdsInstallationToken(store, token)).toBe(true);
     } finally {
       store.close();
     }

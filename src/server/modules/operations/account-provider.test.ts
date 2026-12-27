@@ -501,7 +501,7 @@ describe("provider account operations: authority", () => {
     const { f, unix, run, sql, person, ledger } = await world();
     await person("hana");
     await sql("INSERT INTO remote_principals(id,kind,status) VALUES('bot','agent','active')");
-    await f.admitted(() => { f.store.saveRemotePrincipal({ id: "worker-1", kind: "worker", status: "active" }, "fixture"); });
+    await f.admitted(() => { f.store.savePrincipal({ id: "worker-1", kind: "worker", status: "active" }, "fixture"); });
     await person("sleepy");
     await sql("UPDATE remote_principals SET status='revoked' WHERE id='sleepy'");
     const operator = await unix();

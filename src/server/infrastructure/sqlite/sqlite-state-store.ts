@@ -4,9 +4,7 @@ import { ConfigurationQueries } from "./configuration-queries";
 import type { ConfigurationRequest } from "@/shared/contracts/configuration-operations";
 import type { ProjectLaunchUpdate } from "@/server/state-store";
 import { HumanRuntimeQueries } from "./human-runtime-queries";
-import { RuntimeMembershipQueries } from "./runtime-membership-queries";
 import type { TestRunOrigin, StoredTestIntent, TestRunRequester, HumanTestRunRequester, VerificationRequester } from "@/server/state-store";
-import { HumanAccountQueries } from "./human-account-queries";
 import { AccountAdministrationQueries, type AccountAuditAuthor, type AccountDisableChange, type AccountTokenIssue, type AccountTokenRevocation } from "./account-administration-queries";
 import { RoleAdministrationQueries, type RoleChange } from "./role-administration-queries";
 import { CoordinationSessionQueries, type CoordinationRow, type CoordinationSessionPort } from "./coordination-session-queries";
@@ -22,7 +20,7 @@ import type { KnowledgeTaskPage, KnowledgeReplyPage, KnowledgeRelationDestinatio
 import type { KnowledgeMemory, KnowledgeSearchHit, KnowledgeSearchOptions } from "@/shared/contracts/knowledge-memory";
 import type { KnowledgeAttachmentLimits, KnowledgeAttachment } from "@/shared/contracts/knowledge-attachments";
 import type { KnowledgeFilters, KnowledgeProjectSummary } from "@/shared/contracts/knowledge";
-import { ReservationError, type PendingTestRun, type ProjectGodotWebUpdate, type ProjectRegistration, type ReservationBinding, type ReservationRequest, type StateStore, type TestRunStatusRecord, type WorktreeStorageSample } from "@/server/state-store";
+import { ReservationError, type PendingTestRun, type ProjectGodotWebUpdate, type ReservationBinding, type StateStore, type TestRunStatusRecord, type WorktreeStorageSample } from "@/server/state-store";
 import type { Project, Reservation, ServerCapacitySettings, TestQueueSettings, TestRun, TestRunPhase, WorktreeStorageSnapshot } from "@/shared/contracts";
 import type {
   RemoteVerificationAttempt,
@@ -55,7 +53,7 @@ import { AUTHENTICATION_PROVIDER_STORAGE_REVISION } from "./authentication-provi
 import type { HubImportBatch, HubImportExecutionStore, HubImportMapping, HubImportWriteGuard, NewHubImportBatch, KnowledgeHistoryEntry, KnowledgeMutationContext, KnowledgeMutationResult, KnowledgePage, KnowledgeProjectSnapshot, KnowledgeRelation, KnowledgeReply, KnowledgeRuntimeLinkResult, KnowledgeStore, KnowledgeTask, KnowledgeThread } from "@/server/modules/knowledge";
 import { KnowledgeError, publishKnowledgeAttachment, DEFAULT_ATTACHMENT_LIMITS, assertAttachmentCapacity, HUB_IMPORT_OPERATOR_METHOD } from "@/server/modules/knowledge";
 import type Database from "better-sqlite3";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { dirname } from "node:path";
 import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
@@ -453,29 +451,6 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     return row ? mapProject(row) : null;
   }
 
-  addProject(input: ProjectRegistration): Project {
-    const now = new Date().toISOString();
-    const id = randomUUID();
-    this.database.transaction(() => {
-      this.database.prepare(`
-        INSERT INTO projects (
-          id, name, repository_path, port, launch_preset, executable, args_json,
-          healthcheck_path, startup_timeout_ms, created_at, updated_at, godot_web_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, '/', 45000, ?, ?, ?)
-      `).run(id, input.name, input.repositoryPath, input.port, input.launchPreset ?? "auto", input.executable, JSON.stringify(input.args), now, now,
-        input.godotWeb ? JSON.stringify(input.godotWeb) : null);
-      this.audit(id, "project.created", "local-user", {
-        repositoryPath: input.repositoryPath,
-        port: input.port,
-        launchPreset: input.launchPreset ?? "auto",
-        executable: input.executable,
-        args: input.args,
-        ...(input.godotWeb ? { godotWeb: input.godotWeb } : {}),
-      });
-    })();
-    return this.getProject(id)!;
-  }
-
   setProjectGodotWeb(projectId: string, input: ProjectGodotWebUpdate, actor: string): void {
     if ((input.launchPreset === "godot-web") !== Boolean(input.godotWeb)) throw new Error("Godot Web configuration requires the godot-web preset.");
     const now = new Date().toISOString();
@@ -737,19 +712,7 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     return this.testRuns.listTestRunAdministration(runId, limit);
   }
 
-  getRemotePrincipal(id: string): Principal | null {
-    return this.identity.getPrincipal(id);
-  }
-
-  saveRemotePrincipal(principal: Principal, actor: string): void {
-    this.identity.savePrincipal(principal, actor);
-  }
-
   humanRuntime(): HumanRuntimeQueries { return new HumanRuntimeQueries(this.database, projectId => this.expireReservations(projectId)); }
-
-  runtimeMemberships(): RuntimeMembershipQueries { return new RuntimeMembershipQueries(this.database); }
-
-  humanAccounts(): HumanAccountQueries { return new HumanAccountQueries(this.database); }
 
   /** Synchronous stored credential facts. Call within an admitted core phase in strict mode; never records usage. */
   machineCredentialReader(): MachineCredentialQueries { return new MachineCredentialQueries(this.database); }
@@ -1292,88 +1255,9 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     return !!this.database.prepare("SELECT 1 FROM reservations WHERE id=? AND provider_bound=1").get(id);
   }
 
-  /** Only versioned baseline fixtures can still exercise the historical writes. */
+  /** A stored legacy reservation authorizes nothing once claims are sessions' own (schema 61). */
   private assertLegacyReservations(): void {
     if (this.schemaVersion() >= 61) throw new ReservationError("claim_stale", "Legacy reservations are retired.");
-  }
-
-  acquireReservation(input: ReservationRequest): Reservation {
-    this.assertLegacyReservations();
-    return this.database.transaction(() => {
-      this.expireReservations(input.projectId);
-      if (input.kind === "agent") {
-        if (!input.ttlSeconds || input.ttlSeconds < 30) {
-          throw new Error("Dzierżawa agenta musi trwać co najmniej 30 sekund.");
-        }
-        if (!input.maximumLifetimeSeconds || input.maximumLifetimeSeconds < input.ttlSeconds) {
-          throw new Error("Maksymalny czas dzierżawy nie może być krótszy od jej czasu początkowego.");
-        }
-        if (!input.leaseTokenHash || !input.idempotencyKey) {
-          throw new Error("Dzierżawa agenta wymaga tokenu i klucza idempotencji.");
-        }
-        const repeated = this.database.prepare(`
-          SELECT id, project_id, worktree_path, kind, owner, reason, created_at, expires_at,
-                 maximum_expires_at, token_hash, idempotency_key, released_at, principal_id, credential_id, request_fingerprint
-          FROM reservations
-          WHERE owner = ? AND idempotency_key = ? AND kind = 'agent' AND released_at IS NULL
-        `).get(input.owner, input.idempotencyKey) as ReservationRow | undefined;
-        if (repeated) {
-          if (
-            repeated.project_id !== input.projectId
-            || repeated.worktree_path !== input.worktreePath
-            || !equalHash(repeated.token_hash, input.leaseTokenHash)
-            || !equalBinding(repeated, input.binding)
-            || (repeated.request_fingerprint ?? null) !== (input.requestFingerprint ?? null)
-          ) {
-            throw new ReservationError("idempotency_conflict", "Klucz idempotencji jest już używany przez inną dzierżawę.");
-          }
-          return mapReservation(repeated);
-        }
-      }
-      const active = this.getActiveReservation(input.projectId);
-      if (active) throw new ReservationError("claim_conflict", `Projekt jest zablokowany przez ${active.owner}.`);
-      const createdAt = new Date().toISOString();
-      const expiresAt = input.kind === "agent"
-        ? new Date(Date.now() + input.ttlSeconds! * 1000).toISOString()
-        : null;
-      const maximumExpiresAt = input.kind === "agent"
-        ? new Date(Date.now() + input.maximumLifetimeSeconds! * 1000).toISOString()
-        : null;
-      const reservation: Reservation = {
-        id: randomUUID(),
-        projectId: input.projectId,
-        worktreePath: input.worktreePath,
-        kind: input.kind,
-        owner: input.owner,
-        reason: input.reason ?? null,
-        createdAt,
-        expiresAt,
-        maximumExpiresAt,
-      };
-      this.database.prepare(`
-        INSERT INTO reservations (
-          id, project_id, worktree_path, kind, owner, reason, created_at, expires_at,
-          maximum_expires_at, token_hash, idempotency_key, principal_id, credential_id, request_fingerprint
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        reservation.id,
-        reservation.projectId,
-        reservation.worktreePath,
-        reservation.kind,
-        reservation.owner,
-        reservation.reason,
-        reservation.createdAt,
-        reservation.expiresAt,
-        reservation.maximumExpiresAt,
-        input.leaseTokenHash ?? null,
-        input.idempotencyKey ?? null,
-        input.kind === "agent" ? input.binding?.principalId ?? null : null,
-        input.kind === "agent" ? input.binding?.credentialId ?? null : null,
-        input.requestFingerprint ?? null,
-      );
-      this.audit(input.projectId, "reservation.acquired", input.owner, reservation);
-      return reservation;
-    })();
   }
 
   authorizeReservation(projectId: string, owner: string, leaseTokenHash?: string, binding?: ReservationBinding | null): Reservation | null {
@@ -1387,59 +1271,6 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       throw new ReservationError("claim_stale", "Nieprawidłowy token dzierżawy agenta.");
     }
     return reservation;
-  }
-
-  renewAgentReservation(
-    projectId: string,
-    reservationId: string,
-    owner: string,
-    leaseTokenHash: string,
-    ttlSeconds: number,
-    binding?: ReservationBinding | null,
-  ): Reservation {
-    this.assertLegacyReservations();
-    return this.database.transaction(() => {
-      if (ttlSeconds < 30) throw new Error("Dzierżawa agenta musi trwać co najmniej 30 sekund.");
-      this.expireReservations(projectId);
-      const row = this.activeReservationRow(projectId);
-      if (!row || row.id !== reservationId) throw new Error("Dzierżawa agenta wygasła lub nie istnieje.");
-      if (row.kind !== "agent" || row.owner !== owner || !equalHash(row.token_hash, leaseTokenHash) || !equalBinding(row, binding)) {
-        throw new Error("Nieprawidłowy token dzierżawy agenta.");
-      }
-      const maximum = new Date(row.maximum_expires_at!).getTime();
-      const expiresAt = new Date(Math.min(Date.now() + ttlSeconds * 1000, maximum)).toISOString();
-      if (new Date(expiresAt).getTime() <= Date.now()) throw new Error("Dzierżawa agenta osiągnęła maksymalny czas życia.");
-      this.database.prepare("UPDATE reservations SET expires_at = ? WHERE id = ?").run(expiresAt, row.id);
-      this.audit(projectId, "reservation.renewed", owner, { id: row.id, expiresAt });
-      return { ...mapReservation(row), expiresAt };
-    })();
-  }
-
-  releaseAgentReservation(projectId: string, reservationId: string, owner: string, leaseTokenHash: string, binding?: ReservationBinding | null): void {
-    this.assertLegacyReservations();
-    this.database.transaction(() => {
-      this.expireReservations(projectId);
-      const row = this.activeReservationRow(projectId);
-      if (!row || row.id !== reservationId) return;
-      if (row.kind !== "agent" || row.owner !== owner || !equalHash(row.token_hash, leaseTokenHash) || !equalBinding(row, binding)) {
-        throw new Error("Nieprawidłowy token dzierżawy agenta.");
-      }
-      this.releaseRow(row, owner, false);
-    })();
-  }
-
-  releaseReservation(projectId: string, owner: string, force = false): void {
-    this.assertLegacyReservations();
-    this.database.transaction(() => {
-      this.expireReservations(projectId);
-      const active = this.getActiveReservation(projectId);
-      if (!active) return;
-      if (!force && this.providerBound(active.id)) throw new ReservationError("claim_stale", "Provider-bound claim requires its original human session.");
-      if (!force && active.kind === "agent") throw new Error("Dzierżawę agenta może zdjąć tylko jej właściciel lub człowiek przez force release.");
-      if (!force && active.owner !== owner) throw new Error("Tylko właściciel może zdjąć tę blokadę.");
-      const row = this.activeReservationRow(projectId)!;
-      this.releaseRow(row, owner, force);
-    })();
   }
 
   /**
@@ -1512,13 +1343,6 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
              maximum_expires_at, token_hash, idempotency_key, released_at, principal_id, credential_id
       FROM reservations WHERE project_id = ? AND released_at IS NULL
     `).get(projectId) as ReservationRow | undefined;
-  }
-
-  private releaseRow(row: ReservationRow, owner: string, force: boolean): void {
-    this.database.prepare(`
-      UPDATE reservations SET released_at = ?, released_by = ? WHERE id = ?
-    `).run(new Date().toISOString(), owner, row.id);
-    this.audit(row.project_id, force ? "reservation.force_released" : "reservation.released", owner, { id: row.id });
   }
 
   private audit(projectId: string, eventType: string, actor: string, details: unknown): void {

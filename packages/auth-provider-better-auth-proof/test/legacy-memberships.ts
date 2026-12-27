@@ -3,6 +3,7 @@ import type { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { HumanAccountError } from "@/server/modules/identity";
 import { humanKnowledgeRevokeSchema, humanKnowledgeSetSchema, humanMembershipPageSchema } from "@/shared/contracts/human-accounts";
 import { runtimeMembershipPageSchema, runtimeMembershipRevokeSchema, runtimeMembershipSetSchema } from "@/shared/contracts/runtime-memberships";
+import { humanAccounts, runtimeMemberships } from "../../../tests/support/stored-state";
 
 /**
  * Test-only access to the legacy human Knowledge memberships and human
@@ -33,14 +34,14 @@ export function legacyMemberships(store: SqliteStateStore, options: { admission?
   };
   return {
     knowledge: {
-      list: (input: unknown) => admission.run(() => store.humanAccounts().listHumanMemberships(parse(humanMembershipPageSchema, input))),
-      set: (input: unknown) => admission.run(() => store.humanAccounts().saveHumanMembership(parse(humanKnowledgeSetSchema, input), actor, now())),
-      revoke: (input: unknown) => admission.run(() => store.humanAccounts().saveHumanMembership(parse(humanKnowledgeRevokeSchema, input), actor, now())),
+      list: (input: unknown) => admission.run(() => humanAccounts(store).listHumanMemberships(parse(humanMembershipPageSchema, input))),
+      set: (input: unknown) => admission.run(() => humanAccounts(store).saveHumanMembership(parse(humanKnowledgeSetSchema, input), actor, now())),
+      revoke: (input: unknown) => admission.run(() => humanAccounts(store).saveHumanMembership(parse(humanKnowledgeRevokeSchema, input), actor, now())),
     },
     runtime: {
-      list: (input: unknown) => admission.run(() => store.runtimeMemberships().listRuntimeMemberships(parse(runtimeMembershipPageSchema, input))),
-      set: (input: unknown) => admission.run(() => store.runtimeMemberships().saveRuntimeMembership(parse(runtimeMembershipSetSchema, input), actor, now())),
-      revoke: (input: unknown) => admission.run(() => store.runtimeMemberships().saveRuntimeMembership(parse(runtimeMembershipRevokeSchema, input), actor, now())),
+      list: (input: unknown) => admission.run(() => runtimeMemberships(store).listRuntimeMemberships(parse(runtimeMembershipPageSchema, input))),
+      set: (input: unknown) => admission.run(() => runtimeMemberships(store).saveRuntimeMembership(parse(runtimeMembershipSetSchema, input), actor, now())),
+      revoke: (input: unknown) => admission.run(() => runtimeMemberships(store).saveRuntimeMembership(parse(runtimeMembershipRevokeSchema, input), actor, now())),
     },
   };
 }

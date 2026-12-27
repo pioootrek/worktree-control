@@ -221,7 +221,7 @@ async function owner(): Promise<void> {
   }
   const authentication = await store.admission.run(() => new AuthenticationService(store));
   let maintenance = false;
-  const { identity: composed, browserAuthentication } = composeIsolatedBrowser({ store, authentication, origin: ORIGIN, runtime,
+  const { browserAuthentication } = composeIsolatedBrowser({ store, authentication, origin: ORIGIN, runtime,
     trustedFixturePeer: "198.18.0.1", maintenance: () => maintenance, limits: TRANSPORT, maxInFlight: 8 });
   const released: Array<() => void> = [];
   const finish = runtime.finishBrowserRelease.bind(runtime), browser = runtime.browser.bind(runtime);

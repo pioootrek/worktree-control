@@ -21,6 +21,7 @@ import { CONVERT_OWNERS } from "./account-upgrade-acts";
 import { providerAdminErrorBody } from "../../modules/authentication";
 import { runSecurityFenceCommand } from "@/cli/security-fence";
 import { createFencedAt49, createFencedDatabase } from "./fixtures/released-schema";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 /**
  * Step 56 (S2-1) through the offline maintenance: the explicit upgrade's
@@ -146,7 +147,7 @@ describe("the reserved operator author through the explicit upgrade", () => {
     try {
       expect(store.getPrincipal("operator")).toBeNull();
       expect(store.listPrincipals().map(principal => principal.id)).not.toContain("operator");
-      store.addProject({ name: "After", repositoryPath: join(paths.dataDirectory, "..", "repo"), port: 3456, executable: "pnpm", args: ["dev"] });
+      addRegistration(store, { name: "After", repositoryPath: join(paths.dataDirectory, "..", "repo"), port: 3456, executable: "pnpm", args: ["dev"] });
     } finally { store.close(); }
     new SqliteStateStore(paths.databasePath).close();
   }, CYCLE);

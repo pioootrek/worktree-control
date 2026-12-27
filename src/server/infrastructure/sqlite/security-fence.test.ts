@@ -17,7 +17,6 @@ import { maintainSecurityFence } from "../../bootstrap/security-maintenance";
 import { SecurityFence, SecurityFenceBackupError, securityFenceBinding, securityFenceRoot } from "./security-fence";
 import * as validation from "./database-validation";
 import { AuthenticationService } from "../../modules/authentication";
-import { IdentityService } from "../../modules/identity";
 import { createControllerBackup, restoreControllerBackup } from "../../controller-backup";
 import { securityTriggers } from "./security-fence-migration";
 import { inspectSchema } from "./schema-inspection";
@@ -34,6 +33,7 @@ import { createFencedDatabase, openStoreAt, openStoreAt49, RELEASED_SCHEMA_VERSI
 import { upgradeFixture } from "./fixtures/protected-security";
 import { schemaTriggersAt } from "./security-coverage";
 import { orderedRows } from "./fixtures/exact-rows";
+import { holdsInstallationToken } from "../../../../tests/support/stored-state";
 
 vi.mock("node:fs", async original=>({...await original<typeof import("node:fs")>()}));
 vi.mock("./database-validation", async original=>({...await original<typeof import("./database-validation")>()}));
@@ -264,7 +264,7 @@ describe("external security checkpoint",()=>{
     expect(resume(f.paths).trusted).toBe(true);
     expect(abandoned.some(path=>fs.existsSync(path))).toBe(false);
     const reopened=await upgraded(f.paths);
-    try{expect(new AuthenticationService(reopened).verifyInstallationToken(f.token)).toBe(false);}finally{reopened.close();}
+    try{expect(holdsInstallationToken(reopened, f.token)).toBe(false);}finally{reopened.close();}
   });
   it("refuses an aliased publication remnant without removing its target",()=>{
     const f=fixture();f.store.close();
@@ -294,7 +294,7 @@ describe("external security checkpoint",()=>{
     finally{vi.restoreAllMocks();f.store.close();}
     // A failed confirmation puts the exact prepared witness back: a later start under both locks may confirm it.
     if(stage.startsWith("confirmed"))expect(witnessState(f.paths)).toBe("prepared");
-    if(stage==="announced-file") {expect(readFileSync(witness(f.paths.databasePath))).toEqual(before);const s=new SqliteStateStore(f.paths.databasePath);try{expect(new AuthenticationService(s).verifyInstallationToken(f.token)).toBe(true);}finally{s.close();}}
+    if(stage==="announced-file") {expect(readFileSync(witness(f.paths.databasePath))).toEqual(before);const s=new SqliteStateStore(f.paths.databasePath);try{expect(holdsInstallationToken(s, f.token)).toBe(true);}finally{s.close();}}
     else{expect(()=>new SqliteStateStore(f.paths.databasePath)).toThrow(/security_fence/);expect(resume(f.paths).trusted).toBe(true);}
   });
   it("rolls back the entire quarantine on SQL failure and reports no committed authority change",()=>{
@@ -393,7 +393,7 @@ describe("external security checkpoint",()=>{
   it("denies original authority after an idle wait before any external effect",async()=>{
     const f=fixture();let release!:()=>void,waiting!:()=>void,effects=0;
     const gate=new Promise<void>(resolve=>{release=resolve;}),entered=new Promise<void>(resolve=>{waiting=resolve;});
-    const pending=f.store.admission.run(async()=>{expect(new AuthenticationService(f.store).verifyInstallationToken(f.token)).toBe(true);await f.store.admission.idle(async()=>{waiting();await gate;});new AuthenticationService(f.store).verifyInstallationToken(f.token);effects++;});
+    const pending=f.store.admission.run(async()=>{expect(holdsInstallationToken(f.store, f.token)).toBe(true);await f.store.admission.idle(async()=>{waiting();await gate;});holdsInstallationToken(f.store, f.token);effects++;});
     await entered;rmSync(witness(f.paths.databasePath));release();
     try{await expect(pending).rejects.toMatchObject({code:"security_fence_recovery_required"});expect(effects).toBe(0);}finally{f.store.close();}
   });
@@ -402,7 +402,7 @@ describe("external security checkpoint",()=>{
     expect(id).toBe("69849424-2aba-4fdd-b4fa-a394a77a193c");
     const before=readFileSync(witness(f.paths.databasePath),"utf8");f.store.close();
     const reopened=openStoreAt(f.paths.databasePath,OWNER_TARGET);
-    try { expect(new AuthenticationService(reopened).verifyInstallationToken(f.token)).toBe(true);expect(reopened.getPrincipal(id)?.kind).toBe("owner"); }
+    try { expect(holdsInstallationToken(reopened, f.token)).toBe(true);expect(reopened.getPrincipal(id)?.kind).toBe("owner"); }
     finally { reopened.close(); }
     expect(readFileSync(witness(f.paths.databasePath),"utf8")).toBe(before);
   });
@@ -427,11 +427,11 @@ describe("external security checkpoint",()=>{
       database.pragma("cache_size=2");
       database.transaction(()=>{for(let n=0;n<80;n++){
         database.prepare("INSERT INTO controller_audit_events(event_type,actor,details_json,created_at) VALUES('spill','fixture',?,?)").run(JSON.stringify({value:"x".repeat(8192)}),new Date().toISOString());
-        expect(new AuthenticationService(f.store).verifyInstallationToken(f.token)).toBe(true);
+        expect(holdsInstallationToken(f.store, f.token)).toBe(true);
         const cursor=database.prepare("SELECT id FROM controller_audit_events LIMIT 2").iterate();
         expect(cursor.next().done).toBe(false);cursor.return?.();
       }})();
-      expect(new AuthenticationService(f.store).verifyInstallationToken(f.token)).toBe(true);
+      expect(holdsInstallationToken(f.store, f.token)).toBe(true);
     }finally{f.store.close();}
   });
   it.each(["database","wal"])("refuses live in-place %s rollback before an admitted effect",async kind=>{
@@ -452,7 +452,7 @@ describe("external security checkpoint",()=>{
   it("preserves active open mode through an ordinary confirmed restart",()=>{
     const f=fixture();new AuthenticationService(f.store).setMode("open","local-cli");f.store.close();
     const current=new SqliteStateStore(f.paths.databasePath);
-    try{expect(new AuthenticationService(current).anonymousInstallation()).not.toBeNull();expect(current.getAuthenticationPolicy().mode).toBe("open");}finally{current.close();}
+    try{expect(new AuthenticationService(current).mode()).toBe("open");expect(current.getAuthenticationPolicy().mode).toBe("open");}finally{current.close();}
   });
   it("confirms a proved forced provider rollback without revoking current rights",async()=>{
     const f=fixture(),storage=f.store.authenticationProviderStorage();
@@ -462,7 +462,7 @@ describe("external security checkpoint",()=>{
       throw new Error("leave transaction");
     })).rejects.toBeDefined();
     f.store.close();const current=new SqliteStateStore(f.paths.databasePath);
-    try{expect(current.getPrincipal("rolled-back")).toBeNull();expect(new AuthenticationService(current).verifyInstallationToken(f.token)).toBe(true);}finally{current.close();}
+    try{expect(current.getPrincipal("rolled-back")).toBeNull();expect(holdsInstallationToken(current, f.token)).toBe(true);}finally{current.close();}
   });
   it("refuses raw inode replacement even when the checkpoint still matches",async()=>{
     const f=fixture(),snapshot=join(f.root,"identical.sqlite3");await f.store.backup(snapshot);f.store.close();
@@ -493,8 +493,8 @@ describe("external security checkpoint",()=>{
     expect(resume(f.paths)).toMatchObject({trusted:true,quarantined:true});
     const restored=await upgraded(f.paths);
     try {
-      expect(new AuthenticationService(restored).verifyInstallationToken(f.token)).toBe(false);
-      expect(()=>new IdentityService(restored).authenticateBearer(owner.token)).toThrow();
+      expect(holdsInstallationToken(restored, f.token)).toBe(false);
+      expect(restored.getCredentialForAuthentication(owner.credentialId)?.status).toBe("revoked");
       // The upgrade converted the owner to a human account with its ID and status.
       expect(restored.getPrincipal(owner.principalId)).toEqual({id:owner.principalId,kind:"human",status:"active"});
       const db=unmanagedFixtureDatabase(f.paths.databasePath,{readonly:true});try {
@@ -527,7 +527,7 @@ describe("external security checkpoint",()=>{
   it("checks active open authority and live queries after external loss",()=>{
     const f=fixture();new AuthenticationService(f.store).setMode("open","local-cli");const a=new AuthenticationService(f.store);
     rmSync(witness(f.paths.databasePath));
-    try{expect(()=>a.anonymousInstallation()).toThrow(/security_fence/);expect(()=>f.store.listProjects()).toThrow(/security_fence/);}finally{f.store.close();}
+    try{expect(()=>a.status()).toThrow(/security_fence/);expect(()=>f.store.listProjects()).toThrow(/security_fence/);}finally{f.store.close();}
   });
   it("requires explicit preflight for a genuine older schema and preserves migration1..48",()=>{
     const root=mkdtempSync(join(tmpdir(),"security-older-"));roots.push(root);const paths=resolveAppPaths(join(root,"data"));mkdirSync(paths.dataDirectory,{mode:0o700});
@@ -547,7 +547,7 @@ describe("external security checkpoint",()=>{
       restoreControllerBackup(backup,f.paths.databasePath);
       expect(()=>new SqliteStateStore(f.paths.databasePath)).toThrow(/security_fence/);
       expect(resume(f.paths).trusted).toBe(true);
-      const reopened=await upgraded(f.paths);try{expect(reopened.databaseProvenance).toBe("restored");await expect(reopened.recoverIssuedSessions({sessionRows:64,sessionReconcileBatch:8})).resolves.toBeUndefined();expect(new AuthenticationService(reopened).verifyInstallationToken(f.token)).toBe(false);}finally{reopened.close();}
+      const reopened=await upgraded(f.paths);try{expect(reopened.databaseProvenance).toBe("restored");await expect(reopened.recoverIssuedSessions({sessionRows:64,sessionReconcileBatch:8})).resolves.toBeUndefined();expect(holdsInstallationToken(reopened, f.token)).toBe(false);}finally{reopened.close();}
     }
   });
   it("has exact bounded trigger coverage validated as schema, including malformed/premature markers",()=>{
@@ -562,8 +562,8 @@ describe("external security checkpoint",()=>{
     let output="";child.stdout.on("data",b=>{output+=b;});let err="";child.stderr.on("data",b=>{err+=b;});
     const result=await new Promise<{code:number|null;signal:NodeJS.Signals|null}>((resolve,reject)=>{child.on("error",reject);child.on("exit",(code,signal)=>resolve({code,signal}));});
     expect(err).toBe("");expect(output).toContain("crash-boundary");expect(result.signal).toBe("SIGKILL");
-    if(edge==="resume-confirmed") {expect(resume(f.paths)).toMatchObject({trusted:true,changed:false});const current=await upgraded(f.paths);try{expect(new AuthenticationService(current).verifyInstallationToken(f.token)).toBe(false);}finally{current.close();}expect(resume(f.paths)).toMatchObject({trusted:true,changed:false});}
-    else if(edge==="confirmed") {const current=new SqliteStateStore(f.paths.databasePath);try{expect(current.getPrincipal("child-revoked")).toEqual({id:"child-revoked",kind:"agent",status:"revoked"});expect(new AuthenticationService(current).verifyInstallationToken(f.token)).toBe(true);}finally{current.close();}}
+    if(edge==="resume-confirmed") {expect(resume(f.paths)).toMatchObject({trusted:true,changed:false});const current=await upgraded(f.paths);try{expect(holdsInstallationToken(current, f.token)).toBe(false);}finally{current.close();}expect(resume(f.paths)).toMatchObject({trusted:true,changed:false});}
+    else if(edge==="confirmed") {const current=new SqliteStateStore(f.paths.databasePath);try{expect(current.getPrincipal("child-revoked")).toEqual({id:"child-revoked",kind:"agent",status:"revoked"});expect(holdsInstallationToken(current, f.token)).toBe(true);}finally{current.close();}}
     else {expect(()=>new SqliteStateStore(f.paths.databasePath)).toThrow(/security_fence/);expect(resume(f.paths).trusted).toBe(true);}
   },30_000);
 });

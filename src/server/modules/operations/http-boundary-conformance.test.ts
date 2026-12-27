@@ -50,6 +50,7 @@ import {
 } from "./knowledge-expectations-fixture";
 import { openStoreAt49 } from "@/server/infrastructure/sqlite/fixtures/released-schema";
 import { upgradeFixture } from "@/server/infrastructure/sqlite/fixtures/protected-security";
+import { humanAccounts } from "../../../../tests/support/stored-state";
 
 /** Neighbour checklist from PR #161 (source lines at its mounting review).
  * Each row names an executable test below; controlled seams are labelled there.
@@ -160,7 +161,7 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
     configurationRestartRequired: () => state.configChanged, runtime: () => cookieMount && state.providerState === "ready" ? { isSessionAuthorityEligible: () => !state.configChanged } : undefined });
   const world = createProviderWorld({ now: Date.now() });
   const session = world.passwordLogin(world.account("human"));
-  await store.admission.run(() => store.humanAccounts().createHumanPrincipal({ id: "human", kind: "human", status: "active" }, "fixture"));
+  await store.admission.run(() => humanAccounts(store).createHumanPrincipal({ id: "human", kind: "human", status: "active" }, "fixture"));
   const provider = { isSessionAuthorityEligible: vi.fn(() => true), providerId: "better-auth" as const,
     reader: cookieMount ? world.store : store.authenticationProviderStorage(), resolveRequest: vi.fn(() => ({ result: Promise.resolve(cookieMount ? { session, principalId: "human" } : null), settled: Promise.resolve() })) };
   if (storedSession) {
@@ -190,16 +191,13 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
     const result = built.supported ? await built.mint(...args) : await built.mint(); if (result.ok) await hooks.afterMint?.(); return result;
   } };
   const authentication = await store.admission.run(() => new AuthenticationService(store));
-  const oldAuthentication = { mode: () => authentication.mode(),
-    authenticateInstallation: vi.fn((secret: string) => authentication.authenticateInstallation(secret)),
-    anonymousInstallation: vi.fn(() => authentication.anonymousInstallation()) };
   // Real unix HTTP/parser/capacity/close; execute and its maintenance gate are
   // stubbed. The CLI command dispatcher is not exported independently of startup.
   const legacy = vi.fn((body: unknown) => { if (state.maintenance) throw new Error("Controller is in maintenance."); return hooks.legacy ? hooks.legacy(body) : { echo: body }; });
   writeFileSync(join(root, "index.html"), "fixture");
   const controller = createControllerServer({
     webRoot: root,
-    operationsCookieBoundary: cookieMount ? { origin: "https://controller.test", cookieBytes: 8192 } : undefined, authentication: oldAuthentication, operations: fault === "unmounted" ? undefined : runtime });
+    operationsCookieBoundary: cookieMount ? { origin: "https://controller.test", cookieBytes: 8192 } : undefined, authentication, operations: fault === "unmounted" ? undefined : runtime });
   await new Promise<void>(r => controller.server.listen(0, "127.0.0.1", r));
   cleanups.push(() => { apiOpen = false; return controller.close(); });
   const admin = await listenAdminSocket(socketPath, legacy, fault === "unmounted" ? undefined : runtime);
@@ -231,7 +229,7 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
   };
   const send = (listener: keyof typeof drivers, options?: Parameters<BoundaryDriver["send"]>[0]) => drivers[listener].send(options);
   const grant = () => store.admission.run(() => db.prepare("INSERT INTO account_grants(account_id,role,scope_kind,project_id,granted_at) VALUES('agent','reader','project','project-a',?)").run(iso(NOW)));
-  return { root, formerOwner, storedLegacy, unknownMachine, drivers, store, state, db, built, runtime, send, hooks, oldAuthentication, legacy, controller, admin, installation, agent, credentialId, grant, clock, socketPath, provider, session, world, logs };
+  return { root, formerOwner, storedLegacy, unknownMachine, drivers, store, state, db, built, runtime, send, hooks, legacy, controller, admin, installation, agent, credentialId, grant, clock, socketPath, provider, session, world, logs };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 const wire = (f: Fixture, listener: keyof Fixture["drivers"], ...args: Parameters<BoundaryDriver["wire"]>) => f.drivers[listener].wire(...args);
@@ -431,7 +429,7 @@ describe("real API and unix acceptance", () => {
         expect(r.status).toBe(401); expect(r.body).toEqual(refusal(reason));
       }
     }
-    expect(f.oldAuthentication.authenticateInstallation.mock.calls.length).toBe(0); expect(f.oldAuthentication.anonymousInstallation.mock.calls.length).toBe(0); expect(f.legacy).not.toHaveBeenCalled();
+    expect(f.legacy).not.toHaveBeenCalled();
     await f.store.admission.run(() => {
       expect(f.store.getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull();
       for (const row of f.storedLegacy) expect(f.store.getCredentialForAuthentication(row.secret.slice(4, 40))?.lastUsedAt).toBe(iso(NOW - 1000));
@@ -603,8 +601,7 @@ describe("real API and unix acceptance", () => {
       }
     }
     expect(admission).not.toHaveBeenCalled(); expect(mint).not.toHaveBeenCalled(); expect(reads).toBe(0);
-    expect(f.oldAuthentication.authenticateInstallation).not.toHaveBeenCalled();
-    expect(f.oldAuthentication.anonymousInstallation).not.toHaveBeenCalled(); expect(f.legacy).not.toHaveBeenCalled();
+    expect(f.legacy).not.toHaveBeenCalled();
     expect(f.provider.isSessionAuthorityEligible).not.toHaveBeenCalled();
   });
 
@@ -628,8 +625,6 @@ describe("real API and unix acceptance", () => {
       expect((await f.send(listener).reply).body).toEqual(refusal("unknown_mode"));
     }
     expect(mint).toHaveBeenCalledTimes(2); expect(f.legacy).not.toHaveBeenCalled();
-    expect(f.oldAuthentication.authenticateInstallation).not.toHaveBeenCalled();
-    expect(f.oldAuthentication.anonymousInstallation).not.toHaveBeenCalled();
   });
 
   it("preserves duplicate and mixed raw credentials", async () => {
@@ -660,12 +655,11 @@ describe("real API and unix acceptance", () => {
     } finally { release.done(); await Promise.all(held.map(h => h.reply)); }
   });
 
-  it.each(["token", "better-auth"])("accepts bearer-like token headers in %s without invoking the old resolver", async mode => {
+  it.each(["token", "better-auth"])("accepts bearer-like token headers in %s through the operation runner", async mode => {
     const f = await fixture(mode);
     for (const name of ["X-Worktree-Control-Token", "X-Worktree-Switcher-Token"]) {
       expect((await f.send("api", { headers: { "Content-Type": "application/json", [name]: mode === "token" ? f.installation : f.agent } }).reply).status).toBe(200);
     }
-    expect(f.oldAuthentication.authenticateInstallation.mock.calls.length).toBe(0);
   });
 
   it("refuses browser headers and every credential on unix", async () => {
@@ -694,7 +688,7 @@ describe("real API and unix acceptance", () => {
       }
       for (const method of ["GET", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"]) expect((await f.send(listener, { method }).reply).body).toEqual(refusal("method_not_allowed", "invalid_request", 400, "none"));
     }
-    expect(f.legacy).not.toHaveBeenCalled(); expect(f.oldAuthentication.anonymousInstallation.mock.calls.length).toBe(0);
+    expect(f.legacy).not.toHaveBeenCalled();
   });
 
   it("answers HEAD and Upgrade inside the namespace through normal HTTP dispatch", async () => {
@@ -704,7 +698,7 @@ describe("real API and unix acceptance", () => {
       const raw = await protocolWire(f, listener, route, "GET");
       expect(raw).toContain("400 Bad Request"); expect(raw).toContain('"reason":"method_not_allowed"');
     }
-    expect(f.oldAuthentication.authenticateInstallation).not.toHaveBeenCalled(); expect(f.legacy).not.toHaveBeenCalled();
+    expect(f.legacy).not.toHaveBeenCalled();
   });
 
   it("starts both listeners without CONNECT or Upgrade listeners and closes every CONNECT target", async () => {
@@ -717,7 +711,6 @@ describe("real API and unix acceptance", () => {
         expect(await protocolWire(f, listener, target, "CONNECT")).toBe("");
         await vi.waitFor(async () => expect(await connectionCount(server)).toBe(0));
         expect(mint).not.toHaveBeenCalled(); expect(f.legacy).not.toHaveBeenCalled();
-        expect(f.oldAuthentication.anonymousInstallation).not.toHaveBeenCalled();
         expect((await f.send(listener, { headers: { "Content-Type": "application/json", Connection: "close" } }).reply).status).toBe(200);
         mint.mockClear();
       }
@@ -1883,7 +1876,6 @@ describe("MCP listener boundary conformance", () => {
       }
     }
     expect(f.usage).not.toHaveBeenCalled();
-    expect(f.oldAuthentication.authenticateInstallation).not.toHaveBeenCalled(); expect(f.oldAuthentication.anonymousInstallation).not.toHaveBeenCalled();
     expect(f.provider.resolveRequest).not.toHaveBeenCalled();
     await f.store.admission.run(() => {
       expect(f.store.getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull();
@@ -2029,7 +2021,6 @@ describe("MCP listener boundary conformance", () => {
     const deleted = await f.driver.send({ method: "DELETE" }).reply;
     expect(deleted.status).toBe(401); expect(deleted.body).toEqual(refusal("invalid_coordination_presentation")); expect(deleted.headers.allow).toBeUndefined();
     expect((await f.driver.send({ body: JSON.stringify([mcpCall]) }).reply).body.error.reason).toBe("invalid_request");
-    expect(f.oldAuthentication.anonymousInstallation).not.toHaveBeenCalled();
     const worker = await workerFixture("open", true);
     for (const driver of [f.drivers.api, f.drivers.unix, worker.driver]) for (const method of ["POST", "GET", "DELETE", "PUT", "HEAD", "OPTIONS"]) {
       const reply = await driver.send({ path: "/mcp/operations", method }).reply; expect(reply.status).toBe(404);
@@ -2514,7 +2505,6 @@ it.each(["open", "token", "better-auth", "legacy"])("MCP %s legacy secret header
     }
   }
   expect(f.usage).not.toHaveBeenCalled();
-  expect(f.oldAuthentication.authenticateInstallation).not.toHaveBeenCalled(); expect(f.oldAuthentication.anonymousInstallation).not.toHaveBeenCalled();
 });
 
 /**
@@ -3497,8 +3487,7 @@ const refusalSites: Record<string, () => Promise<RefusalSite>> = {
     const f = await mcpFixture(), mint = vi.spyOn(f.runtime, "mint"), admission = vi.spyOn(f.store.admission, "run");
     return { status: 403, listener: "mcp", server: f.mcp.server,
       refused: () => f.driver.send({ headers: { ...mcpHeaders(), Origin: "http://attacker.invalid" }, body: JSON.stringify(mcpCall) }),
-      work: () => ({ mint: mint.mock.calls.length, admission: admission.mock.calls.length,
-        installation: f.oldAuthentication.authenticateInstallation.mock.calls.length + f.oldAuthentication.anonymousInstallation.mock.calls.length }),
+      work: () => ({ mint: mint.mock.calls.length, admission: admission.mock.calls.length }),
       release: async () => undefined, control: () => f.driver.send().reply };
   },
   "unix shared listener_capacity (admin-socket)": async () => {

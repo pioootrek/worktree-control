@@ -17,6 +17,7 @@ import type { AuthenticationContext } from "./authentication-context";
 import { createKnowledgeWrites, type KnowledgeWritePorts } from "./knowledge-writes";
 import type { AnyOperation } from "./operation";
 import type { MutationReleaseOptions, MutationReleaseResult } from "./runner";
+import { humanAccounts } from "../../../../tests/support/stored-state";
 
 /**
  * Real-store fixture of `knowledge.create_thread` (D2b-2) for the operation and
@@ -118,7 +119,7 @@ export async function knowledgeFixture(mode: StoredMode, setup: { retention?: bo
    */
   const human = async (id: string, grants: ReadonlyArray<[role: string, projectId: string]> = [], kind: "human" | "owner" = "human") => {
     await admitted(() => {
-      if (kind === "human") current.store.humanAccounts().createHumanPrincipal({ id, kind: "human", status: "active" }, "fixture");
+      if (kind === "human") humanAccounts(current.store).createHumanPrincipal({ id, kind: "human", status: "active" }, "fixture");
       else current.store.savePrincipal({ id, kind: "owner", status: "active" }, "fixture");
       for (const [role, projectId] of grants) grantNow(id, role, projectId);
     });

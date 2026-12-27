@@ -14,6 +14,7 @@ import { nullLogWriter } from "@/server/log-writer";
 import { ProjectTestCommandResolver } from "@/server/test-command";
 import type { RemoteAssignment, RemoteWorkerReport } from "@/shared/contracts/remote-verification";
 import { WorkerRecoveryService, RemoteVerificationWorker, hasUnconfirmedRemoteExecution, type RemoteDependencySetupPolicy } from "./index";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllEnvs(); for (const dispose of cleanup.splice(0).reverse()) await dispose(); });
@@ -212,7 +213,7 @@ snapshots:
   mkdirSync(workspaces); writeFileSync(join(workspaces, "unrelated.txt"), "preserve");
   const store = new SqliteStateStore(join(root, "worker.sqlite3"));
   cleanup.push(async () => store.close());
-  const local = store.addProject({ name: "Fixture", repositoryPath: human, port: 3199, executable: "", args: [], launchPreset: "none" });
+  const local = addRegistration(store, { name: "Fixture", repositoryPath: human, port: 3199, executable: "", args: [], launchPreset: "none" });
   const policy: RemoteDependencySetupPolicy = { kind: "pnpm", nodeExecutable: process.execPath, nodeVersion: process.versions.node,
     pnpmEntryPoint: pnpm.path, pnpmVersion: pnpm.version, scripts: "trusted-repository" };
   const mapping = { projectId: "project", localProjectId: local.id, sourceCachePath: cache, sourceRemote: "origin", presetIds: ["node:test"], dependencySetup: policy as RemoteDependencySetupPolicy | undefined, preparationTimeoutMs: 15_000 };

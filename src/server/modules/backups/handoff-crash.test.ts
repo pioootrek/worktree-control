@@ -12,6 +12,7 @@ import { findControllerRestoreRequest } from "@/server/restore-requests";
 import { AuthenticationService } from "@/server/modules/authentication";
 import { BackupOperations, backupPolicySchema, finishBackupHandoff, recoverBackupHandoff, type BackupOwner } from "./index";
 import { createAdminAccount } from "./fixtures/backup-accounts";
+import { addRegistration, holdsInstallationToken } from "../../../../tests/support/stored-state";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -21,11 +22,11 @@ async function fixture(owner: BackupOwner) {
   const policy = backupPolicySchema.parse({ directory: join(root, "copies"), uiActions: ["create", "restore"] });
   const source = new SqliteStateStore(database), auth = new AuthenticationService(source), oldToken = auth.generateToken("fixture").token;
   createAdminAccount(source, "alice");
-  source.addProject({ name: "Before", repositoryPath: root, port: 4440, executable: "node", args: [] });
+  addRegistration(source, { name: "Before", repositoryPath: root, port: 4440, executable: "node", args: [] });
   const operations = new BackupOperations(policy, { databasePath: database, attachmentDirectory: attachments, applicationVersion: "fixture", source, estimateBytes: () => source.backupEstimateBytes(), permitted: () => true, maintenance: () => false });
   const { backupId } = operations.create({ kind: "operator" }, "before"); await operations.drain(); await operations.close();
   const token = auth.rotateToken("fixture").token;
-  source.addProject({ name: "After", repositoryPath: join(root, "later"), port: 4441, executable: "node", args: [] }); source.close();
+  addRegistration(source, { name: "After", repositoryPath: join(root, "later"), port: 4441, executable: "node", args: [] }); source.close();
   // Only the live installation has this file: the attachments and the database must come from the same side.
   mkdirSync(attachments, { recursive: true, mode: 0o700 }); writeFileSync(join(attachments, "live-only"), "live", { mode: 0o600 });
   const input = { owner, mode: owner.kind === "installation" ? "token" : "better-auth", backupId };
@@ -60,11 +61,10 @@ async function nextStart(f: Fixture, outcome: "interrupted" | "failed" | "comple
     if (handoff) finishBackupHandoff(f.database, handoff, opened);
     expect(opened.listProjects().map(project => project.name).sort()).toEqual(names);
     expect(existsSync(join(f.attachments, "live-only"))).toBe(!completed);
-    const authentication = new AuthenticationService(opened);
-    if (completed) { expect(authentication.authenticateInstallation(f.token)).toBeNull(); expect(opened.getAuthenticationPolicy().mode).toBe("token"); }
-    else expect(authentication.authenticateInstallation(f.token)).not.toBeNull();
-    expect(authentication.authenticateInstallation(f.oldToken)).toBeNull();
-    opened.addProject({ name: "Later", repositoryPath: join(f.root, "post"), port: 4442, executable: "node", args: [] });
+    if (completed) { expect(holdsInstallationToken(opened, f.token)).toBe(false); expect(opened.getAuthenticationPolicy().mode).toBe("token"); }
+    else expect(holdsInstallationToken(opened, f.token)).toBe(true);
+    expect(holdsInstallationToken(opened, f.oldToken)).toBe(false);
+    addRegistration(opened, { name: "Later", repositoryPath: join(f.root, "post"), port: 4442, executable: "node", args: [] });
   } finally { opened.close(); }
   const state = completed ? "verified" : outcome;
   expect(findControllerRestoreRequest(f.database, () => true)?.state).toBe(state);

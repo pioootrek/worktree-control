@@ -9,6 +9,7 @@ import { TestJobManager } from "@/server/test-job-manager";
 import type { ProofFaultInjection } from "../src/index";
 import { readCommitted } from "./fixture";
 import { cleanupStrictRoots, closeStrictProof, pauseProvisioning, pauseThenExpire, sleep, strictProof } from "./strict-fixture";
+import { addRegistration } from "../../../tests/support/stored-state";
 
 afterEach(cleanupStrictRoots);
 describe("owning service shutdown with strict provider admission", () => {
@@ -17,7 +18,7 @@ describe("owning service shutdown with strict provider admission", () => {
     const logs = { ...nullLogWriter, finishTest: vi.fn(async () => undefined) };
     const jobs = await f.run(() => new TestJobManager(f.store, logs));
     const service = new ControlService(f.store, { list: async () => [] } as never, new ProcessManager(), undefined, undefined, undefined, undefined, undefined, jobs);
-    const project = await f.run(() => f.store.addProject({ name: "shutdown completion", repositoryPath: f.root, port: 3901, executable: "", args: [], launchPreset: "none" }));
+    const project = await f.run(() => addRegistration(f.store, { name: "shutdown completion", repositoryPath: f.root, port: 3901, executable: "", args: [], launchPreset: "none" }));
     const release = join(f.root, "release-child"), started = join(f.root, "child-started");
     const input = { projectId: project.id, actor: "local-user",
       worktree: { path: f.root, head: "a".repeat(40), shortHead: "aaaaaaa", branch: "main", detached: false, locked: false, prunable: false, dirty: false },

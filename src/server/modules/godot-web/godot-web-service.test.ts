@@ -14,6 +14,7 @@ import type { RuntimeSnapshot, TestSourceObservation, Worktree } from "@/shared/
 import { parseGodotWebConfig } from "@/shared/contracts/godot-web";
 import { ProjectLifecycle } from "../lifecycle";
 import { GODOT_WEB_ACTOR, GodotWebService } from "./godot-web-service";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 const cleanup: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await step(); });
@@ -49,7 +50,7 @@ function fixture(options: { delayMs?: number; queueLimit?: number; dropFinalized
     exporter: { kind: "command", command: ["node", "export.mjs"], outputDirectory: "out" },
     watch: { paths: ["src"], debounceMs: 100 },
   });
-  const project = store.addProject({ name: "Game", repositoryPath: worktreePath, port: 3901, launchPreset: "godot-web", godotWeb, executable: "node", args: [] });
+  const project = addRegistration(store, { name: "Game", repositoryPath: worktreePath, port: 3901, launchPreset: "godot-web", godotWeb, executable: "node", args: [] });
   store.setTestQueueSettings({ limit: options.queueLimit ?? 1 });
   let runtime: RuntimeStatusSummary = { phase: "stopped", worktreePath: null, startedAt: null, failureCode: null, ownsProcess: false };
   const processes = {

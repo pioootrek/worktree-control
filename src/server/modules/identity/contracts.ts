@@ -1,6 +1,6 @@
 import type { KnowledgePermission, KnowledgeRoleBinding } from "@/shared/contracts/authorization";
 import type { KnowledgeProject } from "@/shared/contracts/knowledge";
-import type { RuntimeAccessEntry, RuntimeAction, RuntimeCredentialScope, RuntimeDelegation } from "@/shared/contracts/runtime-access";
+import type { RuntimeAction, RuntimeCredentialScope, RuntimeDelegation } from "@/shared/contracts/runtime-access";
 import type { OperatorPrincipalKind, OperatorProvenanceMethod } from "@/shared/contracts/operator-provenance";
 export {
   OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND, OPERATOR_PROVENANCE_METHODS,
@@ -101,39 +101,6 @@ export interface HumanRuntimeAuthority extends ProviderRuntimeSession {
   readonly membershipRevision: number;
   readonly permissions: readonly RuntimeAction[];
 }
-/** Synchronous current-state checks on the admitted connection; never borrows the provider. */
-export interface ProviderSessionAuthority {
-  isCurrentProviderSession(actor: ProviderSessionActor, now: string): boolean;
-  resolveRuntimeSession?(actor: ProviderSessionActor, now: string): ProviderRuntimeSession | null;
-  captureRuntimeSession?(actor: ProviderSessionActor, now: string): RetainedProviderSession | null;
-  validateRetainedRuntimeSession?(reference: RetainedProviderSession, now: string): boolean;
-}
-
-export type ControllerAuthentication =
-  | { kind: "legacy" }
-  | { kind: "installation"; actor: CredentialAuthenticatedPrincipal }
-  | { kind: "principal"; actor: CredentialAuthenticatedPrincipal };
-
-/** The installation-wide authentication modes, as the installation authority reports them. */
-export type InstallationAuthenticationMode = "legacy" | "open" | "token" | "better-auth";
-
-/** Confirms that an installation actor still matches the active authentication policy. */
-export interface InstallationAuthority {
-  isCurrentInstallationActor(actor: AuthenticatedPrincipal): boolean;
-  permitsCredential?(actor: AuthenticatedPrincipal): boolean;
-  /**
-   * The mode credentials are verified under: the immutable boot mode of a
-   * controller, or the persisted mode of an offline invocation under the
-   * controller lock. Never a request header, a label or another per-request
-   * value. In `token` mode an agent token authenticates only with the
-   * domain-separated synthetic verifier (OPEN-19, see
-   * `IdentityService.authenticateBearer`). An authority that reports no mode
-   * (the historical test authorities; no production authority) keeps the
-   * verifier every release stored.
-   */
-  mode?(): InstallationAuthenticationMode;
-}
-
 export type { KnowledgePermission } from "@/shared/contracts/authorization";
 
 export type { KnowledgeProject } from "@/shared/contracts/knowledge";
@@ -142,16 +109,6 @@ export interface KnowledgeProjectGrant {
   projectId: string;
   permissions: KnowledgePermission[];
   revokedAt: string | null;
-}
-
-export interface AuthenticatedIdentity {
-  principal: Principal;
-  /** Null for installation authority and provider sessions; neither has a stored A2 credential. */
-  credential: PrincipalCredential | null;
-  knowledgeGrants: Array<Pick<KnowledgeProjectGrant, "projectId" | "permissions">>;
-  /** Current effective scope for scoped agents and provider-session humans. */
-  runtimeAccess?: RuntimeAccessEntry[];
-  installationAuthority?: true;
 }
 
 export interface KnowledgeProjectRuntimeLink {

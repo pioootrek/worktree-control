@@ -17,6 +17,7 @@ import { CLAIM_INSTANT_MAX_MS } from "@/shared/contracts/claims";
 import { ProjectLifecycle } from "@/server/modules/lifecycle";
 import { claimAuditActor, claimOperations, claimSlotResolution } from "./claims";
 import { registrationHold } from "./runtime-lifecycle";
+import { addRegistration, humanAccounts } from "../../../tests/support/stored-state";
 
 /**
  * D3-4a composition: the unmounted claim adapter (`./claims`) over a real
@@ -107,7 +108,7 @@ function installation(options: {
   /** A registration under `parent`, as the mapping acts stamp it, with its discovered worktrees. */
   const registration = (name: string, parent: string) => {
     const repositoryPath = `/code/${name}`;
-    const id = store.addProject({ name, repositoryPath, port: ports++, executable: "node", args: [] }).id;
+    const id = addRegistration(store, { name, repositoryPath, port: ports++, executable: "node", args: [] }).id;
     database.transaction(() => {
       database.prepare("UPDATE project_mapping_clock SET value=value+1 WHERE singleton=1").run();
       database.prepare("UPDATE projects SET parent_project_id=?,mapping_version=(SELECT value FROM project_mapping_clock WHERE singleton=1) WHERE id=?").run(parent, id);
@@ -119,14 +120,14 @@ function installation(options: {
 
   let credentials = 0;
   const human = (accountId: string): Principal => {
-    store.humanAccounts().createHumanPrincipal({ id: accountId, kind: "human", status: "active" }, "fixture");
+    humanAccounts(store).createHumanPrincipal({ id: accountId, kind: "human", status: "active" }, "fixture");
     const credentialId = `provider-${++credentials}`, secret = `cookie-${credentials}`;
     const session = credentialSession(randomUUID(), "provider_session", credentialId);
     world.verifier.register(secret, "provider_session", credentialId, { kind: "human", accountId: A(accountId) }, { evidence: { authenticatedAt: clock.now - 1_000 }, session });
     return { accountId, path: "provider_session", credentialId, session, secret };
   };
   const agent = (accountId: string): Principal => {
-    store.saveRemotePrincipal({ id: accountId, kind: "agent", status: "active" }, "fixture");
+    store.savePrincipal({ id: accountId, kind: "agent", status: "active" }, "fixture");
     const credentialId = randomUUID(), secret = `token-${++credentials}`;
     const session = credentialSession(randomUUID(), "agent_token", credentialId);
     world.verifier.register(secret, "agent_token", credentialId, { kind: "agent", accountId: A(accountId) }, { session });
@@ -510,31 +511,21 @@ describe("claims over the real store", () => {
     expect(world.slotRow(regA.id)).toMatchObject({ claim_id: null });
   });
 
-  it("refuses every retired legacy issuer with nothing written, and a session acquisition succeeds (cutover)", async () => {
+  it("refuses the retired provider-bound lease with nothing written, and a session acquisition succeeds (cutover)", async () => {
     const world = installation();
     const { alice, regA, store } = world;
-    // The three legacy writers of the cutover: the human lock, the agent lease and the provider-bound human runtime lease.
-    // Rows a pre-upgrade database still holds are the store's cutover migration's, covered with the store.
+    // The one legacy writer the store still has. Rows a pre-upgrade database still holds are the store's cutover migration's, covered with the store.
     const authority = {
       principalId: "alice", sessionKey: "1".repeat(64), evidenceKey: "2".repeat(64), generation: 1,
       deadline: new Date(Date.now() + 86_400_000).toISOString(), membershipRevision: 1, permissions: ["projects:read"] as const,
     };
-    const issuers: Array<{ name: string; issue: () => unknown }> = [
-      { name: "human-lock", issue: () => store.acquireReservation({ projectId: regA.id, worktreePath: regA.main, kind: "human", owner: "legacy-human" }) },
-      { name: "agent-lease", issue: () => store.acquireReservation({ projectId: regA.id, worktreePath: regA.main, kind: "agent", owner: "legacy-agent", ttlSeconds: 60,
-        maximumLifetimeSeconds: 120, leaseTokenHash: "b".repeat(64), idempotencyKey: "legacy-key" }) },
-      { name: "provider-bound-lease", issue: () => store.humanRuntime().claim(authority,
-        { projectId: regA.id, worktreePath: regA.main, reason: "fixture", key: "provider-key", fingerprint: "3".repeat(64), ttlSeconds: 600 }) },
-    ];
-    for (const { name, issue } of issuers) {
-      await world.writesNothing([regA.id], async () => { expect(issue, name).toThrow(); });
-    }
+    const issue = () => store.humanRuntime().claim(authority,
+      { projectId: regA.id, worktreePath: regA.main, reason: "fixture", key: "provider-key", fingerprint: "3".repeat(64), ttlSeconds: 600 });
+    await world.writesNothing([regA.id], async () => { expect(issue).toThrow(); });
     const claimId = await acquire(world, world.as(alice), regA, {}, "k-after-cutover");
     expect(world.slotRow(regA.id)).toMatchObject({ claim_id: claimId, holder_session_id: alice.session.id });
-    // With a live session claim every retired issuer still refuses and the claim stays as it was.
-    for (const { name, issue } of issuers) {
-      await world.writesNothing([regA.id], async () => { expect(issue, name).toThrow(); });
-    }
+    // With a live session claim it still refuses and the claim stays as it was.
+    await world.writesNothing([regA.id], async () => { expect(issue).toThrow(); });
     expect(world.slotRow(regA.id)).toMatchObject({ claim_id: claimId });
   });
 

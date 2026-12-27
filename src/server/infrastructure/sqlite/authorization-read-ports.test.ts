@@ -14,6 +14,7 @@ import { upgradeFixture } from "./fixtures/protected-security";
 import { openStoreAt49 } from "./fixtures/released-schema";
 import { PROJECT_LIST_LIMIT } from "./project-directory-queries";
 import { SqliteStateStore } from "./sqlite-state-store";
+import { addRegistration, humanAccounts } from "../../../../tests/support/stored-state";
 
 const AT = "2026-11-18T00:00:00.000Z";
 /** The trusted operator as the account.disable writer's stored author, with the provenance `local_lock` that `account disable` records offline. A synthetic label, not a live authorization. */
@@ -143,7 +144,7 @@ describe("store authorization read ports under strict admission", () => {
     await f.store.admission.run(() => {
       f.project("project-a"); f.project("project-b", "archived");
       for (const kind of ["agent", "worker"] as const) f.store.savePrincipal({ id: kind, kind, status: "active" }, "fixture");
-      for (const id of ["admin", "human"]) f.store.humanAccounts().createHumanPrincipal({ id, kind: "human", status: "active" }, "fixture");
+      for (const id of ["admin", "human"]) humanAccounts(f.store).createHumanPrincipal({ id, kind: "human", status: "active" }, "fixture");
       f.grant("admin", "admin", null); f.grant("human", "reader", "project-b"); f.grant("human", "operator", "project-a");
       // The current installation admin is a human account; no owner principal can be written at this schema.
       expect(f.grants.accountGrants("admin")).toEqual({ kind: "human", status: "active", grants: [{ role: "admin", scopeKind: "installation", projectId: null }] });
@@ -189,7 +190,7 @@ describe("store authorization read ports under strict admission", () => {
     const f = fixture();
     await f.store.admission.run(() => {
       f.project("project-b", "archived"); f.project("project-a");
-      const registration = f.store.addProject({ name: "Registration", repositoryPath: "/fixture/repo", port: 5432, executable: "node", args: [] });
+      const registration = addRegistration(f.store, { name: "Registration", repositoryPath: "/fixture/repo", port: 5432, executable: "node", args: [] });
       const row = f.directory.registration(registration.id)!;
       expect(row.id).toBe(registration.id); expect(row.projectId).toBeNull();
       expect(row.incarnation).toBeGreaterThan(0); expect(row.mappingVersion).toBeGreaterThanOrEqual(row.incarnation);

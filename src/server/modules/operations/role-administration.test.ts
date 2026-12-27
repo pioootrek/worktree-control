@@ -385,7 +385,7 @@ describe("role.grant and role.revoke", () => {
 
   it("refuses an unknown ID or a principal that is no account as not_found before the commit point", async () => {
     const { f, run, unix, revision } = await world();
-    await f.admitted(() => { f.store.saveRemotePrincipal({ id: "worker-1", kind: "worker", status: "active" }, "fixture"); });
+    await f.admitted(() => { f.store.savePrincipal({ id: "worker-1", kind: "worker", status: "active" }, "fixture"); });
     const operator = await unix();
     for (const accountId of ["nobody", "worker-1", "installation", "operator"]) {
       for (const id of MUTATIONS) {

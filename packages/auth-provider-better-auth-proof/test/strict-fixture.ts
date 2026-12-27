@@ -5,7 +5,6 @@ import { vi } from "vitest";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import type { ExclusiveConnectionOptions } from "@/server/infrastructure/sqlite/exclusive-connection";
 import type { ProviderFactorOptions } from "@/server/modules/authentication";
-import { IdentityService } from "@/server/modules/identity";
 import type { ProofFaultInjection } from "../src/index";
 import { loadProof, HUMAN_EMAIL, HUMAN_PASSWORD, type SESSION_POLICY } from "./fixture";
 import { seedHuman } from "./account-seeds";
@@ -18,17 +17,16 @@ export function gate() {
   return { open, opened };
 }
 export const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-export async function strictProof(faults: ProofFaultInjection = {}, options: ExclusiveConnectionOptions = {}, identityClock?: () => string, factors?: ProviderFactorOptions, unreleasedSessions?: number, sessionPolicy?: typeof SESSION_POLICY) {
+export async function strictProof(faults: ProofFaultInjection = {}, options: ExclusiveConnectionOptions = {}, factors?: ProviderFactorOptions, unreleasedSessions?: number, sessionPolicy?: typeof SESSION_POLICY) {
   const root = mkdtempSync(join(tmpdir(), "auth-provider-admission-")); roots.push(root);
   const path = join(root, "state.sqlite3");
   const store = new SqliteStateStore(path, undefined, options);
-  const identity = new IdentityService(store, identityClock, undefined, undefined, undefined, store);
   // A synthetic human account (account.create writer): no owner, credential, grant or enrollment.
   const human = { principalId: seedHuman(store) };
   store.requireAdmission();
   const run = <T>(operation: () => T | Promise<T>) => store.admission.run(operation);
   const { runtime, evidence } = await loadProof(store, faults, undefined, factors, unreleasedSessions, sessionPolicy);
-  return { root, path, store, identity, human, runtime, evidence, run };
+  return { root, path, store, human, runtime, evidence, run };
 }
 export type StrictProof = Awaited<ReturnType<typeof strictProof>>;
 /** Holds a real Better Auth transaction after its first write. Always release in finally. */

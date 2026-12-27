@@ -59,7 +59,7 @@ function fixture(options: FixtureOptions = {}) {
     status: () => null,
   };
   const service = new ControlService(store as never, git as never, processes as never, logs, undefined, undefined, undefined, undefined,
-    tests as never, undefined, undefined, undefined, undefined, godotWeb as never);
+    tests as never, undefined, undefined, undefined, godotWeb as never);
   const detached = () => controller.mock.calls.filter(([event]) => event === "registration.detached").map(([, details]) => details);
   return { service, store, processes, phase, logs, controller, tests: tests as Record<string, ReturnType<typeof vi.fn>> | undefined,
     godotWeb: godotWeb as Record<string, ReturnType<typeof vi.fn>> | undefined, events, detached };

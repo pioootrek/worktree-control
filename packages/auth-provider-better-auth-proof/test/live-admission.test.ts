@@ -14,6 +14,7 @@ import { PRESET, REGISTRATION, runtimeFixture } from "./runtime-operations-fixtu
 import { cleanupStrictRoots, gate, pauseProvisioning, pauseThenExpire, sleep, strictProof } from "./strict-fixture";
 import { revokeSeededToken, seedAgentWithToken, seedKnowledgeProject, seedProjectRole } from "./account-seeds";
 import { agentEventStream } from "./event-stream-proof";
+import { addRegistration } from "../../../tests/support/stored-state";
 
 /**
  * Live coexistence of the real pinned provider with admitted controller work on
@@ -43,7 +44,7 @@ describe("live admission of controller work beside the real provider", () => {
     vi.spyOn(f.store, "saveTestRun").mockImplementation((run, key) => { saves.push(run.phase); return save(run, key); });
     let hold: ReturnType<typeof pauseProvisioning> | undefined;
     try {
-      const project = await f.run(() => f.store.addProject({ name: "Cancelled preflight", repositoryPath: f.root, port: 3883, executable: "node", args: [] }));
+      const project = await f.run(() => addRegistration(f.store, { name: "Cancelled preflight", repositoryPath: f.root, port: 3883, executable: "node", args: [] }));
       const marker = join(f.root, "should-not-spawn");
       const run = await f.run(() => tests.enqueue({ projectId: project.id, actor: "local-user", sourceObservation: source,
         worktree: { path: f.root, head: source.head, shortHead: "aaaaaaa", branch: "main", detached: false, locked: false, prunable: false, dirty: false },
@@ -72,13 +73,13 @@ describe("live admission of controller work beside the real provider", () => {
     const faults: ProofFaultInjection = {};
     const f = await strictProof(faults);
     try {
-      await f.run(() => f.store.addProject({ name: "earlier", repositoryPath: join(f.root, "earlier"), port: 3801, executable: "node", args: [] }));
+      await f.run(() => addRegistration(f.store, { name: "earlier", repositoryPath: join(f.root, "earlier"), port: 3801, executable: "node", args: [] }));
       for (const outcome of ["rollback", "commit"] as const) {
         const hold = pauseProvisioning(f, faults, outcome);
         await hold.paused;
         let executions = 0;
         const read = f.run(() => { executions++; return f.store.listProjects().map(project => project.name); });
-        const write = f.run(() => { executions++; return f.store.addProject({ name: `queued-${outcome}`, repositoryPath: join(f.root, outcome), port: outcome === "commit" ? 3803 : 3802, executable: "node", args: [] }).name; });
+        const write = f.run(() => { executions++; return addRegistration(f.store, { name: `queued-${outcome}`, repositoryPath: join(f.root, outcome), port: outcome === "commit" ? 3803 : 3802, executable: "node", args: [] }).name; });
         // Unadmitted controller SQL is refused outright instead of joining the provider transaction.
         expect(() => f.store.listProjects()).toThrow(expect.objectContaining({ code: "unadmitted" }));
         await sleep(30);
@@ -100,7 +101,7 @@ describe("live admission of controller work beside the real provider", () => {
     const f = await strictProof(faults);
     const tests = await f.run(() => new TestJobManager(f.store, nullLogWriter));
     try {
-      const project = await f.run(() => f.store.addProject({ name: "App", repositoryPath: f.root, port: 3811, executable: "node", args: [] }));
+      const project = await f.run(() => addRegistration(f.store, { name: "App", repositoryPath: f.root, port: 3811, executable: "node", args: [] }));
       const worktree = { path: f.root, head: "abcdef123456", shortHead: "abcdef1", branch: "main", detached: false, locked: false, prunable: false, dirty: false };
       const environment = { environment: {}, mode: "clean" as const, profile: "unit", inheritedServerProfile: null, variableNames: [] };
       const command = (script: string) => ({ preset: { id: "node:test", name: "test", adapter: "node" as const, timeoutMs: 10_000 }, executable: process.execPath, args: ["-e", script], cwd: f.root });
@@ -223,7 +224,7 @@ describe("live admission of controller work beside the real provider", () => {
   it("waits for a queued backup and the held provider before closing, and keeps ownership until then", async () => {
     const faults: ProofFaultInjection = {};
     const f = await strictProof(faults);
-    await f.run(() => f.store.addProject({ name: "backed-up", repositoryPath: join(f.root, "b"), port: 3831, executable: "node", args: [] }));
+    await f.run(() => addRegistration(f.store, { name: "backed-up", repositoryPath: join(f.root, "b"), port: 3831, executable: "node", args: [] }));
     const hold = pauseProvisioning(f, faults, "rollback");
     await hold.paused;
     const backup = f.run(() => ({ pending: f.store.backup(join(f.root, "copy.sqlite3")) })).then(({ pending }) => pending);

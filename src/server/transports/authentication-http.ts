@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { AuthenticationRequestBudget, type AuthenticationRequestSlot } from "../bootstrap/authentication-request-budget";
 import { isIP } from "node:net";
 import { containsProviderCookie, browserChangePasswordSchema, browserFactorSchemas, browserSignInSchema, browserSignOutSchema, browserTotpEnableSchema, browserTotpVerifySchema, type BrowserAuthenticationStatus } from "@/shared/contracts/authentication";
-import { IdentityError, type ProviderSessionActor } from "@/server/modules/identity";
+import type { ProviderSessionActor } from "@/server/modules/identity";
 import { admitWithRetry, databaseFailure, type DatabaseAdmission } from "@/server/database-admission";
 import { AuthenticationProviderError, BROWSER_OPERATIONS, browserOperationRequires, type AuthenticationProviderRuntime, type BrowserOperation, type BrowserRelease } from "@/server/modules/authentication";
 import {
@@ -262,7 +262,6 @@ function failure(error: unknown): { status: number; code: string; committed?: bo
       default: return { status: 500, code: "authentication_failed" };
     }
   }
-  if (error instanceof IdentityError && error.code === "invalid_credential") return { status: 401, code: "invalid_credential" };
   return { status: 500, code: "authentication_failed" };
 }
 

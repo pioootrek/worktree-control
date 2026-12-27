@@ -8,10 +8,11 @@ import { createControllerBackup, restoreControllerBackup } from "@/server/contro
 import { SqliteStateStore, SUPPORTED_SCHEMA_VERSION } from "@/server/infrastructure/sqlite";
 import { maintainSecurityFence } from "@/server/bootstrap/security-maintenance";
 import { resolveAppPaths } from "@/server/paths";
-import { AuthenticationProviderError, AuthenticationService, resolveControllerAuthentication } from "@/server/modules/authentication";
+import { AuthenticationProviderError, AuthenticationService } from "@/server/modules/authentication";
 import type { ProofFaultInjection } from "../src/index";
-import { seedAgent, seedAgentWithToken, seedKnowledgeProject, seedToken, seedWorker } from "./account-seeds";
+import { seedAgent, seedAgentWithToken, seedKnowledgeProject } from "./account-seeds";
 import { cleanupRoots, Client, count, loadProof, ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD, proofFixture, readCommitted, SESSION_POLICY, storeFixture } from "./fixture";
+import { addRegistration } from "../../../tests/support/stored-state";
 
 afterEach(() => { vi.useRealTimers(); cleanupRoots(); });
 
@@ -47,12 +48,6 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
       expect(f.runtime.readiness).toEqual({ providerId: "better-auth", implementationVersion: "0.0.0-proof.5", library: { name: "better-auth", version: "1.7.14" }, schema: "verified", localFactorReset: "v1", localAdministration: "v1" });
       const authentication = new AuthenticationService(f.store);
       expect(() => authentication.setMode("better-auth", "test")).toThrow(expect.objectContaining({ code: "auth_provider_unavailable" }));
-      // A valid stored legacy bearer that is not an agent token never authenticates in better-auth.
-      const worker = seedToken(f.store, seedWorker(f.store), "worker_token");
-      expect(resolveControllerAuthentication(
-        { authentication: { mode: () => "better-auth", authenticateInstallation: () => null, anonymousInstallation: () => null }, identity: f.identity },
-        { bearer: worker.token, legacySecretValid: () => true },
-      )).toBeNull();
       expect(count(f.path, "authentication_provider_subjects")).toBe(0);
     } finally { await f.runtime.dispose(); f.store.close(); }
   });
@@ -72,7 +67,7 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
       expect(probe().disposed).toBe(1);
       // The real library rejects storage that lacks a column its configuration expects.
       expect(await errorCode(() => loadProof(f.store, { expectUnmigratedColumn: true }))).toBe("provider_unavailable");
-      f.store.addProject({ name: "core-after-failures", repositoryPath: join(f.root, "p"), port: 3701, executable: "node", args: [] });
+      addRegistration(f.store, { name: "core-after-failures", repositoryPath: join(f.root, "p"), port: 3701, executable: "node", args: [] });
       expect(f.store.listProjects()).toHaveLength(1);
     } finally { f.store.close(); }
   });
@@ -120,7 +115,7 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
       expect(() => probe.statements[0]!.all([])).toThrow(/closed|finished/);
       expect(await errorCode(() => loadProof(f.store))).toBe("provider_unavailable");
       expect(await errorCode(() => f.store.authenticationProviderStorage().borrow(async () => undefined))).toBe("provider_closed");
-      f.store.addProject({ name: "core-still-usable", repositoryPath: join(f.root, "p"), port: 3702, executable: "node", args: [] });
+      addRegistration(f.store, { name: "core-still-usable", repositoryPath: join(f.root, "p"), port: 3702, executable: "node", args: [] });
       expect(existsSync(`${f.path}.owner.lock`)).toBe(true);
     } finally { f.store.close(); }
   });
@@ -358,7 +353,7 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
     const faults: ProofFaultInjection = {};
     const f = await provisioned(faults);
     try {
-      const seeded = seedAgentWithToken(f.store, "worker"), agent = { id: seeded.agentId }, agentToken = seeded.token;
+      const machine = f.store.getCredentialForAuthentication(seedAgentWithToken(f.store, "worker").credential.id);
       const client = new Client(f.runtime);
       await client.signIn();
       faults.beforeRecoveryCommit = async () => { throw new Error("recovery failure"); };
@@ -375,7 +370,8 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
         { kind: "subject", providerId: "better-auth", subject: f.subject },
         { kind: "session", providerId: "better-auth", sessionId: expect.any(String), subject: f.subject },
       ]);
-      expect(f.identity.authenticateBearer(agentToken).principalId).toBe(agent.id);
+      expect(machine).toMatchObject({ status: "active", revokedAt: null });
+      expect(f.store.getCredentialForAuthentication(machine!.id)).toEqual(machine);
       expect(f.store.getPrincipal(f.human.principalId)).toEqual({ id: f.human.principalId, kind: "human", status: "active" });
       const unlinked = storeFixture();
       const other = await loadProof(unlinked.store);
@@ -481,7 +477,7 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
     const faults: ProofFaultInjection = {};
     const f = await proofFixture(faults);
     try {
-      const earlier = f.store.addProject({ name: "earlier", repositoryPath: join(f.root, "earlier"), port: 3711, executable: "node", args: [] });
+      const earlier = addRegistration(f.store, { name: "earlier", repositoryPath: join(f.root, "earlier"), port: 3711, executable: "node", args: [] });
       const machine = seedAgentWithToken(f.store, "competing core work");
       const prepared = (f.store as unknown as { database: { prepare(sql: string): { get(): unknown } } }).database.prepare("SELECT count(*) n FROM projects");
       const paused = gate(), resume = gate();
@@ -491,12 +487,12 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
       await paused.opened;
       const attempts = {
         read: (() => { try { f.store.listProjects(); } catch (error) { return (error as { code?: string }).code; } })(),
-        write: (() => { try { f.store.addProject({ name: "competing", repositoryPath: join(f.root, "c"), port: 3712, executable: "node", args: [] }); } catch (error) { return (error as { code?: string }).code; } })(),
+        write: (() => { try { addRegistration(f.store, { name: "competing", repositoryPath: join(f.root, "c"), port: 3712, executable: "node", args: [] }); } catch (error) { return (error as { code?: string }).code; } })(),
         prepared: (() => { try { prepared.get(); } catch (error) { return (error as { code?: string }).code; } })(),
-        identity: (() => { try { f.identity.authenticateBearer(machine.token); } catch (error) { return (error as { code?: string }).code; } })(),
+        credential: (() => { try { f.store.getCredentialForAuthentication(machine.credential.id); } catch (error) { return (error as { code?: string }).code; } })(),
         backup: await errorCode(() => createControllerBackup(f.store, join(f.root, "blocked"), { applicationVersion: "test", attachmentDirectory: join(f.root, "attachments") })),
       };
-      expect(attempts).toEqual({ read: "busy", write: "busy", prepared: "busy", identity: "busy", backup: "busy" });
+      expect(attempts).toEqual({ read: "busy", write: "busy", prepared: "busy", credential: "busy", backup: "busy" });
       resume.open();
       expect(await pending).toMatchObject({ code: "provider_failed" });
       expect(count(f.path, "authentication_ba_user")).toBe(0);
@@ -542,7 +538,7 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
       await disposal;
       await f.runtime.dispose();
       expect(existsSync(`${f.path}.owner.lock`)).toBe(true);
-      f.store.addProject({ name: "after-disposal", repositoryPath: join(f.root, "after"), port: 3721, executable: "node", args: [] });
+      addRegistration(f.store, { name: "after-disposal", repositoryPath: join(f.root, "after"), port: 3721, executable: "node", args: [] });
       const exported = JSON.stringify(f.store.exportKnowledgeProject(knowledge.id));
       for (const secret of ["authentication_ba", HUMAN_EMAIL, f.subject]) expect(exported).not.toContain(secret);
       await createControllerBackup(f.store, backup, { applicationVersion: "test", attachmentDirectory: join(f.root, "attachments") });

@@ -11,11 +11,6 @@ export {
   parseAuthenticationCommand,
   type AuthenticationCommand,
 } from "./authentication-commands";
-export {
-  resolveControllerAuthentication,
-  type ControllerAuthenticationDependencies,
-  type ControllerCredentials,
-} from "./controller-authentication";
 export { INSTALLATION_PRINCIPAL_ID } from "./contracts";
 export type {
   AuthenticationMode,

@@ -16,6 +16,7 @@ import { projectRegistrationFixture } from "./project-registration-fixture";
 import { SqliteStateStore } from "./sqlite-store";
 import type { ProjectTestCommandResolver } from "./test-command";
 import { TestJobManager } from "./test-job-manager";
+import { addRegistration } from "../../tests/support/stored-state";
 
 const directories: string[] = [];
 
@@ -34,7 +35,7 @@ function fixture(count = 3, onStart: (project: Project) => Promise<void> = async
   const directory = mkdtempSync(join(tmpdir(), "worktree-control-capacity-"));
   directories.push(directory);
   const store = new SqliteStateStore(join(directory, "state.sqlite3"));
-  const projects = Array.from({ length: count }, (_, index) => store.addProject({
+  const projects = Array.from({ length: count }, (_, index) => addRegistration(store, {
     name: `Project ${index + 1}`,
     repositoryPath: `/code/project-${index + 1}`,
     port: 3300 + index,

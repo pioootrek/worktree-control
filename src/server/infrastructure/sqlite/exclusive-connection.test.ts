@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createControllerBackup } from "@/server/controller-backup";
 import { ExclusiveConnectionError, type ExclusiveConnectionOptions } from "./exclusive-connection";
 import { SqliteStateStore } from "./sqlite-state-store";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 const roots: string[] = [];
 const stores: SqliteStateStore[] = [];
@@ -23,7 +24,7 @@ function fixture(options?: ExclusiveConnectionOptions) {
   const store = new SqliteStateStore(path, undefined, options); stores.push(store);
   const storage = store.authenticationProviderStorage();
   const core = (store as unknown as { database: Database.Database }).database;
-  const project = (name: string, port: number) => store.addProject({ name, repositoryPath: join(root, name), port, executable: "node", args: ["dev"] });
+  const project = (name: string, port: number) => addRegistration(store, { name, repositoryPath: join(root, name), port, executable: "node", args: ["dev"] });
   return { root, path, store, storage, core, project };
 }
 const committed = <T>(path: string, read: (db: Database.Database) => T) => {

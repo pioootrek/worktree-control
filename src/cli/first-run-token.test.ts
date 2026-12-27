@@ -5,9 +5,9 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { holdsInstallationToken } from "../../tests/support/stored-state";
 import { acquireControllerLock } from "../server/controller-lock";
 import { FileLogWriter } from "../server/log-writer";
 import { writeRecord } from "../server/modules/backups/records";
@@ -75,7 +75,7 @@ describe("first-run installation token", () => {
   it("issues the token once on an interactive terminal through the auth token generate path", () => {
     const appPaths = paths();
     const tty = terminal(true);
-    const token = withStore(appPaths.databasePath, (authentication) => {
+    const token = withStore(appPaths.databasePath, (authentication, store) => {
       expect(authentication.status()).toEqual({ mode: "token", activeMode: "token", configuredMode: "token", restartRequired: false, token: null, generation: 0 });
       expect(bootstrapInstallationToken(authentication, { terminal: tty, locale: "en" })).toBe(true);
       expect(tty.output).toHaveLength(1);
@@ -83,9 +83,9 @@ describe("first-run installation token", () => {
       expect(printed).toHaveLength(1);
       expect(tty.output[0]).toContain("Save it in a password manager now; it is not shown again");
       expect(tty.output[0]).toContain("auth token rotate");
-      // The controller can now pass its startup policy and authenticate with the printed token.
+      // The controller can now pass its startup policy and holds the printed token.
       expect(authentication.assertStartupPolicy()).toMatchObject({ mode: "token", generation: 1 });
-      expect(authentication.authenticateInstallation(printed[0]!)).toMatchObject({ authenticationMethod: "installation_token" });
+      expect(holdsInstallationToken(store, printed[0]!)).toBe(true);
 
       expect(bootstrapInstallationToken(authentication, { terminal: tty, locale: "en" })).toBe(false);
       expect(tty.output).toHaveLength(1);

@@ -12,6 +12,7 @@ import { changeAdmin, createAdminAccount, createHumanAccount, disableAccount } f
 import { backupOwnerPermitted } from "@/server/bootstrap/backups";
 import { ownerKey, ownsRecord, type BackupOwner } from "./backup-owner";
 import { evaluateBackupMonitor, parseBackupMonitorOptions } from "@/cli/backup-monitor";
+import { installationActor } from "../../../../tests/support/stored-state";
 
 vi.mock("node:fs", async importOriginal => {
   const actual = await importOriginal<typeof import("node:fs")>();
@@ -26,7 +27,7 @@ function fixture(options: Record<string, unknown> = {}) {
   const root = mkdtempSync(join(tmpdir(), "backup-operations-"));
   const store = new SqliteStateStore(join(root, "state.sqlite3"));
   const authentication = new AuthenticationService(store); const token = authentication.generateToken("fixture").token;
-  const actor = authentication.authenticateInstallation(token)!;
+  const actor = installationActor(store);
   let now = Date.parse("2026-10-01T00:00:00Z"), maintenance = false, mode = "token";
   const policy = backupPolicySchema.parse({ directory: join(root, "copies"), uiActions: ["create", "restore"], ...options });
   const deps = { databasePath: join(root, "state.sqlite3"), attachmentDirectory: join(root, "attachments"), applicationVersion: "fixture", source: store, estimateBytes: () => store.backupEstimateBytes(), permitted: backupOwnerPermitted(store, () => mode), maintenance: () => maintenance, clock: () => now };

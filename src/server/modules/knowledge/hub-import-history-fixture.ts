@@ -1,4 +1,4 @@
-import type { AuthenticatedPrincipal, IdentityService } from "@/server/modules/identity";
+import type { AuthenticatedPrincipal } from "@/server/modules/identity";
 import {
   runHubImportAsAuthor,
   type ExecuteHubImportInput,
@@ -9,13 +9,12 @@ import {
 } from "./hub-import-execution";
 
 /**
- * Test-only: the credential-based Hub import entry point the released builds
- * shipped before schema 56, for suites that need batches of earlier authors
- * and methods (an installation or legacy principal with `token`, `open` or
- * another credential method) as migration, resume, replay and denial
- * evidence. It checks `identity.requireOwnerSession(actor)`, then runs the
- * production coordinator with the actor's principal and method as the author.
- * It takes no controller lock and checks none.
+ * Test-only: writes the Hub import batches the released builds left before
+ * schema 56, for suites that need earlier authors and methods (an
+ * installation or legacy principal with `token`, `open` or another credential
+ * method) as migration, resume and replay evidence. It runs the production
+ * coordinator with the actor's principal and method as the author and decides
+ * nothing about the actor. It takes no controller lock and checks none.
  *
  * Production code imports neither this file nor the coordinator directly: the
  * CLI and every composition use `executeLocalHubImport` from the module index,
@@ -25,13 +24,11 @@ import {
  */
 export function executeHubImport(
   store: HubImportExecutionStore,
-  identity: Pick<IdentityService, "requireOwnerSession">,
   actor: AuthenticatedPrincipal,
   input: ExecuteHubImportInput,
   clock?: () => string,
   verifyPlan?: VerifyHubImportPlan,
   readSourceFile?: ReadHubImportSourceFile,
 ): HubImportBatch {
-  identity.requireOwnerSession(actor);
   return runHubImportAsAuthor(store, { principalId: actor.principalId, authenticationMethod: actor.authenticationMethod }, input, clock, verifyPlan, readSourceFile);
 }

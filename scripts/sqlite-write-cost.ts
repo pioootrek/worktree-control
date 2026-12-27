@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { strict as assert } from "node:assert";
 import { OwnedSqliteDatabase, SqliteStateStore } from "../src/server/infrastructure/sqlite";
+import { addRegistration } from "../tests/support/stored-state";
 
 function measureWriteCost(): void {
   const results: Array<{ mode: string; operation: string; n: number; p50Ms: number; p95Ms: number; totalMs: number }> = [];
@@ -21,7 +22,7 @@ function measureWriteCost(): void {
         const samples: number[] = [];
         for(let i=0;i<220;i++) {
           const start=performance.now();
-          if(operation==="project registration") store.addProject({name:`Project ${i}`, repositoryPath:join(root,`repo-${i}`), port:30000+i, executable:"pnpm", args:["dev"]});
+          if(operation==="project registration") addRegistration(store, {name:`Project ${i}`, repositoryPath:join(root,`repo-${i}`), port:30000+i, executable:"pnpm", args:["dev"]});
           else store.saveAuthenticationPolicy({mode:"token",token:null,generation:i},"benchmark","isolated");
           if(i>=20) samples.push(performance.now()-start);
         }

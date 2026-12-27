@@ -16,6 +16,7 @@ import { applyRegistryMigration } from "./infrastructure/sqlite/migration-regist
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "./unmanaged-sqlite-fixture";
 import { ANONYMOUS_INSTALLATION_CREDENTIAL_ID, COORDINATION_SESSION_COLUMNS, COORDINATION_SESSION_LIMITS } from "./infrastructure/sqlite/coordination-session-migration";
 import { AuthenticationService } from "./modules/authentication";
+import { addRegistration } from "../../tests/support/stored-state";
 
 const cleanups: Array<() => void> = []; afterEach(() => cleanups.splice(0).reverse().forEach(fn => fn()));
 function root() { const value=mkdtempSync(join(tmpdir(),"controller-backup-")); cleanups.push(()=>rmSync(value,{recursive:true,force:true})); return value; }
@@ -24,7 +25,7 @@ async function interruptedRestoreFixture(committed: boolean) {
   const directory = root(), backupPath = join(directory, "backup"), databasePath = join(directory, "restored.sqlite3");
   const source = new SqliteStateStore(join(directory, "source.sqlite3"));
   try {
-    source.addProject({name:"Recovered",repositoryPath:join(directory,"repo"),port:3456,executable:"pnpm",args:["dev"]});
+    addRegistration(source, {name:"Recovered",repositoryPath:join(directory,"repo"),port:3456,executable:"pnpm",args:["dev"]});
     await createControllerBackup(source, backupPath, {applicationVersion:"test",attachmentDirectory:join(directory,"source-attachments")});
   } finally { source.close(); }
   const interrupted = new OwnedSqliteDatabase(databasePath, true);
@@ -71,11 +72,11 @@ describe("controller backup", () => {
 
   it("creates a verified SQLite snapshot and restores it only after validating the manifest", async () => {
     const directory=root(), databasePath=join(directory,"state.sqlite3"), backupPath=join(directory,"backup");
-    const store=new SqliteStateStore(databasePath); store.addProject({name:"Before",repositoryPath:join(directory,"repo"),port:3456,executable:"pnpm",args:["dev"]});
+    const store=new SqliteStateStore(databasePath); addRegistration(store, {name:"Before",repositoryPath:join(directory,"repo"),port:3456,executable:"pnpm",args:["dev"]});
     const manifest=await createControllerBackup(store, backupPath, { applicationVersion:"test-version", attachmentDirectory:join(directory,"attachments") });
     expect(manifest).toMatchObject({formatVersion:1,applicationVersion:"test-version",database:{file:"state.sqlite3",schemaVersion:63}});
     expect(existsSync(join(backupPath,"state.sqlite3"))).toBe(true); store.close();
-    const changed=new SqliteStateStore(databasePath); changed.addProject({name:"After",repositoryPath:join(directory,"repo-2"),port:3457,executable:"pnpm",args:["dev"]}); changed.close();
+    const changed=new SqliteStateStore(databasePath); addRegistration(changed, {name:"After",repositoryPath:join(directory,"repo-2"),port:3457,executable:"pnpm",args:["dev"]}); changed.close();
     restoreControllerBackup(backupPath,databasePath);
     await resumeFixtureSecurity(databasePath); const restored=new SqliteStateStore(databasePath); expect(restored.listProjects().map(p=>p.name)).toEqual(["Before"]); restored.close();
     const manifestPath=join(backupPath,"manifest.json"); const source=readFileSync(manifestPath,"utf8"); writeFileSync(manifestPath,source.replace(/"sha256":\s*"[a-f0-9]+"/, '"sha256":"'+"0".repeat(64)+'"'));
@@ -166,7 +167,7 @@ describe("controller backup", () => {
       const store = new SqliteStateStore(databasePath);
       let seeded: Array<Record<string, unknown>> = [];
       try {
-        store.addProject({name:"Kept",repositoryPath:join(directory,"repo"),port:3456,executable:"pnpm",args:["dev"]});
+        addRegistration(store, {name:"Kept",repositoryPath:join(directory,"repo"),port:3456,executable:"pnpm",args:["dev"]});
         new AuthenticationService(store).generateToken("local-cli");
         const policy = store.getAuthenticationPolicy(), database = ownedFixtureDatabase(store);
         const installation = database.prepare("SELECT installation FROM security_checkpoint").pluck().get() as string;

@@ -15,6 +15,7 @@ import type { KnowledgeOperationsMutationContext } from "@/server/modules/knowle
 import type { KnowledgeHistoryEntry, KnowledgePage, KnowledgeTask } from "@/shared/contracts/knowledge";
 import { KNOWLEDGE_CONTENT_INVALID_INPUT, type KnowledgeContentName } from "@/shared/contracts/knowledge-content";
 import type { KnowledgeMemory, KnowledgeSearchHit, KnowledgeTaskContext, KnowledgeExport } from "@/shared/contracts/knowledge-memory";
+import { addKnowledgeProject } from "../../../../tests/support/stored-state";
 
 /**
  * K4 memory and session context over the real SQLite store, on the active
@@ -39,9 +40,9 @@ function setup() {
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const path = join(directory, "state.sqlite3");
   const store = new SqliteStateStore(path); cleanups.push(() => store.close());
-  const accounts = tokenModeIdentity(store), { identity, installation } = accounts;
-  const project = identity.createKnowledgeProject({ name: "Synthetic project" }, installation);
-  const privateProject = identity.createKnowledgeProject({ name: "Private" }, installation);
+  const accounts = tokenModeIdentity(store), { installation } = accounts;
+  const project = addKnowledgeProject(store, "Synthetic project", installation);
+  const privateProject = addKnowledgeProject(store, "Private", installation);
   const agent = scopedAgent(store, accounts, { id: "memory-agent", projectId: project.id, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"], label: "test" });
   // The authors the runner would hand the domain: the scoped agent writes, the installation approves.
   const actor: ContentAuthor = { principalId: agent.actor.principalId, authenticationMethod: "agent_token" };
@@ -57,7 +58,7 @@ function setup() {
     call<Written<KnowledgeMemory>>(operation, { memoryId: memory.id, expectedRevision: memory.revision, ...extra }, who).value;
   const history = (projectId: string, id: string, options: Record<string, unknown> = {}) =>
     content.run<KnowledgePage<KnowledgeHistoryEntry>>("history", { projectId, recordKind: "memory", recordId: id, ...options });
-  return { path, store, identity, installation, actor, approver, project, privateProject, content, clock, call, task, input, create, change, history };
+  return { path, store, installation, actor, approver, project, privateProject, content, clock, call, task, input, create, change, history };
 }
 
 describe("K4 memory and session context", () => {

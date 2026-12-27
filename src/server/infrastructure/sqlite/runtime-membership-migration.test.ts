@@ -15,6 +15,7 @@ import { applyGodotWebMigration } from "./godot-web-migration";
 import { applyTestRunRequesterMigration } from "./test-run-requester-migration";
 import { runtimeMembershipMigration, runtimeMembershipChecksum } from "./runtime-membership-migration";
 import { SqliteStateStore } from "./sqlite-state-store";
+import { runtimeMemberships } from "../../../../tests/support/stored-state";
 
 /** Frozen pre-42 DDL plus the actual unchanged 42..44 transformations, independent of initializeSchema/45. */
 function genuine44(db: Database.Database) {
@@ -52,7 +53,7 @@ describe("runtime membership migration 45", () => {
     establishFixtureSecurity(path);
     const store = openStoreAt49(path);
     try {
-      const row = store.runtimeMemberships().saveRuntimeMembership({ principalId: "human", scope: { kind: "runtime-project", id: "runtime" }, role: "reader", permissions: ["projects:read"], expectedRevision: 0 }, "local-cli", new Date().toISOString());
+      const row = runtimeMemberships(store).saveRuntimeMembership({ principalId: "human", scope: { kind: "runtime-project", id: "runtime" }, role: "reader", permissions: ["projects:read"], expectedRevision: 0 }, "local-cli", new Date().toISOString());
       await createControllerBackup(store, join(root, "backup"), { applicationVersion: "test", attachmentDirectory: join(root, "attachments") });
       const target = join(root, "restored.sqlite3"); restoreControllerBackup(join(root, "backup"), target);
       await resumeFixtureSecurity(target);
@@ -60,7 +61,7 @@ describe("runtime membership migration 45", () => {
       try {
         expect(restored.schemaVersion()).toBe(63);
         // Revoked by the resume's quarantine, then again by the upgrade's reset: each advances the revision.
-        expect(restored.runtimeMemberships().getRuntimeMembership("human", "runtime")).toMatchObject({...row,revision:row.revision+2,revokedAt:expect.any(String),updatedAt:expect.any(String)});
+        expect(runtimeMemberships(restored).getRuntimeMembership("human", "runtime")).toMatchObject({...row,revision:row.revision+2,revokedAt:expect.any(String),updatedAt:expect.any(String)});
         expect(restored.listPrincipalCredentials("human")).toEqual([]);
         expect(restored.hasAuthenticationProviderData()).toBe(false);
       } finally { restored.close(); }

@@ -11,7 +11,6 @@ import { AuthenticationRequestBudget } from "./bootstrap/authentication-request-
 import { buildOperationsRuntime, createControllerOperationEligibility } from "./bootstrap/operations-runtime";
 import { SqliteStateStore } from "./sqlite-store";
 import { AuthenticationService } from "./modules/authentication";
-import { IdentityService } from "./modules/identity";
 import { AgentTokenVerifier } from "./modules/operations";
 import { createControllerServer } from "./http-server";
 import { authenticationAdminHandler } from "./authentication-admin";
@@ -21,6 +20,7 @@ import { IDENTITY_REMOVED, removedCommandRefusal } from "../cli/help";
 import { writeServiceAccess } from "../cli/service-access";
 import { scopedAgent } from "./infrastructure/sqlite/fixtures/token-mode-identity";
 import { knowledgeContentNames } from "@/shared/contracts/knowledge-content";
+import { addKnowledgeProject, installationActor } from "../../tests/support/stored-state";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 /** The legacy claim and runtime routes, retired with the joint cutover (D3-4/D3-5): `/api/operations/claim.*`, `runtime.*` and `runtime.metrics` replace them. */
@@ -55,14 +55,12 @@ async function setup(mode: "token" | "open" = "token") {
   // The Knowledge project and a read-only scoped agent are seeded in token mode (the default of a fresh
   // installation) by its installation token, before the mode under test is selected. No transport under
   // test creates them: the project's write path is `project.create` on the operations surface.
-  const setupActor = configuration.authenticateInstallation(installationToken)!;
-  const setupIdentity = new IdentityService(store, undefined, undefined, undefined, configuration);
-  const project = setupIdentity.createKnowledgeProject({ name: "Shared" }, setupActor);
-  const agent = scopedAgent(store, { identity: setupIdentity, installation: setupActor }, { id: "reader-agent", projectId: project.id, permissions: ["knowledge:read", "attachments:read"], label: "reader" });
+  const setupActor = installationActor(store);
+  const project = addKnowledgeProject(store, "Shared", setupActor);
+  const agent = scopedAgent(store, { installation: setupActor }, { id: "reader-agent", projectId: project.id, permissions: ["knowledge:read", "attachments:read"], label: "reader" });
   const { token: agentToken, credential: agentCredential } = agent;
   configuration.setMode(mode, "test");
   const authentication = new AuthenticationService(store);
-  const identity = new IdentityService(store, undefined, undefined, undefined, authentication);
 
   const web = createControllerServer({ authentication, operations: operationsOf(store, authentication), webRoot: directory,
   });
@@ -100,7 +98,7 @@ async function setup(mode: "token" | "open" = "token") {
     } finally { database.close(); }
   };
   const knowledgeProjects = () => store.listKnowledgeProjects(null, 100, 0).items;
-  return { store, web, databasePath, directory, authentication, identity, project, agent, agentToken, agentCredential, installationToken, base, knowledgeCall, admin, cli, cliPaths, lifecycle, lifecycleHistory, knowledgeProjects };
+  return { store, web, databasePath, directory, authentication, project, agent, agentToken, agentCredential, installationToken, base, knowledgeCall, admin, cli, cliPaths, lifecycle, lifecycleHistory, knowledgeProjects };
 }
 
 /**
@@ -166,10 +164,8 @@ describe("installation token mode across transports", () => {
     expect([...grants[0]!.permissions].sort()).toEqual(["attachments:read", "knowledge:read"]);
     const credentials = f.store.listPrincipalCredentials(f.agent.id);
     expect(credentials).toEqual([expect.objectContaining({ id: f.agentCredential.id, kind: "agent_token", status: "active" })]);
-    // Observe the bearer check and the only usage writer without replacing them.
-    const authenticateBearer = vi.spyOn(f.identity, "authenticateBearer");
+    // Observe the usage writer without replacing it.
     const usage = vi.spyOn(f.store, "recordCredentialUsed");
-    const describeIdentity = vi.spyOn(f.identity, "describeIdentity");
     // Every Knowledge name, the lifecycle writes with the current revision: one answer for the installation, the reader and no credential.
     for (const operation of RETIRED_KNOWLEDGE) for (const token of [f.installationToken, f.agentToken, null]) {
       const input = (RETIRED_LIFECYCLE as readonly string[]).includes(operation) ? { ...f.lifecycle(), runtimeProjectId: null } : { projectId: f.project.id };
@@ -188,16 +184,14 @@ describe("installation token mode across transports", () => {
       expect(text).not.toContain("wts_");
     }
     // `GET /api/identity` and `POST /api/runtime/read` were retired earlier (D3-1e, rows 11.1 and 1.1), the legacy
-    // claim and runtime routes with the joint cutover (D3-4/D3-5): the same terminal 404 for this authority, with no describe call.
+    // claim and runtime routes with the joint cutover (D3-4/D3-5): the same terminal 404 for this authority.
     for (const path of ["/api/identity", "/api/runtime/read", ...RETIRED_CLAIM_RUNTIME_PATHS]) for (const method of ["GET", "POST"]) {
       const retired = await fetch(`${f.base}${path}`, { method, headers: { Authorization: `Bearer ${f.installationToken}`, "X-Worktree-Control-Token": f.installationToken } });
       expect(retired.status, `${method} ${path}`).toBe(404);
       expect(await retired.json(), `${method} ${path}`).toEqual({ code: "not_found" });
     }
-    expect(authenticateBearer).not.toHaveBeenCalled();
     expect(usage).not.toHaveBeenCalled();
-    expect(describeIdentity).not.toHaveBeenCalled();
-    for (const spy of [authenticateBearer, usage, describeIdentity]) spy.mockRestore();
+    usage.mockRestore();
     expect(f.store.getKnowledgeProject(f.project.id)).toEqual(before);
     expect(f.knowledgeProjects()).toEqual(projects);
     expect(f.store.listKnowledgeProjectGrants(f.agent.id)).toEqual(grants);
@@ -230,21 +224,17 @@ describe("installation token mode across transports", () => {
     expect(f.store.getCredentialForAuthentication(tokenId)).toMatchObject({ status: "active", revokedAt: null, lastUsedAt: null });
     // Positive control in the same token-mode controller: the installation signs in.
     expect(await describeSession(f.base, { Authorization: `Bearer ${f.installationToken}` })).toEqual(INSTALLATION);
-    // The same rows under the shared better-auth agent verifier: the account token is valid, the synthetic one is not.
+    // The same rows under the shared better-auth agent verifier: the account token is valid.
     const betterAuth = new AgentTokenVerifier({ reader: f.store.machineCredentialReader(), now: () => Date.now() });
     expect(betterAuth.verify("agent_token", accountToken)).toMatchObject({ identity: { path: "agent_token", credentialId: tokenId } });
-    expect(betterAuth.verify("agent_token", f.agentToken)).toBeNull();
   });
 
   it("invalidates the previous installation token immediately after rotation", async () => {
     const f = await setup();
-    const actor = f.authentication.authenticateInstallation(f.installationToken)!;
     const rotated = f.authentication.rotateToken("test").token;
 
     expect(await describeSession(f.base, { "X-Worktree-Control-Token": f.installationToken })).toEqual(refused("invalid_credential"));
     expect(await describeSession(f.base, { "X-Worktree-Control-Token": rotated })).toEqual(INSTALLATION);
-    // A holder of the earlier actor is rechecked and loses knowledge access at once.
-    expect(() => f.identity.authorizeKnowledge(actor, f.project.id, "knowledge:read")).toThrow("Nieprawidłowe lub nieaktywne poświadczenie.");
   });
 
   it("requires no credentials in open mode, serves the anonymous installation authority on the API and keeps the retired routes closed", async () => {
@@ -279,19 +269,14 @@ describe("installation token mode across transports", () => {
     expect([bootstrap.status, await bootstrap.json()]).toEqual([404, { code: "not_found" }]);
     // Open mode once described the anonymous installation on `GET /api/identity`. Both retired routes
     // are now the same terminal 404 for an anonymous caller and for any ignored credential.
-    const describeIdentity = vi.spyOn(f.identity, "describeIdentity");
     const retiredHeaders: Record<string, string>[] = [{}, { Authorization: `Bearer ${f.agentToken}` }];
     for (const path of ["/api/identity", "/api/runtime/read", ...RETIRED_CLAIM_RUNTIME_PATHS]) for (const headers of retiredHeaders) {
       const retired = await fetch(`${f.base}${path}`, { headers });
       expect(retired.status, path).toBe(404);
       expect(await retired.json(), path).toEqual({ code: "not_found" });
     }
-    expect(describeIdentity).not.toHaveBeenCalled();
-    describeIdentity.mockRestore();
-
     expect(f.lifecycleHistory()).toEqual([]);
 
-    const anonymous = f.authentication.anonymousInstallation()!;
     f.authentication.setMode("token", "test");
     // The running controller keeps its start mode until it restarts.
     expect(await describeSession(f.base)).toEqual(INSTALLATION);
@@ -299,9 +284,6 @@ describe("installation token mode across transports", () => {
     const nextStore = new SqliteStateStore(f.databasePath);
     cleanups.push(() => nextStore.close());
     const nextAuth = new AuthenticationService(nextStore);
-    const nextIdentity = new IdentityService(nextStore, undefined, undefined, undefined, nextAuth);
-    expect(nextAuth.anonymousInstallation()).toBeNull();
-    expect(() => nextIdentity.authorizeKnowledge(anonymous, f.project.id, "knowledge:read")).toThrow("Nieprawidłowe lub nieaktywne poświadczenie.");
     const nextWeb = createControllerServer({ authentication: nextAuth, operations: operationsOf(nextStore, nextAuth),
       webRoot: "." });
     await new Promise<void>(resolve => nextWeb.server.listen(0, "127.0.0.1", resolve));

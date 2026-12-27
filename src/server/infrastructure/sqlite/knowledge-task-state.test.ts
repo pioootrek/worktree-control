@@ -8,7 +8,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { scopedAgent, tokenModeIdentity } from "./fixtures/token-mode-identity";
 import { knowledgeContent, type ContentAuthor } from "./fixtures/knowledge-content-fixture";
-import { AuthenticationService } from "@/server/modules/authentication";
 import { DEFAULT_ATTACHMENT_LIMITS, runKnowledgeAttachment } from "@/server/modules/knowledge";
 import { parseKnowledgeProjectSnapshot } from "@/server/modules/knowledge/project-transfer-schema";
 import type { KnowledgeHistoryEntry, KnowledgePage, KnowledgeTask } from "@/shared/contracts/knowledge";
@@ -16,6 +15,7 @@ import { parseKnowledgeAttachment } from "@/shared/contracts/knowledge-attachmen
 import type { KnowledgeContentName } from "@/shared/contracts/knowledge-content";
 import type { KnowledgeMemory } from "@/shared/contracts/knowledge-memory";
 import type { KnowledgeContentTaskStateView, TaskCurrentState, TaskStateInput } from "@/shared/contracts/knowledge-task-state";
+import { addKnowledgeProject, installationActor } from "../../../../tests/support/stored-state";
 
 /**
  * Task current state over the real SQLite store, on the active content path
@@ -42,8 +42,8 @@ function setup() {
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const path = join(directory, "state.sqlite3");
   const store = new SqliteStateStore(path); cleanups.push(() => store.close());
-  const accounts = tokenModeIdentity(store), { identity, installation } = accounts;
-  const project = identity.createKnowledgeProject({ name: "State" }, installation);
+  const accounts = tokenModeIdentity(store), { installation } = accounts;
+  const project = addKnowledgeProject(store, "State", installation);
   const agentActor = scopedAgent(store, accounts, { id: "state-agent", projectId: project.id, permissions: ["knowledge:read", "knowledge:write", "attachments:read", "attachments:write"], label: "test" }).actor;
   // The authors the runner would hand the domain: the scoped agent writes; the installation token is the approver whose consent counts.
   const agent: ContentAuthor = { principalId: agentActor.principalId, authenticationMethod: "agent_token" };
@@ -64,7 +64,7 @@ function setup() {
     call<Written<{ task: KnowledgeTask; state: TaskCurrentState }>>("update_task_state", { taskId: task.id, expectedRevision: current().revision, state, ...extra }, who);
   const memory = (input: Record<string, unknown>, who = agent) => call<Written<KnowledgeMemory>>("create_memory", { tags: [], legacyId: null, ...input }, who).value;
   const memoryChange = (operation: KnowledgeContentName, input: Record<string, unknown>) => call<Written<KnowledgeMemory>>(operation, input, approver).value;
-  return { path, store, identity, authentication: accounts.authentication, installation, agent, approver, project, content, call, attach, task, read, current, write, memory, memoryChange };
+  return { path, store, authentication: accounts.authentication, installation, agent, approver, project, content, call, attach, task, read, current, write, memory, memoryChange };
 }
 
 function mergedNotDeployed(evidence: string[] = []): TaskStateInput & { blockers: Extract<TaskStateInput["blockers"], unknown[]> } {
@@ -142,7 +142,7 @@ describe("task current state", () => {
     // The operations answer lists reply parents (the legacy view used a map keyed by reply ID).
     expect(f.read().replyThreadIds).toEqual([{ replyId: reply.id, threadId: thread.id }]);
     // Another project does not hold this task: not_found exactly as a missing one, whatever the caller may read there.
-    const otherProject = f.identity.createKnowledgeProject({ name: "Other project" }, f.installation);
+    const otherProject = addKnowledgeProject(f.store, "Other project", f.installation);
     expect(() => f.content.run("task_state", { projectId: otherProject.id, taskId: f.task.id })).toThrowError(expect.objectContaining({ code: "not_found" }));
   });
 
@@ -242,7 +242,7 @@ describe("task current state", () => {
     f.write(state);
     // The same installation restarted in open mode: every caller is the anonymous installation, recorded with the method none.
     f.authentication.setMode("open", "test");
-    const anonymous = new AuthenticationService(f.store).anonymousInstallation()!;
+    const anonymous = installationActor(f.store);
     expect(anonymous).toMatchObject({ principalKind: "installation", authenticationMethod: "none" });
     const approved = f.call<Written<KnowledgeMemory>>("approve_memory", { memoryId: decision.id, expectedRevision: decision.revision },
       { principalId: anonymous.principalId, authenticationMethod: "none" }).value;

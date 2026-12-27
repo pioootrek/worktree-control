@@ -16,6 +16,7 @@ import { SqliteStateStore } from "@/server/sqlite-store";
 import type { ProjectTestCommandResolver } from "@/server/test-command";
 import { TestJobManager } from "@/server/test-job-manager";
 import type { RuntimeSnapshot, Worktree } from "@/shared/contracts";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 const directories: string[] = [];
 const managers: TestJobManager[] = [];
@@ -45,7 +46,7 @@ function fixture() {
   directories.push(directory);
   const store = new SqliteStateStore(join(directory, "state.sqlite3"));
   stores.push(store);
-  const project = store.addProject({ name: "WinPath", repositoryPath: directory, port: 3400, executable: "pnpm", args: ["run", "dev"] });
+  const project = addRegistration(store, { name: "WinPath", repositoryPath: directory, port: 3400, executable: "pnpm", args: ["run", "dev"] });
   const config = configurationFixture(store, project.id);
   config.profile("qa-shots", {
     PLAYWRIGHT_E2E: "1",

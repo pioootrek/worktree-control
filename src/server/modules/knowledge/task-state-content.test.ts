@@ -18,6 +18,7 @@ import { KnowledgeError } from "./knowledge-error";
 import { OWNER_CONSENT_METHODS } from "./task-state-assessment";
 import * as taskStateModule from "./task-state-service";
 import type { TaskStateContentRequest } from "./task-state-service";
+import { humanAccounts } from "../../../../tests/support/stored-state";
 
 const { readTaskStateView, runTaskStateContent } = taskStateModule;
 
@@ -62,7 +63,7 @@ function fixture() {
   stores.push(store);
   const installation = tokenModeIdentity(store).installation.principalId;
   store.savePrincipal({ id: "agent-1", kind: "agent", status: "active" }, "test");
-  store.humanAccounts().createHumanPrincipal({ id: "human-1", kind: "human", status: "active" }, "fixture");
+  humanAccounts(store).createHumanPrincipal({ id: "human-1", kind: "human", status: "active" }, "fixture");
   const actors = {
     human: { principalId: "human-1", authenticationMethod: "provider_session" },
     agent: { principalId: "agent-1", authenticationMethod: "agent_token" },

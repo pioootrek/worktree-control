@@ -1,14 +1,12 @@
 import { join } from "node:path";
 import { AuthenticationRequestBudget } from "./authentication-request-budget";
 import { FileProviderConfiguration, validateProviderEntry } from "../authentication-provider-configuration";
-import { IdentityService } from "../modules/identity";
 import {
   ProviderAdminApplication, ProviderAdminError, AuthenticationProviderError, loadAuthenticationProvider,
   type AuthenticationProviderRuntime, type AuthenticationProviderStorage, type AuthenticationService,
   type ProviderConfiguration, type ProviderMaintenanceState, type ProviderInvalidation,
 } from "../modules/authentication";
 import { AuthenticationHttp } from "../transports/authentication-http";
-import type { ProviderSessionAuthority } from "../modules/identity";
 import type { SqliteStateStore } from "../sqlite-store";
 import { databaseAdmissionFailure, databaseFailure, databaseUnavailable } from "../database-admission";
 import { assertAccountProviderTarget, OperationError, type AccountProviderHooks, type AccountProviderPort } from "../modules/operations";
@@ -259,25 +257,6 @@ export function createControllerAuthentication(d: ControllerAuthenticationOption
       return operation();
     }, options),
   };
-  const authority: ProviderSessionAuthority = {
-    captureRuntimeSession(actor, now) {
-      try { guard(); return state === "ready" ? runtime?.captureRuntimeSession(actor, now) ?? null : null; } catch { return null; }
-    },
-    validateRetainedRuntimeSession(reference, now) {
-      try { guard(); return state === "ready" && runtime?.validateRetainedRuntimeSession(reference, now) === true; } catch { return false; }
-    },
-    resolveRuntimeSession(actor, now) {
-      try { guard(); return state === "ready" ? runtime?.resolveRuntimeSession(actor, now) ?? null : null; }
-      catch { return null; }
-    },
-    isCurrentProviderSession(actor, now) {
-      try {
-        guard();
-        return state === "ready" && runtime?.isCurrentProviderSession(actor, now) === true;
-      } catch { return false; }
-    },
-  };
-  const identity = new IdentityService(d.store, undefined, undefined, undefined, d.authentication, d.store, authority, d.store.runtimeMemberships());
   const track = <T>(pending: Promise<T>): Promise<T> => {
     accepted.add(pending);
     const forget = () => { accepted.delete(pending); };
@@ -432,7 +411,6 @@ export function createControllerAuthentication(d: ControllerAuthenticationOption
     productionAccountModeAvailable: () => { try { assertAccountReady(); return true; } catch { return false; } },
   });
   return {
-    identity,
     /** The same facade before, during and after the one permitted provider load. */
     operationSessionAuthority: () => operationSessions,
     /** The stable account provider port of `account.enroll` and `account.recover` (D3-1d), on this lifetime. */

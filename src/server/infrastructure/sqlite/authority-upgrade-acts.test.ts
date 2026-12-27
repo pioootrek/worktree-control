@@ -8,8 +8,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { resolveAppPaths, type AppPaths } from "../../paths";
 import { createControllerBackup } from "../../controller-backup";
-import { IdentityService, type AuthenticatedPrincipal } from "../../modules/identity";
-import { LEGACY_INSTALLATION_ACTOR, seedLegacyAgent, seedLegacyOwner, seedLegacyOwnerKnowledge, TRUSTED_INSTALLATION } from "./fixtures/legacy-identity";
+import type { AuthenticatedPrincipal } from "../../modules/identity";
+import { LEGACY_INSTALLATION_ACTOR, seedLegacyAgent, seedLegacyOwner, seedLegacyOwnerKnowledge } from "./fixtures/legacy-identity";
 import { legacyAgentTokens, legacyKnowledgeAccess } from "./fixtures/token-mode-identity";
 import type { SqliteStateStore } from "./sqlite-state-store";
 import { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } from "../../modules/backups";
@@ -41,6 +41,7 @@ import { validateDatabase } from "./database-validation";
 import type { TestRun } from "@/shared/contracts";
 import type { RuntimeDelegation } from "@/shared/contracts/runtime-access";
 import { setKnowledgeRoleSchema, type KnowledgeRole, type KnowledgeRoleBinding } from "@/shared/contracts/authorization";
+import { addLegacyReservation, addRegistration, humanAccounts, releaseLegacyReservation, runtimeMemberships } from "../../../../tests/support/stored-state";
 
 const TARGET = 52;
 const roots: string[] = [];
@@ -145,19 +146,15 @@ const PROVIDER_TABLES = ["authentication_account_policies", "authentication_ba_a
 /** A provider session's keys and deadline, for the human lease and the human test requester. */
 const humanSession = () => ({ principalId: "human-a", sessionKey: "1".repeat(64), evidenceKey: "2".repeat(64), generation: 1, deadline: new Date(Date.now() + 86_400_000).toISOString() });
 /**
- * A legacy Knowledge role binding as the removed `IdentityService.setKnowledgeRole`
- * wrote it (D3-1b retired that writer; `role.grant` replaces it). Test-only,
- * through the store's own compare-and-swap writer (its transaction and audit
- * event, no raw SQL), with the removed writer's checks: the actor must be the
- * current installation actor, decided by the identity service on every call;
- * the input has the contract's shape; the role goes only to an active agent
- * holding an active grant on an active project, and never `manager`; a stale
- * revision writes nothing. The actor is the recorded author and the binding's
- * time is the given clock's, as the identity service's clock was.
+ * A legacy Knowledge role binding as an earlier release stored it, through the
+ * store's own compare-and-swap writer (its transaction and audit event, no raw
+ * SQL): the input has the contract's shape; the role goes only to an active
+ * agent holding an active grant on an active project, and never `manager`; a
+ * stale revision writes nothing. The actor is the recorded author and the
+ * binding's time is the given clock's.
  */
-function legacyKnowledgeRole(store: SqliteStateStore, identity: Pick<IdentityService, "requireOwnerSession">, actor: AuthenticatedPrincipal, clock: () => string,
+function legacyKnowledgeRole(store: SqliteStateStore, actor: AuthenticatedPrincipal, clock: () => string,
   input: { principalId: string; projectId: string; role: KnowledgeRole; expectedRevision: number }): KnowledgeRoleBinding {
-  identity.requireOwnerSession(actor);
   const parsed = setKnowledgeRoleSchema.parse(input);
   const principal = store.getPrincipal(parsed.principalId), project = store.getKnowledgeProject(parsed.projectId);
   const grant = store.getKnowledgeProjectGrant(parsed.principalId, parsed.projectId);
@@ -201,10 +198,9 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
   const store = openStoreAt49(paths.databasePath);
   const ids = {} as Ids;
   try {
-    const identity = new IdentityService(store, () => PAST, undefined, undefined, TRUSTED_INSTALLATION, store);
-    const registrationA = store.addProject({ name: "alpha", repositoryPath: "/code/alpha", port: 4801, executable: "node", args: [] }).id;
-    const registrationB = store.addProject({ name: "beta", repositoryPath: "/code/beta", port: 4802, executable: "node", args: [] }).id;
-    const registrationC = store.addProject({ name: "gamma", repositoryPath: "/code/gamma", port: 4803, executable: "node", args: [] }).id;
+    const registrationA = addRegistration(store, { name: "alpha", repositoryPath: "/code/alpha", port: 4801, executable: "node", args: [] }).id;
+    const registrationB = addRegistration(store, { name: "beta", repositoryPath: "/code/beta", port: 4802, executable: "node", args: [] }).id;
+    const registrationC = addRegistration(store, { name: "gamma", repositoryPath: "/code/gamma", port: 4803, executable: "node", args: [] }).id;
     Object.assign(ids, { registrationA, registrationB, registrationC });
     if (options.owner === false) return { paths, ids };
     // The owner and its session as the removed bootstrap wrote them (the test-only legacy seed: no product writer creates
@@ -212,7 +208,7 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
     const bootstrapped = seedLegacyOwner(ownedFixtureDatabase(store), { at: PAST });
     const owner: AuthenticatedPrincipal = LEGACY_INSTALLATION_ACTOR;
     const agent = seedLegacyAgent(ownedFixtureDatabase(store), owner.principalId), agentB = seedLegacyAgent(ownedFixtureDatabase(store), owner.principalId);
-    const agentTokens = legacyAgentTokens(store, identity, owner, () => PAST);
+    const agentTokens = legacyAgentTokens(store, owner, () => PAST);
     const activeAgentToken = agentTokens.issue({ principalId: agent, label: "active" }).credential.id;
     const revokedAgentToken = agentTokens.issue({ principalId: agent, label: "revoked" }).credential.id;
     agentTokens.revoke(revokedAgentToken);
@@ -223,13 +219,13 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
       verifierHash: sha(`wts_${workerToken}_${randomBytes(32).toString("hex")}`), status: "active", expiresAt: null, createdAt: PAST, revokedAt: null, lastUsedAt: null }, owner.principalId);
     const remote = legacyRemote(ownedFixtureDatabase(store));
     remote.worker("worker-a", workerPrincipal, "Worker A");
-    store.humanAccounts().createHumanPrincipal({ id: "human-a", kind: "human", status: "active" }, "fixture");
+    humanAccounts(store).createHumanPrincipal({ id: "human-a", kind: "human", status: "active" }, "fixture");
     // Knowledge: grants of the owner and both agents (one revoked), role bindings (one revoked). The owner's grant and
     // manager role are written as the owner-session administration wrote them. The agents' grants and role, whose
     // administration D3-1b retired, go through the store's writers by the installation actor, at the historical time.
     const knowledge = seedLegacyOwnerKnowledge(store, bootstrapped.principalId, { name: "Knowledge", permissions: ["knowledge:read", "knowledge:write"], at: PAST }).id;
-    const legacy = legacyKnowledgeAccess(store, identity, owner, () => PAST);
-    const role = (input: Parameters<typeof legacyKnowledgeRole>[4]) => legacyKnowledgeRole(store, identity, owner, () => PAST, input);
+    const legacy = legacyKnowledgeAccess(store, owner, () => PAST);
+    const role = (input: Parameters<typeof legacyKnowledgeRole>[3]) => legacyKnowledgeRole(store, owner, () => PAST, input);
     for (const principalId of [agent, agentB]) legacy.grant(principalId, knowledge, ["knowledge:read", "knowledge:write"]);
     expect(store.saveKnowledgeRoleBinding({ principalId: bootstrapped.principalId, projectId: knowledge, role: "manager", revision: 1, updatedAt: PAST, revokedAt: null }, 0, bootstrapped.principalId)).toBe(true);
     // The removed writers' refusals, before any write: manager for an agent, a stale revision, a role without an active grant.
@@ -253,9 +249,9 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
     const scopedToken = randomUUID(), scopedBearer = `wts_${scopedToken}_${randomBytes(32).toString("hex")}`;
     store.issueScopedCredential({ id: scopedToken, principalId: agent, kind: "agent_token", label: "scoped", tokenPrefix: `wts_${scopedToken}`, verifierHash: sha(scopedBearer),
       status: "active", expiresAt: null, createdAt: PAST, revokedAt: null, lastUsedAt: null }, [{ credentialId: scopedToken, projectId: registrationA, actions: ["projects:read"], createdAt: PAST }], bootstrapped.principalId);
-    store.runtimeMemberships().saveRuntimeMembership({ principalId: "human-a", scope: { kind: "runtime-project", id: registrationA }, role: "reader", permissions: ["projects:read"], expectedRevision: 0 }, "fixture", PAST);
-    store.runtimeMemberships().saveRuntimeMembership({ principalId: "human-a", scope: { kind: "runtime-project", id: registrationB }, role: "reader", permissions: ["projects:read"], expectedRevision: 0 }, "fixture", EARLIER);
-    store.runtimeMemberships().saveRuntimeMembership({ principalId: "human-a", scope: { kind: "runtime-project", id: registrationB }, expectedRevision: 1 }, "fixture", PAST);
+    runtimeMemberships(store).saveRuntimeMembership({ principalId: "human-a", scope: { kind: "runtime-project", id: registrationA }, role: "reader", permissions: ["projects:read"], expectedRevision: 0 }, "fixture", PAST);
+    runtimeMemberships(store).saveRuntimeMembership({ principalId: "human-a", scope: { kind: "runtime-project", id: registrationB }, role: "reader", permissions: ["projects:read"], expectedRevision: 0 }, "fixture", EARLIER);
+    runtimeMemberships(store).saveRuntimeMembership({ principalId: "human-a", scope: { kind: "runtime-project", id: registrationB }, expectedRevision: 1 }, "fixture", PAST);
     // Remote: an identity, principal grants (one revoked), worker bindings (one revoked), requests in every phase.
     remote.identity("remote-a", "Remote A");
     remote.principalGrant(agent, "remote-a", ["submit", "read"]);
@@ -266,10 +262,10 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
     }
     // Reservations: an active claim on A, a released one on B, then an agent lease on B (its principal and
     // credential bound) and a provider-bound human lease on C with its lease row.
-    store.acquireReservation({ projectId: registrationA, worktreePath: "/code/alpha", kind: "human", owner: "fixture" });
-    store.acquireReservation({ projectId: registrationB, worktreePath: "/code/beta", kind: "human", owner: "fixture" });
-    store.releaseReservation(registrationB, "fixture");
-    store.acquireReservation({ projectId: registrationB, worktreePath: "/code/beta", kind: "agent", owner: "agent:mcp:lease", ttlSeconds: 600, maximumLifetimeSeconds: 3600,
+    addLegacyReservation(store, { projectId: registrationA, worktreePath: "/code/alpha", kind: "human", owner: "fixture" });
+    addLegacyReservation(store, { projectId: registrationB, worktreePath: "/code/beta", kind: "human", owner: "fixture" });
+    releaseLegacyReservation(store, registrationB, "fixture");
+    addLegacyReservation(store, { projectId: registrationB, worktreePath: "/code/beta", kind: "agent", owner: "agent:mcp:lease", ttlSeconds: 600, maximumLifetimeSeconds: 3600,
       leaseTokenHash: "b".repeat(64), idempotencyKey: "lease-key", binding: { principalId: agent, credentialId: activeAgentToken } });
     store.humanRuntime().claim({ ...humanSession(), membershipRevision: 1, permissions: ["projects:read"] as const },
       { projectId: registrationC, worktreePath: "/code/gamma", reason: "fixture", key: "claim-key", fingerprint: "3".repeat(64), ttlSeconds: 600 });

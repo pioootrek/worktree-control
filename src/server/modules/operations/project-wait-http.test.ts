@@ -16,6 +16,7 @@ import { STATUS_WAIT_CLOSED, StatusWaitPool } from "../status";
 import { hash, iso, NOW, token } from "./adapters/credential-verifier-fixture";
 import { MAX_PROJECT_REGISTRATIONS } from "./project-reads";
 import { PROJECT_WAIT_MAX_WAITERS } from "./project-wait";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 /**
  * D3-3c: `project.wait` released over real HTTP on the API, unix and worker
@@ -85,7 +86,7 @@ async function fixture(setup: { agents?: number; extra?: number } = {}) {
     });
     for (const id of ["project-a", "project-b", "project-empty"]) store.saveKnowledgeProject({ id, name: id, status: "active", revision: 1, createdAt: iso(NOW), updatedAt: iso(NOW) }, "fixture");
     const register = (name: string, parent: string) => {
-      const id = store.addProject({ name, repositoryPath: `/repo/${name}`, port: 7600 + ports++, executable: "node", args: ["server.js"] }).id;
+      const id = addRegistration(store, { name, repositoryPath: `/repo/${name}`, port: 7600 + ports++, executable: "node", args: ["server.js"] }).id;
       db.prepare("UPDATE project_mapping_clock SET value=value+1 WHERE singleton=1").run();
       db.prepare("UPDATE projects SET parent_project_id=?,mapping_version=(SELECT value FROM project_mapping_clock WHERE singleton=1) WHERE id=?").run(parent, id);
       return id;

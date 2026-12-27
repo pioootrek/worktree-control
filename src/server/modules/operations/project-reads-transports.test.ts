@@ -22,6 +22,7 @@ import { createOperationsMcp } from "@/server/transports/operations-mcp";
 import { createOperationsHttp } from "@/server/transports/operations-http";
 import { hash, iso, NOW, token } from "./adapters/credential-verifier-fixture";
 import { MAX_PROJECT_REGISTRATIONS } from "./project-reads";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 /**
  * D2a transport parity: the three project reads through the production
@@ -60,7 +61,7 @@ async function fixture(mode: "open" | "token" | "better-auth" | "legacy",
       store.saveKnowledgeProject({ id, name: id, status: "active", revision: 1, createdAt: iso(NOW), updatedAt: iso(NOW) }, "fixture");
     }
     const register = (name: string, parent: string | null) => {
-      const id = store.addProject({ name, repositoryPath: setup.repository?.(name) ?? `/repo/${name}`, port: 7300 + ports++, executable: "node", args: ["server.js"] }).id;
+      const id = addRegistration(store, { name, repositoryPath: setup.repository?.(name) ?? `/repo/${name}`, port: 7300 + ports++, executable: "node", args: ["server.js"] }).id;
       db.prepare("UPDATE project_mapping_clock SET value=value+1 WHERE singleton=1").run();
       db.prepare("UPDATE projects SET parent_project_id=?,mapping_version=(SELECT value FROM project_mapping_clock WHERE singleton=1) WHERE id=?").run(parent, id);
       return id;

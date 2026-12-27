@@ -1,6 +1,6 @@
 import { expect, vi } from "vitest";
 import { AuthenticationProviderError, loadAuthenticationProvider, type ProviderFactorLimits, type ProviderFactorOptions, type ProviderSqliteConnection } from "@/server/modules/authentication";
-import { IdentityService, type ProviderSessionActor } from "@/server/modules/identity";
+import type { ProviderSessionActor } from "@/server/modules/identity";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import type { ProofFaultInjection } from "../src/index";
 import { Authenticator, Browser } from "./factor-fixture";
@@ -8,7 +8,7 @@ import { BASE_URL, IP_HEADER, loadProof, HUMAN_EMAIL, HUMAN_PASSWORD, PROVIDER_E
 import { PasskeyAuthenticator, type AuthenticatorInput, type CeremonyOptions } from "./passkey-authenticator";
 import { strictProof } from "./strict-fixture";
 import { seedHumanKnowledge, seedKnowledgeProject } from "./account-seeds";
-import { providerAuthority } from "./legacy-knowledge-probes";
+import { currentProviderActor } from "./legacy-knowledge-probes";
 
 export { BASE_URL, IP_HEADER, loadAuthenticationProvider, PROVIDER_ENTRY, SECRET };
 export const STEP = 30_000;
@@ -25,23 +25,15 @@ export const factorOptions = (limits: ProviderFactorLimits = LIMITS): ProviderFa
 export const advance = (milliseconds: number) => { vi.setSystemTime(Date.now() + milliseconds); };
 
 export async function integrated(faults: ProofFaultInjection = {}, limits?: ProviderFactorLimits) {
-  const f = await strictProof(faults, {}, undefined, factorOptions(limits));
+  const f = await strictProof(faults, {}, factorOptions(limits));
   const { subject } = await f.runtime.provisionLocal({ principalId: f.human.principalId, email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD, actor: "test" });
-  const identity = new IdentityService(f.store, undefined, undefined, undefined, undefined, f.store, f.runtime);
   const project = await f.run(() => seedKnowledgeProject(f.store, "Granted"));
-  // The human's explicit reader membership: grant and role binding together.
+  // The human's stored reader membership: grant and role binding together, for the proofs that a recovery keeps the rows.
   const grant = () => f.run(() => seedHumanKnowledge(f.store, f.human.principalId, project.id, ["knowledge:read"]));
   const authenticate = (browser: Browser) => f.runtime.authenticate(new Headers({ cookie: browser.cookieHeader() }));
-  /**
-   * The reader's current-authority probe (legacy-knowledge-probes.ts): in one admitted phase of the production
-   * identity, `describeIdentity` (the actor's current provider session through this runtime) and then knowledge:read
-   * on the project. The provider Knowledge application that once wrapped it is retired (D3-3b). Nothing is written.
-   */
-  const read = async (actor: ProviderSessionActor) => {
-    await providerAuthority(f.store.admission, identity, actor, project.id, "knowledge:read");
-    return { projectId: project.id, readable: true };
-  };
-  return { ...f, storage: f.store.authenticationProviderStorage(), subject, project, identity, grant, authenticate, read, browser: () => new Browser(f) };
+  /** Whether the actor is current on this runtime (legacy-knowledge-probes.ts). Nothing is written. */
+  const read = (actor: ProviderSessionActor) => currentProviderActor(f.store.admission, f.runtime, actor);
+  return { ...f, storage: f.store.authenticationProviderStorage(), subject, grant, authenticate, read, browser: () => new Browser(f) };
 }
 export type Integrated = Awaited<ReturnType<typeof integrated>>;
 

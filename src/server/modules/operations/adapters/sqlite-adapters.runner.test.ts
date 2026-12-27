@@ -27,6 +27,7 @@ import { fakeStart } from "../runner-fixture";
 import { hash, token } from "./credential-verifier-fixture";
 import { sqliteGrants } from "./sqlite-grants";
 import { SqliteResourceResolver } from "./sqlite-resolver";
+import { addRegistration, humanAccounts } from "../../../../../tests/support/stored-state";
 
 /**
  * C4 of slice 3, the gate: both SQLite adapters through the real runner, on a
@@ -99,7 +100,7 @@ function open(paths: AppPaths) {
   /** A synthetic stored grant that the port refuses to issue; only for rows the adapters must withhold. */
   const storedGrant = (account: string, role: string, projectId: string | null) => database.prepare("INSERT INTO account_grants(account_id,role,scope_kind,project_id,granted_at) VALUES(?,?,?,?,?)")
     .run(account, role, projectId === null ? "installation" : "project", projectId, AT);
-  const register = (name: string) => store.addProject({ name, repositoryPath: `/code/${name}`, port: ports++, executable: "node", args: [] }).id;
+  const register = (name: string) => addRegistration(store, { name, repositoryPath: `/code/${name}`, port: ports++, executable: "node", args: [] }).id;
   return { store, database, grants, resolver, world, idempotency, runner, human, agent, grant, revoke, storedGrant, register };
 }
 /** A parent change as the mapping acts make it: advance the clock, then stamp the new parent with the clock's value. */
@@ -140,9 +141,9 @@ async function upgradedInstall() {
     }).immediate();
     legacy.savePrincipal({ id: agent, kind: "agent", status: "active" }, owner);
     legacy.savePrincipal({ id: worker, kind: "worker", status: "active" }, owner);
-    legacy.humanAccounts().createHumanPrincipal({ id: "human-a", kind: "human", status: "active" }, "fixture");
-    const registrationA = legacy.addProject({ name: "alpha", repositoryPath: "/code/alpha", port: ports++, executable: "node", args: [] }).id;
-    const registrationB = legacy.addProject({ name: "beta", repositoryPath: "/code/beta", port: ports++, executable: "node", args: [] }).id;
+    humanAccounts(legacy).createHumanPrincipal({ id: "human-a", kind: "human", status: "active" }, "fixture");
+    const registrationA = addRegistration(legacy, { name: "alpha", repositoryPath: "/code/alpha", port: ports++, executable: "node", args: [] }).id;
+    const registrationB = addRegistration(legacy, { name: "beta", repositoryPath: "/code/beta", port: ports++, executable: "node", args: [] }).id;
     legacy.saveKnowledgeProject({ id: knowledge, name: "Knowledge", status: "active", revision: 1, createdAt: PAST, updatedAt: PAST }, owner);
     ids = { owner, agent, worker, human: "human-a", registrationA, registrationB, knowledge };
   } finally { legacy.close(); }
@@ -157,10 +158,10 @@ async function install(kind: "fresh" | "upgraded") {
   const opened = freshInstall();
   const { store, database, register, grant } = opened;
   // Owner principals are retired at schema 57: the first installation admin is a human, as the upgrade converts it.
-  store.humanAccounts().createHumanPrincipal({ id: "first-admin", kind: "human", status: "active" }, "fixture");
-  store.saveRemotePrincipal({ id: "agent-a", kind: "agent", status: "active" }, "fixture");
-  store.saveRemotePrincipal({ id: "worker-a", kind: "worker", status: "active" }, "fixture");
-  store.humanAccounts().createHumanPrincipal({ id: "human-a", kind: "human", status: "active" }, "fixture");
+  humanAccounts(store).createHumanPrincipal({ id: "first-admin", kind: "human", status: "active" }, "fixture");
+  store.savePrincipal({ id: "agent-a", kind: "agent", status: "active" }, "fixture");
+  store.savePrincipal({ id: "worker-a", kind: "worker", status: "active" }, "fixture");
+  humanAccounts(store).createHumanPrincipal({ id: "human-a", kind: "human", status: "active" }, "fixture");
   for (const id of ["project-a", "project-b", "knowledge"]) {
     store.saveKnowledgeProject({ id, name: id, status: "active", revision: 1, createdAt: AT, updatedAt: AT }, "fixture");
   }
@@ -306,7 +307,7 @@ describe.each(["fresh", "upgraded"] as const)("C4 SQLite runner gates (%s instal
       const project = parentOf(database, ids.registrationA)!;
       grant(ids.human, "maintainer", project); grant(ids.human, "secrets", project);
       grant(ids.agent, "operator", project); grant(ids.agent, "executor", project); grant(ids.agent, "secrets", project);
-      store.saveRemotePrincipal({ id: "revoked", kind: "agent", status: "revoked" }, "fixture");
+      store.savePrincipal({ id: "revoked", kind: "agent", status: "revoked" }, "fixture");
       storedGrant("revoked", "operator", project); // A disabled account: no writer grants it a role.
       const loose = register("loose");
       expect(new ProjectDirectoryQueries(ownedFixtureDatabase(store)).registration(loose as never)?.projectId).toBeNull();
@@ -372,8 +373,8 @@ describe("C4 gate 6: fresh and upgraded installs answer alike", () => {
     const principals = upgraded.database.prepare("SELECT id,kind,status FROM remote_principals ORDER BY id").all() as Array<{ id: string; kind: "owner" | "human" | "agent" | "worker" | "installation" | "operator"; status: "active" | "revoked" }>;
     for (const principal of principals) {
       // Both installs hold the installation row and the reserved operator author from their own migrations; no writer may create them.
-      if (principal.kind === "human") fresh.store.humanAccounts().createHumanPrincipal({ id: principal.id, kind: "human", status: principal.status }, "fixture");
-      else if (principal.kind !== "installation" && principal.kind !== "operator") fresh.store.saveRemotePrincipal({ id: principal.id, kind: principal.kind, status: principal.status }, "fixture");
+      if (principal.kind === "human") humanAccounts(fresh.store).createHumanPrincipal({ id: principal.id, kind: "human", status: principal.status }, "fixture");
+      else if (principal.kind !== "installation" && principal.kind !== "operator") fresh.store.savePrincipal({ id: principal.id, kind: principal.kind, status: principal.status }, "fixture");
     }
     const projects = upgraded.database.prepare("SELECT id,name,status,revision,created_at,updated_at FROM knowledge_projects ORDER BY id").all() as Array<Record<string, unknown>>;
     for (const row of projects) {

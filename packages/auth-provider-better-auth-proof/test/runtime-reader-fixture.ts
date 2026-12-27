@@ -10,7 +10,7 @@ import { listenAdminSocket } from "@/server/admin-socket";
 import { acquireControllerLock } from "@/server/controller-lock";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { AuthenticationService, loadAuthenticationProvider, type AuthenticationProviderRuntime } from "@/server/modules/authentication";
-import { IdentityService, type ProviderSessionActor } from "@/server/modules/identity";
+import type { ProviderSessionActor } from "@/server/modules/identity";
 import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import type { GitWorktreeReader } from "@/server/git-worktrees";
 import type { ProcessManager } from "@/server/process-manager";
@@ -18,8 +18,9 @@ import type { Worktree } from "@/shared/contracts";
 import { cliFixture } from "./cli-provider-fixture";
 import { BrowserClient } from "./browser-authentication-fixture";
 import { ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD, PROVIDER_ENTRY, readCommitted } from "./fixture";
-import { seedAgentKnowledgeGrant, seedAgentWithToken, seedHuman, seedHumanKnowledge, seedScopedRuntimeAgent } from "./account-seeds";
+import { seedAgentKnowledgeGrant, seedAgentWithToken, seedHuman, seedHumanKnowledge } from "./account-seeds";
 import { legacyMemberships } from "./legacy-memberships";
+import { addRegistration } from "../../../tests/support/stored-state";
 
 /** An existing human account with a Knowledge membership, predating provider enrollment. */
 export const EXISTING_HUMAN = "69849424-2aba-4fdd-b4fa-a394a77a193c";
@@ -31,35 +32,27 @@ export async function runtimeReaderFixture() {
   // The installation token and the token mode the controller boots in, selected offline under the controller lock first.
   const setup = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
   const installationToken = setup.generateToken("fixture").token; setup.setMode("token", "fixture");
-  // Synthetic schema-58 accounts (no owner exists): the existing human, a second human and machine callers. The offline
-  // identity reads the persisted token mode from that authority, as an offline invocation under the lock does, so the
-  // agent seeds name it as their verifier (account-seeds.ts `SeedVerifier`): token mode refuses an agent token with
-  // the plain verifier an account token carries (OPEN-19).
-  const oldIdentity = new IdentityService(store, undefined, undefined, undefined, setup, store);
+  // Synthetic schema-58 accounts (no owner exists): the existing human, a second human and two agents.
   seedHuman(store, EXISTING_HUMAN);
   const principal = { id: seedHuman(store) };
-  const a = store.addProject({ name: "Runtime A", repositoryPath: repoA, port: 3721, executable: "node", args: [SECRET] });
-  const b = store.addProject({ name: "Runtime B", repositoryPath: repoB, port: 3722, executable: "node", args: [SECRET] });
+  const a = addRegistration(store, { name: "Runtime A", repositoryPath: repoA, port: 3721, executable: "node", args: [SECRET] });
+  const b = addRegistration(store, { name: "Runtime B", repositoryPath: repoB, port: 3722, executable: "node", args: [SECRET] });
   configurationFixture(store, a.id).profile("default", { SECRET });
   // Same text ID in different namespaces. Neither membership nor a link grants the other.
   store.saveKnowledgeProject({ id: a.id, name: "Knowledge A", status: "active", revision: 1, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }, "fixture");
   seedHumanKnowledge(store, EXISTING_HUMAN, a.id, ["knowledge:read", "knowledge:write"]);
-  // Prior authored history comes from an agent bearer with a legacy Knowledge grant: the unscoped legacy bearer caller.
-  const author = seedAgentWithToken(store, "history author", null, oldIdentity);
+  // Prior authored history comes from an agent with a legacy Knowledge grant.
+  const author = seedAgentWithToken(store, "history author");
   seedAgentKnowledgeGrant(store, author.agentId, a.id, ["knowledge:read", "knowledge:write"]);
-  const oldBearer = oldIdentity.authenticateBearer(author.token);
   // Its one history row is a legacy project status write as the released builds wrote it (the test-only legacy content
   // fixture; D3-3b retired the envelope): a restore of the active project at revision 1, which leaves it active at revision 2.
-  new LegacyKnowledgeContentService(store, oldIdentity).restoreProject(a.id, 1, { idempotencyKey: "old" }, oldBearer);
-  // A scoped runtime agent with an unchanged lease. No caller can issue one since D3-1a, so its delegation and
-  // credential are synthetic rows sponsored by the existing human, which the runtime policy accepts.
-  const scoped = seedScopedRuntimeAgent(store, a.id, ["projects:read", "claims:manage", "tests:run"], EXISTING_HUMAN, "unchanged agent", null, oldIdentity);
-  const agent = { id: scoped.agentId }, oldAgentActor = oldIdentity.authenticateBearer(scoped.token);
-  // Its live claim on A: a coordination-session claim through the store's claim slot writer (schema 61 retired the
+  new LegacyKnowledgeContentService(store).restoreProject(a.id, 1, { idempotencyKey: "old" }, author.actor);
+  const holder = seedAgentWithToken(store, "unchanged agent");
+  // The second agent's live claim on A: a coordination-session claim through the store's claim slot writer (schema 61 retired the
   // legacy reservation writers; D3-4/D3-5). The holder is a synthetic session of that agent's credential, so no legacy
   // owner, lease token or provider session of this fixture is its holder, and its reason is never released.
   const foreignHolder = Object.freeze({ id: randomUUID(), generation: 1,
-    binding: Object.freeze({ kind: "credential" as const, path: "agent_token" as const, credentialId: oldAgentActor.credentialId!, generation: 1 }) });
+    binding: Object.freeze({ kind: "credential" as const, path: "agent_token" as const, credentialId: holder.credential.id, generation: 1 }) });
   const foreignClaim = store.claimSlots().acquire({ registrationId: a.id, claimId: randomUUID(), worktreePath: repoA, reason: SECRET,
     holder: foreignHolder, ttlMs: 1_800_000, now: Date.now() });
   if (foreignClaim.outcome !== "acquired") throw new Error(`Fixture claim refused: ${foreignClaim.outcome}`);
@@ -67,16 +60,6 @@ export async function runtimeReaderFixture() {
   let runtime: AuthenticationProviderRuntime | undefined;
   const load = vi.fn(async (input: Parameters<typeof loadAuthenticationProvider>[0]) => { runtime = await loadAuthenticationProvider(input); return runtime; });
   const composition = createControllerAuthentication({ store, dataDirectory: files.paths.dataDirectory, authentication, actor: "local-admin", loadProvider: load });
-  // The controller identity rechecks an agent only after it verified that token itself: the actors the offline identity
-  // verified confer nothing here. Each token is then presented once to the controller identity under admission; the
-  // actors keep the same principal and credential, so the bound lease, grant and history are unchanged.
-  const { legacyBearer, agentActor } = await store.admission.run(() => {
-    for (const retained of [oldBearer, oldAgentActor]) {
-      expect(() => composition.identity.describeIdentity(retained)).toThrow(expect.objectContaining({ code: "invalid_credential" }));
-    }
-    return { legacyBearer: composition.identity.authenticateBearer(author.token), agentActor: composition.identity.authenticateBearer(scoped.token) };
-  });
-  expect([legacyBearer, agentActor]).toEqual([oldBearer, oldAgentActor]);
   const discovered: Worktree = { path: "/code/a", head: "a".repeat(40), shortHead: "aaaaaaa", branch: "main", detached: false, locked: false, prunable: false, dirty: false, statusError: SECRET };
   const git = { list: vi.fn(async (path: string) => [{ ...discovered, path }]) } as unknown as GitWorktreeReader;
   // No test here starts a server: every use of these two is a failure the test asserts against.
@@ -86,7 +69,7 @@ export async function runtimeReaderFixture() {
     statusSummary: () => ({ ...state, failureCode: null, ownsProcess: false }) } as unknown as ProcessManager;
   const commands = { resolve: vi.fn(() => ({executable:"node",args:["finite-process-double"],tls:{mode:"off",keyPath:null,certPath:null,caPath:null}})) };
   const service = new ControlService(store, git, processes, undefined, commands as never, undefined, undefined,
-    undefined, undefined, undefined, undefined, undefined, composition.identity);
+    undefined, undefined, undefined, undefined, undefined);
 
   const admin = await listenAdminSocket(files.paths.adminSocketPath, body => composition.execute(body));
   const entry = join(files.root, "runtime-provider.mjs"); writeFileSync(entry, `export { authenticationProvider } from ${JSON.stringify(PROVIDER_ENTRY)};`, { mode: 0o600 });
@@ -94,8 +77,7 @@ export async function runtimeReaderFixture() {
   const peer = `198.19.1.${peers++}`;
   // One binding: the composition returns its one adapter only for these same references, so `prepare` before and
   // after `listen` reaches the same adapter, runtime and pinned configuration. No cookie runtime read route is bound:
-  // human project reads are the shared project.* operations since D3-1e (provider-project-reads.test.ts); the
-  // ControlService scoped reads stay reachable directly, inside admission, for the deferred membership APIs.
+  // human project reads are the shared project.* operations since D3-1e (provider-project-reads.test.ts).
   const binding = Object.freeze({ origin: ORIGIN, trustedFixturePeer: peer });
   const prepare = () => composition.prepareBrowserAuthentication(binding);
   let http: ReturnType<typeof createServer> | undefined;
@@ -154,6 +136,6 @@ export async function runtimeReaderFixture() {
     await admin.close(); await composition.dispose(); await store.closeAfterDrain(); lock.release();
     files.remove();
   };
-  return { ...files, store, composition, service, load, a, b, human: principal.id, legacyBearer, agentActor, foreignClaim: foreignClaim.claim,
+  return { ...files, store, composition, service, load, runtime: () => runtime!, a, b, human: principal.id, foreignClaim: foreignClaim.claim,
     installationToken, git, start, stop, core, enroll, listen, legacy, set, revoke, actor, close };
 }

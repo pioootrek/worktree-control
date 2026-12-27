@@ -1,7 +1,6 @@
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 import { validateAuthenticationPolicy } from "./policy-validation";
-import { INSTALLATION_PRINCIPAL_ID } from "./contracts";
 import type {
   AuthenticationMode,
   AuthenticationPolicy,
@@ -9,7 +8,6 @@ import type {
   AuthenticationStore,
   InstallationTokenRecord,
 } from "./contracts";
-import type { AuthenticatedPrincipal, CredentialAuthenticatedPrincipal, InstallationAuthority } from "@/server/modules/identity";
 
 export type AuthenticationErrorCode =
   | "auth_provider_unavailable"
@@ -31,7 +29,6 @@ export interface IssuedInstallationToken {
 }
 
 const TOKEN_PREFIX = "wsi";
-const OPEN_CREDENTIAL_ID = "open";
 const MODES = new Set<AuthenticationMode>(["legacy", "open", "token", "better-auth"]);
 /** Modes whose enforcement exists in every transport. Selecting any other mode is refused. */
 const ENFORCED_MODES: ReadonlySet<AuthenticationMode> = new Set(["legacy", "token", "open", "better-auth"]);
@@ -46,7 +43,7 @@ function hashToken(token: string): Buffer {
   return createHash("sha256").update(token, "utf8").digest();
 }
 
-export class AuthenticationService implements InstallationAuthority {
+export class AuthenticationService {
   private readonly bootMode: AuthenticationMode;
   private accountMode?: AccountModeAuthority;
   constructor(
@@ -76,46 +73,6 @@ export class AuthenticationService implements InstallationAuthority {
   async prepareAccountMode(): Promise<void> {
     if (!this.accountMode) throw new AuthenticationError("auth_provider_unavailable", "Account authentication is unavailable.");
     await this.accountMode.prepare();
-  }
-
-  permitsCredential(actor: AuthenticatedPrincipal): boolean {
-    this.readPolicy();
-    return this.context === "offline" || this.mode() !== "better-auth"
-      || (actor.principalKind === "agent" && actor.authenticationMethod === "agent_token")
-      || (actor.principalKind === "worker" && actor.authenticationMethod === "worker_token");
-  }
-
-  /** Returns the installation actor only while token mode is active and the token is current. */
-  authenticateInstallation(token: string): CredentialAuthenticatedPrincipal | null {
-    const policy = this.readPolicy();
-    if (this.mode() !== "token" || !policy.token || !this.verifyInstallationToken(token)) return null;
-    return {
-      principalId: INSTALLATION_PRINCIPAL_ID,
-      principalKind: "installation",
-      credentialId: policy.token.id,
-      authenticationMethod: "installation_token",
-    };
-  }
-
-  /** Open mode: every caller acts as the anonymous installation authority, recorded as `none`. */
-  anonymousInstallation(): CredentialAuthenticatedPrincipal | null {
-    this.readPolicy(); // Recheck external security fence even in immutable open boot mode.
-    if (this.mode() !== "open") return null;
-    return {
-      principalId: INSTALLATION_PRINCIPAL_ID,
-      principalKind: "installation",
-      credentialId: OPEN_CREDENTIAL_ID,
-      authenticationMethod: "none",
-    };
-  }
-
-  isCurrentInstallationActor(actor: AuthenticatedPrincipal): boolean {
-    const policy = this.readPolicy();
-    if (actor.principalId !== INSTALLATION_PRINCIPAL_ID || actor.principalKind !== "installation") return false;
-    if (actor.authenticationMethod === "none") return this.mode() === "open" && actor.credentialId === OPEN_CREDENTIAL_ID;
-    return actor.authenticationMethod === "installation_token"
-      && this.mode() === "token"
-      && policy.token?.id === actor.credentialId;
   }
 
   generateToken(actor: string): IssuedInstallationToken {
@@ -153,16 +110,6 @@ export class AuthenticationService implements InstallationAuthority {
     const policy = this.readPolicy();
     this.requireSelectable(this.mode(), policy);
     return this.publicStatus(policy);
-  }
-
-  verifyInstallationToken(token: string): boolean {
-    const record = this.readPolicy().token;
-    const match = /^wsi_([0-9a-f-]{36})_[0-9a-f]{64}$/.exec(token);
-    const expected = record && /^[0-9a-f]{64}$/.test(record.verifierHash)
-      ? Buffer.from(record.verifierHash, "hex")
-      : Buffer.alloc(32);
-    const matches = timingSafeEqual(expected, hashToken(token));
-    return Boolean(record && match && match[1] === record.id && matches);
   }
 
   private readPolicy(): AuthenticationPolicy {

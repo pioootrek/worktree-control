@@ -24,6 +24,7 @@ import { createFencedAt49, createFencedDatabase, openStoreAt49, RELEASED_SCHEMA_
 import { openRemoteRecoveryInspection } from "./remote-connection-inspection";
 import { openControllerStore, openCurrentControllerStore } from "../../controller-storage";
 import { acquireControllerLock, type ControllerLock } from "../../controller-lock";
+import { humanAccounts } from "../../../../tests/support/stored-state";
 
 /**
  * The ordinary-admission check. The first suites call the function directly on
@@ -464,7 +465,7 @@ describe("a revoked grant and a database file put back in place at target 63", (
     let earlier!: Image;
     let store: SqliteStateStore | undefined = new SqliteStateStore(paths.databasePath);
     try {
-      store.humanAccounts().createHumanPrincipal({ id: "human-a", kind: "human", status: "active" }, "fixture");
+      humanAccounts(store).createHumanPrincipal({ id: "human-a", kind: "human", status: "active" }, "fixture");
       store.saveKnowledgeProject({ id: "project-a", name: "project-a", status: "active", revision: 1, createdAt: AT, updatedAt: AT }, "fixture");
       expect(ownedFixtureDatabase(store).prepare(GRANT).run(AT).changes).toBe(1);
       expect(grantsOf(store)).toEqual(GRANTED);

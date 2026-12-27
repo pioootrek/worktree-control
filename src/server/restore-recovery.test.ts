@@ -13,14 +13,14 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createControllerBackup, restoreControllerBackup } from "./controller-backup";
 import { acquireDatabaseOwnership, SqliteStateStore, SUPPORTED_SCHEMA_VERSION } from "./infrastructure/sqlite";
-import { IdentityService } from "./modules/identity";
 import { KnowledgeAttachmentService } from "./modules/knowledge/legacy-attachment-fixture";
 import { LegacyKnowledgeContentService } from "./modules/knowledge/legacy-content-fixture";
 import { BACKUP_LIMITS, hashFile } from "./infrastructure/sqlite";
 import { getOwnedRestoreStatus, prepareOwnedRestore, recoverOwnedRestore, restoreRoot } from "./infrastructure/sqlite";
 import { executeControllerRestoreRequest, findControllerRestoreRequest, requestControllerRestore } from "./restore-requests";
 import { createFencedDatabase, openStoreAt } from "./infrastructure/sqlite/fixtures/released-schema";
-import { legacyOwnerActor, legacyOwnerAuthority, seedLegacyOwner, seedLegacyOwnerKnowledge, TRUSTED_INSTALLATION, type LegacyOwnerSession } from "./infrastructure/sqlite/fixtures/legacy-identity";
+import { legacyOwnerActor, seedLegacyOwner, seedLegacyOwnerKnowledge, type LegacyOwnerSession } from "./infrastructure/sqlite/fixtures/legacy-identity";
+import { addRegistration } from "../../tests/support/stored-state";
 
 vi.mock("node:fs", async importOriginal => ({ ...await importOriginal<typeof import("node:fs")>() }));
 const roots: string[] = [];
@@ -33,21 +33,21 @@ async function fixture() {
   const source = join(root, "source.sqlite3"), database = join(root, "state.sqlite3"), attachments = join(root, "attachments"), backup = join(root, "backup");
   // Historical input: the source is at 56, the last schema with owners, and its owner session writes its Knowledge. No
   // product writer creates owners since D3-1a, so the owner, its session and its grant are the test-only legacy seed, and
-  // the services act as that session through the seed's stand-in for the retired owner-session check. Restored, resumed
+  // the fixture services record that session as their author. Restored, resumed
   // and upgraded, the owner becomes a human account and its session authenticates nothing.
   createFencedDatabase(source, 56);
   const store = openStoreAt(source, 56);
   let owner!: LegacyOwnerSession;
   try {
     owner = seedLegacyOwner(ownedFixtureDatabase(store));
-    const actor = legacyOwnerActor(owner), identity = legacyOwnerAuthority(new IdentityService(store, undefined, undefined, undefined, TRUSTED_INSTALLATION), owner);
+    const actor = legacyOwnerActor(owner);
     const project = seedLegacyOwnerKnowledge(store, owner.principalId, { name: "New knowledge", permissions: ["knowledge:read", "knowledge:write", "attachments:write"] });
-    const task = new LegacyKnowledgeContentService(store, identity).createTask(project.id, { title: "New task", description: "body", priority: "later" }, { idempotencyKey: "task" }, actor).value;
-    new KnowledgeAttachmentService(store, identity, join(root, "source-attachments")).upload(project.id, "task", task.id, { filename: "proof.txt", mediaType: "text/plain", data: bytes, idempotencyKey: "attachment" }, actor);
-    store.addProject({ name: "New runtime", repositoryPath: root, port: 4567, executable: "pnpm", args: ["dev"] });
+    const task = new LegacyKnowledgeContentService(store).createTask(project.id, { title: "New task", description: "body", priority: "later" }, { idempotencyKey: "task" }, actor).value;
+    new KnowledgeAttachmentService(store, join(root, "source-attachments")).upload(project.id, "task", task.id, { filename: "proof.txt", mediaType: "text/plain", data: bytes, idempotencyKey: "attachment" }, actor);
+    addRegistration(store, { name: "New runtime", repositoryPath: root, port: 4567, executable: "pnpm", args: ["dev"] });
     await createControllerBackup(store, backup, { applicationVersion: "test", attachmentDirectory: join(root, "source-attachments") });
   } finally { store.close(); }
-  const old = new SqliteStateStore(database); old.addProject({ name: "Old runtime", repositoryPath: root, port: 4568, executable: "pnpm", args: ["dev"] }); old.close();
+  const old = new SqliteStateStore(database); addRegistration(old, { name: "Old runtime", repositoryPath: root, port: 4568, executable: "pnpm", args: ["dev"] }); old.close();
   mkdirSync(attachments, { mode: 0o700 }); writeFileSync(join(attachments, "retained-orphan"), "old bytes", { mode: 0o600 });
   for (const suffix of ["-wal", "-shm", "-journal", ".initializing"]) writeFileSync(`${database}${suffix}`, `old${suffix}`, { mode: 0o600 });
   return { root, database, attachments, backup, owner, before: readFileSync(database) };
@@ -70,9 +70,9 @@ async function assertNew(f: Awaited<ReturnType<typeof fixture>>) {
   const store = new SqliteStateStore(f.database);
   try {
     expect(store.listProjects().map(project => project.name)).toEqual(["New runtime"]);
-    // The restored owner is the same account, converted, and its historical session is refused.
+    // The restored owner is the same account, converted, and its historical session is revoked.
     expect(store.getPrincipal(f.owner.principalId)).toMatchObject({ id: f.owner.principalId, kind: "human" });
-    expect(() => new IdentityService(store).authenticateBearer(f.owner.token)).toThrow();
+    expect(store.getCredentialForAuthentication(f.owner.credentialId)).toMatchObject({ kind: "owner_session", status: "revoked" });
   }
   finally { store.close(); }
   expect(readFileSync(join(f.attachments, sha.slice(0, 2), sha))).toEqual(bytes);
@@ -108,7 +108,7 @@ describe("recoverable multi-file restore", { timeout: 20_000 }, () => {
   it("does not apply an already verified backup over subsequent application writes", async () => {
     const f = await fixture(); restoreControllerBackup(f.backup, f.database, f.attachments); await assertNew(f);
     await resumeFixtureSecurity(f.database, "token", { attachmentDirectory: f.attachments });
-  const store = new SqliteStateStore(f.database); store.addProject({ name: "After restore", repositoryPath: join(f.root, "another"), port: 4569, executable: "pnpm", args: ["dev"] }); store.close();
+  const store = new SqliteStateStore(f.database); addRegistration(store, { name: "After restore", repositoryPath: join(f.root, "another"), port: 4569, executable: "pnpm", args: ["dev"] }); store.close();
     const reopened = new SqliteStateStore(f.database); expect(reopened.listProjects()).toHaveLength(2); reopened.close();
   });
   it("requires verified-marker directory synchronization again before reopening after its fsync failure", async () => {
@@ -355,7 +355,7 @@ describe("restore durability and historical snapshots", { timeout: 20_000 }, () 
     expect(recordedRequest(f.database).state).toBe("requested");
     restoreControllerBackup(f.backup, f.database, f.attachments);
     await resumeFixtureSecurity(f.database, "token", { attachmentDirectory: f.attachments });
-  const store = new SqliteStateStore(f.database); store.addProject({ name: "After", repositoryPath: join(f.root, "after"), port: 5678, executable: "pnpm", args: ["dev"] }); store.close();
+  const store = new SqliteStateStore(f.database); addRegistration(store, { name: "After", repositoryPath: join(f.root, "after"), port: 5678, executable: "pnpm", args: ["dev"] }); store.close();
     expect(executeControllerRestoreRequest(f.database, f.attachments, actor, policy).state).toBe("verified");
     const reopened = new SqliteStateStore(f.database); expect(reopened.listProjects()).toHaveLength(2); reopened.close();
   });

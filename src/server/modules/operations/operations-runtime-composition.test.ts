@@ -46,6 +46,7 @@ import { EXPECTED_REMOTE_IDS, EXPECTED_WORKER_PROTOCOL_IDS } from "@/server/tran
 import { EXPECTED_PROJECT_TRANSFER_IDS } from "@/server/transports/project-transfer-expectations-fixture";
 import { EXPECTED_TEST_RUN_IDS } from "@/server/transports/test-run-expectations-fixture";
 import { createProviderWorld } from "./adapters/provider-session-fixture";
+import { humanAccounts } from "../../../../tests/support/stored-state";
 
 const roots: string[] = [], stores: SqliteStateStore[] = [];
 afterEach(() => {
@@ -132,7 +133,7 @@ async function fixture(mode = "better-auth", withProvider = false, admissionTime
     return result.value;
   };
   const human = async (id: string) => {
-    await store.admission.run(() => store.humanAccounts().createHumanPrincipal({ id, kind: "human", status: "active" }, "fixture"));
+    await store.admission.run(() => humanAccounts(store).createHumanPrincipal({ id, kind: "human", status: "active" }, "fixture"));
     const session = provider.passwordLogin(provider.account(id));
     return { session, presented: { ...none(), browserHeaders: true, providerSession: { secret: "synthetic-cookie" } } };
   };

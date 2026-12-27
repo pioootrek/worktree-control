@@ -14,7 +14,6 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { listenAdminSocket } from "@/server/admin-socket";
 import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
-import { IdentityService } from "@/server/modules/identity";
 import { SESSION_COOKIE } from "@/server/transports/authentication-http-boundary";
 import { createOperationsHttp, type OperationsHttpRuntime } from "@/server/transports/operations-http";
 import { createOperationsMcp, isFullAuthorityTool, OPERATIONS_MCP_TOOLS, operationsMcpCatalogue } from "@/server/transports/operations-mcp";
@@ -179,8 +178,7 @@ async function world(mode: Mode, setup: { retention?: boolean } = {}) {
   const principals = () => all("SELECT id,kind,status FROM remote_principals WHERE kind IN ('human','agent') ORDER BY id");
   const usage = () => all("SELECT id,last_used_at FROM principal_credentials ORDER BY id");
   const used = vi.spyOn(f.store, "recordCredentialUsed");
-  const legacyAuthentication = vi.spyOn(IdentityService.prototype, "authenticateBearer");
-  return { f, composed, runtime, hooks, counts, servers, legacy, socketPath, post, rpc, call, client, person, all, principals, usage, used, legacyAuthentication, sessions };
+  return { f, composed, runtime, hooks, counts, servers, legacy, socketPath, post, rpc, call, client, person, all, principals, usage, used, sessions };
 }
 type World = Awaited<ReturnType<typeof world>>;
 
@@ -196,7 +194,7 @@ async function unchanged(w: World, before: { principals: Row[]; usage: Row[] }) 
   expect(await w.principals()).toEqual(before.principals);
   expect(await w.usage()).toEqual(before.usage);
   expect(await w.f.records()).toEqual([]);
-  expect(w.used).not.toHaveBeenCalled(); expect(w.legacyAuthentication).not.toHaveBeenCalled(); expect(w.legacy).not.toHaveBeenCalled();
+  expect(w.used).not.toHaveBeenCalled(); expect(w.legacy).not.toHaveBeenCalled();
 }
 
 describe("account operations: routing and the MCP catalogue", () => {
@@ -314,7 +312,7 @@ describe("account operations in better-auth mode", () => {
     // Post-disable: the agent's token is refused on every transport that accepts agents.
     expect(await w.post("api", "session.describe", {}, { secret: botSecret }).reply).toMatchObject({ status: 401, body: { error: { reason: "invalid_credential" } } });
     expect((await w.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }, botSecret).reply)).toMatchObject({ status: 401, body: { error: { reason: "invalid_credential" } } });
-    expect(w.used).not.toHaveBeenCalled(); expect(w.legacyAuthentication).not.toHaveBeenCalled();
+    expect(w.used).not.toHaveBeenCalled();
   });
 
   it("a stale admin may read but not create or disable; the unix operator is exempt", async () => {

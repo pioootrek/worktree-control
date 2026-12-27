@@ -13,7 +13,6 @@ import { AuthenticationRequestBudget } from "@/server/bootstrap/authentication-r
 import { buildOfflineOperationsRuntime } from "@/server/bootstrap/offline-operations-runtime";
 import { acquireControllerLock } from "@/server/controller-lock";
 import { AuthenticationService, loadAuthenticationProvider, type AuthenticationProviderRuntime } from "@/server/modules/authentication";
-import { IdentityService } from "@/server/modules/identity";
 import { disableSeededAccount, revokeAgentKnowledgeGrant, seedAgentKnowledgeGrant, seedAgentWithToken, seedHuman, seedKnowledgeProject } from "./account-seeds";
 import { cliFixture } from "./cli-provider-fixture";
 import { Client, loadProof, HUMAN_EMAIL, HUMAN_PASSWORD, readCommitted } from "./fixture";
@@ -114,7 +113,7 @@ describe("real protected provider restore quarantine",()=>{
     await upgradeFixture(f.paths.databasePath);
     current=f.open();try{
       // This is the actual P1 lifetime and P3a protected recovery, after the durable receipt.
-      expect(()=>new IdentityService(current.store).authenticateBearer(machine.token)).toThrow();
+      expect(current.store.getCredentialForAuthentication(machine.credential.id)?.status).toBe("revoked");
       expect(current.store.getKnowledgeProjectGrant(agent.id,project.id)?.revokedAt).not.toBeNull();
       const recovered=await current.recover("fixture-post-restore-password-4"), old=new Client(recovered,ip());
       expect(await recovered.resolve(new Headers({cookie}))).toBeNull();

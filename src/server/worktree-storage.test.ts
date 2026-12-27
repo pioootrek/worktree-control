@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteStateStore } from "./sqlite-store";
 import { ProjectLifecycle } from "./modules/lifecycle";
 import { AllowlistedWorktreeCacheCleaner, FilesystemWorktreeDiskScanner, MAX_PENDING_SCAN_REQUESTS, WorktreeStorageManager, type ScanRequest, type WorktreeDiskScanner } from "./worktree-storage";
+import { addRegistration } from "../../tests/support/stored-state";
 
 const directories: string[] = [];
 
@@ -58,7 +59,7 @@ function managed(scan?: WorktreeDiskScanner["scan"]) {
   const root = mkdtempSync(join(tmpdir(), "worktree-storage-manager-"));
   directories.push(root);
   const store = new SqliteStateStore(join(root, "state.sqlite3"));
-  const project = store.addProject({ name: "App", repositoryPath: PATH, port: 3300, executable: "pnpm", args: [] });
+  const project = addRegistration(store, { name: "App", repositoryPath: PATH, port: 3300, executable: "pnpm", args: [] });
   const authority = lifecycle(store);
   let gate: Promise<void> | null = null, open: () => void = () => undefined;
   const scanner = vi.fn(scan ?? (async (worktreePath: string) => { await gate; return sampleOf(worktreePath); }));

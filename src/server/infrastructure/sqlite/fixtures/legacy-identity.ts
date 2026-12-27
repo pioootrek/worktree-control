@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import type {
-  AuthenticatedPrincipal, CredentialAuthenticatedPrincipal, IdentityService, IdentityStore, InstallationAuthority, KnowledgePermission, KnowledgeProject,
+  CredentialAuthenticatedPrincipal, IdentityStore, KnowledgePermission, KnowledgeProject,
   KnowledgeProjectGrant,
 } from "../../../modules/identity";
 
@@ -15,17 +15,11 @@ import type {
  * their columns, on a connection the caller owns (`ownedFixtureDatabase` of a
  * store, or a raw fixture connection followed by a witness confirmation).
  *
- * It authenticates nothing and is no substitute for one: the returned token
- * is only the historical bearer value that matches the stored verifier, for
- * tests that show the old credential no longer works. Operations of the
- * administrative surface that remain use {@link LEGACY_INSTALLATION_ACTOR}
- * through an `IdentityService` given {@link TRUSTED_INSTALLATION}.
- *
- * Rows an owner session wrote through product services (Knowledge history,
- * runtime links, Vault profiles) keep their exact historical provenance
- * through {@link legacyOwnerAuthority}: a test-only stand-in for the retired
- * owner-session check, given to those services in place of the identity
- * service, never to an authenticator, transport or the store.
+ * It authenticates nothing: the returned token is only the historical bearer
+ * value that matches the stored verifier, for tests that show the old
+ * credential no longer works. {@link LEGACY_INSTALLATION_ACTOR} and
+ * {@link legacyOwnerActor} are the authors the history rows of such an image
+ * name; the writers that take them record them and decide nothing.
  *
  * It refuses a database at step 57 or above and one that already holds an
  * owner, as the removed bootstrap did.
@@ -125,50 +119,21 @@ export function seedLegacyAgent(database: Database.Database, actor: string, prin
   return principalId;
 }
 
-/**
- * The installation actor for the administrative operations that remain on
- * `IdentityService` (knowledge projects and grants, runtime delegations,
- * agent and worker tokens): construct the service with
- * {@link TRUSTED_INSTALLATION} as its installation authority.
- */
+/** The author of the rows an installation token of an earlier release wrote. */
 export const LEGACY_INSTALLATION_ACTOR: CredentialAuthenticatedPrincipal = Object.freeze({
   principalId: "installation", principalKind: "installation", credentialId: "installation", authenticationMethod: "installation_token",
 });
-/** An installation authority that accepts {@link LEGACY_INSTALLATION_ACTOR}, as a configured installation token would. */
-export const TRUSTED_INSTALLATION: InstallationAuthority = Object.freeze({ isCurrentInstallationActor: () => true });
-
 /** The actor an owner session authenticated as before step 57: kind `owner`, method `owner_session`. */
 export function legacyOwnerActor(owner: Pick<LegacyOwnerSession, "principalId" | "credentialId">): CredentialAuthenticatedPrincipal {
   // Asserted through unknown: the current contract may no longer name the retired kind, which only these historical rows carry.
   return Object.freeze({ principalId: owner.principalId, principalKind: "owner", credentialId: owner.credentialId, authenticationMethod: "owner_session" }) as unknown as CredentialAuthenticatedPrincipal;
 }
-type LegacyAuthority = Pick<IdentityService, "authorizeKnowledge" | "describeIdentity" | "authorizeKnowledgeRuntimeLink">;
-/**
- * The retired owner-session authority for the services that record their
- * author (Knowledge, Dev Vault), over an `IdentityService` constructed with
- * {@link TRUSTED_INSTALLATION}: an actor that is exactly the seeded owner's
- * session ({@link legacyOwnerActor}) is decided as the installation actor,
- * the full authority an owner session held; every other actor goes to the
- * service unchanged. The services then write the owner's principal and
- * `owner_session` as their author, as they did before step 57. Test-only.
- */
-export function legacyOwnerAuthority(identity: LegacyAuthority, owner: Pick<LegacyOwnerSession, "principalId" | "credentialId">): LegacyAuthority {
-  const actorOf = (actor: AuthenticatedPrincipal): AuthenticatedPrincipal => (actor.principalKind as string) === "owner" && (actor.authenticationMethod as string) === "owner_session"
-    && actor.principalId === owner.principalId && actor.credentialId === owner.credentialId ? LEGACY_INSTALLATION_ACTOR : actor;
-  return {
-    authorizeKnowledge: (actor, ...rest) => identity.authorizeKnowledge(actorOf(actor), ...rest),
-    describeIdentity: actor => identity.describeIdentity(actorOf(actor)),
-    authorizeKnowledgeRuntimeLink: actor => identity.authorizeKnowledgeRuntimeLink(actorOf(actor)),
-  };
-}
 
 /**
  * A Knowledge project and the owner's grant on it, as the owner-session
  * administration wrote them before step 57: the store's own writers, with the
- * owner as the audit actor. (The identity service no longer grants to an
- * owner or a human, and grants `knowledge:approve` to no one.) The grant
- * writer is the concrete store's own: the `IdentityStore` port no longer
- * exposes one (D3-1b).
+ * owner as the audit actor. The grant writer is the concrete store's own; the
+ * `IdentityStore` port exposes none.
  */
 export function seedLegacyOwnerKnowledge(store: Pick<IdentityStore, "saveKnowledgeProject"> & {
   saveKnowledgeProjectGrant(grant: KnowledgeProjectGrant, actor: string): void;

@@ -3,10 +3,10 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { acquireControllerLock } from "../../src/server/controller-lock";
 import { legacyKnowledgeAccess } from "../../src/server/infrastructure/sqlite/fixtures/token-mode-identity";
-import { AuthenticationService } from "../../src/server/modules/authentication";
-import { IdentityService, type AuthenticatedPrincipal, type KnowledgePermission } from "../../src/server/modules/identity";
+import type { AuthenticatedPrincipal, KnowledgePermission } from "../../src/server/modules/identity";
 import { resolveAppPaths } from "../../src/server/paths";
 import { SqliteStateStore } from "../../src/server/sqlite-store";
+import { holdsInstallationToken, installationActor } from "./stored-state";
 
 /**
  * The temporary directory prefixes of the fixtures whose stores the offline
@@ -22,30 +22,25 @@ export interface FixtureDirectories { data: string; state: string }
 
 /**
  * Test-only legacy Knowledge grants for the built-controller integration
- * fixture. The legacy Knowledge consumers (HTTP, MCP and CLI Knowledge, user
- * export schedules) still read the per-agent grant rows until D3-2, but their
- * administration (`grant-knowledge`, `revoke-knowledge-grant`,
- * `list-knowledge-grants`) was removed in D3-1b and is refused on every
- * transport. So the fixture writes those rows offline, while its controller is
- * stopped, through the store's own writers ({@link legacyKnowledgeAccess}: their
- * transactions, audit events and the removed writers' checks), never raw SQL.
+ * fixture: the grant rows an earlier release stored, written offline, while
+ * the fixture's controller is stopped, through the store's own writers
+ * ({@link legacyKnowledgeAccess}: their transactions and audit events), never
+ * raw SQL.
  *
- * - The author is the current installation actor, authenticated from the
- *   fixture's installation token by the authentication service under the
- *   persisted mode; a stale token (for example
- *   the one from before a restore), an agent token or open mode is refused
- *   before any write.
+ * - The author is the installation, and the caller has to hold its current
+ *   token: a stale token (for example the one from before a restore), an agent
+ *   token or open mode is refused before any write.
  * - It opens only a fixture's own temporary directories and holds the
  *   controller lock for the whole call, so it refuses while a controller runs.
- * - It proves nothing about how access is granted: every Knowledge request is
- *   checked by the running controller as before. Historical agent tokens come
- *   from `legacy-agent-tokens.ts` under the same rules.
+ * - It proves nothing about how access is granted: every request is checked by
+ *   the running controller. Agent tokens of an earlier release come from
+ *   `legacy-agent-tokens.ts` under the same rules.
  */
 export function writeLegacyKnowledgeGrants(directories: FixtureDirectories, installationToken: string, grants: readonly LegacyKnowledgeGrantInput[]): LegacyKnowledgeGrant[] {
   if (!grants.length) throw new Error("No legacy Knowledge grant to write.");
   return withFixtureInstallation(directories, installationToken, "writes legacy grants", "integration",
-    (store, identity, actor) => {
-      const access = legacyKnowledgeAccess(store, identity, actor);
+    (store, actor) => {
+      const access = legacyKnowledgeAccess(store, actor);
       return grants.map(input => access.grant(input.principalId, input.projectId, input.permissions));
     });
 }
@@ -53,7 +48,7 @@ export function writeLegacyKnowledgeGrants(directories: FixtureDirectories, inst
 /** Revokes one active legacy grant through the same writer, as the current installation actor. */
 export function revokeLegacyKnowledgeGrant(directories: FixtureDirectories, installationToken: string, principalId: string, projectId: string): LegacyKnowledgeGrant {
   return withFixtureInstallation(directories, installationToken, "writes legacy grants", "integration",
-    (store, identity, actor) => legacyKnowledgeAccess(store, identity, actor).revokeGrant(principalId, projectId));
+    (store, actor) => legacyKnowledgeAccess(store, actor).revokeGrant(principalId, projectId));
 }
 
 /** The stored legacy grant rows of one principal, active and revoked, read under the same lock. */
@@ -62,25 +57,22 @@ export function readLegacyKnowledgeGrants(directories: FixtureDirectories, princ
 }
 
 /**
- * Runs `operate` as the current installation actor of a stopped synthetic
+ * Runs `operate` with the installation as the author on a stopped synthetic
  * fixture: the directories are checked, the controller lock is held for the
- * whole call, and the actor is authenticated from `installationToken` by the
- * authentication service under the persisted mode. Anything but the current
- * installation token of a token-mode store is refused before `operate` runs;
- * the error starts with "Only the current installation token".
+ * whole call, and `installationToken` has to be the current token of a
+ * token-mode store. Anything else is refused before `operate` runs; the error
+ * starts with "Only the current installation token".
  */
 export function withFixtureInstallation<T>(
   directories: FixtureDirectories,
   installationToken: string,
   purpose: string,
   kind: FixtureKind,
-  operate: (store: SqliteStateStore, identity: IdentityService, actor: AuthenticatedPrincipal) => T,
+  operate: (store: SqliteStateStore, actor: AuthenticatedPrincipal) => T,
 ): T {
   return withFixtureStore(directories, kind, store => {
-    const authentication = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
-    const actor = authentication.authenticateInstallation(installationToken);
-    if (!actor) throw new Error(`Only the current installation token of a token-mode fixture ${purpose}.`);
-    return operate(store, new IdentityService(store, undefined, undefined, undefined, authentication, store), actor);
+    if (store.getAuthenticationPolicy().mode !== "token" || !holdsInstallationToken(store, installationToken)) throw new Error(`Only the current installation token of a token-mode fixture ${purpose}.`);
+    return operate(store, installationActor(store));
   });
 }
 

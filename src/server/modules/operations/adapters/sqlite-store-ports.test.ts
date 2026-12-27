@@ -7,6 +7,7 @@ import { resolveAppPaths } from "@/server/paths";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import { sqliteGrants, type AccountGrantsReader } from "./sqlite-grants";
 import { SqliteResourceResolver, type ProjectDirectoryReader } from "./sqlite-resolver";
+import { addRegistration } from "../../../../../tests/support/stored-state";
 
 const AT = "2026-11-18T00:00:00.000Z";
 const roots: string[] = [];
@@ -63,7 +64,7 @@ describe("operations adapters over the store's structural ports", () => {
       expect(adapters.resolver.resolve({ kind: "project", id: "project-b" })).toEqual({
         ref: { kind: "project", id: "project-b" }, projectId: "project-b", version: 1, relation: null,
       });
-      const registration = f.store.addProject({ name: "Adapter", repositoryPath: "/fixture/adapter", port: 5433, executable: "node", args: [] });
+      const registration = addRegistration(f.store, { name: "Adapter", repositoryPath: "/fixture/adapter", port: 5433, executable: "node", args: [] });
       expect(adapters.resolver.resolve({ kind: "registration", id: registration.id })).toEqual({
         ref: { kind: "registration", id: registration.id }, projectId: null, version: f.directory.registration(registration.id)!.mappingVersion, relation: null,
       });

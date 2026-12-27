@@ -1,1 +1,1 @@
-export { effectiveKnowledgePermissions, effectiveRuntimeActions, effectiveHumanRuntimeActions, type HumanRuntimeAuthority, isAuthorized, type AuthorizationSubject, type KnowledgeAuthority, type RuntimeAuthority } from "./policy";
+export { effectiveKnowledgePermissions, type AuthorizationSubject, type KnowledgeAuthority } from "./policy";

@@ -14,6 +14,7 @@ import { nullLogWriter } from "./log-writer";
 import { SqliteStateStore } from "./sqlite-store";
 import { TestJobManager } from "./test-job-manager";
 import type { ResolvedTestEnvironment } from "@/server/modules/environments";
+import { addRegistration } from "../../tests/support/stored-state";
 
 function resolved(environment: Record<string, string> = {}): ResolvedTestEnvironment {
   return {
@@ -40,7 +41,7 @@ function fixture() {
   const directory = mkdtempSync(join(tmpdir(), "worktree-control-test-queue-"));
   directories.push(directory);
   const store = new SqliteStateStore(join(directory, "state.sqlite3"));
-  const project = store.addProject({ name: "App", repositoryPath: directory, port: 3210, executable: "node", args: [] });
+  const project = addRegistration(store, { name: "App", repositoryPath: directory, port: 3210, executable: "node", args: [] });
   const logs = { ...nullLogWriter };
   const manager = new TestJobManager(store, logs);
   managers.push(manager);
@@ -595,7 +596,7 @@ describe("TestJobManager trusted settle hook", () => {
   describe("registrationSettled", () => {
     it("refuses only the registration with queued, running or finalizing work and settles after its final receipt", async () => {
       const { store, project, manager, worktree, command } = fixture();
-      const other = store.addProject({ name: "Other", repositoryPath: join(project.repositoryPath, "other"), port: 3211, executable: "node", args: [] });
+      const other = addRegistration(store, { name: "Other", repositoryPath: join(project.repositoryPath, "other"), port: 3211, executable: "node", args: [] });
       expect(manager.registrationSettled(project.id)).toBe(true);
       let release!: () => void;
       const gate = new Promise<void>((resolve) => { release = resolve; });

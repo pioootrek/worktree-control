@@ -66,7 +66,7 @@ writeFileSync("exports/web/index.pck", "pck");
   runtimeChanged = (projectId) => godotWeb.runtimeChanged(projectId);
   const controllerEvents: Array<{ event: string; details?: Record<string, unknown> }> = [];
   const logs = { ...nullLogWriter, controller: (event: string, details?: Record<string, unknown>) => { controllerEvents.push({ event, details }); } };
-  const service = new ControlService(store, gitReader, processes, logs, commands, undefined, undefined, undefined, tests, lifecycle, undefined, undefined, undefined, godotWeb);
+  const service = new ControlService(store, gitReader, processes, logs, commands, undefined, undefined, undefined, tests, lifecycle, undefined, undefined, godotWeb);
   cleanup.push(() => service.shutdown().catch(() => undefined));
   // project.create and registration.detach as the offline operator runs them, over this service's hold, settlement and cleanup.
   const registrations = projectRegistrationFixture({ build: buildOperationsRuntime, store, service, git: gitReader, commands, godotWeb });

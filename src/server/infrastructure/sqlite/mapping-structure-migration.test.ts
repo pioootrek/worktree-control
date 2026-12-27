@@ -31,6 +31,7 @@ import { SecurityFence } from "./security-fence";
 import { resolveAppPaths, type AppPaths } from "../../paths";
 import { createControllerBackup } from "../../controller-backup";
 import { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } from "../../modules/backups";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -82,7 +83,7 @@ function registrations(database: Database.Database): SqliteStateStore {
   return view as unknown as SqliteStateStore;
 }
 let ports = 4100;
-const registration = (store: SqliteStateStore, name = `app-${ports}`) => store.addProject({ name, repositoryPath: `/code/${name}-${ports}`, port: ports++, executable: "node", args: [] });
+const registration = (store: SqliteStateStore, name = `app-${ports}`) => addRegistration(store, { name, repositoryPath: `/code/${name}-${ports}`, port: ports++, executable: "node", args: [] });
 /** A remote identity as the retired provisioning wrote it: the same upsert. */
 const identity = (database: Database.Database, id: string, name = id, status: "active" | "revoked" = "active") => legacyRemote(database).identity(id, name, { status });
 const knowledgeProject = (database: Database.Database, id: string, status = "active") =>

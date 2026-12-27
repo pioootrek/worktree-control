@@ -9,6 +9,7 @@ import { TestJobManager } from "@/server/test-job-manager";
 import { WorktreeStorageManager } from "@/server/worktree-storage";
 import type { ProofFaultInjection } from "../src/index";
 import { cleanupStrictRoots, closeStrictProof, gate, pauseProvisioning, sleep, strictProof } from "./strict-fixture";
+import { addRegistration } from "../../../tests/support/stored-state";
 
 afterEach(cleanupStrictRoots);
 /** One accepted scan request, as the storage port queues it. Null when no scan is admitted. */
@@ -19,7 +20,7 @@ function request(storage: WorktreeStorageManager, projectId: string, worktreePat
 describe("strict maintenance completion beside the provider", () => {
   it.each(["commit", "rollback"] as const)("retains one completed scan through provider %s and bounds duplicate pending work", async outcome => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults);
-    const project = await f.run(() => f.store.addProject({ name: "scan", repositoryPath: f.root, port: 3890, executable: "node", args: [] }));
+    const project = await f.run(() => addRegistration(f.store, { name: "scan", repositoryPath: f.root, port: 3890, executable: "node", args: [] }));
     const lifecycle = new ProjectLifecycle(f.store, new ProcessManager());
     const scanned = gate(), finishScan = gate();
     const scanner = { scan: vi.fn(async () => { scanned.open(); await finishScan.opened; return { worktreePath: f.root, totalBytes: 8192, nextBytes: 1024, nextCacheBytes: 512, nodeModulesBytes: 2048, topDirectories: [{ name: "src", bytes: 512 }] }; }) };
@@ -44,7 +45,7 @@ describe("strict maintenance completion beside the provider", () => {
 
   it("closes a scan waiting to save without publishing a late result or retaining a permit", async () => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults);
-    const project = await f.run(() => f.store.addProject({ name: "close scan", repositoryPath: f.root, port: 3891, executable: "node", args: [] }));
+    const project = await f.run(() => addRegistration(f.store, { name: "close scan", repositoryPath: f.root, port: 3891, executable: "node", args: [] }));
     const lifecycle = new ProjectLifecycle(f.store, new ProcessManager()), scan = gate(), finish = gate();
     const storage = new WorktreeStorageManager(f.store, lifecycle, { scan: async () => { scan.open(); await finish.opened; return { worktreePath: f.root, totalBytes: 1, nextBytes: 0, nextCacheBytes: 0, nodeModulesBytes: 0, topDirectories: [] }; } });
     await f.run(() => request(storage, project.id, f.root)); await scan.opened;

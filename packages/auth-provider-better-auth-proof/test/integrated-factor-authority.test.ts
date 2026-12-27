@@ -47,15 +47,13 @@ describe("frozen storage", () => {
 });
 
 describe("password evidence", () => {
-  it("creates evidence in the sign-in transaction and hands a real actor to Knowledge with an explicit grant", async () => {
+  it("creates evidence in the sign-in transaction and hands out a real, current actor", async () => {
     const f = await create(), browser = f.browser();
     expect((await browser.signIn()).status).toBe(200);
     const state = await protectionState(f);
     expect(state.evidence).toMatchObject([{ method: "password", generation: 1 }]);
     expect(state.policy).toEqual({ generation: 1, policy_revision: 1, totp_selected: 0, passkey_selected: 0 });
     const actor = (await f.authenticate(browser))!;
-    await expect(f.read(actor)).rejects.toMatchObject({ code: "knowledge_forbidden" });
-    await f.grant();
     await expect(f.read(actor)).resolves.toBeDefined();
     expect(await f.run(() => f.runtime.browserSession(actor))).toMatchObject({ authentication: { method: "password", factors: 1 } });
   });
@@ -75,7 +73,6 @@ describe("password evidence", () => {
   it("refresh cannot extend original authority, and a replaced password session inherits it", async () => {
     const f = await create(), browser = f.browser();
     expect((await browser.signIn()).status).toBe(200);
-    await f.grant();
     const { original_deadline: deadline, session_id: first } = (await protectionState(f)).evidence[0]!;
     advance(2 * 60 * 60_000);
     expect((await browser.post("/get-session", {}, { method: "GET" })).status).toBe(200);
@@ -162,7 +159,6 @@ describe("password replacement settlement", () => {
 
   it.each(["password_totp", "passkey_uv"] as const)("successful replacement preserves every %s authority field", async method => {
     const f = await create(), browser = await passwordSession(f, method);
-    await f.grant();
     const actor = (await f.authenticate(browser))!, original = (await evidenceRows(f))[0]!;
     // Native emits both an old-session refresh and its replacement cookie.
     advance(2 * 60 * 60_000);
@@ -206,7 +202,6 @@ describe("TOTP selected protection", () => {
   it("selection atomically ends every old session, mints none and blocks the password path", async () => {
     const f = await create(), other = f.browser();
     expect((await other.signIn()).status).toBe(200);
-    await f.grant();
     const retained = (await f.authenticate(other))!;
     const before = await protectionState(f);
     const { browser, authenticator } = await enrollTotp(f);
@@ -379,7 +374,6 @@ describe("passkey selected protection", () => {
   it("staging authorizes nothing, promotion mints no session and upgrades nothing, and password stops", async () => {
     const f = await create(), browser = f.browser();
     expect((await browser.signIn()).status).toBe(200);
-    await f.grant();
     const actor = (await f.authenticate(browser))!;
     const authenticator = await stagePasskey(f, browser);
     const staged = await protectionState(f);
@@ -455,7 +449,6 @@ describe("both optional methods", () => {
     const { authenticator: totp } = await enrollTotp(f);
     advance(STEP);
     const strong = await totpLogin(f, totp);
-    await f.grant();
     const earlier = (await f.authenticate(strong))!;
     await expect(f.read(earlier)).resolves.toBeDefined();
     const passkey = await enrollPasskey(f, strong);
@@ -497,19 +490,12 @@ describe("authority never exceeds the existing actor", () => {
     const f = await create(), { authenticator } = await enrollTotp(f);
     advance(STEP);
     const actor = (await f.authenticate(await totpLogin(f, authenticator)))!;
-    await expect(f.read(actor)).rejects.toMatchObject({ code: "knowledge_forbidden" });
-    await f.run(() => {
-      expect(() => f.identity.authorizeRuntime(actor, "any", "runtime:control")).toThrow(expect.objectContaining({ code: "runtime_forbidden" }));
-      // The legacy writers of agent tokens, runtime credentials (D3-1c) and workers (D3-12) are removed: agent tokens come only from account.token_issue.
-      for (const retired of ["issueAgentToken", "issueRuntimeCredential", "rotateRuntimeCredential", "revokeCredential", "createWorker", "issueWorkerToken", "revokeWorkerToken"]) expect(retired in f.identity, retired).toBe(false);
-    });
     expect(Object.keys(actor).sort()).toEqual(["authenticationMethod", "credentialId", "principalId", "principalKind"]);
     expect(actor.credentialId).toBeNull();
   });
 
   it("denies a copied actor and every current revocation, including during a queued wait", async () => {
     const f = await create(), { authenticator } = await enrollTotp(f);
-    await f.grant();
     advance(STEP);
     const browser = await totpLogin(f, authenticator), actor = (await f.authenticate(browser))!;
     await expect(f.read(actor)).resolves.toBeDefined();
@@ -534,7 +520,6 @@ describe("authority never exceeds the existing actor", () => {
     ["verified factor", 'UPDATE "authentication_ba_two_factor" SET "verified" = 0'],
   ])("denies an issued TOTP actor when its %s changes", async (_, statement) => {
     const f = await create(), { authenticator } = await enrollTotp(f);
-    await f.grant();
     advance(STEP);
     const browser = await totpLogin(f, authenticator), actor = (await f.authenticate(browser))!;
     await expect(f.read(actor)).resolves.toBeDefined();
@@ -550,7 +535,6 @@ describe("authority never exceeds the existing actor", () => {
   ])("denies an issued passkey actor when its %s changes", async (_, statement) => {
     const f = await create(), first = f.browser();
     expect((await first.signIn()).status).toBe(200);
-    await f.grant();
     const authenticator = await enrollPasskey(f, first);
     const { browser } = await passkeyLogin(f, authenticator, { counter: 1 });
     const actor = (await f.authenticate(browser))!;
@@ -564,7 +548,6 @@ describe("authority never exceeds the existing actor", () => {
   it("does not need a notification: committed state decides when the listener fails", async () => {
     const f = await create(), browser = f.browser();
     expect((await browser.signIn()).status).toBe(200);
-    await f.grant();
     const actor = (await f.authenticate(browser))!;
     const started = await browser.post("/two-factor/enable", { password: HUMAN_PASSWORD });
     const authenticator = new Authenticator(started.json!.totpURI as string);
@@ -577,7 +560,6 @@ describe("authority never exceeds the existing actor", () => {
 
   it("keeps the original deadline authoritative for strong sessions", async () => {
     const f = await create(), { authenticator } = await enrollTotp(f);
-    await f.grant();
     advance(STEP);
     const browser = await totpLogin(f, authenticator), actor = (await f.authenticate(browser))!;
     advance(2 * 60 * 60_000);

@@ -36,6 +36,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { strict as assert } from "node:assert";
 import { fileURLToPath } from "node:url";
+import { addRegistration } from "../tests/support/stored-state";
 
 const SIZES = [{ name: "small", projects: 10 }, { name: "medium", projects: 1_000 }, { name: "large", projects: 10_000 }] as const;
 const SAMPLES = { starts: 15, recoveringStarts: 5, writes: 60, warmup: 5 } as const;
@@ -153,7 +154,7 @@ async function child(size: { name: string; projects: number }, directory: string
   const seededAt = performance.now();
   connection.transaction(() => {
     for (let index = 0; index < size.projects; index++) {
-      handle.store.addProject({ name: `Synthetic ${index}`, repositoryPath: join(directory, `repo-${index}`), port: 1024 + index, executable: "node", args: ["server.mjs"] });
+      addRegistration(handle.store, { name: `Synthetic ${index}`, repositoryPath: join(directory, `repo-${index}`), port: 1024 + index, executable: "node", args: ["server.mjs"] });
     }
   })();
   const seedMs = Math.round(performance.now() - seededAt);
@@ -169,7 +170,7 @@ async function child(size: { name: string; projects: number }, directory: string
     for (let index = 0; index < SAMPLES.warmup + SAMPLES.writes; index++) {
       if (index === SAMPLES.warmup) { samples.length = 0; before = snapshot(); }
       const started = performance.now();
-      if (operation === "project registration") handle.store.addProject({ name: `Measured ${index}`, repositoryPath: join(directory, `measured-${index}`), port: 20_000 + index, executable: "node", args: ["server.mjs"] });
+      if (operation === "project registration") addRegistration(handle.store, { name: `Measured ${index}`, repositoryPath: join(directory, `measured-${index}`), port: 20_000 + index, executable: "node", args: ["server.mjs"] });
       else handle.store.saveAuthenticationPolicy({ mode: "token", token: null, generation: index + 1 }, "cost.profile", "isolated");
       samples.push(performance.now() - started);
     }

@@ -10,6 +10,7 @@ import { ProcessManager } from "@/server/process-manager";
 import type { ProofFaultInjection } from "../src/index";
 import { lifecycleProof, simulatedRuntime } from "./lifecycle-proof";
 import { cleanupStrictRoots, closeStrictProof, gate, pauseProvisioning, sleep, strictProof } from "./strict-fixture";
+import { addRegistration, installationActor } from "../../../tests/support/stored-state";
 
 afterEach(() => { vi.restoreAllMocks(); cleanupStrictRoots(); });
 
@@ -41,7 +42,7 @@ describe("project lock and strict database admission ordering", () => {
     it.each([[false, false], [true, false], [true, true]])(`serializes HTTP claim.${action} behind a start and revalidates waits (rotation: %s, before spawn: %s)`, async (rotate, beforeSpawnWait) => {
       const x = await readinessFixture(beforeSpawnWait);
       const { f, authentication, service, registrationId, ready } = x;
-      const initialActor = await f.run(() => authentication.authenticateInstallation(x.token)!);
+      const initialActor = await f.run(() => installationActor(f.store));
       const adminHandler = authenticationAdminHandler({ authentication, closeMcpSessions: async () => undefined, disconnectEvents: () => undefined });
       const adminPath = join(f.root, "readiness-admin.sock");
       const admin = await listenAdminSocket(adminPath, value => f.store.admission.run(() => adminHandler(value)));
@@ -71,7 +72,7 @@ describe("project lock and strict database admission ordering", () => {
         const rotated = rotate ? requestAdminSocket(adminPath, { command: "token rotate" }) : Promise.resolve();
         if (rotate) await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(1));
         hold.resume(); await hold.pending; await rotated;
-        expect(await f.run(() => authentication.isCurrentInstallationActor(initialActor))).toBe(!rotate);
+        expect(await f.run(() => installationActor(f.store).credentialId === initialActor.credentialId)).toBe(!rotate);
         expect(write).not.toHaveBeenCalled();
         expect(x.publish).not.toHaveBeenCalled();
         ready.open();
@@ -101,7 +102,7 @@ describe("project lock and strict database admission ordering", () => {
 
   it("serializes two operations without retaining admission in a project-lock wait, lets the provider run during readiness, and drains accepted work", async () => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults);
-    const project = await f.run(() => f.store.addProject({ name: "lifecycle", repositoryPath: f.root, port: 3895, executable: "node", args: [] }));
+    const project = await f.run(() => addRegistration(f.store, { name: "lifecycle", repositoryPath: f.root, port: 3895, executable: "node", args: [] }));
     const lifecycle = new ProjectLifecycle(f.store, new ProcessManager()), ready = gate(), reached = gate();
     const effects: string[] = [];
     const first = lifecycle.serialized(project.id, async () => {

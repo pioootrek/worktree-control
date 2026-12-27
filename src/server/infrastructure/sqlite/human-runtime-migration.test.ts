@@ -18,6 +18,7 @@ import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
 import { HumanRuntimeQueries } from "./human-runtime-queries";
 import { SqliteStateStore } from "./sqlite-state-store";
+import { runtimeMemberships } from "../../../../tests/support/stored-state";
 
 /** Genuine45 independent of current initialization/rewind, with all original 1..45 checksums. */
 function genuine45(db:Database.Database) {
@@ -67,9 +68,9 @@ describe("human runtime schema46 and durable intents",()=>{
       const restoredPath=join(root,"restored.sqlite3");restoreControllerBackup(join(root,"backup"),restoredPath);
       await resumeFixtureSecurity(restoredPath); const restored=new SqliteStateStore(restoredPath);try{
         expect(restored.humanRuntime().lease(lease.id)).toMatchObject({...expected,released:true});
-        expect(restored.runtimeMemberships().getRuntimeMembership("human","p")!.revokedAt).not.toBeNull();
+        expect(runtimeMemberships(restored).getRuntimeMembership("human","p")!.revokedAt).not.toBeNull();
         expect(restored.listPrincipalCredentials("human")).toEqual([]);
-        expect(restored.runtimeMemberships().getRuntimeMembership("human","p")!.permissions).toEqual(["projects:read"]);
+        expect(runtimeMemberships(restored).getRuntimeMembership("human","p")!.permissions).toEqual(["projects:read"]);
         expect(restored.hasAuthenticationProviderData()).toBe(false);
         await expect(restored.recoverIssuedSessions({sessionRows:4096,sessionReconcileBatch:32})).resolves.toBeUndefined();
       }finally{restored.close();}

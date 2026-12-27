@@ -24,6 +24,7 @@ import { SECURITY_COVERAGE, schemaTriggersAt } from "./security-coverage";
 import { quarantineAuthority } from "./security-maintenance";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { structuralSteps } from "./upgrade-plan";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 /**
  * Step 63 (D3-12): remote requests under the project's own ID and registered
@@ -360,7 +361,7 @@ describe("schema step 63 on durable installations", () => {
     const path = join(temporary(), "state.sqlite3");
     const store = openStoreAt49(path);
     let registration: string;
-    try { registration = store.addProject({ name: "App", repositoryPath: "/synthetic/app", port: 3700, executable: "node", args: [] }).id; } finally { store.close(); }
+    try { registration = addRegistration(store, { name: "App", repositoryPath: "/synthetic/app", port: 3700, executable: "node", args: [] }).id; } finally { store.close(); }
     return { path, registration };
   }
 
@@ -368,8 +369,8 @@ describe("schema step 63 on durable installations", () => {
     const { path, registration } = installation();
     const old = openStoreAt49(path);
     try {
-      old.saveRemotePrincipal({ id: "agent-1", kind: "agent", status: "active" }, "fixture");
-      old.saveRemotePrincipal({ id: "wp-a", kind: "worker", status: "active" }, "fixture");
+      old.savePrincipal({ id: "agent-1", kind: "agent", status: "active" }, "fixture");
+      old.savePrincipal({ id: "wp-a", kind: "worker", status: "active" }, "fixture");
       const remote = legacyRemote((old as unknown as { database: Database.Database }).database);
       remote.identity("remote-a", "Remote A");
       remote.worker("worker-a", "wp-a", "Worker A");

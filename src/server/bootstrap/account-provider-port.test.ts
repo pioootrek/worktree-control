@@ -15,6 +15,7 @@ import {
 import { OperationError, type AccountProviderHooks } from "@/server/modules/operations";
 import { accountId } from "@/shared/contracts/operations";
 import { accountProviderFailure, createControllerAuthentication } from "./authentication-provider-lifetime";
+import { humanAccounts } from "../../../tests/support/stored-state";
 
 /**
  * D3-1d: the provider administration's `accountProviderPort()`. The provider
@@ -42,8 +43,8 @@ async function fixture(options: { configure?: boolean } = {}) {
   const store = new SqliteStateStore(paths.databasePath, undefined, { admission: "strict" });
   const authentication = await store.admission.run(() => {
     store.saveAuthenticationPolicy({ ...store.getAuthenticationPolicy(), mode: "better-auth" }, "fixture", "fixture");
-    store.humanAccounts().createHumanPrincipal({ id: "ada", kind: "human", status: "active" }, "fixture");
-    store.humanAccounts().createHumanPrincipal({ id: "hana", kind: "human", status: "active" }, "fixture");
+    humanAccounts(store).createHumanPrincipal({ id: "ada", kind: "human", status: "active" }, "fixture");
+    humanAccounts(store).createHumanPrincipal({ id: "hana", kind: "human", status: "active" }, "fixture");
     store.savePrincipal({ id: "bot", kind: "agent", status: "active" }, "fixture");
     return new AuthenticationService(store);
   });

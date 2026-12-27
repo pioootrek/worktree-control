@@ -1,17 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { IdentityService, type ProviderSessionActor } from "@/server/modules/identity";
+import type { ProviderSessionActor } from "@/server/modules/identity";
 import { cliFixture } from "./cli-provider-fixture";
-import { runtimeReaderFixture, EXISTING_HUMAN, SECRET } from "./runtime-reader-fixture";
-import { HUMAN_PASSWORD, readCommitted } from "./fixture";
+import { runtimeReaderFixture, EXISTING_HUMAN } from "./runtime-reader-fixture";
+import { HUMAN_PASSWORD } from "./fixture";
 import { legacyMemberships, RETIRED_ACCESS_ACTIONS, retiredAccessArgv } from "./legacy-memberships";
+import { addRegistration } from "../../../tests/support/stored-state";
 
 /*
  * The deferred human runtime memberships with real provider sessions. Since D3-1e no cookie route reads projects
  * through them: a browser reads projects with the shared project.list, project.status and project.worktrees
  * operations, proved in provider-project-reads.test.ts, and the retired `/api/runtime/read` is a closed denial here.
  * The scoped runtime reads and the human runtime mutations left with the joint claim and runtime cutover (D3-4/D3-5;
- * `claim.*` and `runtime.*` replace them). The deferred verification API still relies on runtime membership
- * filtering, safe fields and actor identity. Configuration operations use the shared registry since D3-6.
+ * `claim.*` and `runtime.*` replace them). Configuration operations use
+ * the shared registry since D3-6. No membership row read here decides anything a caller may do.
  */
 type Fixture = Awaited<ReturnType<typeof runtimeReaderFixture>>;
 async function login(f: Fixture) {
@@ -20,8 +21,6 @@ async function login(f: Fixture) {
   expect((await http.human.login(HUMAN_PASSWORD, "runtime-human@fixture.invalid")).status).toBe(200);
   return http;
 }
-/** The fields of a value as JSON carries them. */
-const fields = (value: unknown) => Object.keys(JSON.parse(JSON.stringify(value)) as object).sort();
 describe("real shared provider human runtime reader", () => {
   it("keeps explicit legacy membership offline and on the controller without loading any provider, and refuses the retired access actions", async () => {
     const f = cliFixture();
@@ -30,7 +29,7 @@ describe("real shared provider human runtime reader", () => {
       // from the account.create writer (the retired provider human writer is refused since D3-1a); the membership from the store's own
       // writer (the retired provider runtime-access writer is refused since D3-1b).
       const human = { id: await f.create() };
-      const p = await f.offline(store => store.addProject({ name: "Offline", repositoryPath: "/code/offline", port: 3721, executable: "node", args: [] }));
+      const p = await f.offline(store => addRegistration(store, { name: "Offline", repositoryPath: "/code/offline", port: 3721, executable: "node", args: [] }));
       const input = { principalId: human.id, scope: { kind: "runtime-project", id: p.id }, role: "reader", permissions: ["projects:read"], expectedRevision: 0 };
       expect(await f.offline(store => legacyMemberships(store).runtime.set(input))).toMatchObject({ revision: 1 });
       const listed = await f.offline(store => legacyMemberships(store).runtime.list({ principalId: human.id, limit: 1 }));
@@ -64,57 +63,11 @@ describe("real shared provider human runtime reader", () => {
     } finally { await online.close(); }
   });
 
-  it("filters two real provider actors through the scoped reads, preserves the existing human/history, and exposes only safe fields with no own lease", async () => {
-    const f = await runtimeReaderFixture();
-    try {
-      const before = await f.core(() => ({ principal: f.store.getPrincipal(EXISTING_HUMAN), grants: f.store.listKnowledgeProjectGrants(EXISTING_HUMAN), credentials: f.store.listPrincipalCredentials(EXISTING_HUMAN) }));
-      const history = readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM knowledge_history").all());
-      expect(history).toMatchObject([{ record_kind: "project", record_id: f.a.id }]);
-      const http = await login(f), existing = await f.actor(http.existing), human = await f.actor(http.human);
-      // The runtime scope the deferred APIs authorize against: the actor's current memberships, as the identity resolves them.
-      const projects = (actor: ProviderSessionActor) => f.core(() => f.composition.identity.runtimeAccessFor(actor).map(({ projectId, actions }) => ({ id: projectId, actions })));
-      for (const actor of [existing, human]) expect(await projects(actor)).toEqual([]);
-      // A Knowledge membership is no runtime membership.
-      await f.legacy.knowledge.set({ principalId: f.human, scope: { kind: "knowledge-project", id: f.a.id }, role: "reader", permissions: ["knowledge:read"], expectedRevision: 0 });
-      expect(await projects(human)).toEqual([]);
-      await f.set(EXISTING_HUMAN); await f.set(f.human, f.b.id);
-      expect(await projects(existing)).toMatchObject([{ id: f.a.id, actions: ["projects:read"] }]);
-      expect(await projects(human)).toMatchObject([{ id: f.b.id }]);
-      expect(await projects(human)).toHaveLength(1);
-      // A project without a membership and a missing one are the same refusal.
-      const refusal = (projectId: string) => f.core(() => f.composition.identity.authorizeRuntime(human, projectId, "projects:read")).then(() => null, (error: Error & { code?: string }) => ({ name: error.name, code: error.code, message: error.message }));
-      const hidden = await refusal(f.a.id);
-      expect(hidden).toMatchObject({ code: "runtime_forbidden" }); expect(await refusal("unknown")).toEqual(hidden);
-      await f.set(f.human);
-      expect(await refusal(f.a.id)).toBeNull();
-      const scope = await projects(human);
-      expect(scope).toEqual(expect.arrayContaining([{ id: f.a.id, actions: ["projects:read"] }]));
-      for (const entry of scope) expect(fields(entry)).toEqual(["actions", "id"]);
-      const described = await f.core(() => f.composition.identity.describeIdentity(human));
-      // Neither the authority nor the identity names the environment, or the live session claim on A, its holder or its reason.
-      for (const secret of [SECRET, f.foreignClaim.claimId, f.foreignClaim.holder.id]) expect(JSON.stringify([scope, described])).not.toContain(secret);
-      expect(await f.core(() => f.composition.identity.describeIdentity(existing))).toMatchObject({ credential: null, runtimeAccess: [{ projectId: f.a.id, actions: ["projects:read"] }] });
-      expect(await f.core(() => ({ principal: f.store.getPrincipal(EXISTING_HUMAN), grants: f.store.listKnowledgeProjectGrants(EXISTING_HUMAN), credentials: f.store.listPrincipalCredentials(EXISTING_HUMAN) }))).toEqual(before);
-      expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM knowledge_history").all())).toEqual(history);
-      expect(await f.core(() => f.store.listPrincipals("owner"))).toEqual([]);
-      expect(await f.core(() => f.store.listPrincipals("human"))).toContainEqual(before.principal);
-      expect(f.load).toHaveBeenCalledOnce();
-      // The holder agent's credential keeps its delegated scope; its live session claim is no part of that authority.
-      const agentScope = await f.core(() => f.composition.identity.runtimeAccessFor(f.agentActor));
-      // Neither the seeded credential nor its delegation expires.
-      expect(agentScope).toEqual([{ projectId: f.a.id, actions: ["projects:read", "claims:manage", "tests:run"], expiresAt: null }]);
-      expect(JSON.stringify(agentScope)).not.toContain(f.foreignClaim.claimId);
-    } finally { await f.close(); }
-  });
-
-  it("never lets a reader mutate or use copied, foreign, missing-authority or bearer-owner actors; the retired cookie read route is closed", async () => {
+  it("keeps an actor on the runtime that issued it, and answers every retired cookie route with one closed denial", async () => {
     const f = await runtimeReaderFixture(), other = await runtimeReaderFixture();
     try {
       const http = await login(f); await f.set(EXISTING_HUMAN); await f.set(f.human);
       const actor = await f.actor(http.human);
-      for (const action of ["claims:manage", "runtime:control", "profiles:select", "config:write", "tests:run"] as const) {
-        await expect(f.core(() => f.composition.identity.authorizeRuntime(actor, f.a.id, action))).rejects.toMatchObject({ code: "runtime_forbidden" });
-      }
       // D3-3c retired the compact project accessor and the project target of the scoped legacy wait (project.wait replaces
       // them on the operation surfaces), and D3-4/D3-5 the scoped reads, claims and human runtime mutations with their
       // services (the claim.* and runtime.* operations replace them). D3-7 retired the scoped run wait and the human test
@@ -125,25 +78,14 @@ describe("real shared provider human runtime reader", () => {
         "waitForScopedTestChange", "humanVerificationOperation"]) {
         expect(name in f.service, name).toBe(false);
       }
-      expect("captureHumanVerificationAuthority" in f.composition.identity).toBe(false);
-      await expect(f.core(() => f.composition.identity.requireOwnerSession(actor))).rejects.toMatchObject({ code: "owner_authentication_required" });
-      // Positive control: the live actor itself is current and keeps its read scope, and only that.
-      expect(await f.core(() => f.composition.identity.runtimeAccessFor(actor))).toMatchObject([{ projectId: f.a.id }]);
-      await expect(f.core(() => f.composition.identity.authorizeRuntime(actor, f.b.id, "projects:read"))).rejects.toMatchObject({ code: "runtime_forbidden" });
-      // A copy, another lifetime's identity and an identity without the provider authority each refuse the actor as not current,
-      // the check every scoped read makes first.
-      const copied = { ...actor } as ProviderSessionActor;
-      await expect(f.core(() => f.composition.identity.describeIdentity(copied))).rejects.toMatchObject({ code: "invalid_credential" });
-      await expect(f.core(() => f.composition.identity.runtimeAccessFor(copied))).rejects.toMatchObject({ code: "invalid_credential" });
-      await expect(other.core(() => other.composition.identity.describeIdentity(actor))).rejects.toMatchObject({ code: "invalid_credential" });
+      // A copy and another lifetime's runtime each refuse the actor as not current; the issuing runtime still holds it.
+      const holds = (x: Fixture, value: ProviderSessionActor) => x.core(() => x.runtime().isCurrentProviderSession(value, new Date().toISOString()));
+      expect(await holds(f, actor)).toBe(true);
+      expect(await holds(f, { ...actor } as ProviderSessionActor)).toBe(false);
       await login(other); await other.set(EXISTING_HUMAN);
-      // Both loaded runtimes contain this same stable owner ID. Object ownership still differs.
+      // Both loaded runtimes contain this same stable account ID. Object ownership still differs.
       const existing = await f.actor(http.existing);
-      await expect(other.core(() => other.composition.identity.describeIdentity(existing))).rejects.toMatchObject({ code: "invalid_credential" });
-      await expect(other.core(() => other.composition.identity.runtimeAccessFor(existing))).rejects.toMatchObject({ code: "invalid_credential" });
-      const identityWithoutAuthority = new IdentityService(f.store, undefined, undefined, undefined, undefined, f.store, undefined, f.store.runtimeMemberships());
-      await expect(f.core(() => identityWithoutAuthority.describeIdentity(actor))).rejects.toMatchObject({ code: "invalid_credential" });
-      await expect(f.core(() => f.composition.identity.authorizeRuntime(f.legacyBearer, f.a.id, "projects:read"))).rejects.toMatchObject({ code: "runtime_forbidden" });
+      for (const foreign of [actor, existing]) expect(await holds(other, foreign)).toBe(false);
       for (const path of ["/api/projects", "/api/dashboard", "/api/capacity", "/api/logs", "/api/auth/provider", "/api/runtime/claim", "/api/runtime/read", "/api/runtime/read/unknown", "/api/runtime/tests", "/api/test-runs"]) {
         expect((await http.human.call(path, { body: {}, headers: { authorization: `Bearer ${f.installationToken}` } })).status, path).toBe(401);
       }

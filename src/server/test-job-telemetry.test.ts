@@ -12,6 +12,7 @@ import type { OwnedResourceSampler, ProcessGroupSnapshot } from "./resource-moni
 import { OwnedProcessGroup } from "./owned-process-group";
 import { nullLogWriter } from "./log-writer";
 import type { TestSourceObservation, Worktree } from "@/shared/contracts";
+import { addRegistration } from "../../tests/support/stored-state";
 
 vi.mock("node:child_process", async importOriginal => ({ ...await importOriginal<typeof import("node:child_process")>(), spawn: vi.fn() }));
 const fixtures: Array<{ manager: TestJobManager; store: SqliteStateStore; root: string }> = [];
@@ -29,7 +30,7 @@ function fixture(options: { failStartupPrune?: boolean; sampler?: OwnedResourceS
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const root = mkdtempSync(join(tmpdir(), "wtc-phase-"));
   const store = new SqliteStateStore(join(root, "state.sqlite3"));
-  const project = store.addProject({ name: "App", repositoryPath: root, port: 3210, executable: "node", args: [] });
+  const project = addRegistration(store, { name: "App", repositoryPath: root, port: 3210, executable: "node", args: [] });
   let wall = "2026-10-19T00:00:00.000Z", tick = 0, missing = false;
   const clock = { wallNow: () => wall, monotonicNow: () => { if (missing) throw Error("unavailable"); return tick; } };
   const finishLog = vi.fn(async () => {});

@@ -25,6 +25,7 @@ import { A, createWorld, credentialSession, localOperatorSession, presented } fr
 import { createProjectReads, type ProjectReadPorts, MAX_PROJECT_REGISTRATIONS, MAX_PROJECT_WORKTREES, PROJECT_WORKTREES_TIMEOUT_MS } from "./project-reads";
 import type { ReleaseContext } from "./release";
 import { OperationRunner, type RunResult } from "./runner";
+import { addRegistration, humanAccounts } from "../../../../tests/support/stored-state";
 
 /**
  * D2a: the three project reads through the real runner, over a real store,
@@ -92,7 +93,7 @@ function fixture(processes?: ProcessManager, workers?: ProjectReadPorts["workers
   const project = (id: string, status: "active" | "archived" = "active") =>
     store.saveKnowledgeProject({ id, name: `Name ${id}`, status, revision: 1, createdAt: AT, updatedAt: AT }, "fixture");
   const register = (name: string, parent: string | null, repositoryPath = `/code/${name}`) => {
-    const id = store.addProject({ name, repositoryPath, port: ports++, executable: "node", args: ["--secret-flag", name] }).id;
+    const id = addRegistration(store, { name, repositoryPath, port: ports++, executable: "node", args: ["--secret-flag", name] }).id;
     reparent(database, id, parent);
     return id;
   };
@@ -119,12 +120,12 @@ function fixture(processes?: ProcessManager, workers?: ProjectReadPorts["workers
     .run(account, role, projectId === null ? "installation" : "project", projectId, AT);
   const revoke = (account: string) => database.prepare("DELETE FROM account_grants WHERE account_id=?").run(account);
   const agent = (name: string, role?: string, projectId: string | null = "project-a") => {
-    store.saveRemotePrincipal({ id: name, kind: "agent", status: "active" }, "fixture");
+    store.savePrincipal({ id: name, kind: "agent", status: "active" }, "fixture");
     if (role) grant(name, role, projectId);
     return world.agent(name).context;
   };
   const human = (name: string, role?: string, projectId: string | null = "project-a") => {
-    store.humanAccounts().createHumanPrincipal({ id: name, kind: "human", status: "active" }, "fixture");
+    humanAccounts(store).createHumanPrincipal({ id: name, kind: "human", status: "active" }, "fixture");
     if (role) grant(name, role, projectId);
     return world.human(name).context;
   };
@@ -471,7 +472,7 @@ describe("project reads (D2a)", () => {
   it("bounds registrations per project and refuses discovery beyond the in-flight bound", async () => {
     const f = fixture();
     for (let i = 0; i < MAX_PROJECT_REGISTRATIONS + 1; i++) {
-      const id = f.store.addProject({ name: `many-${i}`, repositoryPath: `/code/many-${i}`, port: ports++, executable: "node", args: [] }).id;
+      const id = addRegistration(f.store, { name: `many-${i}`, repositoryPath: `/code/many-${i}`, port: ports++, executable: "node", args: [] }).id;
       f.reparent(id, "project-empty");
     }
     const status = await f.runner.run(f.status, f.world.installation("api").context, { projectId: "project-empty" });
@@ -655,7 +656,7 @@ describe("project.status registration pages and mapping versions (D3-3b)", () =>
   type StatusRun = RunResult<ProjectStatusResult>;
   /** `count` registrations under `parent`, in registration ID order. */
   const many = (f: Fixture, count: number, parent = "project-empty") => Array.from({ length: count }, (_, i) => {
-    const id = f.store.addProject({ name: `page-${i}`, repositoryPath: `/code/page-${i}`, port: ports++, executable: "node", args: ["--page", String(i)] }).id;
+    const id = addRegistration(f.store, { name: `page-${i}`, repositoryPath: `/code/page-${i}`, port: ports++, executable: "node", args: ["--page", String(i)] }).id;
     f.reparent(id, parent);
     return id;
   }).sort();
