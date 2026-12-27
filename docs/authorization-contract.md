@@ -165,7 +165,9 @@ and both are reported rather than hidden:
   any effect began is not reported.
 - A reservation whose own removal fails stays `reserved`. A record whose
   final write and its repair both fail stays `started`, and later requests
-  see `request_in_progress` until the store adapter clears it. If a
+  see `request_in_progress` until the store adapter clears it. When the
+  storage was unusable at that moment, the runner settles the record itself at
+  the next use of the key (see [Idempotency](#idempotency)). If a
   `completed` write landed before the store reported its failure, the record
   stays `completed` (see [Idempotency](#idempotency) and
   [Obligations of later slices](#obligations-of-later-slices)).
@@ -4007,6 +4009,19 @@ when the `reserved` or `started` write threw after committing. A successful
 release allows a fresh retry. A live reservation still visible to a healthy
 store yields `request_in_progress`. A latched fence blocks access until
 recovery.
+
+A storage fault (a latched fence, a full disk) can refuse the last write of an
+attempt's record. The runner then remembers in memory, after everything the
+attempt does is over, that the attempt still owes this write. The next request
+with the same key makes it up inside its own admitted phase, before it reads the
+record, with the outcome of a restart: a `reserved` record is deleted and the
+request runs fresh; a `started` one becomes `unknown` on its stored resources
+and the effect never runs again. A `reserved` record becomes `unknown` too when
+its handler may have written something after a refused commit point. If this
+write fails as well, the request gets `unavailable`/`database_unavailable` and
+reserves nothing. A record that landed as `completed` or `unknown` is left
+alone. The runner remembers at most 1024 attempts; a record it no longer
+remembers, and a record left by any other failure, wait for the next start.
 
 Decision Z. The completion callback owns the final record of an attempt that
 crossed its commit point. If its write throws or returns a thenable, the same

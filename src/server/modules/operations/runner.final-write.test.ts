@@ -170,6 +170,29 @@ describe("a failed final write is repaired in the same completion admission (dec
     expect(neither.log.effects).toBe(1);
   });
 
+  it("settles what a storage fault left behind at the key's next use, and only for its own ended attempt", async () => {
+    const full = Object.assign(new Error("fixture: no space"), { code: "SQLITE_FULL" });
+    const t = build();
+    const put = t.idempotency.put, release = t.idempotency.release.bind(t.idempotency);
+    const none = (state: string) => (key: Parameters<typeof put>[0], record: IdempotencyRecord) => { if (record.state === state) throw full; put(key, record); };
+    t.idempotency.put = none("started");
+    t.idempotency.release = () => { throw full; };
+    expect(await t.run()).toMatchObject({ ok: false, error: { reason: "database_unavailable", effect: "not_started" } });
+    expect(t.idempotency.states()).toEqual(["reserved"]);
+    // The next use cannot settle it either: refused as that, and the key is still not run.
+    expect(await t.run()).toMatchObject({ ok: false, error: { reason: "database_unavailable", effect: "not_started" } });
+    expect(t.log.effects).toBe(0);
+    const [entry, stored] = [...t.idempotency.entries][0]!;
+    // Another attempt's live record under the key is nobody's to settle here.
+    t.idempotency.entries.set(entry, { ...stored, attempt: "another-attempt" });
+    t.idempotency.put = put; t.idempotency.release = release;
+    expect(await t.run()).toMatchObject({ ok: false, error: { reason: "request_in_progress" } });
+    t.idempotency.entries.set(entry, stored);
+    expect(await t.run()).toEqual({ ok: true, value: { projectId: projectA }, replayed: false });
+    expect(await t.run()).toEqual({ ok: true, value: { projectId: projectA }, replayed: true });
+    expect(t.log.effects).toBe(1);
+  });
+
   it("writes unknown from finally only when the completion callback never ran", async () => {
     const t = build();
     // The completion admission (the third) is refused before its callback runs, and not retried.
