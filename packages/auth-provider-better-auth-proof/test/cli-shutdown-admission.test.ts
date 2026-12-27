@@ -4,7 +4,10 @@ import { request as httpRequest, type Server } from "node:http";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { listenAdminSocket, requestAdminSocket } from "@/server/admin-socket";
+import { createControllerOperationEligibility } from "@/server/bootstrap/authentication-provider-lifetime";
+import { AuthenticationRequestBudget } from "@/server/bootstrap/authentication-request-budget";
 import { createControllerShutdown } from "@/server/bootstrap/controller-shutdown";
+import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import { ControlService } from "@/server/control-service";
 import { acquireControllerLock } from "@/server/controller-lock";
 import { createControllerServer } from "@/server/http-server";
@@ -21,14 +24,10 @@ afterEach(cleanupStrictRoots);
 async function listen(server: Server, path: string) {
   await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(path, () => { server.off("error", reject); resolve(); }); });
 }
-/**
- * A bearer POST to an API path the legacy router still answers itself: its maintenance check comes first, then its
- * authentication (401 for this bearer). The routes with an actor's handler that these proofs held before were retired
- * (`/api/knowledge` in D3-3b, `/api/dev-vault` in D3-9).
- */
+/** A bearer POST to `session.describe`, which waits for core admission to verify its credential. */
 function post(path: string, token: string, body: unknown) {
   return new Promise<{ status: number; body: Record<string, unknown> }>((resolve, reject) => {
-    const call = httpRequest({ socketPath: path, path: "/api/unlisted", method: "POST", headers: { authorization: `Bearer ${token}`, host: "controller.test", "content-type": "application/json", connection: "close" } }, response => {
+    const call = httpRequest({ socketPath: path, path: "/api/operations/session.describe", method: "POST", headers: { authorization: `Bearer ${token}`, host: "controller.test", "content-type": "application/json", connection: "close" } }, response => {
       const chunks: Buffer[] = [];
       response.on("data", chunk => chunks.push(chunk)); response.on("error", reject);
       response.on("end", () => resolve({ status: response.statusCode!, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) }));
@@ -42,7 +41,11 @@ async function fixture(options = {}) {
   const service = new ControlService(f.store, { list: async () => [] } as never, processes, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined);
   const lockPath = join(f.root, "controller.lock"), controllerLock = acquireControllerLock(lockPath);
   let maintenance = false;
-  const controller = createControllerServer({ identity: f.identity, admission: f.store.admission,
+  const operations = buildOperationsRuntime({ store: f.store, activeMode: "better-auth", now: Date.now, logs: { controller: vi.fn() }, provider: null, requestBudget: new AuthenticationRequestBudget(16, 4),
+    eligibility: createControllerOperationEligibility({ maintenance: () => maintenance, stopping: () => false, configurationRestartRequired: () => false, runtime: () => undefined }),
+    projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
+    listeners: { api: () => true } });
+  const controller = createControllerServer({ operations, identity: f.identity, admission: f.store.admission,
     maintenance: () => maintenance,
     webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture" });
   const mcp = createMcpControllerServer({ port: 0 });
@@ -103,8 +106,8 @@ describe("owning CLI shutdown sequence with installed listeners", () => {
     let closing: Promise<void> | undefined;
     try {
       await hold.paused;
-      // Dispatched before maintenance, this request would be answered 401.
-      const http = post(f.httpPath, machine.token, { action: "status" });
+      // Dispatched before maintenance, this request would be answered 200 for the agent.
+      const http = post(f.httpPath, machine.token, {});
       const admin = requestAdminSocket(f.adminPath, { command: "fixture" });
       await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(2));
       let settled = false; closing = f.shutdown().then(() => { settled = true; });
@@ -116,7 +119,7 @@ describe("owning CLI shutdown sequence with installed listeners", () => {
       hold.resume(); await hold.pending;
       // The socket was accepted, but HTTP application dispatch had not entered
       // before maintenance. Its response drains without reaching a handler or writing anything.
-      expect(await http).toMatchObject({ status: 503, body: { code: "backup_busy" } }); expect(await admin).toEqual({ ok: true });
+      expect(await http).toMatchObject({ status: 503, body: { error: { category: "unavailable" } } }); expect(await admin).toEqual({ ok: true });
       await closing;
       expect(f.adminEffect).toHaveBeenCalledOnce();
       expect(readCommitted(f.path, db => db.prepare("SELECT status,revision FROM knowledge_projects WHERE id=?").get(project.id))).toEqual({ status: "active", revision: 1 });

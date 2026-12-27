@@ -224,26 +224,22 @@ const accepting = port => new Promise((accept, reject) => { const socket = creat
   socket.once("connect", () => { socket.destroy(); accept(true); }); socket.once("error", error => error.code === "ECONNREFUSED" ? accept(false) : reject(error)); });
 /** The operation that decides on nothing but the credential. */
 const sessionURL = () => endpoint + "/api/operations/session.describe";
-/** One request to `url` with a bearer, or without a credential: a POST for {@link sessionURL}, an unbound tool list for `mcpURL`, a GET otherwise. */
-const bearerProbe = (url, token) => fetch(url, { headers: { "Content-Type": "application/json", ...(url === mcpURL ? { Accept: "application/json, text/event-stream" } : {}),
-  ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-...(url === sessionURL() ? { method: "POST", body: "{}" } : url === mcpURL ? { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) } : {}) });
+/** One POST to `url` with a bearer, or without a credential: an unbound tool list for `mcpURL`, an empty input otherwise. */
+const bearerProbe = (url, token) => fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...(url === mcpURL ? { Accept: "application/json, text/event-stream" } : {}),
+  ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: url === mcpURL ? JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) : "{}" });
 /** The origin of the MCP listener, whose removed address `/mcp` answers 410. */
 const mcpListener = () => new URL(mcpURL).origin;
 /** Why a running token-mode controller refuses a bearer: another installation token is checked and fails, any other class is not accepted at all. */
 const tokenModeRefusal = token => token.startsWith("wsi_") ? "invalid_credential" : "credential_not_accepted_here";
 /**
- * The product's authentication refusal of a bearer credential: status 401 with exactly the operations refusal
- * `reason` on the operations API and `/mcp/operations`, and the server's own JSON error elsewhere. The removed `/mcp`
- * says nothing about the same credential. A request that does not reach the product throws, and any other status or
- * body fails the step.
+ * The product's authentication refusal of a bearer credential on {@link sessionURL} or `mcpURL`: status 401 with
+ * exactly the operations refusal `reason`. The removed `/mcp` says nothing about the same credential. A request that
+ * does not reach the product throws, and any other status or body fails the step.
  */
 async function credentialRejected(url, token, reason, message = "A revoked or pre-upgrade credential must be rejected by authentication") {
   const response = await bearerProbe(url, token), text = await response.text();
   assert.equal(response.status, 401, `${message} (${url}).`);
-  const body = JSON.parse(text);
-  if (url === mcpURL || url === sessionURL()) assert.deepEqual(body, operationRefusal(reason), "The refusal is the operation's own.");
-  else assert.equal(typeof body.error, "string", "The refusal is the controller's own JSON error body.");
+  assert.deepEqual(JSON.parse(text), operationRefusal(reason), "The refusal is the operation's own.");
   if (url === mcpURL) await removedMcpRequest(mcpListener(), { credential: token });
 }
 /**
@@ -4878,12 +4874,11 @@ try {
   /**
    * D3-1c, dispositions point 16 (OPEN-19): agent tokens belong to better-auth. With the controller running in token
    * mode, every given account token (`{ id, token, accountId }`: an active agent_token row of that account, issued by
-   * account.token_issue in better-auth) authenticates nowhere. The controller's own HTTP authentication (an endpoint
-   * that no longer exists, behind it) refuses it as it refuses a revoked credential, the retired legacy Knowledge route
-   * answers it 404 and the removed MCP address 410 like every bearer (D3-3b), and the operations API and /mcp/operations
-   * answer credential_not_accepted_here, as for any bearer that is not the installation token. No refusal records a
+   * account.token_issue in better-auth) authenticates nowhere. The retired legacy Knowledge route answers it 404 and
+   * the removed MCP address 410 like every bearer (D3-3b), and the operations API and /mcp/operations answer
+   * credential_not_accepted_here, as for any bearer that is not the installation token. No refusal records a
    * credential use (last_used_at) or changes a credential, account, account grant, account audit or account record row.
-   * The positive controls come after that comparison: the given installation token passes that authentication, reads the
+   * The positive controls come after that comparison: the given installation token signs in on the operations API, reads the
    * restored or seeded task with knowledge.task on the operations API and /mcp/operations (D3-2b), reads the
    * attachment policy with knowledge.attachment_policy on both (D3-2c), gets the terminal answers of the retired
    * Knowledge route and the removed MCP address for all 37 legacy Knowledge operations (the lifecycle names with the
@@ -4898,7 +4893,7 @@ try {
     for (const { id, token, accountId } of tokens) {
       assert.deepEqual(observe(db => db.prepare("SELECT principal_id, kind, status, revoked_at FROM principal_credentials WHERE id=?").get(id)),
         { principal_id: accountId, kind: "agent_token", status: "active", revoked_at: null }, `${label}: the refused token is an active agent token of its account`);
-      await credentialRejected(endpoint + "/api/identity/bootstrap", token, null, message); await credentialRejected(mcpURL, token, "credential_not_accepted_here", message);
+      await credentialRejected(sessionURL(), token, "credential_not_accepted_here", message); await credentialRejected(mcpURL, token, "credential_not_accepted_here", message);
       await knowledgeRouteRetired(token, knowledge.id);
       assert.deepEqual(await bearerCall(token)("session.describe", {}), { status: 401, body: operationRefusal("credential_not_accepted_here") }, `${label}: operations API`);
       assert.deepEqual(await bearerCall(token)("knowledge.task", { projectId: knowledge.id, taskId: task.value.id }), { status: 401, body: operationRefusal("credential_not_accepted_here") },
@@ -4908,17 +4903,17 @@ try {
       assert.equal(mcp.status, 401, `${label}: operations MCP`); assert.deepEqual(await mcp.json(), operationRefusal("credential_not_accepted_here"), `${label}: operations MCP`);
     }
     assert.deepEqual(written(), before, `${label}: no refusal recorded a credential use or wrote a credential, account or account audit row`);
-    const authenticated = await bearerProbe(endpoint + "/api/identity/bootstrap", installationToken); await authenticated.arrayBuffer();
-    assert.equal(authenticated.status, 404, `${label}: the installation token passes the authentication that refused the account tokens`);
+    const authenticated = await bearerProbe(sessionURL(), installationToken); await authenticated.arrayBuffer();
+    assert.equal(authenticated.status, 200, `${label}: the installation token passes the authentication that refused the account tokens`);
     await knowledgeChecks.taskRead(`${label}: installation`, installationToken, { projectId: knowledge.id, taskId: task.value.id, title: "Old history", visible: true });
     const operationsAttachmentPolicy = await knowledgeChecks.attachmentPolicyRead(`${label}: installation`, installationToken, { projectId: knowledge.id, visible: true });
     await knowledgeChecks.legacySurface(`${label}: legacy installation`, { secret: installationToken, call: legacyKnowledgeCall(installationToken),
       authority: "installation", projectId: knowledge.id });
     const described = await bearerCall(installationToken)("session.describe", {});
     assert.equal(described.status, 200); assert.deepEqual([described.body.mode, described.body.listener, described.body.actor.kind], ["token", "api", "installation"], `${label}: the installation on the operations API`);
-    return { tokens: tokens.map(entry => entry.id), controllerHttp: 401, removedMcpAddress: 410, knowledge: "retired route: 404 not_found", operationsApi: "credential_not_accepted_here",
+    return { tokens: tokens.map(entry => entry.id), removedMcpAddress: 410, knowledge: "retired route: 404 not_found", operationsApi: "credential_not_accepted_here",
       operationsMcp: "credential_not_accepted_here", operationsKnowledgeTask: "credential_not_accepted_here", credentialUseRecorded: false, rowsWritten: false,
-      installation: { controllerHttp: "authenticated", operationsTaskRead: ["api", "mcp"], operationsAttachmentPolicy, legacyKnowledge: "retired (404 route, 410 MCP address, project unchanged)",
+      installation: { operationsTaskRead: ["api", "mcp"], operationsAttachmentPolicy, legacyKnowledge: "retired (404 route, 410 MCP address, project unchanged)",
         legacyRetired: `${RETIRED_LEGACY_KNOWLEDGE.length} operations refused on both`, operationsActor: "installation" } };
   };
   /**

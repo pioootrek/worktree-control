@@ -405,22 +405,28 @@ describe("raw operations namespace", () => {
 describe("real API and unix acceptance", () => {
   it.each(["open", "token", "better-auth", "legacy"])("full wire matrix in %s, with no old authentication or usage write", async mode => {
     const f = await fixture(mode);
-    const rows = ["none", "installation", "agent", "stored-worker", "unknown-machine", "unknown", "cookie", "header"];
+    const rows = ["none", "installation", "agent", "stored-worker", "unknown-machine", "unknown", "cookie", "header", "old-header",
+      "installation-header", "installation-old-header", "agent-header", "agent-old-header", "two-headers"];
     for (const listener of ["api", "unix"] as const) for (const credential of rows) {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (credential === "cookie") headers.Cookie = "__Secure-wtc.session=synthetic";
-      else if (credential === "header") headers["X-Worktree-Control-Token"] = "synthetic-pairing";
+      else if (credential === "two-headers") Object.assign(headers, { "X-Worktree-Control-Token": f.installation, "X-Worktree-Switcher-Token": f.installation });
+      // Both product headers, the current and the pre-rename one, carry the pairing token or a machine credential.
+      else if (credential.endsWith("header")) headers[credential.includes("old-") ? "X-Worktree-Switcher-Token" : "X-Worktree-Control-Token"]
+        = credential.startsWith("installation-") ? f.installation : credential.startsWith("agent-") ? f.agent : "synthetic-pairing";
       else if (credential !== "none") headers.Authorization = `Bearer ${credential === "installation" ? f.installation : credential === "agent" ? f.agent : credential === "stored-worker" ? f.storedLegacy[0].secret : credential === "unknown-machine" ? f.unknownMachine : "unrecognized"}`;
       const r = await f.send(listener, { headers }).reply;
-      const accepted = f.drivers[listener].acceptedCredentials.includes(credential);
+      // A product header names the same credential as the bearer of that shape.
+      const presented = credential.replace(/-(?:old-)?header$/, "").replace("old-header", "header");
+      const accepted = f.drivers[listener].acceptedCredentials.includes(presented);
       if (accepted) {
         expect(r.status).toBe(200); expect(r.body).toMatchObject({ mode, listener, actor: { kind: listener === "unix" ? "operator" : mode === "better-auth" ? "agent" : "installation" } });
         expect(r.headers["cache-control"]).toBe("no-store");
       } else {
         const reason = credential === "cookie" ? listener === "unix" || mode === "legacy" ? "provider_cookie_not_supported" : mode === "open" ? "credential_in_open_mode" : mode === "token" ? "credential_not_accepted_here" : "invalid_credential" : mode === "legacy" ? "unknown_mode"
-          : listener === "unix" ? "credential_on_local_listener" : credential === "header" ? "legacy_credential" : credential === "unknown" ? "unrecognized_credential"
+          : listener === "unix" ? "credential_on_local_listener" : presented === "header" ? "legacy_credential" : credential === "two-headers" ? "mixed_credentials" : credential === "unknown" ? "unrecognized_credential"
           : mode === "open" ? "credential_in_open_mode" : credential === "none" ? "credential_required"
-          : mode === "better-auth" && credential === "installation" ? "installation_token_in_account_mode"
+          : mode === "better-auth" && presented === "installation" ? "installation_token_in_account_mode"
           : mode === "better-auth" ? "invalid_credential" : "credential_not_accepted_here";
         expect(r.status).toBe(401); expect(r.body).toEqual(refusal(reason));
       }

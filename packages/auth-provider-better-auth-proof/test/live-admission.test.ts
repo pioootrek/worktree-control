@@ -3,8 +3,10 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SUPPORTED_SCHEMA_VERSION } from "@/server/infrastructure/sqlite";
 import { createControllerBackup } from "@/server/controller-backup";
+import { createControllerOperationEligibility } from "@/server/bootstrap/authentication-provider-lifetime";
+import { AuthenticationRequestBudget } from "@/server/bootstrap/authentication-request-budget";
+import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import { nullLogWriter } from "@/server/log-writer";
-import { resolveControllerAuthentication } from "@/server/modules/authentication";
 import { TestJobManager } from "@/server/test-job-manager";
 import type { ProofFaultInjection } from "../src/index";
 import { cleanupRoots, count, readCommitted } from "./fixture";
@@ -131,20 +133,25 @@ describe("live admission of controller work beside the real provider", () => {
     const f = await strictProof(faults);
     try {
       const issued = await f.run(() => seedAgentWithToken(f.store, "fixture"));
-      const dependencies = { identity: f.identity };
-      const credentials = { bearer: issued.token, legacySecretValid: () => false };
-      expect((await f.run(() => resolveControllerAuthentication(dependencies, credentials)))?.kind).toBe("principal");
+      const operations = buildOperationsRuntime({ store: f.store, activeMode: "better-auth", now: Date.now, logs: { controller: vi.fn() }, provider: null, requestBudget: new AuthenticationRequestBudget(16, 4),
+        eligibility: createControllerOperationEligibility({ maintenance: () => false, stopping: () => false, configurationRestartRequired: () => false, runtime: () => undefined }),
+        projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
+        listeners: { api: () => true } });
+      if (!operations.supported) throw new Error("Expected a supported mode.");
+      const presented = { bearers: [{ class: "agent_token" as const, secret: issued.token }], providerSession: null, legacySecret: false, browserHeaders: false };
+      const authenticate = () => operations.mint("api", presented, null, {});
+      expect(await authenticate()).toMatchObject({ ok: true });
       const hold = pauseProvisioning(f, faults, "commit");
       await hold.paused;
       // Contention is never disguised as an invalid credential.
-      expect(() => resolveControllerAuthentication(dependencies, credentials)).toThrow(expect.objectContaining({ name: "ExclusiveConnectionError" }));
+      expect(operations.largeRequestCredentials("api", presented, null)).toMatchObject({ ok: false, error: { category: "busy", reason: "admission_refused" } });
       // FIFO: the revocation was admitted first, so the later authentication sees it.
       const revoked = f.run(() => revokeSeededToken(f.store, issued.credential.id));
-      const authenticated = f.run(() => resolveControllerAuthentication(dependencies, credentials));
+      const authenticated = authenticate();
       hold.resume();
       expect(await hold.pending).toBe("committed");
       await revoked;
-      expect(await authenticated).toBeNull();
+      expect(await authenticated).toMatchObject({ ok: false, error: { category: "unauthenticated", reason: "invalid_credential" } });
     } finally { await f.runtime.dispose(); await f.store.closeAfterDrain(); }
   });
 

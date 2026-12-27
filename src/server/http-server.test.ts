@@ -9,6 +9,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createControllerServer, type ControllerServer } from "./http-server";
 import { IdentityError, type IdentityService } from "./modules/identity";
 import { directAdmission, type DatabaseAdmission } from "./database-admission";
+import { AuthenticationRequestBudget } from "./bootstrap/authentication-request-budget";
+import { buildOperationsRuntime, createControllerOperationEligibility } from "./bootstrap/operations-runtime";
+import { AuthenticationService } from "./modules/authentication";
+import { SqliteStateStore } from "./sqlite-store";
 
 const controllers: ControllerServer[] = [];
 const directories: string[] = [];
@@ -21,6 +25,7 @@ async function fixture(options: {
   identity?: IdentityService;
   admission?: DatabaseAdmission;
   authentication?: Parameters<typeof createControllerServer>[0]["authentication"];
+  operations?: Parameters<typeof createControllerServer>[0]["operations"];
 } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "worktree-control-http-"));
   directories.push(directory);
@@ -35,6 +40,7 @@ async function fixture(options: {
     identity: options.identity,
     admission: options.admission,
     authentication: options.authentication,
+    operations: options.operations,
   });
   controllers.push(controller);
   await new Promise<void>((resolve, reject) => {
@@ -45,8 +51,32 @@ async function fixture(options: {
   return { base: `http://127.0.0.1:${address.port}` };
 }
 
+const stores: SqliteStateStore[] = [];
+/** The listener with the real operations over an empty store; `session` answers who it takes the caller for. */
+async function sessionFixture(mode: "legacy" | "open" | "token", publicOrigin?: string) {
+  const directory = mkdtempSync(join(tmpdir(), "worktree-control-http-store-"));
+  directories.push(directory);
+  const store = new SqliteStateStore(join(directory, "state.sqlite3"));
+  stores.push(store);
+  const installationToken = new AuthenticationService(store).generateToken("test").token;
+  const operations = buildOperationsRuntime({
+    store, activeMode: mode, now: Date.now, logs: { controller() {} }, provider: null, requestBudget: new AuthenticationRequestBudget(16, 4),
+    eligibility: createControllerOperationEligibility({ maintenance: () => false, stopping: () => false, configurationRestartRequired: () => false, runtime: () => undefined }),
+    projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
+    listeners: { api: () => true },
+  });
+  const { base } = await fixture({ publicOrigin, operations });
+  const session = async (headers: Record<string, string> = {}) => {
+    const response = await fetch(`${base}/api/operations/session.describe`, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: "{}" });
+    const body = await response.json() as { actor?: { kind: string }; error?: { reason: string } };
+    return [response.status, body.actor?.kind ?? body.error?.reason];
+  };
+  return { base, installationToken, session };
+}
+
 afterEach(async () => {
   await Promise.all(controllers.splice(0).map((controller) => controller.close()));
+  for (const store of stores.splice(0)) store.close();
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
 
@@ -81,20 +111,15 @@ describe("controller access boundary", () => {
     expect(response.headers.get("content-security-policy")).toContain("script-src 'self' 'unsafe-inline'");
   });
 
-  it("asks for the pairing token before it names an unknown endpoint", async () => {
-    const { base } = await fixture();
-    expect((await fetch(`${base}${UNKNOWN}`)).status).toBe(401);
-    expect((await fetch(`${base}${UNKNOWN}?token=test-access-token`)).status).toBe(401);
-    expect((await fetch(`${base}${UNKNOWN}`, { headers: { "X-Worktree-Control-Token": "test-access-token" } })).status).toBe(404);
-  });
-
-  it("accepts the pre-rename token header during the transition and prefers the current one", async () => {
-    const { base } = await fixture();
-    expect((await fetch(`${base}${UNKNOWN}`, { headers: { "X-Worktree-Switcher-Token": "test-access-token" } })).status).toBe(404);
-    expect((await fetch(`${base}${UNKNOWN}`, { headers: { "X-Worktree-Switcher-Token": "wrong-token" } })).status).toBe(401);
-    expect((await fetch(`${base}${UNKNOWN}`, {
-      headers: { "X-Worktree-Control-Token": "wrong-token", "X-Worktree-Switcher-Token": "test-access-token" },
-    })).status).toBe(401);
+  it.each(["legacy", "open", "token"] as const)("takes the pairing token for no caller in %s mode, in either product header or both", async mode => {
+    const { session } = await sessionFixture(mode);
+    const expected = mode === "legacy" ? "unknown_mode" : "legacy_credential";
+    for (const value of ["test-access-token", "wrong-token"]) for (const header of ["X-Worktree-Control-Token", "X-Worktree-Switcher-Token"]) {
+      expect(await session({ [header]: value }), `${header}: ${value}`).toEqual([401, expected]);
+    }
+    expect(await session({ "X-Worktree-Control-Token": "wrong-token", "X-Worktree-Switcher-Token": "test-access-token" }))
+      .toEqual([401, mode === "legacy" ? "unknown_mode" : "mixed_credentials"]);
+    expect(await session()).toEqual(mode === "open" ? [200, "installation"] : [401, mode === "legacy" ? "unknown_mode" : "credential_required"]);
   });
 
   it("answers retired identity, claim, runtime and configuration routes with a terminal 404 before authentication, admission or any service", async () => {
@@ -332,25 +357,22 @@ describe("controller access boundary", () => {
   });
 
   it("authorizes the configured HTTPS origin without trusting Host or forwarding headers", async () => {
-    const { base } = await fixture({ publicOrigin: "https://switcher.example.test" });
-    const send = (headers: Record<string, string>) => fetch(`${base}${UNKNOWN}`, { headers: { "X-Worktree-Control-Token": "test-access-token", ...headers } });
-    const accepted = await send({
+    const { session, installationToken } = await sessionFixture("token", "https://switcher.example.test");
+    const send = (headers: Record<string, string>) => session({ "X-Worktree-Control-Token": installationToken, ...headers });
+    expect(await send({
       Origin: "https://switcher.example.test",
       Host: "forged.example.test",
       "Forwarded": "host=forged.example.test;proto=https",
       "X-Forwarded-Host": "forged.example.test",
       "X-Forwarded-Proto": "https",
-    });
-    expect(accepted.status).toBe(404);
-
-    const rejected = await send({
+    })).toEqual([200, "installation"]);
+    expect(await send({
       Origin: "https://attacker.invalid",
       Host: "switcher.example.test",
       "X-Forwarded-Host": "switcher.example.test",
       "X-Forwarded-Proto": "https",
-    });
-    expect(rejected.status).toBe(403);
-    expect((await send({ Origin: "null" })).status).toBe(403);
+    })).toEqual([403, "origin_forbidden"]);
+    expect(await send({ Origin: "null" })).toEqual([403, "origin_forbidden"]);
   });
 
   it("localizes API errors from Accept-Language", async () => {

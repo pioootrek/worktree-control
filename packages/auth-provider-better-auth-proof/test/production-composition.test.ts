@@ -17,6 +17,8 @@ import { createControllerServer } from "@/server/http-server";
 import { Authenticator } from "./factor-fixture";
 import { count, PROVIDER_ENTRY, readCommitted } from "./fixture";
 import { seedHuman } from "./account-seeds";
+import { lifetimeOperations } from "./isolated-browser-composition";
+import { request } from "./server-request";
 
 const closes: Array<() => Promise<void> | void> = [];
 afterEach(async () => { vi.useRealTimers(); for (const close of closes.splice(0).reverse()) await close(); });
@@ -71,7 +73,8 @@ async function fixture(enrolled = true) {
   await authentication.prepareAccountMode();
   await store.admission.run(() => authentication.assertStartupPolicy());
   const browserAuthentication = await composition.prepareBrowserAuthentication({ origin: "https://controller.test" });
-  const server = createControllerServer({
+  const { operations } = await lifetimeOperations({ store, activeMode: authentication.mode(), listening: () => true, lifetime: composition });
+  const server = createControllerServer({ operations, operationsCookieBoundary: { origin: "https://controller.test", cookieBytes: 8192 },
     webRoot: root, host: "127.0.0.1", port: 47831, accessToken: "old-pairing-secret",
     identity: composition.identity, authentication, publicOrigin: "https://controller.test", browserAuthentication, admission: store.admission });
   closes.push(async () => { await server.close(); await composition.dispose(); await store.closeAfterDrain(); });
@@ -103,7 +106,9 @@ async function fixture(enrolled = true) {
       incoming.end(body === undefined ? undefined : JSON.stringify(body));
     });
   };
-  return { select, authentication, store, composition, installation, root, call, cookie };
+  /** Who the operations take the caller for: with no credential, or with one bearer. */
+  const describeSession = (token: string | null) => request(server.server, "/api/operations/session.describe", token, "{}").completed;
+  return { select, authentication, store, composition, installation, root, call, cookie, describeSession };
 }
 
 describe("actual controller production account composition", () => {
@@ -125,7 +130,9 @@ describe("actual controller production account composition", () => {
     expect(JSON.stringify(denied.body)).not.toContain(humanId);
     const session = await f.call("/api/auth/get-session");
     expect(session.body).toMatchObject({ authenticated: false }); expect(JSON.stringify(session.body)).not.toContain(humanId);
-    expect((await f.call("/api/identity/bootstrap", {})).status).toBe(401);
+    const refused = (reason: string) => ({ status: 401, body: { error: { category: "unauthenticated", reason } } });
+    expect(await f.describeSession!(null)).toMatchObject(refused("credential_required"));
+    expect(await f.describeSession!(f.installation)).toMatchObject(refused("installation_token_in_account_mode"));
     expect(tables.map(table => count(path, table))).toEqual(before);
     expect(readCommitted(path, database => database.prepare("SELECT count(*) n FROM account_grants WHERE account_id=?").get(humanId))).toEqual({ n: 0 });
   });

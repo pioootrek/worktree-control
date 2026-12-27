@@ -3,9 +3,9 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { PassThrough, Readable, Writable } from "node:stream";
 import { expect } from "vitest";
 
-/** Exercise Node's installed request handler without listening or reserving a port. */
-export function request(server: Server, path: string, token: string, body?: string, options: { autoFinish?: boolean; destroyed?: boolean } = {}) {
-  const sent = { host: "controller.test", authorization: `Bearer ${token}`, "content-type": "application/json" };
+/** Exercise Node's installed request handler without listening or reserving a port. A null `token` sends no credential. */
+export function request(server: Server, path: string, token: string | null, body?: string, options: { autoFinish?: boolean; destroyed?: boolean } = {}) {
+  const sent = { host: "controller.test", ...(token === null ? {} : { authorization: `Bearer ${token}` }), "content-type": "application/json" };
   const incoming = Object.assign(new PassThrough(), { method: "POST", url: path, headers: sent, rawHeaders: Object.entries(sent).flat(), socket: { remoteAddress: "127.0.0.1" } });
   const headers = new Map<string, unknown>();
   let status = 0, ended = false;
