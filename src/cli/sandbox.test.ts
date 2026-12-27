@@ -1,6 +1,5 @@
 // test-tier: heavy (child processes, real clocks)
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,9 +11,9 @@ import { pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { AuthenticationService } from "../server/modules/authentication";
 import { resolveAppPaths } from "../server/paths";
 import { SqliteStateStore } from "../server/sqlite-store";
-import { authenticateOfflineActor } from "./offline-actor";
 import {
   parseSandboxArgs, prepareSandboxInstallation, runSandbox, runSandboxCommand, SANDBOX_FORMAT, sandboxEnvironment, watchSandboxStop,
   type SandboxDescriptor,
@@ -62,7 +61,7 @@ if (mode === "noisy-exit") {
   await new Promise(() => {});
 }
 const record = { pid: process.pid, startedAt: new Date().toISOString(), version: "fake", dashboardEndpoint: "http://127.0.0.1:" + option("--port"),
-  localDashboardEndpoint: "http://127.0.0.1:" + option("--port"), mcpEndpoint: "http://127.0.0.1:" + option("--mcp-port") + "/mcp",
+  localDashboardEndpoint: "http://127.0.0.1:" + option("--port"), mcpEndpoint: "http://127.0.0.1:" + option("--mcp-port") + "/mcp/operations",
   accessUrl: "http://127.0.0.1:" + option("--port") + "/", logDirectory: join(option("--state-dir"), "logs"), authenticationMode: "token" };
 if (mode === "bad-record") { record.dashboardEndpoint = "not a url"; delete record.localDashboardEndpoint; }
 if (mode !== "never-ready") {
@@ -96,7 +95,7 @@ import { runSandboxCommand } from ${JSON.stringify(sandboxModule)};
 const [script, parent, mode, inject] = process.argv.slice(2);
 // Lets a test make standard input fail the way a reset socket does.
 if (inject === "stdin-error") process.on("SIGUSR2", () => process.stdin.destroy(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" })));
-const status = await runSandboxCommand({ projectName: "Harness", permissions: ["knowledge:read"], readyTimeoutMs: 10_000 }, {
+const status = await runSandboxCommand({ projectName: "Harness", readyTimeoutMs: 10_000 }, {
   entry: { command: process.execPath, args: [script] }, version: "9.9.9", temporaryDirectory: parent,
   environment: { PATH: process.env.PATH, FAKE_MODE: mode, FAKE_PID_FILE: process.env.FAKE_PID_FILE },
 });
@@ -135,7 +134,7 @@ function sandboxHarness(mode: string, readyTimeoutMs = 10_000) {
   let log = "";
   let resolveDescriptor!: (value: SandboxDescriptor) => void;
   const descriptor = new Promise<SandboxDescriptor>(resolve => { resolveDescriptor = resolve; });
-  const run = runSandbox({ projectName: "Unit", permissions: ["knowledge:read", "knowledge:write"], readyTimeoutMs }, {
+  const run = runSandbox({ projectName: "Unit", readyTimeoutMs }, {
     entry: { command: process.execPath, args: [files.script] },
     version: "9.9.9",
     temporaryDirectory: files.parent,
@@ -204,19 +203,24 @@ function startHarness(mode: string, inject?: string) {
 }
 
 describe("sandbox options", () => {
-  it("defaults to read and write in a project named Sandbox", () => {
-    expect(parseSandboxArgs([])).toEqual({ projectName: "Sandbox", permissions: ["knowledge:read", "knowledge:write"], readyTimeoutMs: 30_000 });
-    expect(parseSandboxArgs(["--project-name", "E09a", "--permissions", "knowledge:read,knowledge:approve", "--ready-timeout-seconds", "5"]))
-      .toEqual({ projectName: "E09a", permissions: ["knowledge:read", "knowledge:approve"], readyTimeoutMs: 5_000 });
+  it("defaults to a project named Sandbox", () => {
+    expect(parseSandboxArgs([])).toEqual({ projectName: "Sandbox", readyTimeoutMs: 30_000 });
+    expect(parseSandboxArgs(["--project-name", " E09a ", "--ready-timeout-seconds", "5"]))
+      .toEqual({ projectName: "E09a", readyTimeoutMs: 5_000 });
   });
 
   it.each([
     [["--data-dir", "/tmp/x"]], [["--state-dir", "/tmp/x"]], [["--port", "4000"]], [["--project-name"]],
-    [["--project-name", "a", "--project-name", "b"]], [["--permissions", "knowledge:admin"]], [["--permissions", "knowledge:read,knowledge:read"]],
-    [["--ready-timeout-seconds", "0"]], [["--ready-timeout-seconds", "1.5"]], [["--project-name", "--permissions"]],
+    [["--project-name", "a", "--project-name", "b"]], [["--project-name", "a".repeat(121)]],
+    [["--ready-timeout-seconds", "0"]], [["--ready-timeout-seconds", "1.5"]], [["--project-name", "--ready-timeout-seconds"]],
   ])("rejects %j", args => {
     expect(() => parseSandboxArgs(args)).toThrow();
   });
+
+  it.each([[["--permissions", "knowledge:read"]], [["--permissions=knowledge:read"]], [["--permissions"]], [["--project-name", "a", "--permissions", "knowledge:read"]]])(
+    "refuses the removed --permissions with the reason: %j", args => {
+      expect(() => parseSandboxArgs(args)).toThrow(/--permissions was removed.*an agent the sandbox no longer creates.*installationToken/);
+    });
 
   it("removes every product variable from the controller environment", () => {
     expect(sandboxEnvironment({ PATH: "/bin", WORKTREE_CONTROL_TOKEN: "secret", WORKTREE_SWITCHER_DATA_DIR: "/data", WORKTREE_CONTROL_STATE_DIR: "/state", OTHER: undefined }))
@@ -225,92 +229,34 @@ describe("sandbox options", () => {
 });
 
 describe("sandbox installation", () => {
-  it("issues an installation token and a scoped agent token offline", () => {
+  it("issues an installation token and creates one audited project offline, and no agent, grant or agent credential", () => {
     const root = temporary("worktree-control-sandbox-prepare-");
     mkdirSync(join(root, "data"), { mode: 0o700 });
     mkdirSync(join(root, "state"), { mode: 0o700 });
     const paths = resolveAppPaths(join(root, "data"), join(root, "state"), { environment: {} });
-    const installation = prepareSandboxInstallation(paths, { projectName: "Prepared", permissions: ["knowledge:read"] });
-    expect(installation.project.name).toBe("Prepared");
-    expect(installation.agent.permissions).toEqual(["knowledge:read"]);
+    const installation = prepareSandboxInstallation(paths, { projectName: "Prepared" });
+    expect(Object.keys(installation).sort()).toEqual(["installationToken", "project"]);
     const store = new SqliteStateStore(paths.databasePath);
-    let installationActorId = "";
     try {
-      const owner = authenticateOfflineActor(store, installation.installationToken);
-      expect(owner.actor.principalKind).toBe("installation");
-      installationActorId = owner.actor.principalId;
-      // The single scoped grant, written by the sandbox's private step, never by grant administration.
-      const grants = store.listKnowledgeProjectGrants(installation.agent.principalId);
-      expect(grants.map(grant => [grant.projectId, grant.permissions, grant.revokedAt])).toEqual([[installation.project.id, ["knowledge:read"], null]]);
-      expect(store.listKnowledgeRoleBindings(installation.agent.principalId)).toEqual([]);
-      const agent = authenticateOfflineActor(store, installation.agent.token);
-      expect(() => agent.identity.authorizeKnowledge(agent.actor, installation.project.id, "knowledge:read")).not.toThrow();
-      expect(() => agent.identity.authorizeKnowledge(agent.actor, installation.project.id, "knowledge:write")).toThrow();
-      expect(authenticateOfflineActor(store, installation.agent.token).actor.principalId).toBe(installation.agent.principalId);
-      // Exactly the installation authority and the one sandbox agent; no other account or owner.
-      expect(store.listPrincipals().map(principal => principal.kind).sort()).toEqual(["agent", "installation"]);
-      expect(() => owner.identity.requireOwnerSession(authenticateOfflineActor(store, installation.agent.token).actor)).toThrow();
+      const authentication = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
+      expect(authentication.mode()).toBe("token");
+      expect(authentication.authenticateInstallation(installation.installationToken)).toMatchObject({ principalId: "installation", authenticationMethod: "installation_token" });
+      expect(store.getKnowledgeProject(installation.project.id)).toMatchObject({ ...installation.project, name: "Prepared", status: "active", revision: 1 });
+      expect(store.listPrincipals().map(principal => principal.kind)).toEqual(["installation"]);
     } finally {
       store.close();
     }
-    // The one credential, in the wire format of account.token_issue but with the token-mode synthetic verifier
-    // (OPEN-19), computed here independently: SHA-256 of the domain, one NUL byte, then the whole token. The
-    // plain SHA-256 an account token stores is not what the sandbox stores. Audited to the installation actor.
-    const match = /^wts_([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})_([0-9a-f]{64})$/.exec(installation.agent.token);
-    expect(match).not.toBeNull();
-    const synthetic = createHash("sha256").update(`wtc-sandbox-agent-v1\u0000${installation.agent.token}`, "utf8").digest("hex");
-    const plain = createHash("sha256").update(installation.agent.token, "utf8").digest("hex");
-    expect(synthetic).not.toBe(plain);
     const database = new Database(paths.databasePath, { readonly: true, fileMustExist: true });
     try {
-      const credentials = database.prepare("SELECT * FROM principal_credentials").all() as Record<string, unknown>[];
-      expect(credentials).toEqual([expect.objectContaining({
-        id: match![1], principal_id: installation.agent.principalId, kind: "agent_token", label: "sandbox", token_prefix: `wts_${match![1]}`,
-        verifier_hash: synthetic, status: "active", expires_at: null, revoked_at: null,
-      })]);
-      const audits = database.prepare("SELECT event_type, actor, details_json FROM controller_audit_events WHERE event_type LIKE 'account.token_%'").all() as Array<{ event_type: string; actor: string; details_json: string }>;
-      expect(audits.map(row => [row.event_type, row.actor])).toEqual([["account.token_issued", installationActorId]]);
-      expect(JSON.parse(audits[0]!.details_json)).toEqual({
-        accountId: installation.agent.principalId, tokenId: match![1], expiresAt: null, revokedTokens: 0, authenticationMethod: "installation_token",
-      });
-      // Nothing stored holds the agent token or its secret part.
-      for (const secret of [installation.agent.token, match![2]!]) {
-        expect(JSON.stringify(credentials)).not.toContain(secret);
-        expect(JSON.stringify(audits)).not.toContain(secret);
-      }
+      for (const table of ["principal_credentials", "knowledge_project_grants"]) expect(database.prepare(`SELECT * FROM ${table}`).all(), table).toEqual([]);
+      expect(database.prepare("SELECT id FROM knowledge_projects").all()).toEqual([{ id: installation.project.id }]);
+      const audits = database.prepare("SELECT event_type, actor, details_json FROM controller_audit_events").all() as Array<{ event_type: string; actor: string; details_json: string }>;
+      expect(audits.filter(row => row.event_type === "knowledge.project_saved").map(row => [row.actor, JSON.parse(row.details_json)]))
+        .toEqual([["installation", { projectId: installation.project.id, revision: 1, status: "active" }]]);
+      expect(audits.filter(row => row.event_type === "authentication.token_generated").map(row => row.actor)).toEqual(["local-sandbox"]);
+      expect(JSON.stringify(audits)).not.toContain(installation.installationToken);
     } finally {
       database.close();
-    }
-  });
-
-  it("refuses an account token in the token-mode sandbox before recording any use, while the sandbox token works", () => {
-    const root = temporary("worktree-control-sandbox-account-token-");
-    mkdirSync(join(root, "data"), { mode: 0o700 });
-    mkdirSync(join(root, "state"), { mode: 0o700 });
-    const paths = resolveAppPaths(join(root, "data"), join(root, "state"), { environment: {} });
-    const installation = prepareSandboxInstallation(paths, { projectName: "Prepared", permissions: ["knowledge:read"] });
-    const store = new SqliteStateStore(paths.databasePath);
-    try {
-      // A second agent holding a token exactly as account.token_issue stores it: the same wire format and
-      // the plain SHA-256 of the whole token, through the same store writer, unexpired and active.
-      const accountAgent = randomUUID(), tokenId = randomUUID(), accountToken = `wts_${tokenId}_${randomBytes(32).toString("hex")}`;
-      store.savePrincipal({ id: accountAgent, kind: "agent", status: "active" }, "fixture");
-      store.saveKnowledgeProjectGrant({ principalId: accountAgent, projectId: installation.project.id, permissions: ["knowledge:read"], revokedAt: null }, "fixture");
-      store.accountAdministration().issueToken({
-        accountId: accountAgent, tokenId, label: "account", verifierHash: createHash("sha256").update(accountToken, "utf8").digest("hex"),
-        expiresAt: "2999-01-01T00:00:00.000Z", at: new Date().toISOString(), author: { principalId: "installation", authenticationMethod: "installation_token" },
-      });
-      expect(() => authenticateOfflineActor(store, accountToken)).toThrowError(expect.objectContaining({ code: "invalid_credential" }));
-      expect(store.getCredentialForAuthentication(tokenId)).toMatchObject({ status: "active", lastUsedAt: null });
-      // The sandbox credential of the same installation, through the same offline resolver, is the positive control.
-      const agent = authenticateOfflineActor(store, installation.agent.token);
-      expect(agent.actor).toMatchObject({ principalId: installation.agent.principalId, authenticationMethod: "agent_token" });
-      expect(() => agent.identity.authorizeKnowledge(agent.actor, installation.project.id, "knowledge:read")).not.toThrow();
-      // An actor naming the account credential, as a retained context would, confers nothing either.
-      const retained = { principalId: accountAgent, principalKind: "agent", credentialId: tokenId, authenticationMethod: "agent_token" } as const;
-      expect(() => agent.identity.authorizeKnowledge(retained, installation.project.id, "knowledge:read")).toThrowError(expect.objectContaining({ code: "invalid_credential" }));
-    } finally {
-      store.close();
     }
   });
 
@@ -319,10 +265,10 @@ describe("sandbox installation", () => {
     mkdirSync(join(root, "data"), { mode: 0o700 });
     mkdirSync(join(root, "state"), { mode: 0o700 });
     const paths = resolveAppPaths(join(root, "data"), join(root, "state"), { environment: {} });
-    prepareSandboxInstallation(paths, { projectName: "First", permissions: ["knowledge:read"] });
+    prepareSandboxInstallation(paths, { projectName: "First" });
     const before = readFileSync(paths.databasePath);
     // A second preparation of the same, now existing, installation.
-    expect(() => prepareSandboxInstallation(paths, { projectName: "Again", permissions: ["knowledge:read"] })).toThrow("fresh installation");
+    expect(() => prepareSandboxInstallation(paths, { projectName: "Again" })).toThrow("fresh installation");
     expect(readFileSync(paths.databasePath).equals(before)).toBe(true);
     expect(existsSync(paths.controllerLockPath)).toBe(false);
 
@@ -332,30 +278,12 @@ describe("sandbox installation", () => {
     mkdirSync(join(other, "state"), { mode: 0o700 });
     writeFileSync(join(other, "data", "unrelated"), "keep");
     const occupied = resolveAppPaths(join(other, "data"), join(other, "state"), { environment: {} });
-    expect(() => prepareSandboxInstallation(occupied, { projectName: "Occupied", permissions: ["knowledge:read"] })).toThrow("fresh installation");
+    expect(() => prepareSandboxInstallation(occupied, { projectName: "Occupied" })).toThrow("fresh installation");
     expect(readdirSync(join(other, "data"))).toEqual(["unrelated"]);
     expect(readdirSync(join(other, "state"))).toEqual([]);
     const missing = resolveAppPaths(join(other, "absent-data"), join(other, "absent-state"), { environment: {} });
-    expect(() => prepareSandboxInstallation(missing, { projectName: "Missing", permissions: ["knowledge:read"] })).toThrow("fresh installation");
+    expect(() => prepareSandboxInstallation(missing, { projectName: "Missing" })).toThrow("fresh installation");
     expect(existsSync(join(other, "absent-data"))).toBe(false);
-  });
-
-  it("keeps the removed grant writer's checks: never grants knowledge:approve to the sandbox agent", () => {
-    const root = temporary("worktree-control-sandbox-approve-");
-    mkdirSync(join(root, "data"), { mode: 0o700 });
-    mkdirSync(join(root, "state"), { mode: 0o700 });
-    const paths = resolveAppPaths(join(root, "data"), join(root, "state"), { environment: {} });
-    expect(() => prepareSandboxInstallation(paths, { projectName: "Approve", permissions: ["knowledge:read", "knowledge:approve"] })).toThrow("knowledge:approve");
-    const store = new SqliteStateStore(paths.databasePath);
-    try {
-      const agents = store.listPrincipals().filter(principal => principal.kind === "agent");
-      expect(agents).toHaveLength(1);
-      expect(store.listKnowledgeProjectGrants(agents[0]!.id)).toEqual([]);
-      expect(store.listPrincipalCredentials(agents[0]!.id)).toEqual([]);
-    } finally {
-      store.close();
-    }
-    expect(existsSync(paths.controllerLockPath)).toBe(false);
   });
 });
 
@@ -364,8 +292,10 @@ describe("sandbox lifecycle", () => {
     const harness = sandboxHarness("normal");
     const descriptor = await harness.descriptor;
     expect(descriptor).toMatchObject({ format: SANDBOX_FORMAT, version: "9.9.9", project: { name: "Unit" } });
+    expect(SANDBOX_FORMAT).toBe("worktree-control-sandbox/2");
+    expect(Object.keys(descriptor).sort()).toEqual(["dataDirectory", "format", "installationToken", "mcpUrl", "pid", "project", "stateDirectory", "url", "version"]);
     expect(descriptor.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
-    expect(descriptor.mcpUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+    expect(descriptor.mcpUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp\/operations$/);
     expect(descriptor.dataDirectory.startsWith(harness.parent)).toBe(true);
     expect(harness.output()).toContain("--host 127.0.0.1");
     expect(harness.output()).toContain(`--browse-root ${join(descriptor.dataDirectory, "..")}`);
@@ -426,7 +356,7 @@ describe("sandbox lifecycle", () => {
     const [directory] = readdirSync(harness.parent);
     writeFileSync(join(harness.parent, directory!, "state", "service-access.json"), JSON.stringify({
       pid: controllerPid, startedAt: new Date().toISOString(), version: "fake", dashboardEndpoint: "http://127.0.0.1:1",
-      mcpEndpoint: "http://127.0.0.1:2/mcp", accessUrl: "http://127.0.0.1:1/", logDirectory: "/nonexistent", authenticationMode: "token",
+      mcpEndpoint: "http://127.0.0.1:2/mcp/operations", accessUrl: "http://127.0.0.1:1/", logDirectory: "/nonexistent", authenticationMode: "token",
     }));
     harness.stop.abort();
     await harness.run;
@@ -465,7 +395,7 @@ describe("sandbox command", () => {
     let [written, logged] = ["", ""];
     stdout.on("data", chunk => { written += chunk; });
     stderr.on("data", chunk => { logged += chunk; });
-    const status = await runSandboxCommand({ projectName: "Unit", permissions: ["knowledge:read"], readyTimeoutMs: 10_000 }, {
+    const status = await runSandboxCommand({ projectName: "Unit", readyTimeoutMs: 10_000 }, {
       entry: { command: process.execPath, args: [files.script] }, version: "9.9.9", temporaryDirectory: files.parent,
       environment: { PATH: process.env.PATH, FAKE_MODE: "crash-after-ready", FAKE_PID_FILE: files.pidFile },
     }, { stdin: Object.assign(new PassThrough(), { fd: -1 }), stdout, stderr, signals: new EventEmitter() });
@@ -577,7 +507,7 @@ describe("sandbox command", () => {
     const files = fixture();
     const stalled = stalledWritable();
     const io = commandIo(stalled.stream);
-    const status = runSandboxCommand({ projectName: "Unit", permissions: ["knowledge:read"], readyTimeoutMs: 10_000 }, {
+    const status = runSandboxCommand({ projectName: "Unit", readyTimeoutMs: 10_000 }, {
       entry: { command: process.execPath, args: [files.script] }, version: "9.9.9", temporaryDirectory: files.parent,
       environment: { PATH: process.env.PATH, FAKE_MODE: "flood", FAKE_PID_FILE: files.pidFile },
     }, io);
@@ -608,7 +538,7 @@ describe("sandbox command", () => {
   it("keeps the startup diagnostics while standard error is not read", async () => {
     const files = fixture();
     const stalled = stalledWritable();
-    const status = runSandboxCommand({ projectName: "Unit", permissions: ["knowledge:read"], readyTimeoutMs: 10_000 }, {
+    const status = runSandboxCommand({ projectName: "Unit", readyTimeoutMs: 10_000 }, {
       entry: { command: process.execPath, args: [files.script] }, version: "9.9.9", temporaryDirectory: files.parent,
       environment: { PATH: process.env.PATH, FAKE_MODE: "noisy-exit", FAKE_PID_FILE: files.pidFile },
     }, commandIo(stalled.stream));

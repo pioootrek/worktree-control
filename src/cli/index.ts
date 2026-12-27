@@ -64,7 +64,7 @@ import { pairingUrl } from "./pairing-url";
 import { runDoctorCommand } from "./project-management";
 import { isProjectsMutation, runProjectsMutationCommand } from "./project-mutations";
 import { publicDashboardEndpoint, readServiceAccess, removeServiceAccess, writeServiceAccess } from "./service-access";
-import { mcpConfigToken } from "./mcp-config";
+import { mcpClientConfiguration } from "./mcp-config";
 import { AdminRequestError, AdminSocketStartupError, listenAdminSocket, type AdminSocketServer } from "../server/admin-socket";
 import { buildServiceStartArguments } from "./service-install";
 import { resolveServiceInstallArguments, serviceSettingChanges, validateServiceCommand } from "./service-options";
@@ -90,7 +90,7 @@ import { MIGRATION_BACKUP_DEPRECATION, openControllerStore } from "../server/con
 import { UpgradeError } from "../server/infrastructure/sqlite";
 import { runUpgradeCommand, upgradeErrorBody } from "./upgrade";
 import { parseMigrationBackupOptions } from "./migration-backup-options";
-import { mcpSessionLimits, parseMcpSessionOptions } from "./mcp-session-options";
+import { retiredMcpSessionFlags } from "./mcp-session-options";
 import { WorktreeStorageManager } from "../server/worktree-storage";
 import { TestJobManager } from "../server/test-job-manager";
 import { openRunDirectoryRoot, unavailableRunDirectories } from "../server/infrastructure/run-directories";
@@ -295,7 +295,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   if (command === "start" && remoteBackup.loaded && !backupPolicy.directory) throw new Error("Remote backup transfer requires --backup-dir.");
   const userBackupPolicy = parseUserBackupOptions(process.argv.slice(2), command === "start");
   const migrationBackup = parseMigrationBackupOptions(process.argv.slice(2), command === "start");
-  const mcpSessionOptions = parseMcpSessionOptions(process.argv.slice(2), command === "start");
+  const retiredFlags = retiredMcpSessionFlags(process.argv.slice(2), command === "start");
   validateBackupPolicyDestination(backupPolicy);
   const knowledgeArgs = command === "knowledge" ? parseKnowledgeCommandArgs(process.argv.slice(3)) : undefined;
   const paths = knowledgeArgs
@@ -331,11 +331,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     throw new Error(translate(locale, "cli.invalidMcpPort"));
   }
   if (command === "config" && process.argv[3] === "mcp") {
-    const token = await mcpConfigToken(paths);
-    writeCliLine(JSON.stringify({
-      url: `http://127.0.0.1:${mcpPort}/mcp`,
-      ...(token === null ? {} : { headers: { Authorization: `Bearer ${token}` } }),
-    }, null, 2));
+    writeCliLine(JSON.stringify(await mcpClientConfiguration(paths, mcpPort, { locale }), null, 2));
     return;
   }
   if (command !== "start") {
@@ -361,6 +357,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
 
   // Accepted for installed service definitions; it takes no copy (see MIGRATION_BACKUP_DEPRECATION).
   if (migrationBackup.backupBeforeMigration && !retainedLock) console.error(MIGRATION_BACKUP_DEPRECATION);
+  if (retiredFlags.length && !retainedLock) console.error(translate(locale, "cli.mcpSessionFlagsIgnored", { flags: retiredFlags.join(", ") }));
   let store;
   try {
     const handoff = recoverBackupHandoff(paths.databasePath, paths.knowledgeAttachmentDirectory, backupPolicy);
@@ -515,7 +512,6 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     service,
     port: mcpPort,
     accessToken: loadOrCreateSecret(paths.mcpTokenPath),
-    sessionLimits: mcpSessionLimits(mcpSessionOptions),
     identity,
     authentication: {
       mode: () => maintenance ? "better-auth" : authentication.mode(),
@@ -694,7 +690,8 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   else if (authenticationMode === "token") writeCliLine(translate(locale, "cli.tokenMode"));
   else if (authenticationMode === "better-auth") writeCliLine(translate(locale, "cli.accountMode"));
   else if (!serviceMode) writeCliLine(translate(locale, "cli.secret"));
-  if (mcp) {
+  if (mcp && authenticationMode === "legacy") writeCliLine(translate(locale, "cli.mcpLegacyMode"));
+  else if (mcp) {
     writeCliLine(translate(locale, "cli.mcpListening", { url: mcpEndpoint }));
     writeCliLine(translate(locale, "cli.mcpConfig"));
   }
@@ -769,7 +766,6 @@ async function handleServiceCommand(args: string[], paths: ReturnType<typeof res
       noMcp: args.includes("--no-mcp"),
       memoryWarningMiB,
       publicOrigin,
-      mcpSessionOptions: parseMcpSessionOptions(args),
       ...migrationBackup,
       backupPolicy, userBackupPolicy, remoteBackupOptions: remoteBackup,
     });

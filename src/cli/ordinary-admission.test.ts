@@ -13,6 +13,8 @@ import { createFencedAt49 } from "../server/infrastructure/sqlite/fixtures/relea
 import { bootstrapServiceInstallationToken } from "./first-run-token";
 import { IDENTITY_REMOVED, MCP_DIAGNOSTICS_REMOVED, REMOVED_PROJECT_ACTIONS } from "./help";
 import { legacyKnowledgeRefusal } from "./knowledge-operations";
+import { INSTALLATION_TOKEN_PLACEHOLDER } from "./mcp-config";
+import { SqliteStateStore } from "../server/sqlite-store";
 
 /**
  * The ordinary admission through the registered CLI (`src/cli/index.ts`, run
@@ -107,6 +109,9 @@ describe("the ordinary admission through the registered CLI", () => {
       ["start with the deprecated --backup-before-migration", (paths, root) => { const web = join(root, "web"); mkdirSync(web, { recursive: true });
         return ["start", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory, "--host", "127.0.0.1", "--port", String(port), "--no-mcp", "--no-open", "--web-root", web,
           "--backup-before-migration", "--backup-dir", join(root, "start-backups")]; }],
+      ["start with the retired MCP session options", (paths, root) => { const web = join(root, "web"); mkdirSync(web, { recursive: true });
+        return ["start", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory, "--host", "127.0.0.1", "--port", String(port), "--no-mcp", "--no-open", "--web-root", web,
+          "--mcp-max-sessions", "0", "--mcp-drain-seconds", "9999"]; }],
       ["auth status", paths => ["auth", "status", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]],
       ["auth provider status", paths => ["auth", "provider", "status", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]],
       // The project write that replaces identity create-knowledge-project: its input parses before anything else,
@@ -142,6 +147,11 @@ describe("the ordinary admission through the registered CLI", () => {
     const deprecated = results.find(({ name }) => name.startsWith("start with"))!;
     expect(deprecated.result.stderr).toContain("--backup-before-migration is deprecated and takes no copy");
     expect(results.find(({ name }) => name === "start")!.result.stderr).not.toContain("deprecated");
+    // An installed unit may still carry these: start names them in one warning and goes on.
+    const retired = results.find(({ name }) => name === "start with the retired MCP session options")!.result.stderr;
+    expect(retired.match(/Warning: ignored/g)).toHaveLength(1);
+    expect(retired).toContain("ignored --mcp-max-sessions, --mcp-drain-seconds. These options no longer have any effect.");
+    expect(results.find(({ name }) => name === "start")!.result.stderr).not.toContain("ignored");
     expect(await refused(port)).toBe(true);
   }, 90_000);
 
@@ -164,6 +174,22 @@ describe("the ordinary admission through the registered CLI", () => {
       expect(await cli(root, [...args, ...dirs]), args.join(" ")).toEqual({ code: 1, stdout: "", stderr: `${message}\n` });
     }
     expect(state(root, paths)).toEqual(before);
+  }, 60_000);
+
+  it("prints a parseable config mcp in token mode and only an explanation on standard error in legacy mode", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cli-config-mcp-")); roots.push(root);
+    mkdirSync(join(root, "home"));
+    const paths = resolveAppPaths(join(root, "data"), join(root, "state"));
+    const args = ["config", "mcp", "--mcp-port", "47999", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory];
+    const token = await cli(root, args);
+    expect(token).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(token.stdout)).toEqual({ url: "http://127.0.0.1:47999/mcp/operations", headers: { Authorization: `Bearer ${INSTALLATION_TOKEN_PLACEHOLDER}` } });
+    const store = new SqliteStateStore(paths.databasePath);
+    try { store.saveAuthenticationPolicy({ ...store.getAuthenticationPolicy(), mode: "legacy" }, "fixture", "fixture"); } finally { store.close(); }
+    const legacy = await cli(root, args);
+    expect(legacy).toMatchObject({ code: 1, stdout: "" });
+    expect(legacy.stderr).toContain("worktree-control auth mode set <open|token|better-auth>");
+    expect(existsSync(paths.mcpTokenPath)).toBe(false);
   }, 60_000);
 
   it("refuses service install's pre-bootstrap before it issues a token", () => {

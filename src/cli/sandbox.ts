@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { existsSync, fstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
@@ -8,22 +8,18 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { acquireControllerLock } from "../server/controller-lock";
 import { AuthenticationService, executeAuthenticationCommand, type IssuedInstallationToken } from "../server/modules/authentication";
-import type { AuthenticatedPrincipal, IdentityService, KnowledgePermission } from "../server/modules/identity";
 import { resolveAppPaths, type AppPaths } from "../server/paths";
 import { SqliteStateStore } from "../server/sqlite-store";
-import { authenticateOfflineActor } from "./offline-actor";
 import { readServiceAccess } from "./service-access";
 
 /** Consumers check this before reading any other field; it changes only with an incompatible output. */
-export const SANDBOX_FORMAT = "worktree-control-sandbox/1";
+export const SANDBOX_FORMAT = "worktree-control-sandbox/2";
 
 const SANDBOX_ACTOR = "local-sandbox";
-const PERMISSIONS: readonly KnowledgePermission[] = [
-  "knowledge:read", "knowledge:write", "knowledge:approve", "knowledge:export", "knowledge:import",
-  "attachments:read", "attachments:write",
-];
-const DEFAULT_PERMISSIONS: KnowledgePermission[] = ["knowledge:read", "knowledge:write"];
-const USAGE = "Usage: worktree-control sandbox [--project-name NAME] [--permissions LIST] [--ready-timeout-seconds N]";
+const PROJECT_NAME_LIMIT = 120;
+const NOT_FRESH = "The sandbox prepares only a fresh installation in its own empty directories.";
+const PERMISSIONS_REMOVED = "--permissions was removed: it set the grant of an agent the sandbox no longer creates, because no endpoint accepts such an agent in token mode. Use installationToken from the descriptor.";
+const USAGE = "Usage: worktree-control sandbox [--project-name NAME] [--ready-timeout-seconds N]";
 const STOP_GRACE_MS = 15_000;
 const START_ATTEMPTS = 3;
 const OUTPUT_TAIL_BYTES = 8 * 1024;
@@ -34,7 +30,6 @@ const OUTPUT_DRAIN_MS = 5_000;
 
 export interface SandboxOptions {
   projectName: string;
-  permissions: KnowledgePermission[];
   readyTimeoutMs: number;
 }
 
@@ -44,13 +39,13 @@ export interface SandboxDescriptor {
   version: string;
   pid: number;
   url: string;
+  /** The MCP endpoint, exactly as the controller's service record names it. */
   mcpUrl: string;
   dataDirectory: string;
   stateDirectory: string;
   /** Acts as the installation owner in token mode: identity administration and every Knowledge project. */
   installationToken: string;
   project: { id: string; name: string };
-  agent: { principalId: string; token: string; permissions: KnowledgePermission[] };
 }
 
 export interface SandboxSetup {
@@ -78,20 +73,17 @@ export function parseSandboxArgs(args: readonly string[]): SandboxOptions {
   for (let index = 0; index < args.length; index += 2) {
     const name = args[index]!;
     const value = args[index + 1];
-    if (!["--project-name", "--permissions", "--ready-timeout-seconds"].includes(name)) throw new Error(`Unsupported sandbox option: ${name.split("=")[0]}. ${USAGE}`);
+    if (name.split("=")[0] === "--permissions") throw new Error(`${PERMISSIONS_REMOVED} ${USAGE}`);
+    if (!["--project-name", "--ready-timeout-seconds"].includes(name)) throw new Error(`Unsupported sandbox option: ${name.split("=")[0]}. ${USAGE}`);
     if (values.has(name)) throw new Error(`${name} must occur once. ${USAGE}`);
     if (value === undefined || value.startsWith("--") || !value.trim() || value.includes("\0")) throw new Error(`Missing value for ${name}. ${USAGE}`);
     values.set(name, value);
   }
-  const permissions = values.has("--permissions")
-    ? values.get("--permissions")!.split(",").map(value => value.trim()).filter(Boolean)
-    : DEFAULT_PERMISSIONS;
-  if (!permissions.length || permissions.some(value => !PERMISSIONS.includes(value as KnowledgePermission)) || new Set(permissions).size !== permissions.length) {
-    throw new Error(`Invalid --permissions. Allowed values: ${PERMISSIONS.join(", ")}.`);
-  }
+  const projectName = (values.get("--project-name") ?? "Sandbox").trim();
+  if (projectName.length > PROJECT_NAME_LIMIT) throw new Error(`--project-name must have at most ${PROJECT_NAME_LIMIT} characters.`);
   const timeout = values.get("--ready-timeout-seconds") ?? "30";
   if (!/^[1-9][0-9]{0,2}$/.test(timeout)) throw new Error("--ready-timeout-seconds must be an integer from 1 to 999.");
-  return { projectName: values.get("--project-name") ?? "Sandbox", permissions: permissions as KnowledgePermission[], readyTimeoutMs: Number(timeout) * 1000 };
+  return { projectName, readyTimeoutMs: Number(timeout) * 1000 };
 }
 
 /** The child must not inherit the host installation's directories, tokens or startup settings. */
@@ -107,119 +99,36 @@ export function sandboxEnvironment(environment: Readonly<Record<string, string |
 function assertFreshSandboxDirectories(paths: AppPaths): void {
   for (const directory of [paths.dataDirectory, paths.stateDirectory]) {
     if (!existsSync(directory) || readdirSync(directory).length > 0) {
-      throw new Error("The sandbox prepares only a fresh installation in its own empty directories.");
+      throw new Error(NOT_FRESH);
     }
   }
-  if (existsSync(paths.databasePath)) throw new Error("The sandbox prepares only a fresh installation in its own empty directories.");
+  if (existsSync(paths.databasePath)) throw new Error(NOT_FRESH);
 }
 
 /**
- * The one agent account of a fresh sandbox. No legacy command creates agents
- * any more, and the shared `account.create` exists only in better-auth, so
- * this private step writes the principal through the store's own writer. It
- * runs only here, on a database this call has just created in empty sandbox
- * directories, when the store holds nothing but the installation authority:
- * it is not an account administration path and never runs on an existing
- * installation.
+ * Offline, under the controller lock of the fresh directories: the token-mode installation token and
+ * one Knowledge project. The project goes through the store's own writer, which also records it in the
+ * audit, because this runs only on a database it has just created: it is not a project administration
+ * path. Nothing here can reach another installation, and it refuses any directory that already holds a
+ * database or other files.
  */
-function createFreshSandboxAgent(store: SqliteStateStore): string {
-  const existing = store.listPrincipals();
-  if (existing.some(principal => principal.kind !== "installation")) {
-    throw new Error("The sandbox prepares only a fresh installation in its own empty directories.");
-  }
-  const id = randomUUID();
-  store.savePrincipal({ id, kind: "agent", status: "active" }, SANDBOX_ACTOR);
-  return id;
-}
-
-/**
- * The single scoped Knowledge grant of the fresh sandbox agent. The legacy
- * grant administration was removed (D3-1b: `role.grant` replaces it, and only
- * in better-auth), so this private step writes the grant through the store's
- * own writer, with the checks the removed writer applied: an active agent,
- * an active project, known permissions and never `knowledge:approve`. Like
- * {@link createFreshSandboxAgent} it runs only on the database this call has
- * just created, for the agent it has just created: it is not a grant
- * administration path and never runs on an existing installation.
- */
-function grantFreshSandboxAgent(store: SqliteStateStore, agentId: string, projectId: string, requested: readonly KnowledgePermission[], actorId: string): void {
-  const agent = store.getPrincipal(agentId);
-  const project = store.getKnowledgeProject(projectId);
-  const permissions = [...new Set(requested)].sort();
-  if (agent?.kind !== "agent" || agent.status !== "active" || project?.status !== "active"
-    || store.listKnowledgeProjectGrants(agentId).length > 0) {
-    throw new Error("The sandbox prepares only a fresh installation in its own empty directories.");
-  }
-  if (!permissions.length || permissions.some(permission => !PERMISSIONS.includes(permission))) {
-    throw new Error(`Invalid --permissions. Allowed values: ${PERMISSIONS.join(", ")}.`);
-  }
-  if (permissions.includes("knowledge:approve")) throw new Error("The knowledge:approve permission cannot be granted to an agent.");
-  store.saveKnowledgeProjectGrant({ principalId: agentId, projectId, permissions, revokedAt: null }, actorId);
-}
-
-/**
- * The one agent token of the fresh sandbox agent. The legacy issuer was
- * removed (D3-1c: `account.token_issue` replaces it, and only in better-auth),
- * so this private step issues the credential through the store's own
- * transaction (`accountAdministration().issueToken`) with the wire format of
- * `account.token_issue`, `wts_<uuid>_<64 hex>`, but not its verifier: the
- * sandbox runs in token mode, where an agent token authenticates only with the
- * domain-separated synthetic verifier (OPEN-19), so the stored verifier is the
- * one the identity service of this token-mode installation expects
- * (`syntheticAgentTokenVerifier`). It is refused if that would be the plain
- * SHA-256 an account token stores, so this credential never authenticates in
- * better-auth or legacy mode. The audit row names the installation actor that
- * has just authenticated, with its own method. Like
- * {@link createFreshSandboxAgent} it runs only on the database this call has
- * just created, for the agent it has just created and which holds no
- * credential yet: it is not a token administration path and never runs on an
- * existing installation.
- */
-function issueFreshSandboxToken(store: SqliteStateStore, identity: Pick<IdentityService, "syntheticAgentTokenVerifier">,
-  agentId: string, actor: AuthenticatedPrincipal): string {
-  const agent = store.getPrincipal(agentId);
-  if (actor.principalKind !== "installation" || actor.authenticationMethod !== "installation_token"
-    || agent?.kind !== "agent" || agent.status !== "active" || store.listPrincipalCredentials(agentId).length > 0) {
-    throw new Error("The sandbox prepares only a fresh installation in its own empty directories.");
-  }
-  const tokenId = randomUUID();
-  const token = `wts_${tokenId}_${randomBytes(32).toString("hex")}`;
-  const verifierHash = identity.syntheticAgentTokenVerifier(token);
-  if (verifierHash === createHash("sha256").update(token, "utf8").digest("hex")) {
-    throw new Error("The sandbox prepares only a fresh token-mode installation.");
-  }
-  store.accountAdministration().issueToken({
-    accountId: agentId, tokenId, label: "sandbox", verifierHash,
-    expiresAt: null, at: new Date().toISOString(),
-    author: { principalId: actor.principalId, authenticationMethod: actor.authenticationMethod },
-  });
-  return token;
-}
-
-/**
- * Offline, under the controller lock of the fresh directories: the token-mode installation token,
- * one Knowledge project and one agent with a scoped grant. Nothing here can reach another
- * installation, and it refuses any directory that already holds a database or other files.
- */
-export function prepareSandboxInstallation(paths: AppPaths, options: Pick<SandboxOptions, "projectName" | "permissions">) {
+export function prepareSandboxInstallation(paths: AppPaths, options: Pick<SandboxOptions, "projectName">) {
   assertFreshSandboxDirectories(paths);
   const lock = acquireControllerLock(paths.controllerLockPath);
   let store: SqliteStateStore | null = null;
   try {
     store = SqliteStateStore.open(paths.databasePath, lock);
+    if (store.listPrincipals().some(principal => principal.kind !== "installation")) throw new Error(NOT_FRESH);
     const authentication = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
     const { result } = executeAuthenticationCommand(authentication, { command: "token generate" }, SANDBOX_ACTOR);
     const installationToken = (result as IssuedInstallationToken).token;
-    const { identity, actor } = authenticateOfflineActor(store, installationToken);
-    const agentId = createFreshSandboxAgent(store);
-    const project = identity.createKnowledgeProject({ name: options.projectName }, actor);
-    grantFreshSandboxAgent(store, agentId, project.id, options.permissions, actor.principalId);
-    const token = issueFreshSandboxToken(store, identity, agentId, actor);
-    return {
-      installationToken,
-      project: { id: project.id, name: project.name },
-      agent: { principalId: agentId, token, permissions: [...options.permissions] },
-    };
+    // The audit names the authority the printed token opens, which this also proves to work.
+    const author = authentication.authenticateInstallation(installationToken);
+    if (!author) throw new Error("The sandbox prepares only a fresh token-mode installation.");
+    const now = new Date().toISOString();
+    const project = { id: randomUUID(), name: options.projectName, status: "active" as const, revision: 1, createdAt: now, updatedAt: now };
+    store.saveKnowledgeProject(project, author.principalId);
+    return { installationToken, project: { id: project.id, name: project.name } };
   } finally {
     store?.close();
     lock.release();

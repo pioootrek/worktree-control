@@ -30,7 +30,7 @@ describe("service access record", () => {
       dashboardEndpoint: "http://127.0.0.1:47831",
       localDashboardEndpoint: "http://127.0.0.1:47831",
       publicDashboardEndpoint: "https://switcher.example.test",
-      mcpEndpoint: "http://127.0.0.1:47832/mcp",
+      mcpEndpoint: "http://127.0.0.1:47832/mcp/operations",
       accessUrl: "https://switcher.example.test/?session=session-a#token=secret",
       logDirectory: "/tmp/logs",
     };
