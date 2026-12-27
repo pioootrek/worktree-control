@@ -22,11 +22,12 @@ import { configurationMutationIds, configurationOperationIds } from "@/shared/co
 import { projectMutationIds } from "@/shared/contracts/project-mutations";
 import { systemMutationIds, systemOperationIds, systemQueryIds } from "@/shared/contracts/system-operations";
 import { backupMutationIds, backupOperationIds } from "@/shared/contracts/backup-operations";
+import { workerRecoveryOperationIds } from "@/shared/contracts/worker-recovery-operations";
 import { userBackupMutationIds, userBackupOperationIds } from "@/shared/contracts/user-backup-operations";
 import { vaultMutationIds, vaultOperationIds } from "@/shared/contracts/vault-operations";
 import { projectTransferIds } from "@/shared/contracts/project-transfer";
 import { testRunMutationIds, testRunOperationIds } from "@/shared/contracts/test-run-operations";
-import type { AuthenticationContext } from "./authentication-context";
+import { mintOfflineContext, type AuthenticationContext } from "./authentication-context";
 import { OperationError } from "./errors";
 import { OperationRegistry, type Operation, type StreamOperation } from "./operation";
 import { sessionDescribe, MAX_DESCRIBED_PROJECTS } from "./session-describe";
@@ -37,6 +38,7 @@ import {
 import { EXPECTED_CONFIGURATION_IDS } from "./configuration-expectations-fixture";
 import { EXPECTED_SYSTEM_IDS } from "@/server/transports/system-expectations-fixture";
 import { EXPECTED_BACKUP_IDS } from "@/server/transports/backup-expectations-fixture";
+import { EXPECTED_WORKER_RECOVERY_IDS } from "@/server/transports/worker-recovery-expectations-fixture";
 import { EXPECTED_USER_BACKUP_IDS } from "@/server/transports/user-backup-expectations-fixture";
 import { EXPECTED_VAULT_IDS } from "@/server/transports/vault-expectations-fixture";
 import { EXPECTED_PROJECT_TRANSFER_IDS } from "@/server/transports/project-transfer-expectations-fixture";
@@ -539,7 +541,7 @@ describe("real operations composition under strict admission", () => {
     const all = [...accounts, roles[0], roles[1], ...claims, ...coordination, events, ...EXPECTED_KNOWLEDGE_IDS, projectMutations[0], projectMutations[1], "project.list",
       projectMutations[2], "project.status", projectWait, "project.worktrees", projectMutations[3], projectMutations[4], projectMutations[5],
       roles[2], roles[3], roles[4], ...runtimeOperations, "session.describe", ...EXPECTED_CONFIGURATION_IDS, ...EXPECTED_TEST_RUN_IDS,
-      ...EXPECTED_SYSTEM_IDS, ...EXPECTED_USER_BACKUP_IDS, ...EXPECTED_VAULT_IDS, ...EXPECTED_PROJECT_TRANSFER_IDS, ...EXPECTED_BACKUP_IDS].sort();
+      ...EXPECTED_SYSTEM_IDS, ...EXPECTED_USER_BACKUP_IDS, ...EXPECTED_VAULT_IDS, ...EXPECTED_PROJECT_TRANSFER_IDS, ...EXPECTED_BACKUP_IDS, ...EXPECTED_WORKER_RECOVERY_IDS].sort();
     expect([...configurationOperationIds].sort()).toEqual(EXPECTED_CONFIGURATION_IDS);
     // D3-7: the fourteen test-run operations, from the independent fixture, each once.
     expect([...testRunOperationIds].sort()).toEqual(EXPECTED_TEST_RUN_IDS);
@@ -554,7 +556,9 @@ describe("real operations composition under strict admission", () => {
     // D3-11: the ten operations of the installation backups.
     expect([...backupOperationIds].sort()).toEqual(EXPECTED_BACKUP_IDS);
     expect(new Set(all).size).toBe(all.length);
-    expect(all).toHaveLength(141);
+    // D3-12: the two recovery operations of a stopped worker.
+    expect([...workerRecoveryOperationIds].sort()).toEqual(EXPECTED_WORKER_RECOVERY_IDS);
+    expect(all).toHaveLength(143);
     const testRunKinds: Record<string, string> = { "test_run.wait": "stream", "test_run.lookup_intent": "query" };
     for (const id of EXPECTED_TEST_RUN_IDS) {
       const kind = testRunMutationIds.some(mutation => mutation === id) ? "mutation" : testRunKinds[id] ?? "read";
@@ -575,6 +579,10 @@ describe("real operations composition under strict admission", () => {
       expect([...(c.registry.get(id)?.excludedListeners ?? [])].sort(), id).toEqual(["offline", "worker"]);
     }
     // A copy and a restore also work with the controller stopped; moving the remote binding works only then.
+    for (const id of EXPECTED_WORKER_RECOVERY_IDS) {
+      expect(c.registry.get(id)?.kind, id).toBe(id === "worker.recovery_inspect" ? "read" : "mutation");
+      expect([...(c.registry.get(id)?.excludedListeners ?? [])].sort(), id).toEqual(["api", "mcp", "unix", "worker"]);
+    }
     const offlineBackups = ["backup.create", "backup.restore"], onlineBackups = EXPECTED_BACKUP_IDS.filter(id => ![...offlineBackups, "backup.remote_rebind"].includes(id));
     for (const id of EXPECTED_BACKUP_IDS) {
       expect(c.registry.get(id)?.kind, id).toBe(backupMutationIds.some(mutation => mutation === id) ? "mutation" : id === "backup.preview" ? "query" : "read");
@@ -622,13 +630,13 @@ describe("real operations composition under strict admission", () => {
       // exactly the worker and offline listeners: no worker binding and no offline session (D1c-2). So do the project wait (D3-3c)
       // and the ten claim and runtime operations (D3-5), of which the forced claim release and runtime stop also exclude MCP.
       // The event stream is on the API alone (D3-8b), the project transfers on the private socket and offline alone (D3-10b),
-      // and the move of the remote backup binding offline alone (D3-11).
-      const rebind = "backup.remote_rebind";
+      // and the move of the remote backup binding (D3-11) and the worker recovery (D3-12) offline alone.
+      const offlineOnly = ["backup.remote_rebind", ...EXPECTED_WORKER_RECOVERY_IDS];
       const offlineExcluded = [...coordination, events, projectWait, ...sessionless, ...configurationOperationIds, ...EXPECTED_TEST_RUN_IDS, ...EXPECTED_SYSTEM_IDS, ...EXPECTED_USER_BACKUP_IDS, ...EXPECTED_VAULT_IDS, ...onlineBackups];
       const expected = listener === "worker" ? ["session.describe"] : listener === "offline" ? all.filter(id => !offlineExcluded.includes(id))
-        : listener === "mcp" ? all.filter(id => id !== events && id !== rebind && !humanOnly.includes(id) && !EXPECTED_PROJECT_TRANSFER_IDS.includes(id)) : listener === "unix" ? all.filter(id => id !== events && id !== rebind)
-          : all.filter(id => id !== rebind && !EXPECTED_PROJECT_TRANSFER_IDS.includes(id));
-      expect(expected).toHaveLength(listener === "worker" ? 1 : listener === "offline" ? 61 : listener === "mcp" ? 134 : listener === "unix" ? 139 : 137);
+        : listener === "mcp" ? all.filter(id => id !== events && !offlineOnly.includes(id) && !humanOnly.includes(id) && !EXPECTED_PROJECT_TRANSFER_IDS.includes(id)) : listener === "unix" ? all.filter(id => id !== events && !offlineOnly.includes(id))
+          : all.filter(id => !offlineOnly.includes(id) && !EXPECTED_PROJECT_TRANSFER_IDS.includes(id));
+      expect(expected).toHaveLength(listener === "worker" ? 1 : listener === "offline" ? 63 : listener === "mcp" ? 134 : listener === "unix" ? 139 : 137);
       for (const id of offlineExcluded) {
         expect(availableOn(id, listener), `${id} ${listener}`).toBe(id === events ? listener === "api" : listener !== "worker" && listener !== "offline" && !(listener === "mcp" && humanOnly.includes(id)));
       }
@@ -738,6 +746,19 @@ describe("export schedule operations without ports (D3-10)", () => {
   });
 });
 
+describe("worker recovery in the composition (D3-12)", () => {
+  it("is registered without ports and reached on no listener, nor by the offline composition of the other commands", async () => {
+    const f = await fixture("open"), c = f.composition!, context = await f.context();
+    const inputs: Record<string, unknown> = { "worker.recovery_inspect": {}, "worker.recovery_reconcile": { attemptId: "attempt", operationId: "operation" } };
+    expect(Object.keys(inputs)).toEqual(EXPECTED_WORKER_RECOVERY_IDS);
+    for (const [id, input] of Object.entries(inputs)) {
+      const operation = c.registry.get(id) as Operation<unknown, unknown, object>, effect = operation.kind === "mutation" ? "not_started" : null;
+      expect(await c.runner.run(operation, context, input), id).toMatchObject({ ok: false, error: { category: "not_found", reason: "operation_not_registered", effect } });
+      expect(await c.runner.run(operation, mintOfflineContext({ mode: "open", lockHeld: () => true }), input), id).toMatchObject({ ok: false, error: { category: "unavailable", reason: "worker_recovery_unavailable", effect } });
+    }
+  });
+});
+
 describe("installation backups without ports (D3-11)", () => {
   it("keeps all ten registered and refuses the nine it serves as unavailable before any effect", async () => {
     const f = await fixture("open"), c = f.composition!, context = await f.context(), backupId = `backup-${randomUUID()}`;
@@ -841,7 +862,7 @@ describe("project and registration mutations (D3-3b)", () => {
     const built = f.build({ projectMutations: configured });
     for (const id of projectMutationIds) expect(built.registry.get(id)?.kind, id).toBe("mutation");
     expect(built.registry.ids()).toEqual(f.composition!.registry.ids());
-    expect(built.registry.ids()).toHaveLength(141);
+    expect(built.registry.ids()).toHaveLength(143);
     // Both runtime hooks are required on configured options; a missing or non-function one fails the composition.
     for (const projectMutations of [
       { ...configured, registrationSettled: undefined }, { ...configured, registrationDetached: undefined },

@@ -1091,6 +1091,18 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
   }
 }
 
+/** An operation whose whole authority is the controller lock (`worker.recovery_*`): a running controller refuses it, and no socket is tried. */
+export async function runLockOnlyOperation(operation: { write: boolean; offlineRequired: string; run: NonNullable<LockFirstMutation["offline"]> },
+  paths: AppPaths, output: ThreadsCreateOutput): Promise<void> {
+  let lock: ControllerLock;
+  try { lock = acquireControllerLock(paths.controllerLockPath); }
+  catch (error) {
+    const [category, reason] = error instanceof ControllerAlreadyRunningError ? ["conflict", operation.offlineRequired] as const : ["unavailable", "offline_lock_unavailable"] as const;
+    throw new SessionDescribeError(publicError(new OperationError(category, reason, { effect: operation.write ? "not_started" : null })));
+  }
+  return runStorelessMutation(operation.run, paths, lock, output);
+}
+
 /** The offline path of a backup operation (D3-11): the answer is written once the lock is released. */
 async function runStorelessMutation(run: NonNullable<LockFirstMutation["offline"]>, paths: AppPaths, lock: ControllerLock, output: ThreadsCreateOutput): Promise<void> {
   let outcome;

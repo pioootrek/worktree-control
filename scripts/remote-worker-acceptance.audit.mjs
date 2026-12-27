@@ -3,10 +3,9 @@ import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { acquireControllerLock } from '../src/server/controller-lock.ts';
 import { SqliteStateStore } from '../src/server/sqlite-store.ts';
-import { IdentityService } from '../src/server/modules/identity/index.ts';
 import { WorkerRecoveryService } from '../src/server/modules/remote-verification/index.ts';
 import { LinuxWorkerRecoveryHost } from '../src/server/infrastructure/git/index.ts';
-import { assert, failureDiagnostic, fixedSha, failedSha, hostIdentity, json, load, markers, privateFile, processIdentity, save } from './remote-worker-acceptance.mjs';
+import { assert, failureDiagnostic, fixedSha, failedSha, hostIdentity, json, load, markers, processIdentity, save } from './remote-worker-acceptance.mjs';
 
 function exited(root) {
   const owned = json(join(root, 'controller-process.json'));
@@ -40,10 +39,8 @@ async function main() {
       save(join(config.root, 'evidence', 'broker-exit.json'), { identity, controllerExit, requestIds: evidence.map(item => item.requestId), at: new Date().toISOString() });
       return;
     }
-    const service = new IdentityService(store);
-    const actor = service.authenticateBearer(privateFile(join(config.root, 'owner.token')).trim());
-    const recovery = new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(join(config.root, 'data', 'state.sqlite3')), service);
-    const assessment = recovery.inspectAll(actor);
+    const recovery = new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(join(config.root, 'data', 'state.sqlite3')));
+    const assessment = recovery.inspectAll();
     const receipts = store.remoteConnection.receipts();
     const runs = store.listTestRuns(undefined, 100);
     assert(receipts.length === 4 && runs.length === 4 && assessment.length === 4, 'extra_or_missing_execution');

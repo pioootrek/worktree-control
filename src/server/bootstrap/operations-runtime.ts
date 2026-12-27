@@ -6,7 +6,7 @@ import { AuthenticationProviderError, type VerifiedProviderSession } from "../mo
 import {
   AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createAccountProviderOperations, createAccountTokenOperations,
   createConfigurationOperations, createCoordinationOperations, createEventsSubscribe, createKnowledgeAttachmentOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectMutations, createProjectReads, createProjectTransferOperations, createProjectWait,
-  createBackupOperations, createRoleOperations, createRuntimeOperations, createSystemOperations, createTestRunOperations, createUserBackupOperations, createVaultOperations, InstallationVerifier, OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
+  createBackupOperations, createRoleOperations, createRuntimeOperations, createSystemOperations, createTestRunOperations, createUserBackupOperations, createVaultOperations, createWorkerRecoveryOperations, InstallationVerifier, OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
   sqliteGrants, SqliteResourceResolver, admissionFailureOf, classify, coordinationFacts, currentAuthorityWithCredential, mintOfflineContext, publicError,
   resolveAcceptance,
   type AccountProviderPort, type Actor, type AuthenticationContext, type CoordinationKind, type CoordinationPresentation, type CoordinationPurpose,
@@ -376,6 +376,8 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   for (const operation of Object.values(createVaultOperations(options.vault))) registry.register(operation);
   for (const operation of Object.values(createUserBackupOperations(options.userBackups))) registry.register(operation);
   for (const operation of Object.values(createBackupOperations(options.backups?.ports))) registry.register(operation);
+  // Served over a stopped installation alone (`offline-worker-recovery.ts`); registered here so that every listener refuses them by name.
+  for (const operation of Object.values(createWorkerRecoveryOperations(undefined))) registry.register(operation);
   registry.register(createEventsSubscribe({ source: options.events ?? { subscribe: () => "closed" }, resolver: runtime.resolver }));
   // The project and registration mutations (D3-3b): the six D3-3a definitions over bootstrap's ports, in every supported
   // mode; each excludes the worker listener. Without configured options they stay registered and refuse unavailable.

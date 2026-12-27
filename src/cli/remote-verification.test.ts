@@ -1,20 +1,21 @@
 // test-tier: heavy (durable SQLite stores)
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { acquireControllerLock } from "@/server/controller-lock";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { IdentityService } from "@/server/modules/identity";
 import { LinuxWorkerRecoveryHost } from "@/server/infrastructure/git";
-import { openRemoteRecoveryInspection } from "@/server/infrastructure/sqlite/remote-connection-inspection";
+import { linuxRecoveryIdentity } from "@/server/infrastructure/git/remote-worker-recovery";
 import { tokenModeIdentity } from "@/server/infrastructure/sqlite/fixtures/token-mode-identity";
 import { WorkerRecoveryService, type WorkerReceipt } from "@/server/modules/remote-verification";
-import { RECOVERY_STATE_MACHINE_ACTOR, recoveryStateMachinePort } from "@/server/modules/remote-verification/fixtures/recovery-authority";
 import { resolveAppPaths } from "@/server/paths";
 import { authenticateOfflineActor } from "./offline-actor";
 import { loadRemoteVerificationConfig, readRemoteWorkerToken, remoteVerificationConfigSchema, runRemoteVerificationCommand } from "./remote-verification";
+import { SessionDescribeError } from "./session-describe";
+import { runWorkerRecoveryCommand } from "./worker-recovery-commands";
 
 const roots: string[] = [];
 afterEach(() => { vi.unstubAllEnvs(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -38,22 +39,6 @@ function seedAgentToken(store: SqliteStateStore, principalId: string, identity: 
     createdAt: new Date().toISOString(), revokedAt: null, lastUsedAt: null }, "fixture");
   return { id, token };
 }
-/**
- * Token-mode credentials of a fresh installation (D3-1a): the installation
- * token, a worker whose token the installation issued, and a seeded agent
- * token. Owner sessions are retired.
- */
-function currentCredentials(store: SqliteStateStore) {
-  const fixture = tokenModeIdentity(store);
-  const agent = seedAgentToken(store, "remote-caller", fixture.identity);
-  const worker = fixture.identity.createWorker(fixture.installation);
-  const workerToken = fixture.identity.issueWorkerToken({ principalId: worker.id, label: "fixture" }, fixture.installation).token;
-  return { installation: fixture.installationToken, agent: agent.token, worker: workerToken };
-}
-/** A receipt accepted without a recovery journal, as an older worker left it. */
-const legacyReceipt = (): WorkerReceipt => ({ assignment: { attemptId: "legacy-attempt", requestId: "request", projectId: "project", workerId: "worker", presetId: "node:test", commitSha: "a".repeat(40) },
-  localRunId: "missing-run", reports: [], acknowledgedSequence: 0, cancellationRequested: false });
-
 it("validates worker-local pinned setup and preparation bounds while leaving older mappings disabled", () => {
   const mapping = { projectId: "project", localProjectId: "local", sourceCachePath: "/fixture/cache", sourceRemote: "origin", presetIds: ["node:test"] };
   const config = { version: 1, worker: { workerId: "worker", origin: "https://worker.invalid", tokenFile: "/fixture/token", workspaceRoot: "/fixture/attempts", mappings: [mapping] } };
@@ -177,127 +162,65 @@ it("revokes the new worker token, and only it, when the provisioned token file c
   } finally { reopened.close(); }
 });
 
-it("refuses offline inspect to every current credential without creating evidence, updating credentials or changing SQLite bytes", async () => {
-  // Owner-only recovery has no current authority until D3-12: the CLI refuses
-  // inspection and reconciliation to installation, agent and worker alike.
-  const root = directory(), paths = resolveAppPaths(root);
-  const store = new SqliteStateStore(paths.databasePath), credentials = currentCredentials(store);
-  store.remoteConnection.accept(legacyReceipt());
-  store.close();
-  const before = readFileSync(paths.databasePath), lines: string[] = [];
-  for (const token of [credentials.installation, credentials.agent, credentials.worker]) {
-    stubCredential(token);
-    await expect(runRemoteVerificationCommand(["inspect"], paths, line => lines.push(line))).rejects.toThrow();
-    await expect(runRemoteVerificationCommand(["inspect", "--attempt-id", "legacy-attempt"], paths, line => lines.push(line))).rejects.toThrow();
-  }
-  expect(lines).toEqual([]);
-  expect(readFileSync(paths.databasePath)).toEqual(before);
-  expect(existsSync(`${paths.databasePath}.worker-recovery-key`)).toBe(false);
-  for (const token of [credentials.installation, credentials.agent, credentials.worker]) {
-    stubCredential(token);
-    await expect(runRemoteVerificationCommand(["reconcile", "--attempt-id", "legacy-attempt", "--operation-id", "operation"], paths, line => lines.push(line))).rejects.toThrow();
-  }
-  expect(lines).toEqual([]);
-  expect(existsSync(`${paths.databasePath}.worker-recovery-key`)).toBe(false);
-  // The read-only inspection itself, below the refused CLI boundary, through
-  // the test-only state-machine port: it still reports the missing provenance
-  // and changes no byte.
-  const inspected = readFileSync(paths.databasePath);
-  const lock = acquireControllerLock(paths.controllerLockPath);
-  try {
-    const inspection = openRemoteRecoveryInspection(paths.databasePath);
-    try {
-      const recovery = new WorkerRecoveryService(inspection.connection, new LinuxWorkerRecoveryHost(paths.databasePath), recoveryStateMachinePort());
-      expect(recovery.inspectAll(RECOVERY_STATE_MACHINE_ACTOR)).toEqual([expect.objectContaining({ attemptId: "legacy-attempt", blocked: true, recoverable: false, code: "recovery_provenance_missing" })]);
-      expect(() => new WorkerRecoveryService(inspection.connection, new LinuxWorkerRecoveryHost(paths.databasePath), inspection.identity).inspectAll(RECOVERY_STATE_MACHINE_ACTOR)).toThrow();
-    } finally { inspection.close(); }
-  } finally { lock.release(); }
-  expect(readFileSync(paths.databasePath)).toEqual(inspected);
-  expect(existsSync(`${paths.databasePath}.worker-recovery-key`)).toBe(false);
+it("refuses recovery verbs here: they are a command of their own, with the lock as authority", async () => {
+  const paths = resolveAppPaths(directory());
+  for (const args of [["inspect"], ["reconcile", "--attempt-id", "attempt", "--operation-id", "operation"], ["unknown"]]) await expect(runRemoteVerificationCommand(args, paths)).rejects.toThrow("Usage: remote-verification");
+  expect(existsSync(paths.databasePath)).toBe(false);
 });
 
-it("refuses offline inspect to every agent token as an invalid credential, exactly as a wrong token, without output or change", async () => {
-  // No agent can authorize inspection, so the inspection-only lookup hides agent tokens before verification: a
-  // valid account token and a valid synthetic token get the refusal of a wrong or unknown token, never the later
-  // authority refusal that would tell a valid agent token from a wrong one.
-  const root = directory(), paths = resolveAppPaths(root);
-  const store = new SqliteStateStore(paths.databasePath), credentials = currentCredentials(store);
-  // An agent holding a token exactly as account.token_issue stores it: the `wts_` wire format, the plain SHA-256
-  // of the whole token, the same store writer, active and unexpired. Inspection has no installation authority, so
-  // without the filter this plain verifier would match.
-  const accountAgent = randomUUID(), tokenId = randomUUID(), accountToken = `wts_${tokenId}_${randomBytes(32).toString("hex")}`;
-  store.savePrincipal({ id: accountAgent, kind: "agent", status: "active" }, "fixture");
-  store.accountAdministration().issueToken({
-    accountId: accountAgent, tokenId, label: "account", verifierHash: createHash("sha256").update(accountToken, "utf8").digest("hex"),
-    expiresAt: "2999-01-01T00:00:00.000Z", at: new Date().toISOString(), author: { principalId: "installation", authenticationMethod: "installation_token" },
-  });
-  store.remoteConnection.accept(legacyReceipt());
-  const stored = (reader: SqliteStateStore) => ({ account: reader.listPrincipalCredentials(accountAgent), synthetic: reader.listPrincipalCredentials("remote-caller") });
-  const credentialsBefore = stored(store);
-  store.close();
-  expect(credentialsBefore.account).toEqual([expect.objectContaining({ id: tokenId, kind: "agent_token", status: "active", lastUsedAt: null })]);
-  expect(credentialsBefore.synthetic).toEqual([expect.objectContaining({ kind: "agent_token", status: "active", lastUsedAt: null })]);
-  const wrongSecret = `wts_${tokenId}_${randomBytes(32).toString("hex")}`, unknown = `wts_${randomUUID()}_${randomBytes(32).toString("hex")}`;
-  const before = readFileSync(paths.databasePath), lines: string[] = [];
-  const refusal = async (token: string, args: string[]) => {
-    stubCredential(token);
-    const error = await runRemoteVerificationCommand(args, paths, line => lines.push(line)).then(() => null, (caught: unknown) => caught);
-    return error instanceof Error ? { name: error.name, code: (error as { code?: unknown }).code, message: error.message } : error;
+/** A worker that started one attempt in an earlier boot of this very machine: only the boot of the journal is simulated. */
+function stoppedWorker() {
+  const root = directory(), paths = resolveAppPaths(join(root, "data"), join(root, "state")), workspaces = join(root, "attempts"), cache = join(root, "cache");
+  const lines: string[] = [], store = new SqliteStateStore(paths.databasePath);
+  try {
+    for (const path of [workspaces, cache]) mkdirSync(path, { mode: 0o700 });
+    const earlier = new LinuxWorkerRecoveryHost(paths.databasePath, () => ({ host: linuxRecoveryIdentity().host, boot: "11111111-1111-4111-8111-111111111111" }));
+    const receipt = (attemptId: string): WorkerReceipt => ({ assignment: { attemptId, requestId: `request-${attemptId}`, projectId: "project", workerId: "worker", presetId: "node:test", commitSha: "a".repeat(40) },
+      localRunId: `run-${attemptId}`, reports: [], acknowledgedSequence: 0, cancellationRequested: false });
+    for (const [attemptId, host] of [["rebooted", earlier], ["this-boot", new LinuxWorkerRecoveryHost(paths.databasePath)]] as const) {
+      const accepted = receipt(attemptId); store.remoteConnection.accept(accepted);
+      new WorkerRecoveryService(store.remoteConnection, host).recordStart(accepted, workspaces, cache);
+    }
+    store.remoteConnection.accept(receipt("legacy"));
+  } finally { store.close(); }
+  const directories = ["--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory];
+  const run = (...args: string[]) => runWorkerRecoveryCommand([...args, ...directories], { write(line) { lines.push(line); }, reportError() {} });
+  /** The public error of a refused command, which prints nothing and names no file. */
+  const refusal = async (...args: string[]) => {
+    const printed = lines.length, error = await run(...args).then(() => null, (caught: unknown) => caught);
+    expect(error).toBeInstanceOf(SessionDescribeError); expect(lines).toHaveLength(printed); expect(JSON.stringify((error as SessionDescribeError).error)).not.toContain(root);
+    const { category, reason, effect } = (error as SessionDescribeError).error; return [category, reason, effect];
   };
-  for (const form of [["inspect"], ["inspect", "--attempt-id", "legacy-attempt"]]) {
-    const wrong = await refusal(unknown, form);
-    expect(wrong).toMatchObject({ name: "IdentityError", code: "invalid_credential" });
-    for (const token of [accountToken, credentials.agent, wrongSecret]) expect(await refusal(token, form)).toEqual(wrong);
-  }
-  expect(lines).toEqual([]);
-  expect(readFileSync(paths.databasePath)).toEqual(before);
-  expect(existsSync(`${paths.databasePath}.worker-recovery-key`)).toBe(false);
-  // Below the CLI boundary: the inspection identity refuses both agent tokens at authentication, while a worker
-  // token, another credential kind, still authenticates and is refused only by the owner-only recovery check.
-  const lock = acquireControllerLock(paths.controllerLockPath);
-  try {
-    const inspection = openRemoteRecoveryInspection(paths.databasePath);
+  return { paths, lines, run, refusal };
+}
+
+describe.skipIf(process.platform !== "linux")("the recovery commands of a stopped worker", () => {
+  it("inspects without a change and reconciles with the lock alone, whatever credential the environment holds", async () => {
+    const f = stoppedWorker(), before = readFileSync(f.paths.databasePath);
+    for (const name of ["WORKTREE_CONTROL_TOKEN", "WORKTREE_CONTROL_OWNER_TOKEN"]) vi.stubEnv(name, "FAKE_INVALID_CREDENTIAL");
+    await f.run("inspect"); await f.run("inspect", "--attempt-id", "legacy");
+    const [all, one] = f.lines.map(line => JSON.parse(line) as { attempts: Array<Record<string, unknown>> });
+    expect(all!.attempts.map(({ attemptId, blocked, recoverable, code }) => [attemptId, blocked, recoverable, code])).toEqual([
+      ["rebooted", true, true, "recovery_ready_after_reboot"], ["this-boot", true, false, "recovery_same_boot_unconfirmed"], ["legacy", true, false, "recovery_provenance_missing"]]);
+    expect(one!.attempts).toEqual([all!.attempts[2]]);
+    expect(readFileSync(f.paths.databasePath)).toEqual(before);
+    expect(await f.refusal("reconcile", "--attempt-id", "this-boot", "--operation-id", "operation")).toEqual(["conflict", "recovery_same_boot_unconfirmed", "not_started"]);
+    await f.run("reconcile", "--attempt-id", "rebooted", "--operation-id", "operation"); await f.run("reconcile", "--attempt-id", "rebooted", "--operation-id", "operation");
+    expect(JSON.parse(f.lines[2]!)).toMatchObject({ attemptId: "rebooted", operationId: "operation", principalId: "operator", authenticationMethod: "local_lock" });
+    expect(f.lines[3]).toBe(f.lines[2]);
+    expect(await f.refusal("reconcile", "--attempt-id", "rebooted", "--operation-id", "another")).toEqual(["conflict", "recovery_operation_conflict", "not_started"]);
+    const key = readFileSync(`${f.paths.databasePath}.worker-recovery-key`);
+    for (const hidden of ["FAKE_INVALID_CREDENTIAL", "signature", linuxRecoveryIdentity().host, key.toString("hex"), key.toString("base64")]) expect(f.lines.join("\n")).not.toContain(hidden);
+    expect(existsSync(f.paths.controllerLockPath)).toBe(false);
+  });
+
+  it("refuses both while a controller holds the lock, before the database is opened", async () => {
+    const f = stoppedWorker(), before = readFileSync(f.paths.databasePath), lock = acquireControllerLock(f.paths.controllerLockPath);
     try {
-      for (const token of [accountToken, credentials.agent]) {
-        expect(() => inspection.identity.authenticateBearer(token)).toThrowError(expect.objectContaining({ code: "invalid_credential" }));
-      }
-      const worker = inspection.identity.authenticateBearer(credentials.worker);
-      expect(worker).toMatchObject({ principalKind: "worker", authenticationMethod: "worker_token" });
-      expect(() => new WorkerRecoveryService(inspection.connection, new LinuxWorkerRecoveryHost(paths.databasePath), inspection.identity).inspectAll(worker)).toThrow("owner_session_required");
-    } finally { inspection.close(); }
-  } finally { lock.release(); }
-  expect(readFileSync(paths.databasePath)).toEqual(before);
-  expect(existsSync(`${paths.databasePath}.worker-recovery-key`)).toBe(false);
-  const reopened = new SqliteStateStore(paths.databasePath);
-  try { expect(stored(reopened)).toEqual(credentialsBefore); }
-  finally { reopened.close(); }
-});
-
-it("rejects inspect and reconcile while the controller singleton lock is live", async () => {
-  const root = directory(), paths = resolveAppPaths(root);
-  const store = new SqliteStateStore(paths.databasePath), { installationToken } = tokenModeIdentity(store);
-  store.close(); stubCredential(installationToken);
-  const lock = acquireControllerLock(paths.controllerLockPath);
-  try {
-    await expect(runRemoteVerificationCommand(["inspect"], paths)).rejects.toThrow();
-    await expect(runRemoteVerificationCommand(["reconcile", "--attempt-id", "attempt", "--operation-id", "operation"], paths)).rejects.toThrow();
-  } finally { lock.release(); }
-});
-
-it("rejects agent, worker, install-wide and retired owner-session credentials at the CLI boundary", async () => {
-  const root = directory(), paths = resolveAppPaths(root), store = new SqliteStateStore(paths.databasePath);
-  const credentials = currentCredentials(store);
-  store.remoteConnection.accept(legacyReceipt());
-  store.close();
-  // A bearer in the retired owner-session format; no such row can exist at the current schema.
-  const ownerSessionFormat = `wts_${randomUUID()}_${"0".repeat(64)}`;
-  const tokens = [credentials.agent, credentials.worker, credentials.installation, ownerSessionFormat];
-  for (const token of tokens) {
-    vi.stubEnv("WORKTREE_CONTROL_OWNER_TOKEN", token);
-    await expect(runRemoteVerificationCommand(["inspect"], paths)).rejects.toThrow();
-    await expect(runRemoteVerificationCommand(["reconcile", "--attempt-id", "legacy-attempt", "--operation-id", "operation"], paths)).rejects.toThrow();
-  }
-  stubCredential("");
-  await expect(runRemoteVerificationCommand(["inspect"], paths)).rejects.toThrow();
-  await expect(runRemoteVerificationCommand(["reconcile", "--attempt-id", "attempt", "--operation-id", "operation", "--yes"], paths)).rejects.toThrow("invalid_recovery_arguments");
+      expect(await f.refusal("inspect")).toEqual(["conflict", "worker_recovery_offline_required", null]);
+      expect(await f.refusal("reconcile", "--attempt-id", "rebooted", "--operation-id", "operation")).toEqual(["conflict", "worker_recovery_offline_required", "not_started"]);
+      expect(lock.held()).toBe(true);
+    } finally { lock.release(); }
+    expect(readFileSync(f.paths.databasePath)).toEqual(before);
+  });
 });

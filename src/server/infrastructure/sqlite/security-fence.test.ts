@@ -55,15 +55,6 @@ function fixture(open:(path:string)=>SqliteStateStore=path=>new SqliteStateStore
  */
 const OWNER_TARGET=56;
 const openStoreAt56=(path:string)=>{createFencedDatabase(path,OWNER_TARGET);return openStoreAt(path,OWNER_TARGET);};
-/** An agent and its token, written on the store's own guarded handle: from step 57 no owner session exists to issue one. */
-function agentToken(store:SqliteStateStore):string {
-  const id=randomUUID(),token=`wts_${id}_${"d".repeat(64)}`;
-  const database=(store as unknown as {database:Database.Database}).database;
-  database.prepare("INSERT INTO remote_principals(id,kind,status) VALUES('remote-agent','agent','active')").run();
-  database.prepare(`INSERT INTO principal_credentials(id,principal_id,kind,label,token_prefix,verifier_hash,status,expires_at,created_at,revoked_at,last_used_at)
-    VALUES(?,'remote-agent','agent_token','fixture',?,?,'active',NULL,?,NULL,NULL)`).run(id,`wts_${id}`,createHash("sha256").update(token,"utf8").digest("hex"),new Date().toISOString());
-  return token;
-}
 const witness=(path:string)=>join(securityFenceRoot(path),"witness.json");
 const inspect=(paths:ReturnType<typeof resolveAppPaths>)=>maintainSecurityFence(paths,{action:"inspect"});
 const resume=(paths:ReturnType<typeof resolveAppPaths>)=>maintainSecurityFence(paths,{action:"resume",expect:inspect(paths).preflight,mode:"token"});
@@ -415,26 +406,16 @@ describe("external security checkpoint",()=>{
     finally { reopened.close(); }
     expect(readFileSync(witness(f.paths.databasePath),"utf8")).toBe(before);
   });
-  it("fences credential-based remote recovery inspection before authentication and on retained reads",async()=>{
-    const f=fixture(),token=agentToken(f.store),snapshot=join(f.root,"old.sqlite3");
-    // No agent token authorizes inspection: the credential the fence is proved with is a worker token,
-    // issued by the installation actor of this token-mode fixture through the identity service.
-    const authentication=new AuthenticationService(f.store),installation=authentication.authenticateInstallation(f.token);
-    expect(installation).not.toBeNull();
-    const issuer=new IdentityService(f.store,undefined,undefined,undefined,authentication),worker=issuer.createWorker(installation!);
-    const issued=issuer.issueWorkerToken({principalId:worker.id,label:"fixture"},installation!);
+  it("fences the remote recovery inspection at its opening and on retained reads",async()=>{
+    const f=fixture(),snapshot=join(f.root,"old.sqlite3");
     await f.store.backup(snapshot);f.store.close();
     const inspection=openRemoteRecoveryInspection(f.paths.databasePath);
     try{
-      // Refusal control: the agent token is unknown to inspection authentication, as any wrong token is.
-      expect(()=>inspection.identity.authenticateBearer(token)).toThrowError(expect.objectContaining({code:"invalid_credential"}));
-      const actor=inspection.identity.authenticateBearer(issued.token);
-      expect(actor).toMatchObject({principalId:worker.id,principalKind:"worker",credentialId:issued.credential.id,authenticationMethod:"worker_token"});
-      expect(inspection.identity.describeIdentity(actor)).toMatchObject({principal:{id:worker.id,kind:"worker",status:"active"},credential:{id:issued.credential.id,kind:"worker_token",status:"active"}});
+      expect(inspection.connection.receipts()).toEqual([]);
       rmSync(witness(f.paths.databasePath));
-      // The retained actor reads nothing once the witness is gone, and the same token no longer authenticates.
-      expect(()=>inspection.identity.describeIdentity(actor)).toThrow(/security_fence/);
-      expect(()=>inspection.identity.authenticateBearer(issued.token)).toThrow(/security_fence/);
+      // The retained connection reads nothing once the witness is gone.
+      expect(()=>inspection.connection.receipts()).toThrow(/security_fence/);
+      expect(()=>inspection.connection.receipt("attempt")).toThrow(/security_fence/);
     }finally{inspection.close();}
     expect(()=>openRemoteRecoveryInspection(f.paths.databasePath)).toThrow(/security_fence/);
     resume(f.paths);copyFileSync(snapshot,f.paths.databasePath);

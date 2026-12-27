@@ -34,6 +34,13 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ### Changed
 
+- **Breaking: worker recovery needs no owner session on the authorization
+  integration branch.** `remote-verification inspect` and `reconcile` work again
+  on a stopped controller: whoever holds its lock is the authority, and no
+  credential is read. `inspect` now answers `attempts` and `truncated`, without
+  signatures or credential IDs, and a refusal is JSON with a fixed reason.
+  Recoveries an owner signed earlier stay valid. See
+  [offline recovery on Linux](docs/remote-verification-plan.md#offline-recovery-on-linux).
 - **Breaking: installation backups are shared operations on the authorization
   integration branch.** Copies and restores need installation `backups:manage`,
   which the installation token, the local operator and `admin` accounts have.
