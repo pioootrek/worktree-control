@@ -2071,13 +2071,13 @@ moves the MCP endpoint. Plan the change with the people whose agents connect.
    reports version `0.2.0`, like the release, so `--version` cannot tell them
    apart.
 
-2. **Release every claim on `0.2.0`, while it runs.** Stop the agents. Release
-   each claim with the agent's `release_project_claim` tool, or with
-   **Release** or **Force release** in the dashboard. An expired claim counts
-   until the running controller reads its project again, so open the dashboard
-   after expiry. In `legacy` mode, also
-   [move to token mode](#move-a-legacy-installation-to-token-mode) now. In
-   account mode, each holder releases their own claim.
+2. **Release every claim on `0.2.0`, while it runs.** Let the agents finish.
+   Have each one release its claim with `release_project_claim`, or use
+   **Release** or **Force release** in the dashboard, then stop the agents. In
+   account mode, each holder releases their own claim. An expired claim still
+   counts until the running controller reads its project again, so open the
+   dashboard after expiry. In `legacy` mode, also
+   [move to token mode](#move-a-legacy-installation-to-token-mode) now.
 
    An unreleased claim makes `upgrade apply` fail in this build with
    `upgrade_outcome_uncertain`. Recovery from that revokes every credential.
@@ -2171,7 +2171,8 @@ verification brokers and workers must be upgraded together. See
 
 After `upgrade_outcome_uncertain`, the database is fenced and no ordinary start
 works. With the service still stopped, resume the fence with your mode (`token`,
-`open` or `better-auth`), then inspect and apply again:
+`open` or `better-auth`), then inspect and apply again. Skip the apply if the
+inspection reports `state: "current"`.
 
 ```bash
 worktree-control auth fence inspect
