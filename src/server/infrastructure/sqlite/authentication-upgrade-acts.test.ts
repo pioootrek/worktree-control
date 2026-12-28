@@ -308,7 +308,7 @@ describe("a malformed stored policy", () => {
 });
 
 describe("legacy mode outside the conversion", () => {
-  it("stays valid history below target 63: a lower target keeps it, and ordinary access refuses to read it", async () => {
+  it("stays valid history below target 63: a lower target keeps it, ordinary access refuses to read it, and its completed database is not upgraded", async () => {
     const policy = { mode: "legacy", token: null, generation: 2 }, paths = at49(policy);
     expect(() => raw(paths, database => validateDatabase(database, 49))).not.toThrow();
     // The decision belongs to no domain of a lower target.
@@ -319,10 +319,14 @@ describe("legacy mode outside the conversion", () => {
     expect(JSON.parse(stored(paths))).toEqual(policy);
     const store = openStoreAt(paths.databasePath, 62);
     try { expect(() => store.getAuthenticationPolicy()).toThrow("retired legacy mode"); } finally { store.close(); }
-    // From there the supported target converts it as from any other source.
-    expect(await refusal(() => inspectSqliteUpgrade(paths))).toMatchObject({ code: "upgrade_legacy_confirmation_required" });
-    await upgrade(paths, DECISION);
-    expect(JSON.parse(stored(paths))).toEqual(converted(3));
+    // A database completed at that intermediate schema is disposable: the supported target refuses it, with or without the decision.
+    const before = untouched(paths);
+    for (const decisions of [undefined, DECISION]) {
+      expect(await refusal(() => inspectSqliteUpgrade(paths, undefined, decisions)))
+        .toMatchObject({ code: "upgrade_intermediate_schema", nextStep: "none", state: "upgrade_needed", committed: false });
+      expect(untouched(paths)).toEqual(before);
+    }
+    expect(JSON.parse(stored(paths))).toEqual(policy);
   }, CYCLE);
 
   it("in a completed schema 63 is refused by the ordinary opening, inspect and apply, and never rewritten", async () => {
