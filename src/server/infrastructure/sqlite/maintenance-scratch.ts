@@ -43,6 +43,15 @@ const GUIDANCE = {
 } as const;
 export type RehearsalCategory = keyof typeof GUIDANCE;
 export const rehearsalGuidance = (category: RehearsalCategory): string => GUIDANCE[category];
+/** What an operator is told about a rehearsal that stopped: bounded categories, fixed text and the backup's generated name. */
+export interface RehearsalReport {
+  readonly category: RehearsalCategory;
+  readonly guidance: string;
+  /** Whether the private copy may still be there. */
+  readonly scratchRemains: boolean;
+  /** The name of the kept backup, only in the form the composition generates; otherwise null. */
+  readonly backup: string | null;
+}
 
 /** A rehearsal that stopped; `cause` is the first failure and stays internal. */
 export class RehearsalError extends Error {

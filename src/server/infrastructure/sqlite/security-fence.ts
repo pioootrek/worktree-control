@@ -17,8 +17,7 @@ import { readUpgradeMarker } from "./upgrade-state";
 import { observeRestoreHandoff } from "./restore-handoff-observation";
 import { OWNER_CONTINUITY_VERSION, OwnerContinuityError, ownerContinuityFailure, readOwnerIdentity, type OwnerContinuityReason } from "./owner-continuity-migration";
 import { OWNER_CONTINUITY_OPENING_GUIDANCE } from "./upgrade-contract";
-import { claimScratchDatabase } from "./maintenance-scratch";
-import type { RehearsalReport } from "./maintenance-rehearsal";
+import { claimScratchDatabase, type RehearsalReport } from "./maintenance-scratch";
 
 export type SecurityUpgradeReceipt = z.infer<typeof upgradeSchema>;
 export type SecurityFenceCode = "security_fence_owner_running" | "security_fence_establishment_required" | "security_fence_recovery_required" | "security_fence_pending" | "security_fence_preflight_changed"

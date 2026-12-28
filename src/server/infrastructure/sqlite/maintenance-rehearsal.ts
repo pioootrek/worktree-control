@@ -4,7 +4,7 @@ import type Database from "better-sqlite3";
 import type { BoundBackup } from "./backup-binding";
 import { ensureFreeSpace } from "./backup-validation";
 import { assertDurability, configureDurability, validateDatabase } from "./database-validation";
-import { RehearsalError, rehearsalGuidance, rehearsalStage, withScratchDatabase, type RehearsalCategory } from "./maintenance-scratch";
+import { RehearsalError, rehearsalGuidance, rehearsalStage, withScratchDatabase, type RehearsalReport } from "./maintenance-scratch";
 import { SecurityFence } from "./security-fence";
 
 /** What the live run writes beside the database, as the copy's run left it: its WAL and index, and the growth of the database file. */
@@ -42,15 +42,7 @@ export function rehearseMaintenance(live: string, backup: BoundBackup, target: n
   rehearsalStage("io", () => ensureFreeSpace(dirname(live), need, "the maintenance transaction"));
 }
 
-/** What an operator is told about a rehearsal that stopped: bounded categories, fixed text and the backup's generated name. */
-export interface RehearsalReport {
-  readonly category: RehearsalCategory;
-  readonly guidance: string;
-  /** Whether the private copy may still be there. */
-  readonly scratchRemains: boolean;
-  /** The name of the kept backup, only in the form the composition generates; otherwise null. */
-  readonly backup: string | null;
-}
+/** The backup's name in the form the composition generates. */
 const GENERATED_BACKUP = /^pre-(?:upgrade|establishment)-v\d{1,4}-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 export function rehearsalReport(error: unknown, backup: BoundBackup): RehearsalReport {
   const { category, scratchRemains } = error instanceof RehearsalError ? error : new RehearsalError("io", error);
