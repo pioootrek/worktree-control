@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
@@ -28,6 +28,8 @@ import { hashFile, parseManifest, readBoundedJson, validateBackup, BACKUP_LIMITS
 import { UPGRADE_MARKER_VERSION, upgradeMarkerChecksum, upgradeMarkerMigration } from "./upgrade-marker-migration";
 import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup, type UpgradeBackupSource } from "./upgrade-maintenance";
 import { takeBoundBackup } from "./backup-binding";
+import { REHEARSAL_MARKER, rehearsalMarker, rehearsalRoot } from "./maintenance-scratch";
+import { UpgradeError } from "./upgrade-contract";
 import {
   canonicalJson, describeUpgradeActs, executeUpgradeActs, normaliseUpgradeDecisions, parseUpgradePlan, proposeUpgrade, readUpgradePlan, structuralSteps,
   UPGRADE_ACT_DOMAINS, UPGRADE_PLAN_LIMITS, upgradePlanHash, upgradePlanPath, upgradePlanRoot, validateUpgradeProposal, writeUpgradePlan,
@@ -40,6 +42,8 @@ vi.mock("node:fs", async original => ({ ...await original<typeof import("node:fs
 // The upgrade to step 51 is covered in mapping-structure-migration.test.ts.
 const TARGET = UPGRADE_MARKER_VERSION;
 const roots: string[] = [];
+/** Device and inode of the file a pathname names, or undefined when it names none. */
+const identity = (file: string) => { try { const stat = fs.statSync(file); return `${stat.dev}:${stat.ino}`; } catch { return undefined; } };
 afterEach(() => { vi.restoreAllMocks(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
 const sha = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
@@ -826,27 +830,48 @@ describe("explicit offline upgrade: interrupted apply", () => {
       installation: alias("installation", installation), epoch: alias("epoch", epoch), restore: alias("restore", restore), receipt: alias("receipt", receipt), recoveredAt: time(recoveredAt),
       upgrade: upgrade ? { receipt: alias("receipt", upgrade.receipt), plan: alias("plan", upgrade.plan), at: time(upgrade.at) } : upgrade } };
   };
-  const auditFault = () => {
-    let injected = false;
-    const prepare = Database.prototype.prepare;
+  /**
+   * Apply runs its schema transaction twice: on a private copy of the backup
+   * (`rehearsal`), before the pending witness, then on the installation's own
+   * database (`source`). A fault names the connection it hits by the device and
+   * inode of that connection's file, never by the order of the runs.
+   */
+  type Connection = "source" | "rehearsal";
+  interface Hit { connection: Connection; file: string }
+  const connectionOf = (paths: AppPaths) => { const source = identity(canonical(paths)); return (db: Database.Database): Connection => source !== undefined && identity(db.name) === source ? "source" : "rehearsal"; };
+  const applied = (db: Database.Database) => Boolean(db.prepare("SELECT 1 FROM controller_audit_events WHERE event_type='authentication.upgrade_applied'").get());
+  const isAppliedInsert = (source: string) => source.startsWith("INSERT INTO controller_audit_events") && source.includes("'authentication.upgrade_applied'");
+  /** Runs `act` when a connection writes the upgrade's audit event, the last act of its transaction; an `act` that throws rolls it back. */
+  const atAudit = (paths: AppPaths, act: (hit: Hit) => void) => {
+    const hits: Hit[] = [], of = connectionOf(paths), prepare = Database.prototype.prepare;
     vi.spyOn(Database.prototype, "prepare").mockImplementation(function (this: Database.Database, source: string) {
-      if (source.startsWith("INSERT INTO controller_audit_events") && source.includes("'authentication.upgrade_applied'")) { injected = true; throw new Error("fixture audit fault"); }
+      if (isAppliedInsert(source)) { const hit = { connection: of(this), file: this.name }; hits.push(hit); act(hit); }
       return prepare.call(this, source);
     } as typeof prepare);
-    return () => injected;
+    return hits;
   };
-  const postCommitFault = () => {
-    let injected = false;
-    const pragma = Database.prototype.pragma;
+  /** The same fault on every connection of `on`, after its transaction committed: in initializeSchema's finally, or as a failed integrity check. */
+  const afterCommit = (paths: AppPaths, kind: "post-commit" | "validation", on: readonly Connection[]) => {
+    const hits: Hit[] = [], of = connectionOf(paths), pragma = Database.prototype.pragma;
+    const awaited = kind === "post-commit" ? "foreign_keys = ON" : "integrity_check(1)";
     vi.spyOn(Database.prototype, "pragma").mockImplementation(function (this: Database.Database, source, options) {
       const result = pragma.call(this, source, options);
-      // initializeSchema's finally fails AFTER the one transaction committed the upgrade.
-      if (!injected && source === "foreign_keys = ON" && !this.inTransaction && this.prepare("SELECT 1 FROM controller_audit_events WHERE event_type='authentication.upgrade_applied'").get()) {
-        injected = true; throw new Error("fixture post-commit fault");
-      }
-      return result;
+      if (source !== awaited || this.inTransaction || this.readonly || !on.includes(of(this)) || !applied(this)) return result;
+      hits.push({ connection: of(this), file: this.name });
+      if (kind === "post-commit") throw new Error("fixture post-commit fault");
+      return [{ integrity_check: "fixture-row-content" }];
     });
+    return hits;
+  };
+  const auditFault = (paths: AppPaths) => {
+    let injected = false;
+    atAudit(paths, hit => { if (hit.connection === "source") { injected = true; throw new Error("fixture audit fault"); } });
     return () => injected;
+  };
+  const postCommitFault = (paths: AppPaths) => {
+    // initializeSchema's finally fails AFTER the one transaction committed the upgrade.
+    const hits = afterCommit(paths, "post-commit", ["source"]);
+    return () => hits.length > 0;
   };
   /**
    * A fault inside the witness publication of the given record state: at its
@@ -897,7 +922,7 @@ describe("explicit offline upgrade: interrupted apply", () => {
 
   it("after the pending witness, before the SQL commit: database unchanged, witness pending; resume, then inspect and apply succeed", async () => {
     const paths = installation(), noted = inspect(paths).planHash!, before = read(paths, all), plan = files(paths).plan;
-    const injected = auditFault();
+    const injected = auditFault(paths);
     expect(await failure(() => apply(paths, noted))).toEqual({ name: "UpgradeError", code: "upgrade_outcome_uncertain", nextStep: "auth fence resume", committed: false, state: "fenced" });
     expect(injected()).toBe(true); vi.restoreAllMocks();
     expect(read(paths, all)).toEqual(before);
@@ -921,7 +946,7 @@ describe("explicit offline upgrade: interrupted apply", () => {
   ("%s: upgraded, witness pending, reported committed; resume makes the marker pending, and inspect and apply succeed", async (_name, stage) => {
     const paths = installation(), noted = inspect(paths).planHash!, plan = files(paths).plan;
     expect(plan).not.toBe("missing");
-    const injected = stage === "post-commit" ? postCommitFault() : confirmedFsyncFault(paths);
+    const injected = stage === "post-commit" ? postCommitFault(paths) : confirmedFsyncFault(paths);
     expect(await failure(() => apply(paths, noted))).toEqual({ name: "UpgradeError", code: "upgrade_outcome_uncertain", nextStep: "auth fence resume", committed: true, state: "fenced" });
     expect(injected()).toBe(true); vi.restoreAllMocks();
     read(paths, db => { expect(inspectSchema(db, TARGET).version).toBe(50); expect(marker(db)).toEqual([{ state: "complete", plan_hash: noted }]); });
@@ -946,7 +971,7 @@ describe("explicit offline upgrade: interrupted apply", () => {
   ("from a step-50 pending source, a fault %s is reported with committed=%s from the audit event alone", async (_name, stage, committed) => {
     const paths = pending50(), noted = inspect(paths).planHash!, before = read(paths, all), plan = files(paths).plan;
     expect(read(paths, db => inspectSchema(db, TARGET).version)).toBe(50);
-    const injected = stage === "audit" ? auditFault() : postCommitFault();
+    const injected = stage === "audit" ? auditFault(paths) : postCommitFault(paths);
     expect(await failure(() => apply(paths, noted))).toEqual({ name: "UpgradeError", code: "upgrade_outcome_uncertain", nextStep: "auth fence resume", committed, state: "fenced" });
     expect(injected()).toBe(true); vi.restoreAllMocks();
     // No schema version changes from step 50: only the marker and the audit event tell.
@@ -1222,7 +1247,12 @@ describe("explicit offline upgrade: interrupted apply", () => {
     // Interrupted after the pending witness, before the schema transaction.
     const paths = preFence(), before = read(paths, all), calls: string[] = [];
     let injected = false;
-    vi.spyOn(SecurityFence, "registerMaintenanceObserver").mockImplementation(() => { injected = true; throw new Error("fixture fault after the pending witness"); });
+    const register = SecurityFence.registerMaintenanceObserver, source = identity(canonical(paths));
+    vi.spyOn(SecurityFence, "registerMaintenanceObserver").mockImplementation((...args) => {
+      // Only the installation's own database: establishment rehearses on a private copy first.
+      if (identity(args[1].name) !== source) { register.apply(SecurityFence, args); return; }
+      injected = true; throw new Error("fixture fault after the pending witness");
+    });
     expect(await failure(() => establish(paths, calls))).toMatchObject({ name: "SecurityFenceError", code: "security_fence_pending", committed: false });
     expect(injected).toBe(true); vi.restoreAllMocks();
     expect(read(paths, all)).toEqual(before);
@@ -1262,6 +1292,328 @@ describe("explicit offline upgrade: interrupted apply", () => {
     expect(await apply(paths, noted)).toMatchObject({ alreadyApplied: true, planHash: noted, receipt: null });
     expect(files(paths)).toEqual(before);
     expect(final(paths)).toEqual(await twin("none"));
+  });
+
+  describe("the rehearsal on a private copy of the backup, before the pending witness", () => {
+    const REHEARSAL = { name: "UpgradeError", code: "upgrade_rehearsal_failed", nextStep: "upgrade inspect", committed: false, state: "upgrade_needed" };
+    const BOTH = ["source", "rehearsal"] as const;
+    /** Every entry of a tree with its identity, links, mode, modification time and bytes: any write, link or replacement shows. */
+    const treeImage = (root: string) => Object.fromEntries([".", ...(fs.readdirSync(root, { recursive: true, encoding: "utf8" }) as string[]).sort()].map(name => {
+      const file = join(root, name), stat = lstatSync(file);
+      return [name, { inode: stat.ino, links: stat.nlink, mode: stat.mode, modified: stat.mtimeMs, bytes: stat.isFile() ? sha(readFileSync(file)) : "not a file" }];
+    }));
+    /** The composition's backup, with the image of each tree as the callback returned it. */
+    const tracked = (paths: AppPaths) => {
+      const taken: Array<{ root: string; image: ReturnType<typeof treeImage> }> = [];
+      const backup: UpgradeBackup = async (source, context) => {
+        const created = await backups(paths)(source, context);
+        taken.push({ root: created.root, image: treeImage(created.root) });
+        return created;
+      };
+      /** Every tree taken is as the callback returned it and still a valid backup. */
+      const intact = () => {
+        for (const { root, image } of taken) {
+          expect(treeImage(root)).toEqual(image);
+          expect(() => validateBackup(root, parseManifest(readBoundedJson(join(root, "manifest.json"), BACKUP_LIMITS.manifestBytes, true), TARGET), true, TARGET)).not.toThrow();
+        }
+      };
+      return { backup, taken, intact };
+    };
+    /** The refusal with the text and details an operator is shown. */
+    const refusal = async (operation: () => Promise<unknown>) => {
+      try { await operation(); } catch (error) {
+        const { name, code, nextStep, committed, state, details, message } = error as UpgradeError;
+        return { fields: { name, code, nextStep, committed, state }, findings: details?.findings.map(finding => [finding.table, finding.id]), shown: `${message} ${JSON.stringify(details ?? null)}` };
+      }
+      throw new Error("expected a refusal");
+    };
+    const scratchFile = (paths: AppPaths) => join(rehearsalRoot(canonical(paths)), "state.sqlite3");
+    /** The rehearsal ran on its copy, and neither the copy nor its directory is left. */
+    const removed = (paths: AppPaths, hits: readonly Hit[]) => {
+      expect(new Set(hits.filter(hit => hit.connection === "rehearsal").map(hit => hit.file))).toEqual(new Set([scratchFile(paths)]));
+      expect(existsSync(rehearsalRoot(canonical(paths)))).toBe(false);
+    };
+    /** After a refused rehearsal: nothing of the installation moved, and the operator can use all of it. */
+    const unchanged = (paths: AppPaths, before: ReturnType<typeof files>, noted: string) => {
+      expect(files(paths)).toEqual(before);
+      expect(ordinary(paths)).toBe("upgrade_required");
+      expect(inspect(paths)).toMatchObject({ state: "upgrade_needed", nextStep: "upgrade apply", planHash: noted });
+      expect(files(paths)).toEqual(before);
+    };
+    /** The same plan applies with a backup of its own; applied once, a repetition takes no backup and rehearses nothing. */
+    const retry = async (paths: AppPaths, noted: string, previous: ReturnType<typeof recovery>) => {
+      const result = await apply(paths, noted);
+      assertUpgraded(paths, result, previous);
+      const after = files(paths), calls: string[] = [], hits = atAudit(paths, () => undefined);
+      expect(await apply(paths, noted, backups(paths, calls))).toMatchObject({ alreadyApplied: true, planHash: noted, receipt: null, backup: null });
+      vi.restoreAllMocks();
+      expect(calls).toEqual([]); expect(hits).toEqual([]);
+      expect(files(paths)).toEqual(after);
+      return result;
+    };
+
+    type Fault = "audit" | "refusal" | "post-commit" | "validation";
+    /** A deterministic fault: it would stop the source's transaction too, so a run that reaches the witness would be quarantined. */
+    const deterministic = (paths: AppPaths, fault: Fault) => {
+      if (fault === "post-commit" || fault === "validation") return afterCommit(paths, fault, BOTH);
+      return atAudit(paths, () => {
+        if (fault === "audit") throw new Error("fixture-row-content");
+        throw new UpgradeError("upgrade_plan_unproposed", "upgrade inspect");
+      });
+    };
+    it.each([
+      ["schema 49", "an error in the transaction", () => installation(true), "audit", [["rehearsal", "transaction"]]],
+      ["schema 49", "a refusal of the upgrade in the transaction", () => installation(true), "refusal", [["rehearsal", "transaction"], ["upgrade", "upgrade_plan_unproposed"]]],
+      ["schema 49", "an error after the commit", () => installation(true), "post-commit", [["rehearsal", "transaction"]]],
+      ["schema 49", "a failed validation after the commit", () => installation(true), "validation", [["rehearsal", "validation"]]],
+      ["step 50 with a pending marker", "an error in the transaction", () => pending50(), "audit", [["rehearsal", "transaction"]]],
+      ["step 50 with a pending marker", "a failed validation after the commit", () => pending50(), "validation", [["rehearsal", "validation"]]],
+    ] as const)("from %s, %s refuses before the witness: source, WAL, witness, plan and backup stay, and the same plan applies", async (_source, _name, build, fault, findings) => {
+      const paths = build(), noted = inspect(paths).planHash!, before = files(paths), content = read(paths, all), previous = recovery(paths), backup = tracked(paths);
+      const begin = vi.spyOn(SecurityFence, "beginUpgrade"), hits = deterministic(paths, fault);
+      const { fields, findings: found, shown } = await refusal(() => apply(paths, noted, backup.backup));
+      expect(fields).toEqual(REHEARSAL);
+      // The fault waits on both connections; only the copy's met it, and no witness was attempted.
+      expect([...new Set(hits.map(hit => hit.connection))]).toEqual(["rehearsal"]);
+      expect(begin).not.toHaveBeenCalled(); vi.restoreAllMocks();
+      // A category always, and the cause only when it is a refusal of the upgrade: no stored text, library message or path.
+      expect(found).toEqual(findings);
+      for (const secret of ["fixture-row-content", "fixture post-commit fault", "integrity check failed", paths.dataDirectory, backup.taken[0]!.root]) expect(shown).not.toContain(secret);
+      removed(paths, hits);
+      unchanged(paths, before, noted);
+      expect(read(paths, all)).toEqual(content);
+      expect(backup.taken).toHaveLength(1); backup.intact();
+      const result = await retry(paths, noted, previous);
+      // The refused run's backup is kept, and the retry took its own.
+      expect(result.backup).not.toBe(backup.taken[0]!.root); backup.intact();
+    }, 30_000);
+
+    it("a refused rehearsal leaves the frames of an uncheckpointed WAL where they are, and the retry upgrades them", async () => {
+      const { paths, path, noted, original } = walInstallation(), before = files(paths), previous = recovery(paths), backup = tracked(paths);
+      const hits = deterministic(paths, "validation");
+      expect((await refusal(() => apply(paths, noted, backup.backup))).fields).toEqual(REHEARSAL);
+      vi.restoreAllMocks(); removed(paths, hits);
+      // Exact bytes: neither checkpointed into the main file nor truncated.
+      expect(bytes(path)).toEqual({ database: sha(original.database), wal: sha(original.wal) });
+      unchanged(paths, before, noted); backup.intact();
+      // The backup the rehearsal ran on holds the frames' row, and so does the upgraded database.
+      const row = (db: Database.Database) => db.prepare("SELECT count(*) FROM controller_audit_events WHERE event_type='fixture.uncheckpointed'").pluck().get();
+      const copy = new Database(join(backup.taken[0]!.root, "state.sqlite3"), { readonly: true, fileMustExist: true });
+      try { expect(row(copy)).toBe(1); } finally { copy.close(); }
+      await retry(paths, noted, previous);
+      expect(read(paths, row)).toBe(1);
+    }, 30_000);
+
+    it("rehearses on a new private file while the witness is confirmed, then upgrades the source, and leaves no copy", async () => {
+      const paths = installation(), path = canonical(paths), noted = inspect(paths).planHash!, before = files(paths), previous = recovery(paths), backup = tracked(paths);
+      // Observed inside the transactions and asserted after the run, where a failed expectation is not taken for a failed rehearsal.
+      const seen: Array<{ connection: Connection; witness: unknown }> = [];
+      let copy: { installation: unknown; backup: unknown; identities: unknown[]; directory: number; files: Array<{ name: string; regular: boolean; links: number; mode: number }> } | undefined;
+      const mode = (file: string) => lstatSync(file).mode & 0o777;
+      const hits = atAudit(paths, ({ connection, file }) => {
+        const { format, state } = witness(paths); seen.push({ connection, witness: { format, state } });
+        if (connection === "source") return;
+        const saved = backup.taken[0]!.root, directory = dirname(file);
+        copy = { installation: files(paths), backup: treeImage(saved), identities: [file, path, join(saved, "state.sqlite3")].map(identity), directory: mode(directory),
+          files: fs.readdirSync(directory).map(name => { const stat = lstatSync(join(directory, name)); return { name, regular: stat.isFile(), links: stat.nlink, mode: stat.mode & 0o777 }; }) };
+      });
+      const result = await apply(paths, noted, backup.backup);
+      vi.restoreAllMocks();
+      expect(seen).toEqual([{ connection: "rehearsal", witness: { format: 1, state: "confirmed" } }, { connection: "source", witness: { format: 2, state: "pending" } }]);
+      // While the copy is written, the source is as inspected and the backup as it was taken.
+      expect(copy!.installation).toEqual(before); expect(copy!.backup).toEqual(backup.taken[0]!.image);
+      expect(new Set(copy!.identities).size).toBe(3); expect(copy!.identities).not.toContain(undefined);
+      expect(copy!.directory).toBe(0o700);
+      expect(copy!.files.map(file => file.name)).toContain("state.sqlite3");
+      // Private regular files without another link: neither the backup's attachments nor its manifest.
+      for (const file of copy!.files) { expect(["attachments", "manifest.json"]).not.toContain(file.name); expect(file).toMatchObject({ regular: true, links: 1, mode: 0o600 }); }
+      removed(paths, hits); backup.intact();
+      assertUpgraded(paths, result, previous);
+      // Nothing the rehearsal wrote (a second event, receipt or epoch) reaches the installation.
+      expect(final(paths)).toEqual(await twin("none"));
+    }, 30_000);
+
+    it("a source changed while the copy is rehearsed is refused by the final preflight, before the witness", async () => {
+      const paths = installation(), noted = inspect(paths).planHash!;
+      let changed: ReturnType<typeof files> | undefined;
+      const hits = atAudit(paths, ({ connection }) => {
+        if (connection === "source") return;
+        const raw = readFileSync(paths.databasePath); raw.writeUInt32BE((raw.readUInt32BE(24) + 7) >>> 0, 24); writeFileSync(paths.databasePath, raw);
+        changed = files(paths);
+      });
+      const begin = vi.spyOn(SecurityFence, "beginUpgrade");
+      expect(await failure(() => apply(paths, noted))).toMatchObject({ code: "upgrade_base_changed", nextStep: "upgrade inspect", committed: false });
+      expect(begin).not.toHaveBeenCalled(); vi.restoreAllMocks();
+      expect(hits.map(hit => hit.connection)).toEqual(["rehearsal"]); removed(paths, hits);
+      expect(files(paths)).toEqual(changed);
+      expect(witness(paths)).toMatchObject({ format: 1, state: "confirmed" });
+      expect(read(paths, db => inspectSchema(db, TARGET).version)).toBe(49);
+    });
+
+    /** Free space of every volume reads as none from the moment `full` says so. */
+    const noSpace = (full: () => boolean) => {
+      const statfs = fs.statfsSync;
+      vi.spyOn(fs, "statfsSync").mockImplementation(((target: fs.PathLike) => { const space = statfs(target); return full() ? Object.assign(space, { bavail: 0 }) : space; }) as never);
+    };
+    /** A host fault of one call on the copy's file while the backup is copied into it, once part of it is written. */
+    const copyFault = (paths: AppPaths, call: "writeSync" | "fsyncSync", code: string) => {
+      const spied = fs as unknown as Record<string, (...args: unknown[]) => unknown>, original = spied[call]!, file = scratchFile(paths);
+      let injected = false;
+      vi.spyOn(spied, call).mockImplementation((...args: unknown[]) => {
+        const fd = args[0] as number;
+        if (fs.readlinkSync(`/proc/self/fd/${fd}`) === file && fs.fstatSync(fd).size > 0) { injected = true; throw Object.assign(new Error("fixture-row-content"), { code }); }
+        return original(...args);
+      });
+      return () => injected;
+    };
+    type Arrange = (paths: AppPaths, hits: () => readonly Hit[]) => () => boolean;
+    it.each<[string, "capacity" | "io", Arrange, boolean]>([
+      ["no space for the copy", "capacity", () => { noSpace(() => true); return () => true; }, false],
+      ["space for the copy but not for the live run after it", "capacity", (_paths, hits) => { noSpace(() => hits().length > 0); return () => hits().length > 0; }, true],
+      ["a volume that fills while the backup is copied", "capacity", paths => copyFault(paths, "writeSync", "ENOSPC"), false],
+      ["a disk that fails while the copy is made durable", "io", paths => copyFault(paths, "fsyncSync", "EIO"), false],
+    ])("%s is refused as %s before the witness, the partial copy is removed, and the same plan applies", async (_name, category, arrange, rehearsed) => {
+      const paths = installation(true), noted = inspect(paths).planHash!, before = files(paths), previous = recovery(paths), backup = tracked(paths);
+      const begin = vi.spyOn(SecurityFence, "beginUpgrade"), hits = atAudit(paths, () => undefined), injected = arrange(paths, () => hits);
+      const { fields, findings, shown } = await refusal(() => apply(paths, noted, backup.backup));
+      expect(injected()).toBe(true);
+      expect(fields).toEqual(REHEARSAL); expect(findings).toEqual([["rehearsal", category]]);
+      for (const secret of ["fixture-row-content", paths.dataDirectory]) expect(shown).not.toContain(secret);
+      expect(hits.map(hit => hit.connection)).toEqual(rehearsed ? ["rehearsal"] : []);
+      expect(begin).not.toHaveBeenCalled(); vi.restoreAllMocks();
+      expect(existsSync(rehearsalRoot(canonical(paths)))).toBe(false);
+      unchanged(paths, before, noted); backup.intact();
+      await retry(paths, noted, previous); backup.intact();
+    }, 30_000);
+
+    it.each([["SQLITE_FULL", "capacity"], ["SQLITE_IOERR_WRITE", "io"]] as const)("%s inside the copy's transaction is the host's fault: %s", async (code, category) => {
+      const paths = installation(), noted = inspect(paths).planHash!, before = files(paths), begin = vi.spyOn(SecurityFence, "beginUpgrade");
+      const hits = atAudit(paths, () => { throw Object.assign(new Error("fixture-row-content"), { code }); });
+      const { fields, findings, shown } = await refusal(() => apply(paths, noted));
+      expect(fields).toEqual(REHEARSAL); expect(findings).toEqual([["rehearsal", category]]); expect(shown).not.toContain("fixture-row-content");
+      expect(begin).not.toHaveBeenCalled(); vi.restoreAllMocks();
+      removed(paths, hits); unchanged(paths, before, noted);
+    });
+
+    it("a backup altered after it was accepted is never rehearsed, although its manifest was altered to match", async () => {
+      const paths = installation(), noted = inspect(paths).planHash!, before = files(paths), previous = recovery(paths), backup = tracked(paths);
+      const begin = vi.spyOn(SecurityFence, "beginUpgrade"), hits = atAudit(paths, () => undefined), open = fs.openSync;
+      let altered = false;
+      vi.spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+        // The copy's file is created: the binding has accepted the tree, and nothing of it is copied yet.
+        if (!altered && String(target) === scratchFile(paths)) {
+          altered = true;
+          const root = backup.taken[0]!.root, file = join(root, "state.sqlite3"), raw = readFileSync(file);
+          raw.writeUInt32BE((raw.readUInt32BE(24) + 7) >>> 0, 24); writeFileSync(file, raw);
+          const manifest = JSON.parse(readFileSync(join(root, "manifest.json"), "utf8")) as { database: Record<string, unknown> };
+          writeFileSync(join(root, "manifest.json"), JSON.stringify({ ...manifest, database: { ...manifest.database, size: raw.length, sha256: sha(raw) } }));
+        }
+        return open(target, flags, mode);
+      }) as never);
+      const { fields, findings } = await refusal(() => apply(paths, noted, backup.backup));
+      expect(altered).toBe(true); expect(fields).toEqual(REHEARSAL); expect(findings![0]![0]).toBe("rehearsal");
+      expect(hits).toEqual([]); expect(begin).not.toHaveBeenCalled(); vi.restoreAllMocks();
+      expect(existsSync(rehearsalRoot(canonical(paths)))).toBe(false);
+      unchanged(paths, before, noted);
+      await retry(paths, noted, previous);
+    }, 30_000);
+
+    /** Nothing of the rehearsal directory can be removed, as when the run crashes before its cleanup: what stays is what the run itself wrote. */
+    const blockRemoval = (paths: AppPaths) => {
+      const root = rehearsalRoot(canonical(paths)), spied = fs as unknown as Record<string, (...args: unknown[]) => unknown>;
+      for (const call of ["rmSync", "unlinkSync", "rmdirSync"]) {
+        const original = spied[call]!;
+        vi.spyOn(spied, call).mockImplementation((...args: unknown[]) => {
+          if (String(args[0]).startsWith(root)) throw Object.assign(new Error("fixture-row-content"), { code: "EACCES" });
+          return original(...args);
+        });
+      }
+    };
+    it.each([
+      ["passed", (paths: AppPaths) => { atAudit(paths, () => undefined); }, [["rehearsal", "cleanup"]]],
+      ["failed in its transaction", (paths: AppPaths) => { deterministic(paths, "audit"); }, [["rehearsal", "transaction"], ["rehearsal", "cleanup"]]],
+      ["stopped with part of the backup copied", (paths: AppPaths) => { copyFault(paths, "writeSync", "ENOSPC"); }, [["rehearsal", "capacity"], ["rehearsal", "cleanup"]]],
+    ] as const)("a copy that cannot be removed after a rehearsal that %s is reported before the witness; the next apply removes it", async (_name, arrange, expected) => {
+      const paths = installation(), root = rehearsalRoot(canonical(paths)), noted = inspect(paths).planHash!, before = files(paths), previous = recovery(paths), backup = tracked(paths);
+      const begin = vi.spyOn(SecurityFence, "beginUpgrade"); arrange(paths); blockRemoval(paths);
+      const { fields, findings, shown } = await refusal(() => apply(paths, noted, backup.backup));
+      expect(fields).toEqual(REHEARSAL); expect(findings).toEqual(expected);
+      for (const secret of ["fixture-row-content", paths.dataDirectory]) expect(shown).not.toContain(secret);
+      expect(begin).not.toHaveBeenCalled(); vi.restoreAllMocks();
+      // What remains stays private.
+      expect(lstatSync(root).mode & 0o777).toBe(0o700); expect(lstatSync(scratchFile(paths)).mode & 0o777).toBe(0o600);
+      // Neither an ordinary opening nor inspect touches it.
+      const left = treeImage(root); unchanged(paths, before, noted); expect(treeImage(root)).toEqual(left); backup.intact();
+      await retry(paths, noted, previous);
+      expect(existsSync(root)).toBe(false); backup.intact();
+      expect(final(paths)).toEqual(await twin("none"));
+    }, 30_000);
+
+    /** Apply refuses what is at the rehearsal's pathname as `storage`, before the witness, and leaves it and everything in `outside` as it was. */
+    const refusesStorage = async (paths: AppPaths, noted: string, name: string, outside: string) => {
+      const root = rehearsalRoot(canonical(paths)), before = files(paths), begin = vi.spyOn(SecurityFence, "beginUpgrade"), hits = atAudit(paths, () => undefined);
+      const image = () => ({ at: { inode: lstatSync(root).ino, mode: lstatSync(root).mode }, entries: fs.statSync(root).isDirectory() ? treeImage(root) : sha(readFileSync(root)), outside: treeImage(outside) }), planted = image();
+      const { fields, findings, shown } = await refusal(() => apply(paths, noted));
+      expect(fields, name).toEqual(REHEARSAL); expect(findings, name).toEqual([["rehearsal", "storage"]]);
+      for (const secret of ["operator.txt", "operator file", paths.dataDirectory, outside]) expect(shown, name).not.toContain(secret);
+      expect(hits, name).toEqual([]); expect(begin, name).not.toHaveBeenCalled(); vi.restoreAllMocks();
+      expect(image(), name).toEqual(planted); expect(files(paths), name).toEqual(before);
+    };
+    it("a directory with no evidence that a rehearsal made it is someone else's: refused as storage and untouched, however private it is", async () => {
+      const paths = installation(), root = rehearsalRoot(canonical(paths)), noted = inspect(paths).planHash!, previous = recovery(paths), outside = temporary("upgrade-outside-");
+      // Exactly the mode, name and owner a rehearsal's copy has; first any bytes, then a real database of this installation.
+      mkdirSync(root, { mode: 0o700 }); writeFileSync(join(root, "state.sqlite3"), "operator file", { mode: 0o600 });
+      await refusesStorage(paths, noted, "a private file under the copy's name", outside);
+      expect(readFileSync(join(root, "state.sqlite3"), "utf8")).toBe("operator file");
+      copyFileSync(paths.databasePath, join(root, "state.sqlite3"));
+      await refusesStorage(paths, noted, "a private database under the copy's name", outside);
+      expect(lstatSync(join(root, "state.sqlite3"))).toMatchObject({ nlink: 1, uid: process.getuid!() });
+      rmSync(root, { recursive: true });
+      writeFileSync(root, "operator file", { mode: 0o600 });
+      await refusesStorage(paths, noted, "a file instead of the directory", outside);
+      rmSync(root);
+      // The operator moved it away: the same plan applies.
+      await retry(paths, noted, previous);
+    }, 60_000);
+
+    it("what a crash before the copy leaves holds no copy: an empty directory and a marker cut short are removed", async () => {
+      const paths = installation(), root = rehearsalRoot(canonical(paths)), noted = inspect(paths).planHash!, marker = rehearsalMarker(canonical(paths));
+      for (const written of [undefined, "", marker.slice(0, 20), marker]) {
+        mkdirSync(root, { mode: 0o700 });
+        if (written !== undefined) writeFileSync(join(root, REHEARSAL_MARKER), written, { mode: 0o600 });
+        // The rehearsal runs, so the leftover was accepted and removed; its own fault stops the run before the witness.
+        const hits = deterministic(paths, "audit");
+        expect((await refusal(() => apply(paths, noted))).findings, String(written)).toEqual([["rehearsal", "transaction"]]);
+        vi.restoreAllMocks(); removed(paths, hits);
+      }
+    }, 30_000);
+
+    it("a real leftover that was changed since is refused as storage, no link is followed and nothing is removed; restored, the next apply removes it", async () => {
+      const paths = installation(), root = rehearsalRoot(canonical(paths)), file = scratchFile(paths), noted = inspect(paths).planHash!, previous = recovery(paths);
+      const outside = temporary("upgrade-outside-"), aside = join(outside, "aside"), proof = join(root, REHEARSAL_MARKER), marker = rehearsalMarker(canonical(paths));
+      writeFileSync(join(outside, "kept"), "operator file", { mode: 0o600 });
+      atAudit(paths, () => undefined); blockRemoval(paths);
+      expect((await refusal(() => apply(paths, noted))).findings).toEqual([["rehearsal", "cleanup"]]); vi.restoreAllMocks();
+      expect(readFileSync(proof, "utf8")).toBe(marker);
+      const variants: Array<[string, () => void, () => void]> = [
+        ["the marker gone", () => renameSync(proof, aside), () => renameSync(aside, proof)],
+        ["another database's marker", () => writeFileSync(proof, rehearsalMarker(join(outside, "state.sqlite3"))), () => writeFileSync(proof, marker)],
+        ["a marker cut short beside a copy", () => writeFileSync(proof, marker.slice(0, -1)), () => writeFileSync(proof, marker)],
+        ["a marker with bytes after it", () => writeFileSync(proof, `${marker}\n`), () => writeFileSync(proof, marker)],
+        ["a symbolic link for the marker", () => { renameSync(proof, aside); symlinkSync(aside, proof); }, () => { rmSync(proof); renameSync(aside, proof); }],
+        ["an unknown entry", () => writeFileSync(join(root, "operator.txt"), "operator file", { mode: 0o600 }), () => rmSync(join(root, "operator.txt"))],
+        ["a symbolic link for the copy", () => { renameSync(file, aside); symlinkSync(join(outside, "kept"), file); }, () => { rmSync(file); renameSync(aside, file); }],
+        ["a second link to the copy", () => fs.linkSync(file, aside), () => rmSync(aside)],
+        ["a directory under a sidecar's name", () => mkdirSync(`${file}-journal`, { mode: 0o700 }), () => fs.rmdirSync(`${file}-journal`)],
+        ["a copy others can read", () => chmodSync(file, 0o644), () => chmodSync(file, 0o600)],
+        ["a directory others can enter", () => chmodSync(root, 0o755), () => chmodSync(root, 0o700)],
+        ["a symbolic link for the directory", () => { renameSync(root, aside); symlinkSync(aside, root); }, () => { rmSync(root); renameSync(aside, root); }],
+      ];
+      for (const [name, change, restore] of variants) { change(); await refusesStorage(paths, noted, name, outside); restore(); }
+      expect(readFileSync(join(outside, "kept"), "utf8")).toBe("operator file");
+      await retry(paths, noted, previous);
+      expect(existsSync(root)).toBe(false);
+    }, 60_000);
   });
 });
 
