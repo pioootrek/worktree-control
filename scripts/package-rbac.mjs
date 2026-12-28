@@ -6155,7 +6155,7 @@ try {
   const boundary = tokenEvidence.modeBoundary.at(-1);
   assert.equal(boundary.tokenMode.tokens.length, 3, "The lane agent's token and both new agents' tokens were refused in token mode.");
   assert.deepEqual([boundary.betterAuth.accountId, boundary.betterAuth.operationsKnowledgeTask, boundary.betterAuth.operationsAttachmentPolicy, boundary.betterAuth.knowledge,
-    boundary.betterAuth.legacyKnowledge], [oldAgent.id, "resource_not_found", "resource_not_found", "retired route: 404 not_found", "retired (404 route, no tool methods, project unchanged)"]);
+    boundary.betterAuth.legacyKnowledge], [oldAgent.id, "resource_not_found", "resource_not_found", "retired route: 404 not_found", "retired (404 route, 410 MCP address, project unchanged)"]);
   assert.equal(boundary.tokenMode.installation.operationsAttachmentPolicy, "served (api, mcp)", "The installation token read the attachment policy on both operations surfaces.");
   for (const mode of ["open", "token"]) for (const surface of ["unix", "cli-socket", "cli-offline", "worker-tls", "mcp", "api-bearer"]) {
     assert(accountEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} account and token refusals`);
