@@ -2298,7 +2298,9 @@ the state), `upgrade_owner_changed`, `upgrade_plan_missing`,
 `upgrade_outcome_uncertain`, and for the project mapping
 `upgrade_decisions_invalid`, `upgrade_plan_unproposed`, `upgrade_plan_bounds`
 and the stops listed below. Messages carry no secrets, paths or file contents;
-a refusal about rows names them in its `details` (IDs only, bounded).
+a refusal about rows names them in its `details` (IDs only, bounded). The
+`details` of `upgrade_outcome_uncertain` name the refusal that stopped the
+upgrade, when there was one, and its rows.
 
 The contract also defines `upgrade_required` (next step `upgrade inspect`,
 state "upgrade needed"). Only the ordinary admission check raises it, at every
