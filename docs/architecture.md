@@ -2341,7 +2341,8 @@ revokes credentials and grants. `upgrade apply` and `auth fence establish
 of their own bound backup first. The order is checks, bound backup, rehearsal,
 last preflight, pending witness and live transaction. `upgrade inspect`,
 `auth fence inspect`, `auth fence resume`, an already applied plan, a refused
-state, a trusted fence and establishment without a backup run no rehearsal.
+state, establishment on a trusted fence (a no-op) and establishment without a
+backup run no rehearsal. `upgrade apply` itself requires a trusted fence.
 
 The upgrade rehearses the schema steps, the recomputed proposal, the plan's
 acts, the marker and the audit event. Establishment rehearses its structural
@@ -2366,16 +2367,17 @@ canonical paths of the database and the directory. It is written and
 synchronized before the copy, and removed last, after the removal of the copy is
 synchronized.
 
-The run removes the copy and its directory, also after a failure. After a
-crash, the next `apply` or `establish` that reaches its rehearsal removes
-leftovers only when every entry is the marker or one of the four database files,
-each a regular, private file of this user with one link, and the marker holds
-exactly this database's bytes. An empty directory, or one holding only a marker
-whose write was cut short, has no copy and is also removed. Everything else is
-refused in the `storage` category and nothing is removed. A nonempty directory
-without the marker is never cleaned, even when it holds only a private
-`state.sqlite3`. Leftovers of a data directory that moved to another path after
-a crash are refused too.
+The run tries to remove the copy and its directory, also after a failure. After
+a crash or a failed cleanup, the next `apply` or `establish` that reaches its
+rehearsal removes leftovers only when the directory is private to this user,
+every entry is the marker or one of the four database files, each a regular,
+private file of this user with one link, and the marker holds exactly this
+database's bytes. Two cases without database files need no complete marker: an
+empty directory, and one holding only a marker whose write was cut short (a
+prefix of the expected bytes, also empty). Anything else is refused in the
+`storage` category and nothing is removed. So database files without the marker
+are never removed, not even a lone private `state.sqlite3`. Leftovers of a data
+directory that moved to another path after a crash are refused too.
 
 A stopped rehearsal has one category. A host fault decides it before the stage
 does, so a full disk inside the transaction is `capacity`.
@@ -2387,7 +2389,7 @@ does, so a full disk inside the transaction is `capacity`.
 | `capacity` | no space for the copy, or not enough for the live run |
 | `io` | the host failed to copy, open or read, for example an I/O, memory or permission fault |
 | `storage` | the rehearsal directory is unsafe, holds unexpected entries or lacks this database's marker |
-| `cleanup` | the rehearsal passed, but the copy could not be removed |
+| `cleanup` | the rehearsal passed, but cleanup failed; the copy or its directory may remain |
 
 Two admission checks guard the database volume. Before the copy, free space
 must be at least the size of the backup's database plus 16 MiB. After a passed
@@ -2403,13 +2405,14 @@ and backup unchanged. Each attempt that reaches the backup takes a new one, and
 none is deleted.
 
 `upgrade_rehearsal_failed` lists in `details` the category with fixed guidance,
-a `cleanup` finding when another failure also left the copy behind, the kept
+a `cleanup` finding when cleanup also failed after another failure, the kept
 backup's generated name and, when an `UpgradeError` stopped the rehearsal, that
 code and its findings. Establishment returns
-`security_fence_rehearsal_failed` with `committed` false and a `rehearsal`
-object. The object has `category`, `guidance`, `scratchRemains` when true and
-the generated `backup` name when available. Neither response carries a raw
-error message or path.
+`security_fence_rehearsal_failed`. Its CLI body has `code`, `error` and a
+`rehearsal` object. It has no `committed` field: the CLI omits `committed` when
+it is false, as it is here internally. The object has `category`, `guidance`,
+`scratchRemains` when true (the copy may remain) and the generated `backup` name
+when available. Neither response carries a raw error message or path.
 
 A passed rehearsal does not guarantee the live run. The live run has its own
 clock, so a claim can expire between the two runs. Space, I/O or a crash can
@@ -3175,4 +3178,4 @@ change. Before the status is checked, ordinary ownership may create its lock
 files, recover an interrupted restore and narrow file modes. A read-only SQLite
 open may create an empty WAL and a shared-memory file. A refused run with a
 backup may also leave output of the backup function behind, such as a complete
-or partial backup tree, and a rehearsal copy that could not be removed.
+or partial backup tree, and leftovers of a rehearsal whose cleanup failed.

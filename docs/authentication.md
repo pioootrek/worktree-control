@@ -2214,23 +2214,26 @@ The backup directory needs its own space. Every attempt takes a new backup and
 none is deleted, so remove the old ones yourself when you no longer need them.
 
 The copy is in the private directory `<database>.rehearsal` beside the
-database. It holds the same secrets as a backup. The command removes it, also
-after a failure. After a crash, the next attempt that reaches the rehearsal
-removes it, but only when the directory carries the private marker that the
-command wrote for this database before the copy. A directory with files and no
-such marker is never removed automatically, even when it holds only a private
-`state.sqlite3`. The same applies after you move the data directory to another
-path. Inspect such a directory and move it away yourself.
+database. It holds the same secrets as a backup. The command tries to remove
+it, also after a failure. After a crash or a failed cleanup, the next attempt
+that reaches the rehearsal removes leftovers it recognizes. Database files are
+removed only when the directory carries the private marker that the command
+wrote for this database before the copy, and every entry passes the ownership
+and file checks. An empty directory, or one holding only a partly written
+marker, is also removed. Database files without the marker are never removed
+automatically, even a lone private `state.sqlite3`. The same applies after you
+move the data directory to another path. Inspect such a directory and move it
+away yourself. Do not delete files you are unsure of. Keep them private.
 
 The error names one of these causes.
 
 | Category | What to do |
 | --- | --- |
-| `transaction` or `validation` | The same run would have fenced the database. Retrying without a change can fail again. Keep the database, witness and backup, and use the `details` to find the cause. |
+| `transaction` or `validation` | The live run could have failed the same way after fencing the database. Retrying without a change can fail again, although a temporary or time-dependent fault may not. Keep the database, witness and backup, and use the `details` to find the cause. |
 | `capacity` | Free space on the database volume, then try again. |
 | `io` | Check the disk, memory and permissions of the database volume, then try again. |
-| `storage` | The `.rehearsal` directory holds something unexpected, lacks this database's marker or is not private to you. Nothing in it was removed. Inspect it, move it away and try again. |
-| `cleanup` | The rehearsal passed, but the copy remains. Remove the directory, or let the next attempt remove it. |
+| `storage` | The `.rehearsal` directory holds something unexpected, lacks this database's marker or is not private to you. Nothing in it was removed. Inspect it, move it to a private location and try again. Keep files you are unsure of. |
+| `cleanup` | The rehearsal passed, but cleanup failed. The copy or its directory may remain. If `<database>.rehearsal` exists, check which files are left, then try again so the command can remove recognized leftovers. If it refuses them as `storage`, follow that row. |
 
 A passed rehearsal does not guarantee the live run. For example, a claim can
 expire between the two, or the disk can fill. A failure after fencing is still
@@ -3812,10 +3815,11 @@ that fails, does not validate or is not this run's copy with
 `security_fence_backup_failed`: nothing was changed and no witness was written;
 inspect, then establish again. A stopped
 [rehearsal](#rehearsal-before-the-database-is-fenced) is
-`security_fence_rehearsal_failed`. It also changes nothing, keeps the backup and
+`security_fence_rehearsal_failed`. It also leaves the database and witness
+unchanged, keeps the backup and
 reports `rehearsal.category`, fixed `rehearsal.guidance` and, when available,
-the backup name. Fix the cause, inspect and establish again with the new
-preflight.
+the backup name. The CLI omits `committed` from this error because it is false.
+Fix the cause, inspect and establish again with the current preflight.
 Tests cover raw/supported rollback, native provider recovery, corrupt/missing
 witnesses, filesystem synchronization faults, SQL rollback, idle rechecks and
 real child-process crashes. See the historical implementation reference for
