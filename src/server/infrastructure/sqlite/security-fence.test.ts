@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, symlinkSync, linkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
@@ -14,7 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { resolveAppPaths } from "../../paths";
 import { maintainSecurityFence } from "../../bootstrap/security-maintenance";
-import { SecurityFence, SecurityFenceBackupError, securityFenceBinding, securityFenceRoot } from "./security-fence";
+import { SecurityFence, SecurityFenceBackupError, SecurityFenceError, securityFenceBinding, securityFenceRoot } from "./security-fence";
 import * as validation from "./database-validation";
 import { AuthenticationService } from "../../modules/authentication";
 import { createControllerBackup, restoreControllerBackup } from "../../controller-backup";
@@ -720,8 +720,8 @@ describe("establishment with a pre-establishment backup (default target)",()=>{
     "database-wal":fs.existsSync(`${paths.databasePath}-wal`)&&fs.lstatSync(`${paths.databasePath}-wal`).size>0?sha(`${paths.databasePath}-wal`):"empty",
     security:fs.existsSync(securityFenceRoot(paths.databasePath))?"present":"missing"});
   const refusal=async(operation:()=>Promise<unknown>)=>{
-    try{await operation();}catch(error){const {name,code,committed,message}=error as {name:string;code:string;committed:boolean;message:string};
-      return {name,code,committed,message,backupRefusal:error instanceof SecurityFenceBackupError};}
+    try{await operation();}catch(error){const {name,code,committed,message,rehearsal}=error as {name:string;code:string;committed:boolean;message:string;rehearsal?:{category:string;scratchRemains:boolean}};
+      return {name,code,committed,message,rehearsal,backupRefusal:error instanceof SecurityFenceBackupError};}
     throw new Error("expected a refusal");
   };
   const BACKUP_REFUSED={name:"SecurityFenceBackupError",code:"security_fence_backup_failed",committed:false,message:expect.stringMatching(/^security_fence_backup_failed: .*backup failed.*establish again/),backupRefusal:true};
@@ -964,6 +964,221 @@ describe("establishment with a pre-establishment backup (default target)",()=>{
     expect(inspect(paths)).toMatchObject({trusted:false,establishmentAllowed:false});
     expect(resume(paths)).toMatchObject({trusted:true,quarantined:true});
   });
+
+  /** The device and inode a path names now. */
+  const identityOf=(path:string)=>{const {dev,ino}=fs.lstatSync(path);return `${dev}:${ino}`;};
+  /** Each database a run prepared for writing (the WAL switch of `configureDurability`), in order, with what was true at that moment. */
+  type Prepared={live:boolean;path:string;identity:string;links:number;mode:number;directoryMode:number;fenced:boolean;earlierLeft:number};
+  type SchemaFault="transaction"|"fence-refusal"|"post-commit"|"durability"|"validation";
+  /**
+   * Watches the databases a run writes and optionally faults its schema transaction at `stage` on the
+   * rehearsal's copy or on the source only. The file identity tells them apart, not the name or the call order.
+   * `prepared` runs after each database was recorded. The faults carry a path, which no refusal may repeat.
+   */
+  function watch(paths:ReturnType<typeof resolveAppPaths>,options:{fault?:{stage:SchemaFault;on:"rehearsal"|"source";code?:string};prepared?:(entry:Prepared)=>void}={}) {
+    const live=identityOf(paths.databasePath),prepared:Prepared[]=[],{fault}=options;let injected=false;
+    const at=(stage:SchemaFault,database:Database.Database)=>fault?.stage===stage && (identityOf(database.name)===live)===(fault.on==="source");
+    const raise=(error:Error=Object.assign(new Error(`fixture fault ${paths.databasePath}`),fault?.code?{code:fault.code}:{}))=>{injected=true;return error;};
+    const migrated=(database:Database.Database)=>database.prepare("SELECT max(version) FROM schema_migrations").pluck().get()===SUPPORTED_SCHEMA_VERSION;
+    const pragma=Database.prototype.pragma,validate=validation.validateDatabase,durability=validation.assertDurability;
+    vi.spyOn(Database.prototype,"pragma").mockImplementation(function(this:Database.Database,source,pragmaOptions){
+      const result=pragma.call(this,source,pragmaOptions);
+      if(source==="journal_mode = WAL"){
+        const stat=fs.lstatSync(this.name),entry={live:identityOf(this.name)===live,path:this.name,identity:identityOf(this.name),links:stat.nlink,mode:stat.mode&0o777,
+          directoryMode:fs.lstatSync(dirname(this.name)).mode&0o777,fenced:fs.existsSync(securityFenceRoot(paths.databasePath)),
+          earlierLeft:prepared.filter(earlier=>!earlier.live && fs.existsSync(earlier.path)).length};
+        prepared.push(entry);options.prepared?.(entry);
+      }
+      // initializeSchema's finally fails AFTER the transaction committed.
+      if(source==="foreign_keys = ON" && !this.inTransaction && at("post-commit",this) && migrated(this))throw raise();
+      return result;
+    });
+    vi.spyOn(validation,"validateDatabase").mockImplementation((database,version)=>{
+      validate(database,version);
+      if(version!==SUPPORTED_SCHEMA_VERSION)return;
+      if(database.inTransaction && at("transaction",database))throw raise();
+      // Even a fence error that claims a commit speaks of the copy only.
+      if(database.inTransaction && at("fence-refusal",database))throw raise(new SecurityFenceError("security_fence_recovery_required",true));
+      if(!database.inTransaction && at("validation",database))throw raise();
+    });
+    vi.spyOn(validation,"assertDurability").mockImplementation(database=>{durability(database);if(at("durability",database) && migrated(database))throw raise();});
+    return {prepared,injected:()=>injected};
+  }
+  /** Where the rehearsal keeps its copy: beside the database, so on its volume. */
+  const scratchOf=(paths:ReturnType<typeof resolveAppPaths>)=>`${paths.databasePath}.rehearsal`;
+  /** The rehearsal wrote a private regular file of its own, outside the backup and the witness, before any witness, and nothing of it is left. */
+  function expectDisposed(copy:Prepared,paths:ReturnType<typeof resolveAppPaths>,backup:string) {
+    expect(copy).toMatchObject({path:join(scratchOf(paths),"state.sqlite3"),live:false,links:1,mode:0o600,directoryMode:0o700,fenced:false});
+    expect(copy.identity).not.toBe(identityOf(join(backup,"state.sqlite3")));
+    expect(fs.existsSync(scratchOf(paths))).toBe(false);
+  }
+  /** Every file below the data directory. */
+  const dataFiles=(paths:ReturnType<typeof resolveAppPaths>)=>fs.readdirSync(paths.dataDirectory,{recursive:true,withFileTypes:true}).filter(entry=>!entry.isDirectory()).map(entry=>join(entry.parentPath,entry.name)).sort();
+  /** The backup tree still validates and holds exactly `content`. */
+  function expectIntact(backup:string,content:ReturnType<typeof all>) {
+    expect(()=>validateBackup(backup,parseManifest(readBoundedJson(join(backup,"manifest.json"),BACKUP_LIMITS.manifestBytes,true)),true)).not.toThrow();
+    const copy=new Database(join(backup,"state.sqlite3"),{readonly:true,fileMustExist:true});
+    try{expect(all(copy)).toEqual(content);}finally{copy.close();}
+  }
+
+  it.each([["transaction",undefined,"transaction"],["fence-refusal",undefined,"transaction"],["post-commit",undefined,"transaction"],["durability",undefined,"validation"],
+    ["validation",undefined,"validation"],["transaction","ENOSPC","capacity"],["transaction","EIO","io"]] as const)
+  ("refuses a rehearsal that fails at %s (%s) as %s before any witness, with the source and the backup intact, and establishes on the next run",async(stage,code,category)=>{
+    const paths=baseline28(),calls:string[]=[],content=read(paths,all),preflight=inspect(paths).preflight;
+    const before=untouched(paths),files=dataFiles(paths);
+    expect(before.security).toBe("missing");
+    const begin=vi.spyOn(SecurityFence,"beginMaintenance"),receipt=vi.spyOn(SecurityFence,"maintenanceReceipt");
+    const run=watch(paths,{fault:{stage,on:"rehearsal",code}});
+    const refused=await refusal(()=>establishSqliteSecurityFence(paths,{action:"establish",expect:preflight},HANDOFF,controllerBackup(paths,calls)));
+    expect(run.injected()).toBe(true);
+    expect(begin).not.toHaveBeenCalled();expect(receipt).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+    // Nothing of the installation committed, even when the copy's own transaction did.
+    expect(refused).toMatchObject({name:"SecurityFenceRehearsalError",code:"security_fence_rehearsal_failed",committed:false,backupRefusal:false,rehearsal:{category,scratchRemains:false}});
+    expect(refused.message).not.toContain("fixture fault");expect(refused.message).not.toContain(paths.dataDirectory);
+    expect(run.prepared.map(entry=>entry.live)).toEqual([false]);
+    expectDisposed(run.prepared[0]!,paths,calls[0]!);
+    expect(untouched(paths)).toEqual(before);
+    expect(dataFiles(paths)).toEqual(files);
+    expect(read(paths,all)).toEqual(content);
+    expect(calls).toHaveLength(1);expectIntact(calls[0]!,content);
+    // The operator's preflight still stands, so the same command establishes once the cause is gone.
+    expect(inspect(paths)).toMatchObject({trusted:false,establishmentAllowed:true,preflight});
+    expect(await establishSqliteSecurityFence(paths,{action:"establish",expect:preflight},HANDOFF,controllerBackup(paths,calls))).toMatchObject({trusted:true,changed:true,quarantined:false,backup:calls[1]});
+    expect(witnessState(paths)).toBe("confirmed");
+    expect(read(paths,db=>db.prepare("SELECT status FROM principal_credentials WHERE id='historical-credential'").pluck().get())).toBe("active");
+  },30_000);
+
+  it("rehearses once on a disposable copy, which is gone before the pending witness, and leaves the source as it was until then",async()=>{
+    const paths=genuine40(),calls:string[]=[],content=read(paths,all),before=untouched(paths);
+    const run=watch(paths),begin=SecurityFence.beginMaintenance;let atWitness:unknown;
+    vi.spyOn(SecurityFence,"beginMaintenance").mockImplementation((...args)=>{atWitness={state:untouched(paths),prepared:run.prepared.length};begin(...args);});
+    const result=await establish(paths,controllerBackup(paths,calls));vi.restoreAllMocks();
+    expect(result).toMatchObject({trusted:true,changed:true,backup:calls[0]});
+    expect(atWitness).toEqual({state:before,prepared:1});
+    expect(run.prepared.map(({live,fenced,earlierLeft})=>({live,fenced,earlierLeft}))).toEqual([{live:false,fenced:false,earlierLeft:0},{live:true,fenced:true,earlierLeft:0}]);
+    expectDisposed(run.prepared[0]!,paths,calls[0]!);
+    expect(calls).toHaveLength(1);expectIntact(calls[0]!,content);
+  },30_000);
+
+  it.each([["transaction",false],["post-commit",true],["durability",true],["validation",true]] as const)
+  ("still reports a source fault at %s after a successful rehearsal as pending with committed=%s, and needs resume",async(stage,committed)=>{
+    const paths=baseline28(),calls:string[]=[],content=read(paths,all),run=watch(paths,{fault:{stage,on:"source"}});
+    expect(await refusal(()=>establish(paths,controllerBackup(paths,calls)))).toMatchObject({name:"SecurityFenceError",code:"security_fence_pending",committed});
+    expect(run.injected()).toBe(true);vi.restoreAllMocks();
+    expect(run.prepared.map(entry=>entry.live)).toEqual([false,true]);
+    expectDisposed(run.prepared[0]!,paths,calls[0]!);
+    expect(read(paths,db=>inspectSchema(db).version)).toBe(committed?SUPPORTED_SCHEMA_VERSION:28);
+    if(!committed)expect(read(paths,all)).toEqual(content);
+    expectIntact(calls[0]!,content);
+    expect(witnessState(paths)).toBe("pending");
+    expect(inspect(paths)).toMatchObject({trusted:false,establishmentAllowed:false});
+    expect(resume(paths)).toMatchObject({trusted:true,quarantined:true});
+  },30_000);
+
+  it("refuses as preflight changed a raw change to the source made during the rehearsal, with nothing written",async()=>{
+    const paths=baseline28(),calls:string[]=[];let changed:ReturnType<typeof untouched>|undefined;
+    const run=watch(paths,{prepared:entry=>{
+      if(entry.live||changed)return;
+      const bytes=readFileSync(paths.databasePath);bytes.writeUInt32BE((bytes.readUInt32BE(24)+7)>>>0,24);writeFileSync(paths.databasePath,bytes);
+      changed=untouched(paths);
+    }});
+    const refused=await refusal(()=>establish(paths,controllerBackup(paths,calls)));vi.restoreAllMocks();
+    expect(changed).toBeDefined();
+    expect(refused).toMatchObject({name:"SecurityFenceError",code:"security_fence_preflight_changed",committed:false});
+    expect(untouched(paths)).toEqual(changed);expect(changed?.security).toBe("missing");
+    expect(run.prepared.map(entry=>entry.live)).toEqual([false]);
+    expectDisposed(run.prepared[0]!,paths,calls[0]!);
+    expect(await establish(paths,controllerBackup(paths))).toMatchObject({trusted:true,changed:true});
+  },30_000);
+
+  it.each([["before the copy",0],["after a passed rehearsal",1]] as const)("refuses as capacity when the volume of the database has too little free space %s, with nothing written",async(_name,copies)=>{
+    const paths=baseline28(),calls:string[]=[],before=untouched(paths),preflight=inspect(paths).preflight,run=watch(paths);
+    const begin=vi.spyOn(SecurityFence,"beginMaintenance"),statfs=fs.statfsSync;let full=0;
+    // Full once that many copies were prepared and removed again.
+    vi.spyOn(fs,"statfsSync").mockImplementation(((path:fs.PathLike)=>{
+      const free=statfs(path);
+      if(run.prepared.length!==copies || fs.existsSync(join(scratchOf(paths),"state.sqlite3")))return free;
+      full++;return Object.assign(free,{bavail:0});
+    }) as typeof fs.statfsSync);
+    const refused=await refusal(()=>establish(paths,controllerBackup(paths,calls)));
+    expect(full).toBeGreaterThan(0);expect(begin).not.toHaveBeenCalled();vi.restoreAllMocks();
+    expect(refused).toMatchObject({code:"security_fence_rehearsal_failed",committed:false,rehearsal:{category:"capacity",scratchRemains:false}});
+    expect(run.prepared.map(entry=>entry.live)).toEqual(Array.from({length:copies},()=>false));
+    expect(fs.existsSync(scratchOf(paths))).toBe(false);
+    expect(untouched(paths)).toEqual(before);expect(inspect(paths)).toMatchObject({establishmentAllowed:true,preflight});
+    expect(calls).toHaveLength(1);expect(fs.existsSync(join(calls[0]!,"state.sqlite3"))).toBe(true);
+  },30_000);
+
+  it.each([["a passed rehearsal",undefined,"cleanup"],["a failed rehearsal","transaction","transaction"]] as const)
+  ("reports a copy that cannot be removed after %s, writes nothing to the source, and removes it on the next run",async(_name,stage,category)=>{
+    const paths=baseline28(),calls:string[]=[],before=untouched(paths),run=watch(paths,stage?{fault:{stage,on:"rehearsal"}}:{});
+    const begin=vi.spyOn(SecurityFence,"beginMaintenance"),{unlinkSync:unlink,rmSync:remove,rmdirSync:removeDirectory}=fs;let refusals=0;
+    const guard=(path:fs.PathLike)=>{if(run.prepared.length>0 && String(path).startsWith(scratchOf(paths))){refusals++;throw Object.assign(new Error(`fixture fault ${String(path)}`),{code:"EACCES"});}};
+    vi.spyOn(fs,"unlinkSync").mockImplementation(path=>{guard(path);unlink(path);});
+    vi.spyOn(fs,"rmSync").mockImplementation((path,options)=>{guard(path);remove(path,options);});
+    vi.spyOn(fs,"rmdirSync").mockImplementation(path=>{guard(path);removeDirectory(path);});
+    const refused=await refusal(()=>establish(paths,controllerBackup(paths,calls)));
+    expect(refusals).toBeGreaterThan(0);expect(begin).not.toHaveBeenCalled();vi.restoreAllMocks();
+    expect(refused).toMatchObject({code:"security_fence_rehearsal_failed",committed:false,rehearsal:{category,scratchRemains:true}});
+    expect(refused.message).not.toContain("fixture fault");
+    expect(fs.existsSync(join(scratchOf(paths),"state.sqlite3"))).toBe(true);
+    expect(untouched(paths)).toEqual(before);
+    // The remaining copy is what a crash during the rehearsal leaves: the next run removes it itself.
+    expect(await establish(paths,controllerBackup(paths,calls))).toMatchObject({trusted:true,changed:true});
+    expect(fs.existsSync(scratchOf(paths))).toBe(false);
+  },30_000);
+
+  it("refuses a rehearsal directory it did not leave as storage, removes nothing in it, and establishes once the operator has",async()=>{
+    const paths=baseline28(),root=scratchOf(paths),before=untouched(paths),preflight=inspect(paths).preflight;
+    const outside=mkdtempSync(join(tmpdir(),"security-establish-outside-"));roots.push(outside);
+    const kept=join(outside,"state.sqlite3"),file=join(root,"state.sqlite3");
+    const write=(path:string,mode=0o600)=>{writeFileSync(path,"operator file",{mode});chmodSync(path,mode);};
+    const variants:Array<[string,()=>void,string]>=[
+      ["an unknown name beside a copy",()=>{mkdirSync(root,{mode:0o700});write(file);write(join(root,"notes.txt"));},file],
+      ["a symlink in place of the copy",()=>{mkdirSync(root,{mode:0o700});symlinkSync(kept,file);},file],
+      ["a hard link in place of the copy",()=>{mkdirSync(root,{mode:0o700});linkSync(kept,file);},file],
+      ["a copy others can read",()=>{mkdirSync(root,{mode:0o700});write(file,0o644);},file],
+      ["a symlink in place of the directory",()=>{symlinkSync(outside,root);},root],
+    ];
+    write(kept);
+    for(const [name,plant,planted] of variants){
+      plant();
+      const {ino,mode}=fs.lstatSync(planted),entries=fs.readdirSync(root).sort(),run=watch(paths);
+      const refused=await refusal(()=>establish(paths,controllerBackup(paths)));vi.restoreAllMocks();
+      expect(refused,name).toMatchObject({code:"security_fence_rehearsal_failed",committed:false,rehearsal:{category:"storage"}});
+      expect(run.prepared,name).toEqual([]);
+      expect(fs.lstatSync(planted),name).toMatchObject({ino,mode});
+      expect(fs.readdirSync(root).sort(),name).toEqual(entries);
+      expect(readFileSync(kept,"utf8"),name).toBe("operator file");
+      expect(untouched(paths),name).toEqual(before);
+      expect(inspect(paths),name).toMatchObject({establishmentAllowed:true,preflight});
+      // The operator removes it; rmSync does not follow the links.
+      rmSync(root,{recursive:true});
+    }
+    expect(readFileSync(kept,"utf8")).toBe("operator file");
+    expect(await establish(paths,controllerBackup(paths))).toMatchObject({trusted:true,changed:true});
+  },30_000);
+
+  it("rehearses nothing for an establishment without a backup, a trusted no-op or a resume",async()=>{
+    const paths=baseline28();
+    const written=async(operation:()=>unknown)=>{
+      const run=watch(paths);
+      try{const result=await operation();return {result,live:run.prepared.map(entry=>entry.live)};}finally{vi.restoreAllMocks();}
+    };
+    const files=()=>fs.readdirSync(join(paths.dataDirectory,"..")).sort();
+    const beside=files();
+    expect(await written(()=>maintainSecurityFence(paths,{action:"establish",expect:inspect(paths).preflight}))).toMatchObject({result:{trusted:true,changed:true},live:[true]});
+    const bytes=sha(paths.databasePath),witnessBytes=readFileSync(witness(paths.databasePath)),backup=vi.fn<MaintenanceBackup>(async()=>{throw new Error("not called");});
+    expect(await written(()=>establish(paths,backup))).toMatchObject({result:{trusted:true,changed:false,backup:null},live:[]});
+    expect(backup).not.toHaveBeenCalled();
+    expect(sha(paths.databasePath)).toBe(bytes);expect(readFileSync(witness(paths.databasePath))).toEqual(witnessBytes);
+    rmSync(witness(paths.databasePath));
+    expect(await written(()=>resume(paths))).toMatchObject({result:{trusted:true,quarantined:true},live:[true]});
+    // One quarantine, and no backup or copy beside the data directory.
+    expect(read(paths,db=>db.prepare("SELECT count(*) FROM controller_audit_events WHERE event_type='authentication.security_quarantined'").pluck().get())).toBe(1);
+    expect(files()).toEqual(beside);
+  },30_000);
 
   it("takes no backup for the trusted no-op, and accepts no backup for inspect or resume",async()=>{
     const f=fixture();f.store.close();

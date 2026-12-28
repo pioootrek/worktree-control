@@ -163,6 +163,33 @@ describe("the maintenance commands through the CLI entry", () => {
     expect(upgrade).toMatchObject({ state: "upgrade_needed", schemaVersion: 63, target: 63, marker: "pending" });
   }, CALL);
 
+  it("refuses an establishment whose rehearsal fails with its own code and no witness, and establishes with the same steps after the repair", async () => {
+    const { root, paths } = preFence(), backups = join(root, "backups");
+    const edit = (sql: string) => { const database = unmanagedFixtureDatabase(paths.databasePath); try { database.exec(sql); } finally { database.close(); } };
+    // Valid at schema 40, refused by the schema steps: a worker credential of an agent.
+    edit(`INSERT INTO remote_principals(id,kind,status) VALUES('unmigratable-agent','agent','active');
+      INSERT INTO principal_credentials(id,principal_id,kind,label,token_prefix,verifier_hash,status,created_at)
+      VALUES('unmigratable-credential','unmigratable-agent','worker_token','fixture','fixture','${HASH}','active','2026-11-01T00:00:00.000Z')`);
+    const inspect = async () => JSON.parse((await cli(root, ["auth", "fence", "inspect", ...dirs(paths)])).stdout) as { preflight: string };
+    const status = await inspect(), database = sha(paths.databasePath);
+    const failed = await cli(root, ["auth", "fence", "establish", "--expect", status.preflight, "--backup-dir", backups, ...dirs(paths)]);
+    expect(failed.code).toBe(1);
+    expect(failed.stdout).toBe("");
+    for (const secret of [root, "unmigratable", "application invariant"]) expect(failed.stderr, secret).not.toContain(secret);
+    expect(sha(paths.databasePath)).toBe(database);
+    expect(existsSync(witness(paths))).toBe(false);
+    expect(existsSync(`${paths.databasePath}.rehearsal`)).toBe(false);
+    const taken = readdirSync(backups);
+    expect(taken).toEqual([expect.stringMatching(/^pre-establishment-v40-[0-9a-f-]{36}$/)]);
+    expect(body(failed)).toEqual({ code: "security_fence_rehearsal_failed", error: expect.any(String), rehearsal: { category: "transaction", guidance: expect.any(String), backup: taken[0] } });
+    // Inspect still asks for establishment, with the preflight the operator already had.
+    expect(await inspect()).toMatchObject({ code: "security_fence_establishment_required", establishmentAllowed: true, schemaVersion: 40, nextStep: "auth fence establish", preflight: status.preflight });
+    edit("UPDATE principal_credentials SET kind='agent_token' WHERE id='unmigratable-credential'");
+    const established = await cli(root, ["auth", "fence", "establish", "--expect", (await inspect()).preflight, "--backup-dir", backups, ...dirs(paths)]);
+    expect(established.code, established.stderr).toBe(0);
+    expect(JSON.parse(established.stdout)).toMatchObject({ trusted: true, changed: true, schemaVersion: 63, nextStep: "upgrade inspect" });
+  }, CALL);
+
   it("returns at once on a trusted schema-49 fence: establish and resume point straight to upgrade inspect", async () => {
     const { root, paths } = fenced49();
     const status = JSON.parse((await cli(root, ["auth", "fence", "inspect", ...dirs(paths)])).stdout) as { preflight: string };
