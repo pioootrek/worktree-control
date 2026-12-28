@@ -52,7 +52,7 @@ async function fixture(mode: "open" | "token" | "better-auth" | "legacy",
   const db = ownedFixtureDatabase(store), installation = token("wsi"), agent = token("wts");
   const ids = await admission.run(() => {
     const policy = store.getAuthenticationPolicy();
-    store.saveAuthenticationPolicy({ ...policy, mode, token: { id: installation.slice(4, 40), prefix: installation.slice(0, 40), verifierHash: hash(installation), createdAt: iso(NOW) } }, "fixture", "fixture");
+    store.saveAuthenticationPolicy({ ...policy, mode: mode === "legacy" ? "token" : mode, token: { id: installation.slice(4, 40), prefix: installation.slice(0, 40), verifierHash: hash(installation), createdAt: iso(NOW) } }, "fixture", "fixture");
     store.savePrincipal({ id: "agent", kind: "agent", status: "active" }, "fixture");
     storedCredentials(store).saveCredential({ id: agent.slice(4, 40), principalId: "agent", kind: "agent_token", label: "fixture", tokenPrefix: agent.slice(0, 40), verifierHash: hash(agent), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
     for (const id of ["project-a", "project-b"]) store.saveKnowledgeProject({ id, name: id, status: "active", revision: 1, createdAt: iso(NOW), updatedAt: iso(NOW) }, "fixture");

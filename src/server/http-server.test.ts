@@ -139,7 +139,18 @@ describe("controller access boundary", () => {
     expect((await fetch(`${f.base}/missing.js`)).status).toBe(404);
     expect((await fetch(`${f.base}/%`)).status).toBe(400);
     expect((await fetch(f.base, { method: "POST" })).status).toBe(405);
-    expect(await (await fetch(`${f.base}/api/auth/status`)).json()).toEqual({ mode: "legacy", loginAvailable: false });
+  });
+
+  it("names its start mode to the browser, and refuses the status read without a supported one", async () => {
+    const status = async (authentication?: { mode(): string }) => {
+      const response = await fetch(`${(await fixture({ authentication })).base}/api/auth/status`);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      return [response.status, await response.json()];
+    };
+    for (const mode of ["open", "token", "better-auth"]) expect(await status({ mode: () => mode })).toEqual([200, { mode, loginAvailable: false }]);
+    const refused = [503, { code: "auth_mode_unavailable" }];
+    expect(await status()).toEqual(refused);
+    for (const mode of ["legacy", "unknown", "Token", "", undefined]) expect(await status({ mode: () => mode as string }), String(mode)).toEqual(refused);
   });
 
   it("has no MCP address: with a provider cookie or without one it is a file nobody has", async () => {

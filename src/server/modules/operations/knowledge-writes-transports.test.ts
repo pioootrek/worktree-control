@@ -29,7 +29,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { createOperationsHttp, OPERATIONS_HTTP_LIMITS, type OperationsHttpRuntime } from "@/server/transports/operations-http";
 import { createOperationsMcp, OPERATIONS_MCP_REQUEST_ENVELOPE_BYTES, withoutIdempotencyArgument } from "@/server/transports/operations-mcp";
 import type { OperationRetention } from "@/server/bootstrap/operation-retention";
-import { answer, knowledgeFixture, type GrantRows, type KnowledgeFixture, type StoredMode } from "./knowledge-writes-fixture";
+import { answer, knowledgeFixture, type GrantRows, type KnowledgeFixture, type ActiveMode } from "./knowledge-writes-fixture";
 import { EXPECTED_KNOWLEDGE_ATTACHMENT_WRITES, EXPECTED_KNOWLEDGE_CONTENT_WRITES, EXPECTED_KNOWLEDGE_TOOLS } from "./knowledge-expectations-fixture";
 import { NOW, presentedBearer } from "./adapters/credential-verifier-fixture";
 import type { IdempotencyStore, MutationReleaseResult } from "./runner";
@@ -67,7 +67,7 @@ type Listener = "api" | "unix" | "worker";
 
 const pause = () => { let done!: () => void; const promise = new Promise<void>(resolve => { done = resolve; }); return { promise, done }; };
 
-async function transports(mode: StoredMode, setup: { humans?: boolean; mcpDeadlineMs?: number } = {}) {
+async function transports(mode: ActiveMode, setup: { humans?: boolean; mcpDeadlineMs?: number } = {}) {
   const f = await knowledgeFixture(mode, { humans: setup.humans, grants }); fixtures.push(f);
   // `respond` sees every server-side response before its adapter handles the request.
   // `returning` runs after a mutation release has returned, before the adapter sees its result: outside admission.

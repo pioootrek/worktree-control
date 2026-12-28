@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 
+import { authenticationModes } from "@/shared/contracts/operations";
 import { validateAuthenticationPolicy } from "./policy-validation";
 import type {
   AuthenticationMode,
@@ -29,9 +30,8 @@ export interface IssuedInstallationToken {
 }
 
 const TOKEN_PREFIX = "wsi";
-const MODES = new Set<AuthenticationMode>(["legacy", "open", "token", "better-auth"]);
 /** Modes whose enforcement exists in every transport. Selecting any other mode is refused. */
-const ENFORCED_MODES: ReadonlySet<AuthenticationMode> = new Set(["legacy", "token", "open", "better-auth"]);
+const ENFORCED_MODES: ReadonlySet<AuthenticationMode> = new Set(authenticationModes);
 
 /** Bound once by the controller-owned provider lifetime, never by a transport request. */
 export interface AccountModeAuthority {
@@ -45,6 +45,8 @@ function hashToken(token: string): Buffer {
 
 export class AuthenticationService {
   private readonly bootMode: AuthenticationMode;
+  /** The marker as last read or cleared here: account preparation runs outside the admission a policy read needs. */
+  private tokenGenerationRequired: boolean;
   private accountMode?: AccountModeAuthority;
   constructor(
     private readonly store: AuthenticationStore,
@@ -54,7 +56,9 @@ export class AuthenticationService {
     private readonly enforcedModes: ReadonlySet<AuthenticationMode> = ENFORCED_MODES,
     private readonly context: "controller" | "offline" = "controller",
   ) {
-    this.bootMode = this.readPolicy().mode;
+    const policy = this.readPolicy();
+    this.bootMode = policy.mode;
+    this.tokenGenerationRequired = policy.requiresTokenGeneration === true;
   }
 
   status(): AuthenticationStatus {
@@ -71,12 +75,15 @@ export class AuthenticationService {
   }
 
   async prepareAccountMode(): Promise<void> {
+    if (this.tokenGenerationRequired) throw this.tokenMissing();
     if (!this.accountMode) throw new AuthenticationError("auth_provider_unavailable", "Account authentication is unavailable.");
     await this.accountMode.prepare();
   }
 
   generateToken(actor: string): IssuedInstallationToken {
     const policy = this.readPolicy();
+    // A converted installation gets its token from the operator's offline command, never from a starting controller.
+    if (policy.requiresTokenGeneration && this.context !== "offline") throw this.tokenMissing();
     if (policy.token) {
       throw new AuthenticationError("installation_token_exists", "Token instalacji już istnieje. Użyj auth token rotate, aby go wymienić.");
     }
@@ -94,7 +101,7 @@ export class AuthenticationService {
   /** Selects next-start mode only. A running controller keeps its immutable boot mode. */
   setMode(value: string, actor: string): AuthenticationStatus {
     const mode = value as AuthenticationMode;
-    if (!MODES.has(mode) || mode === "legacy") {
+    if (!authenticationModes.includes(mode)) {
       throw new AuthenticationError("invalid_request", "Dostępne tryby: open, token, better-auth.");
     }
     const policy = this.readPolicy();
@@ -125,10 +132,17 @@ export class AuthenticationService {
       restartRequired: activeMode !== null && activeMode !== policy.mode,
       token: policy.token ? { id: policy.token.id, prefix: policy.token.prefix, createdAt: policy.token.createdAt } : null,
       generation: policy.generation,
+      ...(policy.requiresTokenGeneration ? { requiresTokenGeneration: true as const } : {}),
     };
   }
 
+  private tokenMissing(): AuthenticationError {
+    return new AuthenticationError("installation_token_missing", "Tryb token wymaga tokena instalacji. Użyj auth token generate.");
+  }
+
   private requireSelectable(mode: AuthenticationMode, policy: AuthenticationPolicy): void {
+    // Before any mode is considered: choosing another one must not bypass the token a converted installation needs.
+    if (policy.requiresTokenGeneration) throw this.tokenMissing();
     if (mode === "better-auth") {
       if (!this.accountMode) throw new AuthenticationError("auth_provider_unavailable", "Account authentication is unavailable.");
       this.accountMode.assertReady();
@@ -136,9 +150,7 @@ export class AuthenticationService {
     if (!this.enforcedModes.has(mode)) {
       throw new AuthenticationError("auth_mode_unavailable", `Tryb ${mode} nie jest jeszcze egzekwowany przez ten kontroler.`);
     }
-    if (mode === "token" && !policy.token) {
-      throw new AuthenticationError("installation_token_missing", "Tryb token wymaga tokena instalacji. Użyj auth token generate.");
-    }
+    if (mode === "token" && !policy.token) throw this.tokenMissing();
   }
 
   private issue(policy: AuthenticationPolicy, event: string, actor: string): IssuedInstallationToken {
@@ -152,9 +164,11 @@ export class AuthenticationService {
       verifierHash: hashToken(token).toString("hex"),
       createdAt: this.clock(),
     };
-    const next = { ...policy, token: record, generation: policy.generation + 1 };
+    // Written out, so that the token and the end of `requiresTokenGeneration` are one save.
+    const next: AuthenticationPolicy = { mode: policy.mode, token: record, generation: policy.generation + 1 };
     validateAuthenticationPolicy(next);
     this.store.saveAuthenticationPolicy(next, event, actor);
+    this.tokenGenerationRequired = false;
     return { status: this.publicStatus(next), token };
   }
 }

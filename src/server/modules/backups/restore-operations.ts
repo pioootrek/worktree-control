@@ -6,6 +6,7 @@ import { ownerKey, ownsRecord, type BackupOwner } from "./backup-owner";
 import { BackupError, type BackupPolicy } from "./policy";
 import { readRecord, recordHash, writeRecord } from "./records";
 import type { BackupCopyDto } from "@/shared/contracts/backup-results";
+import { authenticationModes } from "@/shared/contracts/operations";
 import { RESTORE_CONFIRMATION } from "@/shared/contracts/backup-operations";
 import { acknowledgeVerifiedControllerRestoreRequest, executeControllerRestoreRequest, findControllerRestoreRequest, finishControllerRestoreRequest, interruptUnpreparedRestoreRequests, requestControllerRestore, RestoreRequestError, type RestoreRequestPolicy } from "@/server/restore-requests";
 import { FINISHED_RESTORE_HANDOFF_STATES, getOwnedRestoreStatus, restoreHandoffSchema, type ControllerBackupManifest, type RestoreActor, type RestoreHandoff } from "@/server/infrastructure/sqlite";
@@ -160,7 +161,7 @@ export class RestoreOperations {
   async accept({ owner, backupId, key }: RestoreRequest, commit: () => Promise<void>, signal?: AbortSignal): Promise<RestoreStatus> {
     return this.exclusive(async () => {
       const executionMode = this.deps.executionMode();
-      if (executionMode === "legacy") throw new BackupError("backup_forbidden", 403);
+      if (!authenticationModes.includes(executionMode)) throw new BackupError("backup_forbidden", 403);
       const previous = readRecord(handoffPath(this.database), handoffSchema);
       if (previous?.state === "failed" || previous?.state === "interrupted") finishControllerRestoreRequest(this.database, previous.actor, previous.operationId, previous.state);
       const actor: RestoreActor = { actorId: ownerKey(owner), backupId, idempotencyKey: key };

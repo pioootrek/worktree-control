@@ -12,6 +12,7 @@ export {
   type AuthenticationCommand,
 } from "./authentication-commands";
 export { INSTALLATION_PRINCIPAL_ID } from "./contracts";
+export { validateAuthenticationPolicy } from "./policy-validation";
 export type {
   AuthenticationMode,
   AuthenticationPolicy,

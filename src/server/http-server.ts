@@ -1,5 +1,7 @@
 import { authenticationJson, hasProviderCookie, type AuthenticationHttp } from "./transports/authentication-http";
 import { createHttpServerCloser } from "./http-server-lifecycle";
+import type { BrowserAuthenticationStatus } from "@/shared/contracts/authentication";
+import { authenticationModes } from "@/shared/contracts/operations";
 import { UNKNOWN_API_PATH } from "@/shared/contracts/unknown-api-path";
 import { CONTROLLER_TOKEN_HEADER, LEGACY_CONTROLLER_TOKEN_HEADER } from "@/shared/controller-token";
 import { createOperationsHttp, type OperationsHttpRuntime } from "./transports/operations-http";
@@ -55,7 +57,7 @@ function hasValidOrigin(request: IncomingMessage, publicOrigin?: string): boolea
 
 export function createControllerServer(options: {
   webRoot: string;
-  /** The controller's start mode; without it the listener names itself `legacy`. */
+  /** The controller's start mode. Without a supported one the browser's status read is refused; no mode is assumed. */
   authentication?: { mode(): string };
   publicOrigin?: string;
   /** Prepared by the controller-owned provider lifetime before account-mode listeners open. */
@@ -80,7 +82,9 @@ export function createControllerServer(options: {
       }
       if (api && options.browserAuthentication && await options.browserAuthentication.handle(request, response)) return;
       if (request.url === "/api/auth/status" && request.method === "GET") {
-        authenticationJson(response, 200, { mode: options.authentication?.mode() ?? "legacy", loginAvailable: false }); return;
+        const active = options.authentication?.mode(), mode = authenticationModes.find(known => known === active);
+        if (!mode) { authenticationJson(response, 503, { code: "auth_mode_unavailable" }); return; }
+        authenticationJson(response, 200, { mode, loginAvailable: false } satisfies BrowserAuthenticationStatus); return;
       }
       if ((api && hasProviderCookie(request)) || (request.url ?? "").startsWith("/api/auth")) {
         authenticationJson(response, 401, { code: "invalid_credential" }); return;

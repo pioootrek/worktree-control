@@ -11,9 +11,9 @@ export interface CoordinationActivationStore {
  * D1c-1 startup activation, once per database-owner lifetime (every start and
  * every handoff reopen): inside one core admission on the sole store, durably
  * deletes every coordination session the controller's **activated** mode
- * cannot use (another mode, installation or policy generation; every session
- * for `legacy`), and every session expired and close receipt elapsed at the
- * time `now` answers once inside that admission. The caller passes
+ * cannot use (another mode, installation or policy generation), and every
+ * session expired and close receipt elapsed at the time `now` answers once
+ * inside that admission. An unsupported mode is refused. The caller passes
  * `AuthenticationService.mode()`, the boot mode, never a pending selection: a
  * stored mode choice changes nothing until the next start activates it.
  * Deleted rows never return, so a change A→B→A, or a clock set back after the

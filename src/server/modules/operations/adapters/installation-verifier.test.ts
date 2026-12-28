@@ -18,7 +18,7 @@ describe("installation verifier through the real boundary and composite", () => 
     expect(failure(() => w.mint(token("wsi")))).toBe(INVALID);
   });
 
-  it.each(["token", "open", "better-auth", "legacy"] as const)("active token mode ignores stored selection %s at mint and revalidation", mode => {
+  it.each(["token", "open", "better-auth"] as const)("active token mode ignores stored selection %s at mint and revalidation", mode => {
     const w = installationWorld(), context = w.mint(), baseline = context.revalidate();
     const identity = w.installation.verify("installation_token", w.secret)!.identity;
     w.policy.mode = mode;
@@ -93,7 +93,7 @@ describe("installation verifier through the real boundary and composite", () => 
     expect(w.anonymous().revalidate().actor.kind).toBe("installation");
   });
 
-  it.each(["open", "token", "better-auth", "legacy"] as const)("active open mode ignores stored selection %s at mint and revalidation", mode => {
+  it.each(["open", "token", "better-auth"] as const)("active open mode ignores stored selection %s at mint and revalidation", mode => {
     const w = installationWorld(); w.policy.mode = "open";
     const context = w.anonymous(), baseline = context.revalidate();
     const identity = w.openInstallation.verify("anonymous_installation", null)!.identity;
@@ -103,7 +103,7 @@ describe("installation verifier through the real boundary and composite", () => 
     expect(w.openInstallation.current(identity)!.identity).toEqual(identity);
   });
 
-  it.each(["open", "token", "better-auth", "legacy"] as const)("active better-auth refuses both installation paths with stored selection %s", mode => {
+  it.each(["open", "token", "better-auth"] as const)("active better-auth refuses both installation paths with stored selection %s", mode => {
     const w = installationWorld(); w.policy.mode = mode;
     const verifier = new InstallationVerifier({ mode: "better-auth", reader: { getAuthenticationPolicy: () => w.policy } });
     const tokenIdentity = w.installation.verify("installation_token", w.secret)!.identity;
@@ -114,7 +114,7 @@ describe("installation verifier through the real boundary and composite", () => 
     expect(verifier.current(anonymousIdentity)).toBeNull();
   });
 
-  it.each(["open", "token", "better-auth", "legacy"] as const)("refuses paths outside the active mode with stored selection %s", mode => {
+  it.each(["open", "token", "better-auth"] as const)("refuses paths outside the active mode with stored selection %s", mode => {
     const w = installationWorld(); w.policy.mode = mode;
     const tokenIdentity = w.installation.verify("installation_token", w.secret)!.identity;
     const anonymousIdentity = w.openInstallation.verify("anonymous_installation", null)!.identity;
@@ -128,7 +128,10 @@ describe("installation verifier through the real boundary and composite", () => 
     ["throw", () => { throw new Error("policy failed"); }],
     ["promise", policy => Promise.resolve(policy)], ["rejection", () => Promise.reject(new Error("policy failed"))],
     ["thenable", policy => ({ ...policy, then: () => undefined })], ["null", () => null], ["empty", () => ({})],
-    ["unknown mode", policy => ({ ...policy, mode: "future" })],
+    ["unknown mode", policy => ({ ...policy, mode: "future" })], ["retired mode", policy => ({ ...policy, mode: "legacy" })],
+    ["pending token generation", policy => ({ ...policy, token: null, requiresTokenGeneration: true })],
+    ["pending token generation beside a token", policy => ({ ...policy, requiresTokenGeneration: true })],
+    ["malformed token generation marker", policy => ({ ...policy, requiresTokenGeneration: false })],
     ["unsafe generation", policy => ({ ...policy, generation: Number.MAX_SAFE_INTEGER + 1 })],
     ["negative generation", policy => ({ ...policy, generation: -1 })],
     ["fractional generation", policy => ({ ...policy, generation: 1.5 })],
