@@ -6,7 +6,7 @@ import { requestCommit, storedAttempt, storedRequest, type FixtureRequests, type
 import { openView, selectLanguage, shellNotice } from "./shell-actions";
 import { systemRefusal } from "./system-fixture";
 import { accessibilityFaults } from "./view-checks";
-import { storedWorker } from "./worker-fixture";
+import { contact, storedWorker } from "./worker-fixture";
 import { ago, button, en, fill, guide, hide, KEY, mountAdministrator, mountInstallation, openWorkers, OTHER, PROJECT, reached, row, save, signIn, view } from "./workers-support";
 import type { RequestState } from "../../src/features/workers/request-model";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
@@ -46,6 +46,23 @@ function onceCancelled(requests: FixtureRequests, outcome: Outcome) {
     requests.override = null;
     return outcome;
   };
+}
+/** Holds back every answer from now on; the result lets them all through and ends that. */
+function held(requests: FixtureRequests) {
+  const waiting: Array<() => void> = [];
+  requests.override = () => new Promise<Outcome>(resolve => { waiting.push(() => resolve(null)); });
+  return () => { requests.override = null; for (const answer of waiting.splice(0)) answer(); };
+}
+/** Notes from now on whether a success comes onto the page, however briefly; the result tells. */
+async function watchSuccess(page: Page) {
+  await page.evaluate(() => {
+    const record = window as unknown as { successSeen: boolean };
+    const look = () => { record.successSeen ||= document.querySelector("[data-worker-success]") !== null; };
+    record.successSeen = false;
+    look();
+    new MutationObserver(look).observe(document.body, { childList: true, subtree: true });
+  });
+  return () => page.evaluate(() => (window as unknown as { successSeen: boolean }).successSeen);
 }
 const change = (requests: FixtureRequests, requestId: string, to: Partial<StoredRequest>) => Object.assign(requests.stored.find(request => request.requestId === requestId)!, to);
 const RUNNING = { phase: "assigned", attempt: storedAttempt("running") } as const satisfies Partial<StoredRequest>;
@@ -507,6 +524,77 @@ export function remoteRequestSuite() {
     await expect.poll(() => searches(requestHistory).slice(asked)).toContainEqual({ projectId: PROJECT, workerId: "rack", succeeded: true });
     await quiet(page);
     await expect(success(page)).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
+
+  test("a worker registered anew while its setup page is open is not shown its earlier success again, however late the answer comes", async ({ page }) => {
+    const { errors, requestHistory, workers } = await mountInstallation(page, state => { state.stored = [RACK(PROJECT)]; });
+    requestHistory.stored = [storedRequest("ran", PROJECT, PASSED)];
+    await openWorkers(page);
+    await row(page, "rack").locator("[data-worker-setup]").click();
+    await expect(success(page)).toHaveAttribute("data-worker-success", "ran");
+    await quiet(page);
+
+    // As long as nothing changed, the last answer stays while the next one is on its way.
+    const first = searches(requestHistory).length;
+    let release = held(requestHistory);
+    await comeBack(page);
+    await expect.poll(() => searches(requestHistory).length).toBe(first + 1);
+    await quiet(page);
+    await expect(success(page)).toBeVisible();
+    release();
+    await quiet(page);
+    await expect(success(page)).toBeVisible();
+    expect(searches(requestHistory)).toHaveLength(first + 1);
+
+    Object.assign(workers.stored[0]!, { generation: 2, lastContactAt: null });
+    await comeBack(page);
+    await expect(reached(page)).toHaveAttribute("data-worker-contact", "waiting");
+    await expect(success(page)).toHaveCount(0);
+    const seen = await watchSuccess(page);
+    release = held(requestHistory);
+    contact(workers, "rack");
+    // The page asks often while it waits for this contact, and then once for a success.
+    await expect(reached(page)).toHaveAttribute("data-worker-contact", "working", { timeout: 10_000 });
+    await expect.poll(() => searches(requestHistory).length).toBe(first + 2);
+    await quiet(page);
+    expect(await seen()).toBe(false);
+    release();
+    await quiet(page);
+    expect(await seen()).toBe(false);
+    expect(searches(requestHistory)).toHaveLength(first + 2);
+
+    requestHistory.stored.push(storedRequest("ran-again", PROJECT, { ...PASSED, generation: 2 }));
+    await comeBack(page);
+    await expect(success(page)).toHaveAttribute("data-worker-success", "ran-again");
+    expect(errors).toEqual([]);
+  });
+
+  test("a worker given to another account and back while its setup page is open is not shown its earlier success again", async ({ page }) => {
+    const { errors, requestHistory, workers } = await mountAdministrator(page, state => { state.stored = [RACK(FIXTURE_PROJECT_ID, SOMEBODY)]; }, { agents: { [SOMEBODY]: ["executor"], "agent-new": ["executor"] } });
+    requestHistory.stored = [storedRequest("ran", FIXTURE_PROJECT_ID, { ...PASSED, submitter: SELF })];
+    await openWorkers(page);
+    await row(page, "rack").locator("[data-worker-setup]").click();
+    await expect(success(page)).toHaveAttribute("data-worker-success", "ran");
+    await quiet(page);
+
+    const before = searches(requestHistory).length;
+    const release = held(requestHistory);
+    // It reports between two reads each time, so the page never sees it without a contact.
+    Object.assign(workers.stored[0]!, { accountId: "agent-new", generation: 2 });
+    await comeBack(page);
+    await expect.poll(() => searches(requestHistory).length).toBe(before + 1);
+    await expect(success(page)).toHaveCount(0);
+    const seen = await watchSuccess(page);
+    Object.assign(workers.stored[0]!, { accountId: SOMEBODY, generation: 3 });
+    await comeBack(page);
+    await expect.poll(() => searches(requestHistory).length).toBe(before + 2);
+    await quiet(page);
+    expect(await seen()).toBe(false);
+    release();
+    await quiet(page);
+    expect(await seen()).toBe(false);
+    expect(searches(requestHistory)).toHaveLength(before + 2);
     expect(errors).toEqual([]);
   });
 

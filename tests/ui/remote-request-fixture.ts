@@ -8,6 +8,9 @@ import { systemRefusal, type RetainedAnswers, type SystemAnswer, type SystemOutc
  * workers may cancel one. No machine takes or ends a request by itself: a test changes `stored`.
  */
 
+/** How many of the next requests a search for successes looks at, as the controller does. */
+const SUCCESS_WINDOW = 200;
+
 const REQUEST_OPERATIONS = ["remote_verification.list", "remote_verification.get", "remote_verification.cancel"] as const;
 export type RequestOperation = (typeof REQUEST_OPERATIONS)[number];
 export const isRequestOperation = (operation: string): operation is RequestOperation => (REQUEST_OPERATIONS as readonly string[]).includes(operation);
@@ -132,12 +135,14 @@ function authorize({ stored }: FixtureRequests, operation: RequestOperation, inp
 function decideRequest(state: FixtureRequests, operation: RequestOperation, input: RemoteInput<RequestOperation>, store: RequestStore): SystemAnswer {
   if (operation === "remote_verification.list") {
     const { projectId, mine, workerId, succeeded, cursor } = input as RemoteInput<"remote_verification.list">;
-    const matching = state.stored.filter(request => request.projectId === projectId && (mine !== true || request.submitter === store.principal)
-      && (workerId === undefined || request.workerId === workerId)
-      && (succeeded !== true || (request.phase === "completed" && request.attempt?.phase === "succeeded" && request.generation === store.worker(request.workerId)?.generation))).sort(newestFirst);
-    const anchor = cursor === undefined ? -1 : matching.findIndex(({ requestId }) => requestId === cursor);
+    const candidates = state.stored.filter(request => request.projectId === projectId && (mine !== true || request.submitter === store.principal)
+      && (workerId === undefined || request.workerId === workerId)).sort(newestFirst);
+    const selected = (request: StoredRequest) => succeeded !== true
+      || (request.phase === "completed" && request.attempt?.phase === "succeeded" && request.generation === store.worker(request.workerId)?.generation);
+    const anchor = cursor === undefined ? -1 : candidates.findIndex(request => request.requestId === cursor && selected(request));
     if (cursor !== undefined && anchor === -1) return systemRefusal("invalid_request", 400, "invalid_cursor", null);
-    const rest = matching.slice(anchor + 1), page = rest.slice(0, REMOTE_LIST_LIMIT);
+    // The window counts requests before their success is told; the history has none.
+    const next = candidates.slice(anchor + 1), rest = succeeded === true ? next.slice(0, SUCCESS_WINDOW).filter(selected) : next, page = rest.slice(0, REMOTE_LIST_LIMIT);
     return { status: 200, json: { items: page.map(request => released(request, store)), nextCursor: rest.length > page.length ? page.at(-1)!.requestId : null } };
   }
   const { requestId } = input as RemoteInput<"remote_verification.get">;

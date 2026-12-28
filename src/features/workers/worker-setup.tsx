@@ -57,8 +57,9 @@ export function WorkerSetup({ worker, reason, current, session, reads, project, 
   const { t } = useI18n();
   const id = useId();
   const steps = STEPS[reason ?? "known"];
-  // A worker that has never reported has run nothing. Asked for anew with every visit, and dropped by a failed read or
-  // another account: a success says what happened then, and only the last answer says that it did.
+  // A worker that has never reported has run nothing. Asked for anew with every visit and once it reports
+  // again, and dropped by a failed read or another account: a success says what happened then, and only the last answer
+  // says that it did.
   const proof = worker !== null && worker.lastContactAt !== null && steps !== EVERY_STEP && steps.includes("try")
     ? { projectId: project.projectId, workerId: worker.workerId, succeeded: true } : null;
   const { page, failure } = useRequests(session, proof, reads, worker?.accountId ?? "");
