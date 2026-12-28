@@ -8,13 +8,12 @@ import { promisify } from "node:util";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { configureDurability } from "../../src/server/infrastructure/sqlite/database-validation";
-import { openStoreAt49, schemaAt49 } from "../../src/server/infrastructure/sqlite/fixtures/released-schema";
+import { openStoreAt49 } from "../../src/server/infrastructure/sqlite/fixtures/released-schema";
 import { SUPPORTED_SCHEMA_VERSION } from "../../src/server/infrastructure/sqlite/migration-registry";
-import { OwnedSqliteDatabase } from "../../src/server/infrastructure/sqlite/owned-database";
-import { SecurityFence, securityFenceRoot } from "../../src/server/infrastructure/sqlite/security-fence";
+import { securityFenceRoot } from "../../src/server/infrastructure/sqlite/security-fence";
 import { upgradePlanPath } from "../../src/server/infrastructure/sqlite/upgrade-plan";
 import { AuthenticationService } from "../../src/server/modules/authentication";
+import { ownedFixtureDatabase } from "../../src/server/unmanaged-sqlite-fixture";
 import { closeFixtureChild, freePort, waitFor } from "../support/controller-fixture";
 
 const exec = promisify(execFile);
@@ -52,22 +51,26 @@ async function run(f: Installation, args: string[]): Promise<{ code: number; std
     return { code, stdout, stderr };
   }
 }
-/** The same command on a pseudo-terminal, as an operator's shell runs it. `-e` passes the command's exit code on. */
+/**
+ * The same command on a pseudo-terminal, as an operator's shell runs it. `-e` passes the command's exit code on.
+ * `timeout` is the command's own parent: it ends one that keeps running, so no process ID is ever looked up.
+ */
 async function runOnTerminal(f: Installation, args: string[]): Promise<{ code: number | null; output: string }> {
-  const command = `exec ${[process.execPath, cli, ...args, ...f.paths].map(value => `'${value.replaceAll("'", "'\\''")}'`).join(" ")}`;
+  const limited = ["timeout", "--foreground", "--kill-after=5", "20", process.execPath, cli, ...args, ...f.paths];
+  const command = `exec ${limited.map(value => `'${value.replaceAll("'", "'\\''")}'`).join(" ")}`;
   const terminal = spawn("script", ["-qefc", command, "/dev/null"], { env: f.env, stdio: ["pipe", "pipe", "pipe"] });
   let output = "", closed = false, failure: Error | undefined;
   terminal.once("error", error => { failure = error; }); terminal.once("close", () => { closed = true; });
   for (const stream of [terminal.stdout, terminal.stderr]) stream.on("data", (chunk: Buffer) => { output = (output + chunk.toString()).slice(-16_384); });
   try {
-    await waitFor(() => { if (failure) throw failure; return closed ? true : null; }, 20_000,
-      () => "The command kept running on a terminal instead of refusing.");
+    await waitFor(() => { if (failure) throw failure; return closed ? true : null; }, 30_000, () => "The pseudo-terminal outlived its command's time limit.");
   } catch (error) {
-    // Only this installation's own controller holds the lock in its private state directory.
-    try { process.kill((JSON.parse(readFileSync(join(f.state, "controller.lock"), "utf8")) as { pid: number }).pid, "SIGKILL"); } catch { /* It never took the lock. */ }
+    // Ends only this owned child. Its terminal closes with it, which hangs up whatever still runs there.
     terminal.kill("SIGKILL");
     throw error;
   }
+  // The exit codes of `timeout` for a command it had to end: by SIGTERM, or by SIGKILL after it.
+  if (terminal.exitCode === 124 || terminal.exitCode === 137) throw new Error("The command kept running on a terminal instead of refusing.");
   return { code: terminal.exitCode, output };
 }
 const startArguments = (port: number) => ["start", "--no-open", "--no-mcp", "--host", "127.0.0.1", "--port", String(port)];
@@ -108,18 +111,13 @@ const syntheticToken = () => {
 
 /**
  * A fenced schema-49 installation in `legacy` mode, as the released version keeps one that predates authentication
- * modes: the steps of `createFencedDatabase`, with the policy in place before the first witness records it. No current
- * writer stores that mode, and the fence refuses a write from outside afterwards.
+ * modes. No current writer stores that mode, so the row is written directly, but on the store's own guarded handle:
+ * the real fence owns the transaction and confirms its witness over the result.
  */
 function legacyAt49(f: Installation, policy: { token: unknown; generation: number }): void {
-  const owner = new OwnedSqliteDatabase(f.database, true, 49, { ordinary: true });
-  try {
-    const database = owner.enableWrites();
-    configureDurability(database); schemaAt49(database, true);
-    database.prepare("UPDATE controller_settings SET value_json=? WHERE key='authentication'").run(JSON.stringify({ mode: "legacy", ...policy }));
-    SecurityFence.attach(owner.canonicalPath, database, true);
-    owner.completeInitialization();
-  } finally { owner.close(); }
+  const store = openStoreAt49(f.database);
+  try { ownedFixtureDatabase(store).prepare("UPDATE controller_settings SET value_json=? WHERE key='authentication'").run(JSON.stringify({ mode: "legacy", ...policy })); }
+  finally { store.close(); }
 }
 /** The operator's decisions file. */
 function decisions(f: Installation, value: unknown): string[] {
@@ -139,6 +137,7 @@ describe("the explicit upgrade of a schema-49 installation and its authenticatio
 
     const before = untouched(f);
     expect(before).toMatchObject({ plan: false, backups: false });
+    expect(JSON.parse(before.witness)).toMatchObject({ payload: { state: "confirmed", policy: { mode: "legacy", generation: 3 } } });
     const early = await observed([...startArguments(await freePort()), "--service-mode"]);
     expect(early).toMatchObject({ code: 1, stderr: expect.stringContaining("upgrade_required") });
     // Without the decision there is no plan to apply, and the refusal names the decision to give. Another mode is none.
