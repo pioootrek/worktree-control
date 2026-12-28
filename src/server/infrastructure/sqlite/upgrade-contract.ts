@@ -90,7 +90,7 @@ export class UpgradeOwnerContinuityOpeningError extends Error {
 export type UpgradeErrorCode =
   | "upgrade_unsupported" | "upgrade_invalid_input" | "upgrade_owner_running" | "upgrade_wrong_state" | "upgrade_owner_changed"
   | "upgrade_plan_missing" | "upgrade_plan_invalid" | "upgrade_plan_foreign" | "upgrade_plan_mismatch" | "upgrade_base_changed"
-  | "upgrade_step_mismatch" | "upgrade_plan_storage" | "upgrade_backup_failed" | "upgrade_restore_unfinished" | "upgrade_witness_unchanged"
+  | "upgrade_step_mismatch" | "upgrade_plan_storage" | "upgrade_backup_failed" | "upgrade_rehearsal_failed" | "upgrade_restore_unfinished" | "upgrade_witness_unchanged"
   | "upgrade_source_changed" | "upgrade_outcome_uncertain"
   | "upgrade_decisions_invalid" | "upgrade_plan_unproposed" | "upgrade_plan_bounds"
   | "upgrade_mapping_collision" | "upgrade_mapping_dangling" | "upgrade_mapping_divergent" | "upgrade_mapping_unexpected"
@@ -110,7 +110,10 @@ const MESSAGES: Readonly<Record<UpgradeErrorCode, string>> = {
   upgrade_base_changed: "The database or its security witness changed after the plan was written.",
   upgrade_step_mismatch: "The plan's schema steps differ from this release's.",
   upgrade_plan_storage: "The upgrade plan directory is unsafe or holds unexpected entries.",
-  upgrade_backup_failed: "The pre-upgrade backup could not be written or validated; nothing was changed.",
+  upgrade_backup_failed: "The pre-upgrade backup could not be written or validated; nothing was changed. The backup directory needs free space for the database and its attachments. "
+    + "If it already exists, it must belong to this user with mode 0700, and no parent directory may be writable by group or others. "
+    + "An interrupted attempt can leave a hidden .partial- directory there, which is not a usable backup.",
+  upgrade_rehearsal_failed: "The upgrade stopped at its rehearsal on a private copy of the pre-upgrade backup; the database, its security witness, credentials and plan are unchanged, and the backup was kept. The details name the cause.",
   upgrade_restore_unfinished: "An interrupted restore must be completed first; nothing was changed.",
   upgrade_witness_unchanged: "The pending security witness could not be published; the witness and the database are unchanged.",
   upgrade_source_changed: "The database reopened for writing is not the one inspected; nothing was written to it.",

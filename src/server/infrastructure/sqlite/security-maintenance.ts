@@ -3,7 +3,7 @@ import { ProviderAdminError } from "../../modules/authentication";
 import { randomUUID } from "node:crypto";
 import type { AppPaths } from "../../paths";
 import { acquireControllerLock, ControllerAlreadyRunningError } from "../../controller-lock";
-import { ownerContinuityOpeningFailure, ownerContinuityRefusal, SecurityFence, SecurityFenceBackupError, SecurityFenceError } from "./security-fence";
+import { ownerContinuityOpeningFailure, ownerContinuityRefusal, SecurityFence, SecurityFenceBackupError, SecurityFenceError, SecurityFenceRehearsalError } from "./security-fence";
 import { OwnedSqliteDatabase } from "./owned-database";
 import { configureDurability, assertDurability, validateDatabase } from "./database-validation";
 import { initializeSchema } from "./migrations";
@@ -18,7 +18,8 @@ import { REMOTE_REGISTRATION_VERSION, remoteGenerationsExhausted, revokeRemoteWo
 import { OPERATOR_PRINCIPAL_VERSION, operatorCollision } from "./operator-principal-migration";
 import { operatorCollisionFindings } from "./operator-upgrade-acts";
 import { cancelRemoteWork, interruptTestRuns, releaseReservations, revokeCredentials, revokeOldGrants } from "./authority-reset";
-import { takeBoundBackup, type MaintenanceBackup } from "./backup-binding";
+import { bindMaintenanceBackup, type BoundBackup, type MaintenanceBackup } from "./backup-binding";
+import { rehearsalReport, rehearseMaintenance } from "./maintenance-rehearsal";
 import type Database from "better-sqlite3";
 
 const commandSchema=z.discriminatedUnion("action",[
@@ -148,14 +149,17 @@ const establishSchema=z.object({action:z.literal("establish"),expect:z.string().
  * no-op too) and owner continuity. Then `backup` runs on the owner's
  * read-only connection and its tree is accepted only as this run's bound copy
  * of this source (see
- * `takeBoundBackup`); then the preflight must equal `expect` again; only then
+ * `takeBoundBackup`); then the schema transaction is rehearsed on a private
+ * copy of that backup; then the preflight must equal `expect` again; only then
  * are the pending witness published, the structure migrated and the receipts
  * published.
  *
  * A backup that fails, does not validate or is not this run's is refused as
  * {@link SecurityFenceBackupError} with the database and its WAL unchanged and
- * nothing pending; a moved preflight after it is
- * `security_fence_preflight_changed`. Either way establish can be run again.
+ * nothing pending; a rehearsal that stops is refused as
+ * {@link SecurityFenceRehearsalError} in the same state, with the backup kept;
+ * a moved preflight after them is
+ * `security_fence_preflight_changed`. In each case establish can be run again.
  * As in every establish, ordinary ownership may already have created its lock
  * files, recovered an interrupted restore and narrowed file modes, and a
  * read-only open may have created an empty WAL and a shared-memory file; the
@@ -170,19 +174,21 @@ export function establishSqliteSecurityFence(paths: AppPaths, command: { action:
   const version=schemaTarget(target);
   let root: string | null = null;
   const run = maintenance(paths, parsed.data, handoff, version, async (owner, path) => {
-    root = await takeBoundBackup(owner, path, owner.inspection.version, version, backup);
+    const bound = await bindMaintenanceBackup(owner, path, owner.inspection.version, version, backup);
+    root = bound.root;
+    return bound;
   });
   return drive(run).then(result => ({ ...result, backup: root }));
 }
 
 /** Runs the maintenance to its end, awaiting the backup step under the locks it holds. */
-async function drive<T>(run: Generator<Promise<void>, T, unknown>): Promise<T> {
+async function drive<T>(run: Generator<Promise<BoundBackup>, T, BoundBackup>): Promise<T> {
   let step = run.next();
   while (!step.done) {
-    let failed = false, failure: unknown;
-    try { await step.value; } catch (error) { failed = true; failure = error; }
+    let bound: BoundBackup | undefined, failure: unknown;
+    try { bound = await step.value; } catch (error) { failure = error; }
     // A failure re-enters the maintenance at its backup step, inside its error handling.
-    step = failed ? run.throw(failure) : run.next();
+    step = bound ? run.next(bound) : run.throw(failure);
   }
   return step.value;
 }
@@ -194,7 +200,7 @@ async function drive<T>(run: Generator<Promise<void>, T, unknown>): Promise<T> {
  * both locks and the owned connection.
  */
 function* maintenance(paths: AppPaths, command: SecurityMaintenanceCommand, handoff: { preflight(database:string):void; acknowledge(database:string):void }, target?: number,
-  backup?: (owner: OwnedSqliteDatabase, database: string) => Promise<void>) {
+  backup?: (owner: OwnedSqliteDatabase, database: string) => Promise<BoundBackup>) {
   // The return type is inferred, so the synchronous entry point's stays what it was.
   const parsed=commandSchema.safeParse(command);
   if(!parsed.success)throw new ProviderAdminError("invalid_input");
@@ -247,15 +253,27 @@ function* maintenance(paths: AppPaths, command: SecurityMaintenanceCommand, hand
     // From target 57 a refusal of the versioned owner reader is its own error (the public code stays
     // recovery required), before any backup, witness or write: no resume or establishment can succeed.
     const ownerId=SecurityFence.assertOwnerContinuity(databasePath,owner.database,version);
+    // Resume commits the schema steps and the quarantine in ONE transaction: no
+    // committed state has a current structure with the old authority intact.
+    // An establishment runs the steps alone, first on its rehearsal's copy.
+    const mode = command.action === "resume" ? command.mode : undefined, fresh = owner.inspection.fresh;
+    const transaction = (database: Database.Database, acts?: (database: Database.Database) => void) =>
+      initializeSchema(database, fresh, current => inspectSchema(current, version), { target: version, acts });
     if (backup && command.action === "establish") {
       // The pre-establishment backup, before anything is written. A failure
       // leaves the database, its WAL and the absent witness as they were.
-      try { yield backup(owner, databasePath); } catch { throw new SecurityFenceBackupError(); }
+      let bound: BoundBackup;
+      try { bound = yield backup(owner, databasePath); } catch { throw new SecurityFenceBackupError(); }
+      // The same transaction on a disposable copy of that backup: a failure the
+      // database itself causes stops here, before the witness is pending.
+      try { rehearseMaintenance(databasePath, bound, version, transaction); }
+      catch (error) { throw new SecurityFenceRehearsalError(rehearsalReport(error, bound), error); }
       // The backup read through the owned read-only connection, which writes
-      // neither the database nor its WAL (probed for the Backup API), so the
-      // preflight must still equal the operator's exactly. That connection was
-      // open at the first preflight too, so an empty WAL a read-only open
-      // creates already existed then and cannot differ here.
+      // neither the database nor its WAL (probed for the Backup API), and the
+      // rehearsal wrote only its own copy, so the preflight must still equal the
+      // operator's exactly. That connection was open at the first preflight too,
+      // so an empty WAL a read-only open creates already existed then and cannot
+      // differ here.
       const after = SecurityFence.preflight(databasePath, owner.database, owner.inspection.version);
       if (after.preflight !== status.preflight || after.trusted || !after.establishmentAllowed) throw new SecurityFenceError("security_fence_preflight_changed");
     }
@@ -264,12 +282,8 @@ function* maintenance(paths: AppPaths, command: SecurityMaintenanceCommand, hand
     const database = owner.enableWrites();
     configureDurability(database);
     SecurityFence.registerMaintenanceObserver(databasePath,database,runReceipt,version);
-    // Resume commits the schema steps and the quarantine in ONE transaction: no
-    // committed state has a current structure with the old authority intact.
     // That transaction is the maintenance epoch owner's only one: one fresh E1.
-    const mode = command.action === "resume" ? command.mode : undefined;
-    SecurityFence.maintenanceTransaction(database, () => initializeSchema(database, owner!.inspection.fresh, current => inspectSchema(current, version),
-      mode ? { target: version, acts: current => quarantineAuthority(current, runReceipt, mode, version) } : { target: version }));
+    SecurityFence.maintenanceTransaction(database, () => transaction(database, mode ? current => quarantineAuthority(current, runReceipt, mode, version) : undefined));
     if (mode) committed = true;
     assertDurability(database);
     validateDatabase(database,version);

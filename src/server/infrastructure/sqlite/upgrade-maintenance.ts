@@ -10,7 +10,9 @@ import { assertDurability, configureDurability, OwnerContinuityInvariantError, v
 import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
 import { BACKUP_LIMITS, hashFile } from "./backup-validation";
-import { takeBoundBackup, type MaintenanceBackup, type MaintenanceBackupSource } from "./backup-binding";
+import { bindMaintenanceBackup, type BoundBackup, type MaintenanceBackup, type MaintenanceBackupSource } from "./backup-binding";
+import { rehearsalReport, rehearseMaintenance } from "./maintenance-rehearsal";
+import { rehearsalGuidance } from "./maintenance-scratch";
 import {
   canonicalJson, describeUpgradeActs, executeUpgradeActs, normaliseUpgradeDecisions, proposeUpgrade, readUpgradePlan, removeUpgradePlan, structuralSteps,
   UPGRADE_PLAN_FORMAT, UPGRADE_PLAN_KIND, UPGRADE_PLAN_LIMITS, UpgradeError, upgradePlanPath, upgradeTarget, validateUpgradeProposal, writeUpgradePlan,
@@ -285,6 +287,22 @@ function upgradeActs(database: Database.Database, plan: UpgradePlan, receipt: st
   database.prepare("INSERT INTO controller_audit_events(event_type,actor,details_json,created_at) VALUES('authentication.upgrade_applied','local-cli',?,?)")
     .run(JSON.stringify({ receipt, plan: planHash, source: plan.source, target: plan.target }), now);
 }
+/** The one schema transaction of this plan: the steps, then {@link upgradeActs}. The rehearsal and the live run both execute exactly this. */
+function upgradeTransaction(database: Database.Database, fresh: boolean, plan: UpgradePlan, receipt: string, planHash: string): void {
+  initializeSchema(database, fresh, current => inspectSchema(current, plan.target), { target: plan.target, acts: current => upgradeActs(current, plan, receipt, planHash) });
+}
+/**
+ * The refusal of a rehearsal that stopped, before anything was published or
+ * written: its category, the kept backup's name and, when an `UpgradeError`
+ * stopped it, that refusal with its rows (see {@link refusalCause}).
+ */
+function rehearsalRefusal(error: unknown, backup: BoundBackup): UpgradeError {
+  const report = rehearsalReport(error, backup), cause = refusalCause((error as { cause?: unknown }).cause);
+  const findings = [{ table: "rehearsal", id: report.category, problem: report.guidance }];
+  if (report.scratchRemains && report.category !== "cleanup") findings.push({ table: "rehearsal", id: "cleanup", problem: rehearsalGuidance("cleanup") });
+  if (report.backup) findings.push({ table: "backup", id: report.backup, problem: "the validated backup of this run, which was kept" });
+  return new UpgradeError("upgrade_rehearsal_failed", "upgrade inspect", false, "upgrade_needed", boundedFindings([...findings, ...cause?.findings ?? []], findings.length + (cause?.count ?? 0)));
+}
 /**
  * The refusal behind an uncertain outcome, as its first finding and then its
  * own. Only an `UpgradeError` is named: any other error's text may carry a
@@ -322,8 +340,9 @@ function witnessUnchanged(path: string, database: Database.Database, source: num
  * `complete` marker records, only when the database is at the target);
  * owner continuity; the plan, its hash, binding,
  * base and steps; the whole plan recomputed read-only at the source
- * (`upgrade_plan_unproposed` on a difference); this run's validated backup and
- * the base again; the pending witness with the upgrade receipt; the reopened
+ * (`upgrade_plan_unproposed` on a difference); this run's validated backup;
+ * the whole transaction rehearsed on a private copy of it
+ * (`upgrade_rehearsal_failed`); the base again; the pending witness with the upgrade receipt; the reopened
  * database proven to be the inspected one; one schema transaction (steps, the
  * plan recomputed at the target, acts, marker, audit event);
  * validation and the confirmed witness; the plan removed.
@@ -365,12 +384,16 @@ async function applyUpgrade(paths: AppPaths, expect: string, backup: UpgradeBack
     // Whole-plan validation, read-only at the source: the acts and review are
     // exactly the proposal for this database and the plan's decisions.
     validateUpgradeProposal(owner.database, plan, source);
-    let backupRoot: string;
-    try { backupRoot = await takeBoundBackup(owner, path, source, version, backup); } catch { throw new UpgradeError("upgrade_backup_failed", "upgrade apply"); }
+    let bound: BoundBackup;
+    try { bound = await bindMaintenanceBackup(owner, path, source, version, backup); } catch { throw new UpgradeError("upgrade_backup_failed", "upgrade apply"); }
+    // The same transaction on a disposable copy of that backup, with a receipt of its own:
+    // a failure the database itself causes stops here, before the witness is pending.
+    try { rehearseMaintenance(path, bound, version, copy => upgradeTransaction(copy, owner.inspection.fresh, plan, randomUUID(), hash)); }
+    catch (error) { throw rehearsalRefusal(error, bound); }
     // The final preflight. The Backup API copy reads through the read-only
-    // connection, which writes neither the database nor its WAL, so the base
-    // must still hold exactly. The source image is taken first, so a change
-    // after it either moves this preflight or differs from it after the reopen.
+    // connection, which writes neither the database nor its WAL, and the
+    // rehearsal wrote only its own copy, so the base must still hold exactly.
+    // The source image is taken first, so a change after it either moves this preflight or differs from it after the reopen.
     const image = sourceImage(path);
     const after = recognize(path, owner.database, source, version);
     if (after.state !== "upgrade_needed" || after.preflight !== plan.base) throw new UpgradeError("upgrade_base_changed", "upgrade inspect");
@@ -401,14 +424,13 @@ async function applyUpgrade(paths: AppPaths, expect: string, backup: UpgradeBack
     configureDurability(database);
     // Steps, acts, marker and audit event commit together or not at all.
     // The upgrade epoch owner's only transaction: one fresh E1 for every fenced row the acts write.
-    SecurityFence.maintenanceTransaction(database, () => initializeSchema(database, owner.inspection.fresh, current => inspectSchema(current, version),
-      { target: version, acts: current => upgradeActs(current, plan, runReceipt, hash) }));
+    SecurityFence.maintenanceTransaction(database, () => upgradeTransaction(database, owner.inspection.fresh, plan, runReceipt, hash));
     committed = true;
     assertDurability(database);
     validateDatabase(database, version);
     SecurityFence.upgradeReceipt(path, database, runReceipt, "pending");
     SecurityFence.upgradeReceipt(path, database, runReceipt, "confirmed");
-    return { state: "current", alreadyApplied: false, planHash: hash, receipt: runReceipt, backup: backupRoot, planRemoved: removeUpgradePlan(path), schemaVersion: version };
+    return { state: "current", alreadyApplied: false, planHash: hash, receipt: runReceipt, backup: bound.root, planRemoved: removeUpgradePlan(path), schemaVersion: version };
   } catch (error) {
     if (!attempted || (error instanceof UpgradeError && (error.code === "upgrade_witness_unchanged" || error.code === "upgrade_source_changed"))) throw error;
     // The witness may be pending: only `auth fence resume` recovers it. Prove a

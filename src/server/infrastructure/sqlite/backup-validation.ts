@@ -184,9 +184,12 @@ export function syncTree(root: string): void {
 
 /** Space is admission policy, never a substitute for handling ENOSPC on writes/fsync. */
 export function ensureStagingCapacity(parent: string, manifest: ControllerBackupManifest): void {
-  const total = manifest.database.size + manifest.attachments.reduce((sum, entry) => sum + entry.size, 0);
-  const space = statfsSync(parent);
-  if (space.bavail * space.bsize < total + 16 * 1024 * 1024) throw Object.assign(new Error("Insufficient free space for restore staging and journal reserve."), { code: "ENOSPC" });
+  ensureFreeSpace(parent, manifest.database.size + manifest.attachments.reduce((sum, entry) => sum + entry.size, 0), "restore staging");
+}
+/** The same admission policy for `bytes` at `path`; `purpose` is fixed text. */
+export function ensureFreeSpace(path: string, bytes: number, purpose: string): void {
+  const space = statfsSync(path);
+  if (space.bavail * space.bsize < bytes + 16 * 1024 * 1024) throw Object.assign(new Error(`Insufficient free space for ${purpose} and journal reserve.`), { code: "ENOSPC" });
 }
 /** The tree of the copy is incomplete or not what it should be: a missing entry, a link, a file for a directory. */
 const COPY_TREE_FAULT = /^(ENOENT|ENOTDIR|ELOOP|EISDIR)$/;
