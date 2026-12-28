@@ -9,8 +9,10 @@ import { useTheme } from "@/features/dashboard/theme-toggle";
 import { useI18n } from "@/i18n/provider";
 
 /** The page without a session: `required` is null until the first probe of the installation decided. */
-export function SignInScreen({ required, onSubmit }: {
+export function SignInScreen({ required, retiredLink, onSubmit }: {
   required: "missing" | "invalid" | "unavailable" | null;
+  /** The address was a sign-in link of an earlier version, which signs nobody in. */
+  retiredLink: boolean;
   onSubmit: (token: string) => void;
 }) {
   const { locale, setLocale, t } = useI18n();
@@ -24,7 +26,7 @@ export function SignInScreen({ required, onSubmit }: {
         <Button variant="ghost" size="icon" aria-label={t(dark ? "theme.light" : "theme.dark")} onClick={toggle}>{dark ? <Sun aria-hidden /> : <Moon aria-hidden />}</Button>
       </header>
       <div className="mx-auto w-full max-w-xl px-3 py-10 sm:py-20">
-        {required === null ? <ViewLoading shape="text" label={t("dashboard.connecting")} /> : <AccessTokenForm problem={required === "missing" ? null : required} onSubmit={onSubmit} />}
+        {required === null ? <ViewLoading shape="text" label={t("dashboard.connecting")} /> : <AccessTokenForm problem={required === "missing" ? null : required} retiredLink={retiredLink} onSubmit={onSubmit} />}
       </div>
     </main>
   );

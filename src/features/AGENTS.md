@@ -39,6 +39,9 @@ wording and commands only. What a worktree offers comes from
 `projects/worktree-actions.ts`, whatever the place that shows it. A stop, restart
 or switch is confirmed.
 
+The address never carries a credential. `account/retired-link.ts` clears the
+`#token=` of an earlier version's sign-in link unread; other fragments stay.
+
 A tab holds one event stream (`events/event-stream.ts`), opened by
 `useWorkspace`. A panel that reads its own data follows it through
 `events/live-changes.ts`; adding a panel must not open another stream.

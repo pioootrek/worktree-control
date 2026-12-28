@@ -180,7 +180,7 @@ export interface AccountFixtureOptions {
   preAuthenticated?: boolean;
   /** Offer passkey routes; a mocked navigator.credentials completes the ceremony. */
   passkey?: boolean;
-  /** Report no login surface, as in open/token mode; the legacy dashboard renders. */
+  /** Report no login surface, as in open/token mode; the dashboard of the installation renders. */
   loginAvailable?: boolean;
   /** Fail the mode probe with a 503 until `fixture.authStatusFails` is cleared. */
   authStatusFails?: boolean;

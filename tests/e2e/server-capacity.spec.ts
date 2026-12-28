@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { endpointIdentity, endpointUnavailable, startControllerFixture } from "../support/controller-fixture";
-import { dashboardWorktreeRow, openServerCapacity, openView, selectDashboardProject } from "../support/dashboard-actions";
+import { dashboardWorktreeRow, openServerCapacity, openView, selectDashboardProject, signInToDashboard } from "../support/dashboard-actions";
 
 test("the real dashboard enforces, reuses, and lowers server capacity", async ({ page }) => {
   const fixture = await startControllerFixture(3);
@@ -15,7 +15,7 @@ test("the real dashboard enforces, reuses, and lowers server capacity", async ({
   };
   try {
     const [a, b, c] = fixture.projects;
-    await page.goto(fixture.accessUrl);
+    await signInToDashboard(page, fixture);
 
     const { capacity, usage } = await openServerCapacity(page);
     await capacity.getByRole("switch", { name: "Enable limit" }).click();

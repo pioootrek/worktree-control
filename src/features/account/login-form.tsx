@@ -29,12 +29,13 @@ const NOTICE_TONES = {
   "accountAdmin.provider.selfRecovered": "success",
   "accountAdmin.provider.selfRecoverUncertain": "caution",
   "account.sessionLost": "neutral",
-} as const satisfies Record<SessionLostNotice, NoticeTone>;
+  "account.retiredLink": "neutral",
+} as const satisfies Record<SessionLostNotice | "account.retiredLink", NoticeTone>;
 
 const focusNode = (node: HTMLElement | null) => { node?.focus(); };
 
 const NOTICE_ID = "account-sign-in-notice";
-const noticeTone = (key: string): NoticeTone => Object.hasOwn(NOTICE_TONES, key) ? NOTICE_TONES[key as SessionLostNotice] : "neutral";
+const noticeTone = (key: string): NoticeTone => Object.hasOwn(NOTICE_TONES, key) ? NOTICE_TONES[key as keyof typeof NOTICE_TONES] : "neutral";
 const NOTICE_PRESENTATION = {
   success: { variant: "success", Icon: CheckCircle2 },
   caution: { variant: "warning", Icon: AlertTriangle },

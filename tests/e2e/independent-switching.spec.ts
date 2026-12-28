@@ -1,14 +1,14 @@
 import { expect, test } from "@playwright/test";
 
 import { endpointIdentity, startControllerFixture } from "../support/controller-fixture";
-import { dashboardWorktreeRow, selectDashboardProject } from "../support/dashboard-actions";
+import { dashboardWorktreeRow, selectDashboardProject, signInToDashboard } from "../support/dashboard-actions";
 
 test("the real dashboard switches one project while two others remain live", async ({ page }) => {
   const fixture = await startControllerFixture(3);
   try {
     for (const project of fixture.projects) await fixture.runtime("start", project.id, project.main);
     const before = await Promise.all(fixture.projects.map((project) => endpointIdentity(project)));
-    await page.goto(fixture.accessUrl);
+    await signInToDashboard(page, fixture);
     await expect(page.locator(`[data-project-id="${fixture.projects[0]!.id}"]`)).toBeVisible();
 
     await selectDashboardProject(page, "project-a");
