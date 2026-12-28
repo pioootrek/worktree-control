@@ -2,6 +2,7 @@ import type Database from "better-sqlite3";
 import { z } from "zod";
 import { schemaTarget } from "./migration-registry";
 import { ACCOUNT_GRANTS_VERSION } from "./account-grants-migration";
+import { CLAIM_CUTOVER_VERSION, plannedActiveReservation } from "./claim-cutover-migration";
 import { OPERATOR_PRINCIPAL_VERSION } from "./operator-principal-migration";
 import { OWNER_CONTINUITY_VERSION } from "./owner-continuity-migration";
 import { CLAIM_SLOT_VERSION, releaseClaimSlots } from "./registration-claim-slot-migration";
@@ -138,7 +139,7 @@ function executeRevokeCredentials(database: Database.Database, context: UpgradeA
 function executeReleaseRunningWork(database: Database.Database, context: UpgradeActContext): void {
   gate();
   // Step 61 releases the historical rows before sealing both legacy writers.
-  if (context.target < 61) releaseReservations(database, context.at);
+  if (context.target < CLAIM_CUTOVER_VERSION) releaseReservations(database, context.at);
   cancelRemoteWork(database, context.at);
   // The whole-plan validation ran the proposal in this transaction, so the
   // predictor's refusals found nothing. The original recovery runs, then its
@@ -384,7 +385,8 @@ export function proposeAuthority(database: Database.Database, context: UpgradePr
       count(CASE WHEN status='revoked' AND revoked_at IS NULL THEN 1 END) FROM principal_credentials WHERE kind=?`).raw().get(kind) as number[];
     return { kind, active: activeOf, revoked: revokedOf, revokedWithoutTime: withoutTime, revokes: activeOf };
   });
-  const [activeReservations, releasedReservations] = database.prepare("SELECT count(CASE WHEN released_at IS NULL THEN 1 END),count(released_at) FROM reservations").raw().get() as number[];
+  const planned = plannedActiveReservation(context);
+  const [activeReservations, releasedReservations] = database.prepare(`SELECT count(CASE WHEN ${planned} THEN 1 END),count(CASE WHEN NOT ${planned} THEN 1 END) FROM reservations`).raw().get() as number[];
   // From target 60: the slots step 60 stores. At a source below it the table does not exist yet (and the step
   // creates it empty), so the proposal gives the same counts at the source and inside the schema transaction.
   const [activeSlots, emptySlots] = context.target < CLAIM_SLOT_VERSION || context.schemaVersion < CLAIM_SLOT_VERSION ? [0, 0]

@@ -63,6 +63,17 @@ export const claimCutoverTriggers = [
 ];
 
 const release = "UPDATE reservations SET released_at=?,released_by='system:claim-cutover' WHERE released_at IS NULL";
+/**
+ * SQL condition for a reservation that was active when the upgrade was planned. The plan is computed at the source and
+ * again after the steps; between them step 61 releases what was active, so the second reading counts the rows that step
+ * released. Without this every plan of an installation with an active claim is refused after the first change.
+ * The name alone does not tell those rows: an old release stored any owner's name there. The step also gives them the
+ * instant it records for itself, which no earlier release has.
+ */
+export const plannedActiveReservation = ({ source, schemaVersion }: { source: number; schemaVersion: number }) =>
+  source < CLAIM_CUTOVER_VERSION && schemaVersion >= CLAIM_CUTOVER_VERSION
+    ? `(released_at IS NULL OR (released_by IS 'system:claim-cutover'
+      AND released_at IS (SELECT applied_at FROM schema_migrations WHERE version=${CLAIM_CUTOVER_VERSION})))` : "(released_at IS NULL)";
 const trim = `DELETE FROM audit_events WHERE id IN (SELECT id FROM (
   SELECT id,row_number() OVER (PARTITION BY project_id ORDER BY id DESC) AS position
   FROM audit_events WHERE event_type GLOB 'claim.*') WHERE position>${CLAIM_AUDIT_LIMIT})`;

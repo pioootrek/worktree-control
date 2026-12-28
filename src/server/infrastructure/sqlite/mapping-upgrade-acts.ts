@@ -3,6 +3,7 @@ import type Database from "better-sqlite3";
 import { z } from "zod";
 import { OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND } from "@/shared/contracts/operator-provenance";
 import { schemaTarget } from "./migration-registry";
+import { plannedActiveReservation } from "./claim-cutover-migration";
 import { REMOTE_REGISTRATION_VERSION } from "./remote-registration-migration";
 import { MAPPING_CLOCK_MAX, PROJECT_MAPPING_VERSION } from "./mapping-structure-migration";
 import {
@@ -745,7 +746,7 @@ export function proposeProjectMapping(database: Database.Database, context: Upgr
 
   // 9. The review.
   const vaults = grouped(database, "SELECT project_id,count(*) FROM dev_environment_vaults GROUP BY project_id");
-  const reservations = grouped(database, "SELECT project_id,count(*),sum(released_at IS NULL) FROM reservations GROUP BY project_id");
+  const reservations = grouped(database, `SELECT project_id,count(*),sum(${plannedActiveReservation(context)}) FROM reservations GROUP BY project_id`);
   const testRuns = grouped(database, "SELECT project_id,count(*) FROM test_runs GROUP BY project_id");
   const profiles = new Map((database.prepare(`SELECT id,CASE WHEN typeof(environment_profiles_json)='text' AND json_valid(environment_profiles_json)
     AND json_type(environment_profiles_json)='array' THEN json_array_length(environment_profiles_json) END FROM projects`).raw().all() as Array<[unknown, number | null]>)

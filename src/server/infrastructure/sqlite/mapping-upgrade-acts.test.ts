@@ -178,6 +178,21 @@ const standard = () => world(w => {
 });
 
 describe("project mapping: outcomes", () => {
+  it("applies accepted links and bindings, with a claim, a Vault and Knowledge content, to the version this release supports", async () => {
+    const { paths, ids } = world(w => {
+      const linked = w.register("linked"), plain = w.register("plain"), knowledge = w.project("Linked knowledge");
+      w.link(knowledge, linked); w.task(knowledge); w.store.devVault.commit(linked, 0, CIPHERTEXT);
+      w.store.acquireReservation({ projectId: linked, worktreePath: `${SECRET_PATH}/claimed`, kind: "human", owner: "fixture" });
+      w.remote("remote-a"); w.worker("worker-a"); w.bind("worker-a", "remote-a", linked);
+      return { linked, plain, knowledge };
+    });
+    const inspection = inspectSqliteUpgrade(paths, SUPPORTED_SCHEMA_VERSION, { links: [{ registrationId: ids.linked, projectId: ids.knowledge }],
+      bindings: [{ remoteIdentityId: "remote-a", registrationId: ids.linked }] });
+    expect(outcomeOf(inspection, ids.linked).outcome).toEqual({ projectId: ids.knowledge, basis: "accepted_link", created: false, existing: true });
+    await expect(applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths), SUPPORTED_SCHEMA_VERSION)).resolves.toMatchObject({ state: "current", schemaVersion: SUPPORTED_SCHEMA_VERSION });
+    expect(parents(paths).registrations[ids.linked]).toBe(ids.knowledge);
+  }, 30_000);
+
   it("by default gives every registration and remote identity a new project of its own, reports links without applying them and leaves the rest untouched", async () => {
     const { paths, ids } = standard();
     const links = () => read(paths, database => exact(database).knowledge_project_runtime_links);
