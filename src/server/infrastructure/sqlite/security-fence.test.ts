@@ -1110,54 +1110,64 @@ describe("establishment with a pre-establishment backup (default target)",()=>{
     expect(calls).toHaveLength(1);expect(fs.existsSync(join(calls[0]!,"state.sqlite3"))).toBe(true);
   },30_000);
 
-  it.each([["a passed rehearsal",undefined,"cleanup"],["a failed rehearsal","transaction","transaction"]] as const)
-  ("reports a copy that cannot be removed after %s, writes nothing to the source, and removes it on the next run",async(_name,stage,category)=>{
-    const paths=baseline28(),calls:string[]=[],before=untouched(paths),run=watch(paths,stage?{fault:{stage,on:"rehearsal"}}:{});
-    const begin=vi.spyOn(SecurityFence,"beginMaintenance"),{unlinkSync:unlink,rmSync:remove,rmdirSync:removeDirectory}=fs;let refusals=0;
+  /**
+   * An establishment whose copy cannot be removed. It leaves the product's own rehearsal directory, complete with
+   * whatever proves whose it is, as a crash during the rehearsal does; the tests below never make one by hand.
+   */
+  async function leaveCopy(paths:ReturnType<typeof resolveAppPaths>,stage?:SchemaFault) {
+    const run=watch(paths,stage?{fault:{stage,on:"rehearsal"}}:{}),begin=vi.spyOn(SecurityFence,"beginMaintenance");
+    const {unlinkSync:unlink,rmSync:remove,rmdirSync:removeDirectory}=fs;let refusals=0;
     const guard=(path:fs.PathLike)=>{if(run.prepared.length>0 && String(path).startsWith(scratchOf(paths))){refusals++;throw Object.assign(new Error(`fixture fault ${String(path)}`),{code:"EACCES"});}};
     vi.spyOn(fs,"unlinkSync").mockImplementation(path=>{guard(path);unlink(path);});
     vi.spyOn(fs,"rmSync").mockImplementation((path,options)=>{guard(path);remove(path,options);});
     vi.spyOn(fs,"rmdirSync").mockImplementation(path=>{guard(path);removeDirectory(path);});
-    const refused=await refusal(()=>establish(paths,controllerBackup(paths,calls)));
+    const refused=await refusal(()=>establish(paths,controllerBackup(paths)));
     expect(refusals).toBeGreaterThan(0);expect(begin).not.toHaveBeenCalled();vi.restoreAllMocks();
+    expect(fs.existsSync(join(scratchOf(paths),"state.sqlite3"))).toBe(true);
+    return refused;
+  }
+
+  it.each([["a passed rehearsal",undefined,"cleanup"],["a failed rehearsal","transaction","transaction"]] as const)
+  ("reports a copy that cannot be removed after %s, writes nothing to the source, and removes it on the next run",async(_name,stage,category)=>{
+    const paths=baseline28(),before=untouched(paths),refused=await leaveCopy(paths,stage);
     expect(refused).toMatchObject({code:"security_fence_rehearsal_failed",committed:false,rehearsal:{category,scratchRemains:true}});
     expect(refused.message).not.toContain("fixture fault");
-    expect(fs.existsSync(join(scratchOf(paths),"state.sqlite3"))).toBe(true);
     expect(untouched(paths)).toEqual(before);
-    // The remaining copy is what a crash during the rehearsal leaves: the next run removes it itself.
-    expect(await establish(paths,controllerBackup(paths,calls))).toMatchObject({trusted:true,changed:true});
+    expect(await establish(paths,controllerBackup(paths))).toMatchObject({trusted:true,changed:true});
     expect(fs.existsSync(scratchOf(paths))).toBe(false);
   },30_000);
 
-  it("refuses a rehearsal directory it did not leave as storage, removes nothing in it, and establishes once the operator has",async()=>{
-    const paths=baseline28(),root=scratchOf(paths),before=untouched(paths),preflight=inspect(paths).preflight;
+  it("refuses its own leftover as storage once it was altered, removes nothing in it, and removes it when the alteration is undone",async()=>{
+    const paths=baseline28(),root=scratchOf(paths),file=join(root,"state.sqlite3"),before=untouched(paths),preflight=inspect(paths).preflight;
     const outside=mkdtempSync(join(tmpdir(),"security-establish-outside-"));roots.push(outside);
-    const kept=join(outside,"state.sqlite3"),file=join(root,"state.sqlite3");
-    const write=(path:string,mode=0o600)=>{writeFileSync(path,"operator file",{mode});chmodSync(path,mode);};
-    const variants:Array<[string,()=>void,string]>=[
-      ["an unknown name beside a copy",()=>{mkdirSync(root,{mode:0o700});write(file);write(join(root,"notes.txt"));},file],
-      ["a symlink in place of the copy",()=>{mkdirSync(root,{mode:0o700});symlinkSync(kept,file);},file],
-      ["a hard link in place of the copy",()=>{mkdirSync(root,{mode:0o700});linkSync(kept,file);},file],
-      ["a copy others can read",()=>{mkdirSync(root,{mode:0o700});write(file,0o644);},file],
-      ["a symlink in place of the directory",()=>{symlinkSync(outside,root);},root],
+    const elsewhere=join(outside,"kept"),notes=join(root,"notes.txt");
+    await leaveCopy(paths);
+    /** Each entry of the directory, following a link in its place: name, file, mode, links and content. */
+    const contents=()=>fs.readdirSync(root).sort().map(name=>{const path=join(root,name),{ino,mode,nlink}=fs.lstatSync(path);return {name,ino,mode,nlink,sha:sha(path)};});
+    const left=contents();
+    // One alteration at a time, so each refusal is that alteration's; undone, the leftover is again the product's own.
+    const alterations:Array<[string,()=>void,()=>void]>=[
+      ["an unknown name beside the copy",()=>writeFileSync(notes,"operator file",{mode:0o600}),()=>rmSync(notes)],
+      ["a symlink in place of the copy",()=>{fs.renameSync(file,elsewhere);symlinkSync(elsewhere,file);},()=>{fs.unlinkSync(file);fs.renameSync(elsewhere,file);}],
+      ["a second hard link to the copy",()=>linkSync(file,elsewhere),()=>rmSync(elsewhere)],
+      ["a copy others can read",()=>chmodSync(file,0o644),()=>chmodSync(file,0o600)],
+      ["a directory others can read",()=>chmodSync(root,0o755),()=>chmodSync(root,0o700)],
+      ["a symlink in place of the directory",()=>{fs.renameSync(root,elsewhere);symlinkSync(elsewhere,root);},()=>{fs.unlinkSync(root);fs.renameSync(elsewhere,root);}],
     ];
-    write(kept);
-    for(const [name,plant,planted] of variants){
-      plant();
-      const {ino,mode}=fs.lstatSync(planted),entries=fs.readdirSync(root).sort(),run=watch(paths);
-      const refused=await refusal(()=>establish(paths,controllerBackup(paths)));vi.restoreAllMocks();
+    for(const [name,alter,undo] of alterations){
+      alter();
+      const planted=contents(),run=watch(paths),begin=vi.spyOn(SecurityFence,"beginMaintenance");
+      const refused=await refusal(()=>establish(paths,controllerBackup(paths)));
+      expect(begin,name).not.toHaveBeenCalled();vi.restoreAllMocks();
       expect(refused,name).toMatchObject({code:"security_fence_rehearsal_failed",committed:false,rehearsal:{category:"storage"}});
       expect(run.prepared,name).toEqual([]);
-      expect(fs.lstatSync(planted),name).toMatchObject({ino,mode});
-      expect(fs.readdirSync(root).sort(),name).toEqual(entries);
-      expect(readFileSync(kept,"utf8"),name).toBe("operator file");
+      expect(contents(),name).toEqual(planted);
       expect(untouched(paths),name).toEqual(before);
       expect(inspect(paths),name).toMatchObject({establishmentAllowed:true,preflight});
-      // The operator removes it; rmSync does not follow the links.
-      rmSync(root,{recursive:true});
+      undo();expect(contents(),name).toEqual(left);
     }
-    expect(readFileSync(kept,"utf8")).toBe("operator file");
     expect(await establish(paths,controllerBackup(paths))).toMatchObject({trusted:true,changed:true});
+    expect(fs.existsSync(root)).toBe(false);
   },30_000);
 
   it("rehearses nothing for an establishment without a backup, a trusted no-op or a resume",async()=>{
