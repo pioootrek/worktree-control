@@ -1,6 +1,6 @@
 ---
 audience: "people using the Worktree Control dashboard"
-last_reviewed: "2026-12-26"
+last_reviewed: "2026-12-28"
 source_of_truth: "views, project choice, command palette, keyboard shortcuts, copying and comparisons in the dashboard"
 status: "active"
 ---
@@ -22,7 +22,7 @@ The sidebar lists the views your session may use.
 | **Test analysis** | See how long tests take, and compare two runs | `g` `a` |
 | **Resources** | Check disk use and the memory and CPU of servers, delete a `.next` directory | `g` `r` |
 | **Logs** | Read and search server output | `g` `l` |
-| **Workers** | See the other machines that run a project's tests, register one and connect it. See [Workers](#workers) | `g` `m` |
+| **Workers** | See the other machines that run a project's tests and the requests sent to them, register a worker and connect it. See [Workers](#workers) | `g` `m` |
 | **Configuration** | Change environment profiles, HTTPS, Godot Web and test presets of one registration | `g` `c` |
 | **Knowledge** | Read and write tasks, discussions and memory | `g` `k` |
 | **DEV vault** | Keep development credentials of one registration: read, copy, change and compare its entries. See the [Vault guide](dev-environment-vault.md#use-the-dashboard) | `g` `v` |
@@ -183,6 +183,28 @@ project get no work and can only be withdrawn.
   as they are, except after a change of the way of signing in: withdrawing then
   also registers the worker for the installation in all its projects. The page
   says so before you confirm.
+
+### Remote requests
+
+Below the workers, **Workers** lists the selected project's remote requests,
+newest first, 20 to a page, also when the project has no registered worker.
+With **All projects**, choose the project whose history you want; this includes
+projects without a registration. Each request shows its status and reason of
+failure, worker, preset, time, request ID and full commit SHA; the last two can
+be copied. **Mine** keeps your own requests; with the installation token or in
+`open` mode those are all requests of the installation. Use it to find a
+request when you are not sure that a submission arrived, and see
+[what to compare](remote-verification-plan.md#check-the-worker-and-submit-a-check).
+
+**Cancel** needs `tests:run`. It appears on an unfinished request of your own
+and, with `workers:manage`, on any unfinished one, and asks you to confirm the
+request ID. It records that a cancellation was requested; only the worker
+confirms that the test stopped. If the answer is lost, the view reads the
+request again.
+
+The connection steps of a worker show the date of an earlier successful request
+of this project, when there is one. It is history, not proof that the current
+configuration works.
 
 A form you have begun waits in the tab when you open another view or sign in
 again. If the answer to a registration was lost, send the same one again; it is

@@ -1,13 +1,13 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-12-27"
+last_reviewed: "2026-12-28"
 source_of_truth: "shared operations and authorization for the unreleased breaking auth unification, Knowledge task 040062b4"
 status: "active"
 ---
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains 150 operations.
+**Unreleased breaking change.** The registry contains 151 operations.
 The original four reads now run alongside [thread creation](#knowledge-thread-write-d2b-2),
 26 other [Knowledge content operations](#knowledge-content-and-approvals-d3-2a),
 five [attachment operations](#knowledge-attachments-d3-2c),
@@ -25,14 +25,14 @@ three [coordination operations](#coordination-authority-d1c-1),
 six [DEV Vault operations](#dev-vault-d3-9),
 seven [export schedule operations](#user-schedules-and-exports-d3-10),
 ten [installation backup operations](#installation-backups-and-restore-d3-11),
-seven [remote verification and worker operations](#remote-verification-and-the-worker-protocol-d3-12),
+eight [remote verification and worker operations](#remote-verification-and-the-worker-protocol-d3-12),
 two [worker recovery operations](#worker-recovery-d3-12), which only the
 offline CLI serves,
 three [project transfers](#project-transfer-d3-10b), which only the unix socket
 and the offline CLI serve, and
 one [event stream](#event-stream-d3-8b), which only the API listener serves.
 The coordination operations serve the API, the online unix socket and MCP protocol
-messages. The MCP catalogue contains 136 tool descriptors for a full-authority caller.
+messages. The MCP catalogue contains 137 tool descriptors for a full-authority caller.
 Only `session.describe` and the two
 [worker protocol operations](#remote-verification-and-the-worker-protocol-d3-12)
 reach the worker listener. `session.describe`
@@ -3681,8 +3681,9 @@ falls back from the socket to offline.
 
 ### Remote verification and the worker protocol (D3-12)
 
-The integration branch mounts the nine operations of
-[section 3.12](authorization-operation-dispositions.md#312-remote-verification-and-workers).
+The integration branch mounts the ten operations of
+[section 3.12](authorization-operation-dispositions.md#312-remote-verification-and-workers):
+the nine of D3-12 and `remote_verification.list`, added after slice E.
 The [input](../src/shared/contracts/remote-operations.ts),
 [protocol](../src/shared/contracts/remote-verification.ts) and
 [result](../src/shared/contracts/remote-results.ts) schemas are strict. The
@@ -3693,16 +3694,17 @@ describes setup. The two recovery operations are
 | Operation | Requirement | API, MCP | Socket | Worker | Offline CLI |
 | --- | --- | --- | --- | --- | --- |
 | `remote_verification.submit` | `tests:run` on the project | yes | yes | no | no |
+| `remote_verification.list` | `tests:run` on the project | yes | yes | no | no |
 | `remote_verification.get`, `get_logs` | `tests:run` on the request's project | yes | yes | no | no |
 | `remote_verification.cancel` | `tests:run` on the request's project and `request_submitter` | yes | yes | no | no |
 | `worker.register` | installation `workers:manage`, `agents: false`, fresh login | yes | yes | no | no |
 | `worker.poll` | `authenticated`, then the two decisions below | no | no | yes | no |
 | `worker.report` | `worker:execute` on the attempt's project and `worker_assignment` | no | no | yes | no |
 
-The MCP tools are `remote_verification_submit`, `remote_verification_get`,
-`remote_verification_get_logs`, `remote_verification_cancel` and
+The MCP tools are `remote_verification_submit`, `remote_verification_list`,
+`remote_verification_get`, `remote_verification_get_logs`, `remote_verification_cancel` and
 `worker_register`, the last one for full authority only. The CLI commands are
-`remote-verification submit|status|logs|cancel` and `worker register`, on the
+`remote-verification submit|list|status|logs|cancel` and `worker register`, on the
 online socket. `submit`, `cancel` and `register` are retained under an
 idempotency key. `poll` and `report` are not: the protocol's assignment
 identity and report sequence serve that purpose.
@@ -3720,6 +3722,37 @@ principal's request, so an unfinished one can be ended after its submitter lost
 the role or the account. A request that an old release stored
 and no project took over has no project: full authority only, and `get`
 answers `conflict` / `remote_request_unmapped`.
+
+**Listing.** `list` returns the requests of one project that `get` would
+release to the same caller: those of every submitter, including agents, old
+requests mapped to the project and requests of withdrawn workers. A request
+without a project is never listed. Archived projects can be listed too. The
+project is resolved and the caller checked again at release.
+
+The input is `{projectId, mine?, workerId?, succeeded?, cursor?}`, strict.
+`mine` keeps the current principal's requests; in `open` and `token` mode that
+principal is the whole installation. `succeeded: true` keeps completed requests
+whose latest attempt succeeded under the worker's current generation. It is
+dated history and says nothing about the worker's present configuration.
+
+The answer is `{items, nextCursor}`, newest first by creation time and ID, with
+at most 20 items and no total. Each item has the fields of `get` without
+`report` and `workerLastContactAt`. It names no submitter, key, account or
+generation. A stored result that does not pass validation fails the read.
+`cursor` is the ID of the last request of the previous page. A cursor that
+names no request of this project under the same filters is refused with
+`invalid_request` / `invalid_cursor`, whether or not the request exists
+elsewhere.
+
+**After a lost or uncertain submission.** When `submit` answers
+`previous_attempt_outcome_unknown` with `inspect_first`, or no answer arrives,
+list the project with `mine` and compare the time, the full commit SHA, the
+preset and the worker. Read a candidate with `get`. The list does not tie a
+request to an idempotency key, so identical submissions cannot be told apart.
+An empty list while the call may still be running proves nothing: list again.
+While the record is retained, the same key can keep answering
+`previous_attempt_outcome_unknown`; no timeout settles it. Use a new key only
+when you decide to submit a new request, never as a blind retry.
 
 The `project.status` read lists a project's workers for `tests:run`: ID, name,
 presets, last contact, `connected` (contact within 30 seconds), `ready` (the
