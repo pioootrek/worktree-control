@@ -1,6 +1,6 @@
 // test-tier: heavy (durable SQLite migrations)
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -56,6 +56,15 @@ const planFile = (paths: AppPaths) => upgradePlanPath(canonical(paths));
 const read = <T,>(paths: AppPaths, operation: (database: Database.Database) => T) => {
   const database = unmanagedFixtureDatabase(paths.databasePath, { readonly: true });
   try { return operation(database); } finally { database.close(); }
+};
+/**
+ * Whether `database` is open on the installation's own file, by device and inode. The upgrade first runs its whole
+ * transaction on a private copy of the backup, so a fault meant for after the pending witness names its file.
+ */
+const onSource = (paths: AppPaths, database: Database.Database) => {
+  if (database.memory) return false;
+  const source = statSync(paths.databasePath), opened = statSync(database.name, { throwIfNoEntry: false });
+  return opened !== undefined && opened.dev === source.dev && opened.ino === source.ino;
 };
 /** The database and WAL bytes, the witness and the plan file: what a refusal must leave unchanged. */
 const files = (paths: AppPaths) => {
@@ -723,7 +732,7 @@ describe("project mapping: interrupted apply", () => {
     const prepare = Database.prototype.prepare;
     vi.spyOn(Database.prototype, "prepare").mockImplementation(function (this: Database.Database, source: string) {
       // The second journal row: one attach act and the creations already ran.
-      if (source.startsWith("INSERT INTO project_mapping_journal") && ++journalInserts === 2) throw new Error("fixture act fault");
+      if (source.startsWith("INSERT INTO project_mapping_journal") && onSource(paths, this) && ++journalInserts === 2) throw new Error("fixture act fault");
       return prepare.call(this, source);
     } as typeof prepare);
     expect(await failure(() => apply(paths, noted))).toMatchObject({ code: "upgrade_outcome_uncertain", nextStep: "auth fence resume", committed: false, state: "fenced" });
@@ -908,7 +917,7 @@ describe("project mapping: acts against step 51's triggers", () => {
     const prepare = Database.prototype.prepare;
     let advances = 0;
     vi.spyOn(Database.prototype, "prepare").mockImplementation(function (this: Database.Database, source: string) {
-      if (source === "UPDATE project_mapping_clock SET value=value+1 WHERE singleton=1" && ++advances === 1) prepare.call(this, "UPDATE project_mapping_clock SET value=? WHERE singleton=1").run(MAPPING_CLOCK_MAX);
+      if (source === "UPDATE project_mapping_clock SET value=value+1 WHERE singleton=1" && onSource(paths, this) && ++advances === 1) prepare.call(this, "UPDATE project_mapping_clock SET value=? WHERE singleton=1").run(MAPPING_CLOCK_MAX);
       return prepare.call(this, source);
     } as typeof prepare);
     expect(await failure(() => apply(paths, inspection.planHash!))).toMatchObject({ code: "upgrade_outcome_uncertain", committed: false, state: "fenced" });
@@ -1348,27 +1357,36 @@ describe("project mapping: the protections, isolated", () => {
     return hash;
   };
 
-  it("validates the whole plan inside the transaction after the structural steps and before the first act", async () => {
+  it("validates the whole plan inside the transaction after the structural steps and before the first act, on a copy first and then on the source", async () => {
     const { paths, ids } = standard();
     const inspection = inspect(paths, { links: [{ registrationId: ids.linked, projectId: ids.knowledge }] });
-    const events: Array<[string, boolean]> = [];
+    const events: Array<[string, boolean, "source" | "copy"]> = [];
+    const note = (database: Database.Database, source: string) => {
+      const name = tag(source);
+      // Recognition builds its reference schemas in memory.
+      if (name && !database.memory) events.push([name, database.inTransaction, onSource(paths, database) ? "source" : "copy"]);
+    };
     const prepare = Database.prototype.prepare, exec = Database.prototype.exec;
     const tag = (source: string) => source.includes("CREATE TABLE project_mapping_clock") ? "step 51"
       : source.startsWith("SELECT id,name,NULL AS status,NULL AS parent") ? "proposal at 49"
         : source.startsWith("SELECT id,name,NULL AS status,parent_project_id AS parent") ? "proposal at 51"
           : source.startsWith("SELECT 1 FROM knowledge_projects WHERE id=? UNION ALL") ? "first act" : undefined;
     vi.spyOn(Database.prototype, "prepare").mockImplementation(function (this: Database.Database, source: string) {
-      const name = tag(source); if (name) events.push([name, this.inTransaction]);
+      note(this, source);
       return prepare.call(this, source);
     } as typeof prepare);
     vi.spyOn(Database.prototype, "exec").mockImplementation(function (this: Database.Database, source: string) {
-      const name = tag(source); if (name) events.push([name, this.inTransaction]);
+      note(this, source);
       return exec.call(this, source);
     } as typeof exec);
     await apply(paths, inspection.planHash!);
     vi.restoreAllMocks();
-    const order = events.filter(([name], index) => events.findIndex(([other]) => other === name) === index);
-    expect(order).toEqual([["proposal at 49", false], ["step 51", true], ["proposal at 51", true], ["first act", true]]);
+    const order = (file: "source" | "copy") => events.filter(entry => entry[2] === file).map(([name, transaction]) => [name, transaction] as const)
+      .filter(([name], index, all) => all.findIndex(([other]) => other === name) === index);
+    expect(order("source")).toEqual([["proposal at 49", false], ["step 51", true], ["proposal at 51", true], ["first act", true]]);
+    expect(order("copy").filter(([, transaction]) => transaction)).toEqual([["step 51", true], ["proposal at 51", true], ["first act", true]]);
+    // The copy is done with before the source's transaction starts.
+    expect(events.findLastIndex(entry => entry[2] === "copy")).toBeLessThan(events.findIndex(entry => entry[2] === "source" && entry[0] === "step 51"));
   });
 
   it("aborts the transaction with nothing applied when the database differs between the two validations", async () => {
@@ -1379,11 +1397,11 @@ describe("project mapping: the protections, isolated", () => {
     let acted = false, changed = false;
     vi.spyOn(Database.prototype, "prepare").mockImplementation(function (this: Database.Database, source: string) {
       // After the structural steps, just before the in-transaction proposal reads: the accepted link's time moves.
-      if (!changed && this.inTransaction && source.startsWith("SELECT id,name,NULL AS status,parent_project_id AS parent")) {
+      if (!changed && this.inTransaction && source.startsWith("SELECT id,name,NULL AS status,parent_project_id AS parent") && onSource(paths, this)) {
         changed = true;
         prepare.call(this, "UPDATE knowledge_project_runtime_links SET linked_at=?").run("2025-04-01T10:00:00.000Z");
       }
-      if (source.startsWith("SELECT 1 FROM knowledge_projects WHERE id=? UNION ALL")) acted = true;
+      if (source.startsWith("SELECT 1 FROM knowledge_projects WHERE id=? UNION ALL") && onSource(paths, this)) acted = true;
       return prepare.call(this, source);
     } as typeof prepare);
     expect(await failure(() => apply(paths, inspection.planHash!))).toMatchObject({ code: "upgrade_outcome_uncertain", committed: false, state: "fenced" });

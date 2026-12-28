@@ -74,6 +74,15 @@ async function failure<T = { code: string; committed?: boolean }>(operation: () 
   throw new Error("expected a refusal");
 }
 const code = (operation: () => unknown) => { try { operation(); } catch (error) { return (error as { code?: unknown }).code; } return "admitted"; };
+/**
+ * Whether `database` is open on the installation's own file, by device and inode. The upgrade first runs its whole
+ * transaction on a private copy of the backup, so a fault meant for after the pending witness names its file.
+ */
+const onSource = (paths: AppPaths, database: Database.Database) => {
+  if (database.memory) return false;
+  const source = statSync(paths.databasePath), opened = statSync(database.name, { throwIfNoEntry: false });
+  return opened !== undefined && opened.dev === source.dev && opened.ino === source.ino;
+};
 /** Writes outside the owner, then confirms the fence over the result, as a fixture of an older build would leave it. */
 function write(paths: AppPaths, sql: string): void {
   const database = unmanagedFixtureDatabase(paths.databasePath);
@@ -308,22 +317,25 @@ describe("owner conversion through the explicit upgrade from the released 49", (
 });
 
 describe("an interrupted conversion", () => {
+  /** Where a fault strikes: the installation's own file, after the pending witness, or the copy the upgrade rehearses on, before it. */
+  type Where = "source" | "rehearsal";
+  const strikes = (paths: AppPaths, where: Where, database: Database.Database) => !database.memory && onSource(paths, database) === (where === "source");
   /** A fault inside the upgrade's transaction (its audit event), or after its COMMIT (initializeSchema's finally). */
-  const auditFault = () => {
+  const auditFault = (paths: AppPaths, where: Where) => {
     let injected = false;
     const prepare = Database.prototype.prepare;
     vi.spyOn(Database.prototype, "prepare").mockImplementation(function (this: Database.Database, source: string) {
-      if (source.startsWith("INSERT INTO controller_audit_events") && source.includes("'authentication.upgrade_applied'")) { injected = true; throw new Error("fixture audit fault"); }
+      if (source.startsWith("INSERT INTO controller_audit_events") && source.includes("'authentication.upgrade_applied'") && strikes(paths, where, this)) { injected = true; throw new Error("fixture audit fault"); }
       return prepare.call(this, source);
     } as typeof prepare);
     return () => injected;
   };
-  const postCommitFault = () => {
+  const postCommitFault = (paths: AppPaths, where: Where) => {
     let injected = false;
     const pragma = Database.prototype.pragma;
     vi.spyOn(Database.prototype, "pragma").mockImplementation(function (this: Database.Database, source, options) {
       const result = pragma.call(this, source, options);
-      if (!injected && source === "foreign_keys = ON" && !this.inTransaction && this.prepare("SELECT 1 FROM controller_audit_events WHERE event_type='authentication.upgrade_applied'").get()) {
+      if (!injected && source === "foreign_keys = ON" && !this.inTransaction && strikes(paths, where, this) && this.prepare("SELECT 1 FROM controller_audit_events WHERE event_type='authentication.upgrade_applied'").get()) {
         injected = true; throw new Error("fixture post-commit fault");
       }
       return result;
@@ -337,7 +349,7 @@ describe("an interrupted conversion", () => {
     write(paths, seed([{ id: "owner-1", status: "active" }]));
     const before = principals(paths);
     const inspection = inspectSqliteUpgrade(paths);
-    const injected = fault();
+    const injected = fault(paths, "source");
     expect(await failure(() => applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths)))).toMatchObject({ code: "upgrade_outcome_uncertain", nextStep: "auth fence resume", committed });
     expect(injected()).toBe(true); vi.restoreAllMocks();
     // The pending witness binds the owner identity, which the database gives on either side of the COMMIT.
@@ -362,6 +374,39 @@ describe("an interrupted conversion", () => {
     // Rolled back: the retry is the first conversion and grants; committed: the recorded conversion is never granted again.
     expect(grants(paths)).toEqual(committed ? [] : [{ account_id: "owner-1", role: "admin", scope_kind: "installation", project_id: null }]);
     expect(continuity(paths).record).toEqual([expect.objectContaining({ origin: "upgrade", owners: 1, identity: "owner-1", plan_hash: committed ? inspection.planHash : next.planHash })]);
+    expect(witness(paths)).toMatchObject({ state: "confirmed", owner: "owner-1" });
+    new SqliteStateStore(paths.databasePath).close();
+  }, CYCLE);
+
+  it.each([["before", auditFault], ["after", postCommitFault]] as const)("%s the rehearsal's own COMMIT: nothing is reported committed, every owner and the witness stay, and the same plan converts once", async (_name, fault) => {
+    const paths = installation(), calls = { count: 0 };
+    createFencedAt49(paths.databasePath);
+    write(paths, seed([{ id: "owner-1", status: "active" }]));
+    const before = { principals: principals(paths), sessions: sessions(paths), mappings: mappings(paths) };
+    const inspection = inspectSqliteUpgrade(paths);
+    const files = { ...evidence(paths, calls), backups: undefined };
+    const injected = fault(paths, "rehearsal");
+    // The copy may hold the committed upgrade; the installation does not.
+    expect(await failure(() => applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls))))
+      .toMatchObject({ code: "upgrade_rehearsal_failed", nextStep: "upgrade inspect", committed: false, state: "upgrade_needed",
+        details: { count: 1, truncated: false, findings: [{ table: "rehearsal", id: "transaction" }] } });
+    expect(injected()).toBe(true); vi.restoreAllMocks();
+    expect({ ...evidence(paths, calls), backups: undefined }).toEqual(files);
+    expect(calls.count).toBe(1);
+    expect(witness(paths)).toMatchObject({ state: "confirmed", owner: "owner-1" });
+    expect(witness(paths).upgrade).toBeUndefined();
+    expect({ principals: principals(paths), sessions: sessions(paths), mappings: mappings(paths) }).toEqual(before);
+    expect(before.sessions).toContainEqual({ id: "session-active", principal_id: "owner-1", status: "active", revoked: 0 });
+    expect(continuityTables(paths)).toEqual([]);
+    expect(raw(paths, database => database.prepare("SELECT max(version) FROM schema_migrations").pluck().get())).toBe(49);
+    // The same plan, without a quarantine: another inspect gives the same hash.
+    expect(inspectSqliteUpgrade(paths)).toMatchObject({ state: "upgrade_needed", planHash: inspection.planHash });
+    expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls))).toMatchObject({ state: "current", alreadyApplied: false, schemaVersion: 63 });
+    expect(principals(paths)).toEqual(converted(before.principals));
+    expect(mappings(paths)).toEqual(before.mappings);
+    expect(grants(paths)).toEqual([{ account_id: "owner-1", role: "admin", scope_kind: "installation", project_id: null }]);
+    expect(continuity(paths).record).toEqual([expect.objectContaining({ origin: "upgrade", owners: 1, identity: "owner-1", plan_hash: inspection.planHash })]);
+    expect(raw(paths, database => database.prepare("SELECT count(*) FROM controller_audit_events WHERE event_type='authentication.upgrade_applied'").pluck().get())).toBe(1);
     expect(witness(paths)).toMatchObject({ state: "confirmed", owner: "owner-1" });
     new SqliteStateStore(paths.databasePath).close();
   }, CYCLE);
