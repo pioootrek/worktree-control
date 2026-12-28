@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { AuthenticationService } from "@/server/modules/authentication";
 import { SqliteStateStore } from "./index";
+import { readStoredPolicy } from "./authentication-policy-record";
 import { AUTHENTICATION_COORDINATION_STEP, AuthenticationQueries } from "./authentication-queries";
 import { holdsInstallationToken } from "../../../../tests/support/stored-state";
 
@@ -56,7 +57,7 @@ afterEach(() => {
 });
 
 describe("authentication policy SQLite persistence", () => {
-  it("migrates an existing installation to the legacy policy without losing principals or history", () => {
+  it("migrates an existing installation to the legacy policy, which ordinary access refuses, without losing principals or history", () => {
     const path = databasePath();
     new SqliteStateStore(path).close();
     downgradeToMigration24(path);
@@ -66,10 +67,11 @@ describe("authentication policy SQLite persistence", () => {
     expect(store.schemaVersion()).toBe(49);
     expect(store.getPrincipal("owner-1")).toEqual({ id: "owner-1", kind: "owner", status: "active" });
     expect(store.getPrincipal("installation")).toEqual({ id: "installation", kind: "installation", status: "active" });
-    expect(store.getAuthenticationPolicy()).toEqual({ mode: "legacy", token: null, generation: 0 });
+    expect(() => store.getAuthenticationPolicy()).toThrow("retired legacy mode");
     store.close();
 
     const database = unmanagedFixtureDatabase(path);
+    expect(readStoredPolicy(database)).toEqual({ mode: "legacy", token: null, generation: 0 });
     database.pragma("foreign_keys = ON");
     expect(database.pragma("foreign_key_check")).toEqual([]);
     expect(database.prepare("SELECT principal_id, authentication_method FROM knowledge_history").all())

@@ -28,7 +28,7 @@ import {
  * record:
  * - no record: one act, `convert_owners`, whose payload binds every owner by
  *   ID and status and the installation admin decision of the authority domain
- *   (exactly one owner in total, and it active; otherwise none). It runs last,
+ *   (exactly one owner in total, and it active; otherwise none). It runs
  *   after `grant_admin`, inside the upgrade's fenced schema transaction, and
  *   checks all of it again: the same owners, no record or member yet, every
  *   owner session revoked, and the stored grants exactly the decision (one

@@ -447,7 +447,7 @@ describe("coordination session storage: capacity", () => {
 });
 
 describe("coordination session storage: invalidation", () => {
-  it("keeps rows of the same activated mode and policy, deletes another mode's for good (A→B→A), and everything for legacy", () => {
+  it("keeps rows of the same activated mode and policy, deletes another mode's for good (A→B→A), and refuses the retired legacy mode", () => {
     const { database, sessions, policy, open } = world();
     try {
       const token = open(base(policy)), operator = open(operatorRow(policy));
@@ -463,9 +463,10 @@ describe("coordination session storage: invalidation", () => {
       expect(sessions.read(token.id)).toBeNull();
       expect(sessions.read(operator.id)).toBeNull();
       open(operatorRow(policy, T0 + 1));
-      sessions.activate("legacy", T0 + 1);
-      expect(rows(database)).toEqual([]);
-      expect(() => sessions.activate("pending", T0)).toThrow(TypeError);
+      const before = rows(database);
+      // The retired mode is no activated mode: it is refused like any unknown one and deletes nothing.
+      for (const mode of ["legacy", "pending"]) expect(() => sessions.activate(mode, T0 + 1)).toThrow(TypeError);
+      expect(rows(database)).toEqual(before);
     } finally { database.close(); }
   });
 
@@ -529,7 +530,7 @@ describe("coordination session storage: invalidation", () => {
       const revoked = open(agentRow(policy, "agent-1", 1, T0 + 2 * COORDINATION_LIFETIME_MS));
       expect(sessions.inventory(revoked.createdAt)).toEqual([revoked]);
       sessions.invalidate([revoked]);
-      sessions.activate("legacy", T0 + 2 * COORDINATION_LIFETIME_MS);
+      sessions.activate("better-auth", T0 + 2 * COORDINATION_LIFETIME_MS);
       expect(snapshot()).toEqual(before);
     } finally { database.close(); }
   });

@@ -27,6 +27,7 @@ import { OPERATOR_PRINCIPAL_VERSION, operatorCollision } from "./operator-princi
 import { refuseOperatorCollision } from "./operator-upgrade-acts";
 import { OWNER_CONTINUITY_VERSION } from "./owner-continuity-migration";
 import { refuseUnsupportedAccountIds } from "./account-upgrade-acts";
+import { refuseCompletedLegacyPolicy } from "./authentication-policy-record";
 
 /**
  * The explicit offline upgrade: `upgrade inspect` writes the plan the operator
@@ -228,7 +229,8 @@ function reusableActs(path: string, header: Omit<UpgradePlan, "acts" | "review">
  * Knowledge project IDs outside the contract grammar, beside the plan. SQLite's read-only open may still create an empty WAL
  * and its shared-memory file beside a database that has none.
  *
- * `decisions` are the operator's (see `mapping-upgrade-acts.ts`); their shape is
+ * `decisions` are the operator's (see `mapping-upgrade-acts.ts` and, for the
+ * confirmed conversion of a legacy authentication mode, `authentication-upgrade-acts.ts`); their shape is
  * checked before any lock or file, and at a target without act domains (50) any
  * decision is refused. A refusal of the decisions, a stop of the proposal or a
  * plan beyond its limits writes no plan and leaves an existing plan file as it
@@ -241,7 +243,10 @@ export function inspectSqliteUpgrade(paths: AppPaths, target?: number, decisions
   try {
     const path = owner.canonicalPath, source = owner.inspection.version;
     const status = recognize(path, owner.database, source, version);
-    if (status.state === "current") return { ...status, projectIds: inspectProjectIds(owner.database) };
+    if (status.state === "current") {
+      refuseCompletedLegacyPolicy(owner.database, version);
+      return { ...status, projectIds: inspectProjectIds(owner.database) };
+    }
     // Step 56: a principal holding the reserved operator ID is reported here, before any
     // plan, backup or witness, also when the database first needs the fence's establishment
     // or resume, which would refuse it: the next step is its migration, not those commands.
@@ -366,6 +371,7 @@ async function applyUpgrade(paths: AppPaths, expect: string, backup: UpgradeBack
   try {
     const status = recognize(path, owner.database, source, version);
     if (status.state === "current") {
+      refuseCompletedLegacyPolicy(owner.database, version);
       // How a success the operator did not see is reported. Nothing changes.
       if (status.appliedPlan === expect) return { state: "current", alreadyApplied: true, planHash: expect, receipt: null, backup: null, planRemoved: !existsSync(upgradePlanPath(path)), schemaVersion: source };
       throw new UpgradeError("upgrade_wrong_state", "none", false, "current");

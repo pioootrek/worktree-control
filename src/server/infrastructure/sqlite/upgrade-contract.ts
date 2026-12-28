@@ -96,6 +96,7 @@ export type UpgradeErrorCode =
   | "upgrade_mapping_collision" | "upgrade_mapping_dangling" | "upgrade_mapping_divergent" | "upgrade_mapping_unexpected"
   | "upgrade_mapping_journal" | "upgrade_mapping_malformed" | "upgrade_mapping_clock"
   | "upgrade_authority_malformed" | "upgrade_authority_unexpected" | "upgrade_operator_collision" | "upgrade_account_id_unsupported"
+  | "upgrade_legacy_confirmation_required" | "upgrade_authentication_malformed" | "upgrade_authentication_unsupported"
   | "upgrade_required" | "upgrade_intermediate_schema";
 const MESSAGES: Readonly<Record<UpgradeErrorCode, string>> = {
   upgrade_unsupported: "Unsupported schema target.",
@@ -132,6 +133,12 @@ const MESSAGES: Readonly<Record<UpgradeErrorCode, string>> = {
   upgrade_authority_unexpected: "Grants of the new model are stored although the upgrade is needed; no plan was written.",
   upgrade_operator_collision: "A principal already holds the reserved operator ID; it is never converted or replaced. Nothing was written. Keep the database, its witness and backups; resolve the conflict through a reviewed migration of that principal before the fence or the upgrade can continue.",
   upgrade_account_id_unsupported: "An account's ID cannot be used by the account operations, which accept 1 to 160 characters of ASCII letters, digits, '.', '_', ':' and '-', beginning with a letter or digit. No account was renamed, dropped or changed, and no plan was written. Keep the database, its witness and backups; resolve those accounts through a reviewed migration before the upgrade can continue.",
+  upgrade_legacy_confirmation_required: "The stored authentication mode is legacy, which this release no longer has. The upgrade converts it only to token mode, and only when you confirm it: "
+    + "add \"convertLegacyTo\": \"token\" to a JSON decisions file and run upgrade inspect --decisions FILE. The conversion clears any stored installation token; "
+    + "generate a new one offline with auth token generate after the upgrade and before the first start. No plan was written.",
+  upgrade_authentication_malformed: "The stored authentication policy is malformed, or its generation cannot advance for the conversion and the new installation token; no plan was written. "
+    + "Keep the database, its witness and backups; resolve the policy through a reviewed migration before the upgrade can continue.",
+  upgrade_authentication_unsupported: "The database is complete at this schema but holds the retired legacy authentication mode, which only an unreleased integration build could leave; it is disposable. Nothing was converted or written.",
   upgrade_required: "This database requires an explicit offline upgrade before ordinary access.",
   upgrade_intermediate_schema: "The database was completed at an unreleased intermediate schema; it is disposable and is not upgraded. Nothing was read or written.",
 };

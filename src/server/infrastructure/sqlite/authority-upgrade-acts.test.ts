@@ -27,9 +27,10 @@ import { predictRecovery } from "./test-run-recovery-prediction";
 import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup, type UpgradeBackupSource } from "./upgrade-maintenance";
 import { canonicalJson, normaliseUpgradeDecisions, upgradePlanPath, validateUpgradeProposal, type UpgradeAct, type UpgradePlan } from "./upgrade-plan";
 import { ROLE_REVISION_VERSION } from "./role-revision-migration";
+import { AUTHENTICATION_CONVERSION_TARGET } from "./authentication-policy-record";
 import { ACCOUNT_FIRST_ADMIN_BY_OPERATOR, ACCOUNT_ROLE_GRANTS_TARGET } from "./account-upgrade-acts";
 import {
-  AUTHORITY_ACT_DOMAIN, AUTHORITY_FIRST_ADMIN_BY_OPERATOR, AUTHORITY_KEPT, AUTHORITY_KEPT_CONVERTED_OWNERS, AUTHORITY_NO_ADMIN_GRANT, AUTHORITY_OWNER_LIMIT, AUTHORITY_ROLE_GRANTS_TARGET,
+  AUTHORITY_ACT_DOMAIN, AUTHORITY_AUTHENTICATION_TARGET, AUTHORITY_FIRST_ADMIN_BY_OPERATOR, AUTHORITY_KEPT, AUTHORITY_KEPT_AUTHENTICATION_STATED, AUTHORITY_KEPT_CONVERTED_OWNERS, AUTHORITY_NO_ADMIN_GRANT, AUTHORITY_OWNER_LIMIT, AUTHORITY_ROLE_GRANTS_TARGET,
   AUTHORITY_STORED_COLUMNS, AUTHORITY_TEXT_COLUMNS, describeAuthority, GRANT_ADMIN,
   normaliseAuthorityDecisions, proposeAuthority, REISSUE_CREDENTIALS, REISSUE_CREDENTIALS_RETIRED_OWNER, RELEASE_RUNNING_WORK, RESET_PAYLOADS, REVOKE_CREDENTIALS, REVOKE_OLD_GRANTS, type AuthorityReview,
 } from "./authority-upgrade-acts";
@@ -779,6 +780,16 @@ describe("authority acts: the operator's lines by target", () => {
     }
     // A granting plan names no operator step: the plan's own grant is the admin.
     expect(describeAuthority(GRANTED_ACTS, GRANTED, 58).join("\n")).not.toMatch(/admin-role|adminRevision|first admin/);
+  });
+
+  it("from target 63 leaves the authentication mode and the installation token to the authentication lines, and changes no other line", () => {
+    const stated = "Kept unchanged: passwords, factors and history. The authentication lines state the authentication mode and the installation token. "
+      + "Accounts keep their IDs and statuses; the only change to an account is the conversion of owner principals to human accounts stated in the account lines.";
+    expect(AUTHORITY_KEPT_AUTHENTICATION_STATED).toBe(stated);
+    expect(AUTHORITY_AUTHENTICATION_TARGET).toBe(AUTHENTICATION_CONVERSION_TARGET);
+    expect(describeAuthority(GRANTED_ACTS, GRANTED, 62)).toEqual(GRANTED_CONVERTED);
+    expect(describeAuthority(GRANTED_ACTS, GRANTED, 63)).toEqual(GRANTED_CONVERTED.map(line => line === CONVERTED_KEPT ? stated : line));
+    expect(describeAuthority(resetActs, NONE, 63)).toEqual(describeAuthority(resetActs, NONE, 62).map(line => line === CONVERTED_KEPT ? stated : line));
   });
 
   it("keeps the exported constants equal to the written-out lines and the role-grants target at step 58 in both domains", () => {
