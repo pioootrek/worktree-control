@@ -29,6 +29,7 @@ export const BackupsView = dynamic(() => orUnavailable(import("@/features/backup
 /** Only for a session whose backups were open, so its code is there although the controller stops; it shows nothing. */
 export const RestoreWatch = dynamic(() => import("@/features/backups/backups-view").then(part => part.RestoreWatch, () => () => null), { ssr: false });
 export const WorkersView = dynamic(() => orUnavailable(import("@/features/workers/workers-view").then(part => part.WorkersView)), { ssr: false, loading: TableLoading });
+export const RemoteHistory = dynamic(() => orUnavailable(import("@/features/workers/remote-history").then(part => part.RemoteHistory)), { ssr: false, loading: TableLoading });
 export const AccountAdministration = dynamic(() => orUnavailable(import("@/features/account-admin/account-administration").then(part => part.AccountAdministration)), { ssr: false, loading: TableLoading });
 export const ProjectRolesView = dynamic(() => orUnavailable(import("@/features/account-admin/project-roles").then(part => part.ProjectRolesView)), { ssr: false, loading: TableLoading });
 export const AccountSecurity = dynamic(() => orUnavailable(import("@/features/account/account-security").then(part => part.AccountSecurity)), { ssr: false, loading: TextLoading });

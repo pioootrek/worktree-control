@@ -671,7 +671,7 @@ async function main() {
       // (D3-2c), the six project and registration mutations (D3-3b) and project_wait right after project_status
       // (D3-3c), plus the eight ordinary claim and runtime tools (D3-4/5), 19 configuration tools (D3-6), 14 test-run and queue
       // tools (D3-7), 12 system tools (D3-8a), seven export schedule tools (D3-10), nine installation backup tools (D3-11; the offline-only
-      // rebind has none), six Vault tools (D3-9), and the four remote verification tools and the worker registration (D3-12), for 136 in all. The order is that of the operation IDs.
+      // rebind has none), six Vault tools (D3-9), and the five remote verification tools and the worker registration (D3-12), for 137 in all. The order is that of the operation IDs.
       check((await operations.listTools()).tools.map(tool => tool.name).join(",") === ["account_create", "account_disable", "account_enroll", "account_get", "account_list",
         "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
         "backup_create", "backup_monitor", "backup_overview", "backup_preview", "backup_remote_retry", "backup_remote_reupload", "backup_remote_status", "backup_restore", "backup_status",
@@ -681,7 +681,7 @@ async function main() {
         ...KNOWLEDGE_OPERATIONS_TOOLS, "preset_timeout_set", "profile_delete", "profile_list", "profile_select", "profile_structure_save", "profile_values_read", "profile_values_set",
         "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait", "project_worktrees",
         "registration_attach", "registration_detach", "registration_move",
-        "remote_verification_cancel", "remote_verification_get", "remote_verification_get_logs", "remote_verification_submit", "role_grant", "role_list", "role_revoke",
+        "remote_verification_cancel", "remote_verification_get", "remote_verification_get_logs", "remote_verification_list", "remote_verification_submit", "role_grant", "role_list", "role_revoke",
         "runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch", "runtime_logs_read", "session_describe",
         "storage_cache_delete", "storage_read", "storage_refresh",
         "test_preset_assign_profile", "test_preset_list", "test_profile_delete", "test_profile_list", "test_profile_structure_save", "test_profile_values_read", "test_profile_values_set",

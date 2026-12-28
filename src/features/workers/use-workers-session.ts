@@ -5,11 +5,13 @@ import { useCallback, useEffect, useMemo, useRef } from "react";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import { classifyMutationFailure, classifyReadFailure, READ_FAILURE_KEYS, type FailureKind, type ReadFailure } from "@/features/projects/project-management-model";
 import { type OperationCredential, OperationError } from "@/features/operations/operation-client";
-import { projectWorkers, registerWorker } from "@/features/projects/project-reads-client";
+import { cancelRemoteRequest, projectWorkers, registerWorker, remoteRequests } from "@/features/projects/project-reads-client";
+import type { TranslationKey } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";
 import type { ProjectWorker, RemoteResult } from "@/shared/contracts/remote-results";
+import type { RequestSearch } from "./request-model";
 import type { RegisterInput } from "./worker-model";
-import { registrationFailureText } from "./worker-texts";
+import { cancellationFailureText, registrationFailureText } from "./worker-texts";
 
 /** A failed request about the workers, with fixed localized text only. */
 export class WorkersFailure extends Error {
@@ -29,12 +31,16 @@ export class WorkersFailure extends Error {
   }
 }
 
-/** One session's requests about the workers of a project; both reject with a `WorkersFailure`, and a lost login is reported to the owner. */
+/** One session's requests about the workers of a project; all reject with a `WorkersFailure`, and a lost login is reported to the owner. */
 export interface WorkersSession {
   /** Null when the session may not see the workers. */
   list(projectId: string, signal: AbortSignal): Promise<ProjectWorker[] | null>;
   /** The caller keeps the key while the outcome is open. */
   register(input: RegisterInput, idempotencyKey: string): Promise<RemoteResult<"worker.register">>;
+  /** One page of the tests sent to the project's workers. */
+  requests(search: RequestSearch, signal: AbortSignal): Promise<RemoteResult<"remote_verification.list">>;
+  /** The caller keeps the key while the outcome is open. */
+  cancel(requestId: string, idempotencyKey: string): Promise<RemoteResult<"remote_verification.cancel">>;
 }
 
 interface Scope { credential: OperationCredential; tab: TabCoordination }
@@ -55,25 +61,45 @@ export function useWorkersSession({ credential, tab, onSessionLost }: { credenti
     return new WorkersFailure(latest.current.t("account.sessionLost"), { open, write: "session" });
   }, []);
 
-  return useMemo<WorkersSession>(() => ({
-    async list(projectId, signal) {
-      try {
-        return await projectWorkers(scope.credential, projectId, signal, scope.tab);
-      } catch (error) {
-        if (signal.aborted) throw error;
-        const read = classifyReadFailure(error);
-        if (read === "session") throw lost(scope, false);
-        throw new WorkersFailure(latest.current.t(READ_FAILURE_KEYS[read]), { reason: error instanceof OperationError ? error.reason : null, read });
-      }
-    },
-    async register(input, idempotencyKey) {
-      try {
-        return await registerWorker(scope.credential, input, { idempotencyKey, tab: scope.tab });
-      } catch (error) {
-        const { kind, reason, keepKey } = classifyMutationFailure(error);
-        if (kind === "session") throw lost(scope, keepKey);
-        throw new WorkersFailure(registrationFailureText(kind, reason, latest.current.t), { reason, write: kind, open: keepKey });
-      }
-    },
-  }), [lost, scope]);
+  return useMemo<WorkersSession>(() => {
+    const unread = (error: unknown, failed: TranslationKey) => {
+      const read = classifyReadFailure(error);
+      if (read === "session") return lost(scope, false);
+      return new WorkersFailure(latest.current.t(read === "failed" ? failed : READ_FAILURE_KEYS[read]), { reason: error instanceof OperationError ? error.reason : null, read });
+    };
+    return {
+      async list(projectId, signal) {
+        try {
+          return await projectWorkers(scope.credential, projectId, signal, scope.tab);
+        } catch (error) {
+          throw signal.aborted ? error : unread(error, READ_FAILURE_KEYS.failed);
+        }
+      },
+      async register(input, idempotencyKey) {
+        try {
+          return await registerWorker(scope.credential, input, { idempotencyKey, tab: scope.tab });
+        } catch (error) {
+          const { kind, reason, keepKey } = classifyMutationFailure(error);
+          if (kind === "session") throw lost(scope, keepKey);
+          throw new WorkersFailure(registrationFailureText(kind, reason, latest.current.t), { reason, write: kind, open: keepKey });
+        }
+      },
+      async requests(search, signal) {
+        try {
+          return await remoteRequests(scope.credential, search, signal, scope.tab);
+        } catch (error) {
+          throw signal.aborted ? error : unread(error, "workers.requests.readFailed");
+        }
+      },
+      async cancel(requestId, idempotencyKey) {
+        try {
+          return await cancelRemoteRequest(scope.credential, requestId, { idempotencyKey, tab: scope.tab });
+        } catch (error) {
+          const { kind, reason, keepKey } = classifyMutationFailure(error);
+          if (kind === "session") throw lost(scope, keepKey);
+          throw new WorkersFailure(cancellationFailureText(kind, reason, latest.current.t), { reason, write: kind, open: keepKey });
+        }
+      },
+    };
+  }, [lost, scope]);
 }

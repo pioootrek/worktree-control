@@ -2,17 +2,18 @@ import { describe, expect, it, vi } from "vitest";
 import { remoteVerificationPorts } from "@/server/bootstrap/remote-verification";
 import { MemoryRemoteBroker } from "@/server/modules/remote-verification/fixtures/memory-broker";
 import type { AccountId, AuthenticationMode, PublicOperationError, Role } from "@/shared/contracts/operations";
-import { INSTALLATION_MAX_WORKERS, PROJECT_MAX_WORKERS, remoteMutationIds, remoteOperationIds, WORKER_CONTACT_MS, WORKER_MAX_PROJECTS, workerProtocolIds, type RemoteOperationId } from "@/shared/contracts/remote-operations";
+import { INSTALLATION_MAX_WORKERS, PROJECT_MAX_WORKERS, REMOTE_LIST_LIMIT, remoteMutationIds, remoteOperationIds, WORKER_CONTACT_MS, WORKER_MAX_PROJECTS, workerProtocolIds, type RemoteOperationId } from "@/shared/contracts/remote-operations";
 import type { RemoteResult } from "@/shared/contracts/remote-results";
 import { SqliteResourceResolver } from "./adapters/sqlite-resolver";
 import { mintOfflineContext, type AuthenticationContext } from "./authentication-context";
 import type { Operation } from "./operation";
 import { A, createWorld, MemoryIdempotency, P, presented } from "./operations-fixture";
+import { canonicalJson } from "./release";
 import { createRemoteOperations } from "./remote-verification";
 import { OperationRunner, type RunResult } from "./runner";
 
 /**
- * D3-12: the seven remote verification operations through the real runner,
+ * D3-12: the eight remote verification operations through the real runner,
  * decision, resolver, ports and broker, over records in memory. The SQLite
  * records and the worker have tests of their own.
  */
@@ -341,8 +342,136 @@ describe.each(modes)("a verification from its request to its result in %s mode",
     expect(await read()).toMatchObject({ executionUncertain: false, attempt: { phase: "running" } });
   });
 
+  it("lists the project's requests newest first in pages of 20, as `get` shows them and without a report", async () => {
+    const f = fixture(mode);
+    await f.register();
+    await f.register({ projectId: "project-b" });
+    const { requestId, attemptId } = await f.assigned(), steps = reports(attemptId);
+    for (const step of [steps.preparing, steps.running, steps.succeeded]) expect(await f.report(step)).toMatchObject({ ok: true });
+    // Pairs share an instant, so a page also ends between two of them.
+    const all = [{ requestId, createdAt: f.broker.state.requests[0]!.createdAt }];
+    for (let index = 0; index < 44; index++) { f.world.clock.now += index % 2; all.push(await f.submit()); }
+    await f.ok("remote_verification.submit", f.admin, f.submission({ projectId: "project-b" }));
+    await f.ok("remote_verification.cancel", f.submitter, { requestId: all[20]!.requestId });
+    // The project's history outlives its worker's registration and its own activity.
+    await f.register({ presetIds: [] });
+    f.projects.set("project-a", "archived");
+    const latest = vi.spyOn(f.broker, "latestReport"), listed: RemoteResult<"remote_verification.list">["items"] = [];
+    let cursor: string | null = null;
+    const sizes: number[] = [];
+    do {
+      const page: RemoteResult<"remote_verification.list"> = await f.ok("remote_verification.list", f.submitter, { projectId: "project-a", ...(cursor ? { cursor } : {}) });
+      expect(Object.keys(page).sort()).toEqual(["items", "nextCursor"]);
+      sizes.push(page.items.length); listed.push(...page.items); cursor = page.nextCursor;
+    } while (cursor);
+    expect(latest).not.toHaveBeenCalled();
+    expect([REMOTE_LIST_LIMIT, sizes]).toEqual([20, [20, 20, 5]]);
+    expect(listed.map(item => item.requestId)).toEqual([...all].sort((left, right) => left.createdAt === right.createdAt ? left.requestId < right.requestId ? 1 : -1 : left.createdAt < right.createdAt ? 1 : -1).map(item => item.requestId));
+    for (const item of listed) {
+      const { report: _report, workerLastContactAt: _contact, ...rest } = await f.ok("remote_verification.get", f.submitter, { requestId: item.requestId });
+      void _report; void _contact;
+      expect(item).toEqual(rest);
+    }
+    expect(listed.at(-1)).toMatchObject({ requestId, own: true, phase: "completed", attempt: { attemptId, phase: "succeeded" } });
+    expect(JSON.stringify(listed)).not.toMatch(/"(?:sam|exe|installation)"|logs|generation|account/i);
+  });
+
+  it("keeps the caller's, one worker's or successful requests, and refuses a cursor of any other search alike", async () => {
+    const f = fixture(mode), list = (input: object = {}) => f.ok("remote_verification.list", f.submitter, { projectId: "project-a", ...input });
+    const ids = async (input: object = {}) => (await list(input)).items.map(item => item.requestId);
+    await f.register();
+    expect(await list()).toEqual({ items: [], nextCursor: null });
+    const { requestId: done, attemptId } = await f.assigned(), steps = reports(attemptId);
+    for (const step of [steps.preparing, steps.running, steps.succeeded]) await f.report(step);
+    await f.register({ workerId: "second" });
+    f.world.clock.now++;
+    const { requestId: second } = await f.submit({ workerId: "second" });
+    f.world.clock.now++;
+    const { requestId: others } = await f.submit();
+    f.broker.state.requests.at(-1)!.requestedBy = "somebody";
+    expect(await ids()).toEqual([others, second, done]);
+    expect(await ids({ mine: false, succeeded: false })).toEqual([others, second, done]);
+    expect((await list()).items.map(item => item.own)).toEqual([false, true, true]);
+    expect(await ids({ mine: true })).toEqual([second, done]);
+    expect(await ids({ workerId: "worker" })).toEqual([others, done]);
+    expect(await ids({ mine: true, workerId: "worker" })).toEqual([done]);
+    expect(await ids({ succeeded: true })).toEqual([done]);
+    expect(await ids({ succeeded: true, workerId: "second" })).toEqual([]);
+    expect(await ids({ cursor: second })).toEqual([done]);
+
+    await f.register({ projectId: "project-b" });
+    const { requestId: foreign } = await f.ok("remote_verification.submit", f.admin, f.submission({ projectId: "project-b" }));
+    const answers = [];
+    for (const input of [{ cursor: "missing" }, { cursor: foreign }, { cursor: others, mine: true }, { cursor: second, workerId: "worker" }, { cursor: second, succeeded: true }]) {
+      answers.push(await f.call("remote_verification.list", f.submitter, { projectId: "project-a", ...input }));
+    }
+    for (const answer of answers) { expect(answer).toMatchObject(refusal("invalid_request", "invalid_cursor", null)); expect(answer).toEqual(answers[0]); }
+
+    // A success of an earlier registration says nothing about the present one.
+    f.broker.state.workers.worker!.generation = 2;
+    expect(await ids({ succeeded: true })).toEqual([]);
+    expect(await ids()).toEqual([others, second, done]);
+  });
+
+  it("takes only the fields of the search, and nobody's identity", async () => {
+    const f = fixture(mode), valid = { projectId: "project-a" };
+    for (const input of [{}, { projectId: "" }, { ...valid, mine: "true" }, { ...valid, mine: null }, { ...valid, succeeded: 1 }, { ...valid, workerId: "" }, { ...valid, workerId: "a b" }, { ...valid, cursor: null }, { ...valid, cursor: "" },
+      { ...valid, limit: 5 }, { ...valid, requestedBy: "sam" }, { ...valid, submitter: { kind: "installation" } }, { ...valid, idempotencyKey: "key-1" }]) {
+      expect(await f.call("remote_verification.list", f.submitter, input), JSON.stringify(input)).toMatchObject({ ok: false, error: { category: "invalid_request", reason: "invalid_remote_input" } });
+    }
+  });
+
+  it("releases no page that is not what was asked for", async () => {
+    const f = fixture(mode), submitter = f.accounts ? { kind: "account" as const, accountId: A("sam") } : { kind: "installation" as const };
+    const row = (id: string, change: object = {}) => ({ submitter, request: { requestId: id, projectId: "project-a", workerId: "worker", commitSha: SHA, presetId: PRESET, phase: "pending" as const,
+      createdAt: "2026-12-26T10:00:00.000Z", updatedAt: "2026-12-26T10:00:00.000Z", cancellationRequested: false, executionUncertain: false, attempt: null, ...change } });
+    const answer = (value: unknown, input: object = {}) => {
+      const operation = createRemoteOperations({ ...f.ports, list: () => value as never })["remote_verification.list"] as unknown as Operation<unknown, unknown, object>;
+      return f.runner.run(operation, f.submitter.context, { projectId: "project-a", ...input });
+    };
+    expect(await answer({ items: [row("b"), row("a")], nextCursor: "a" }, { mine: true, workerId: "worker" })).toMatchObject({ ok: true, value: { nextCursor: "a" } });
+    const cases: [string, unknown, object?][] = [
+      ["nothing", null], ["no items", { nextCursor: null }], ["a row that is none", { items: [null], nextCursor: null }], ["another project", { items: [row("a", { projectId: "project-b" })], nextCursor: null }],
+      ["an unknown field", { items: [row("a", { token: CANARY })], nextCursor: null }], ["a report", { items: [row("a", { report: null })], nextCursor: null }], ["a stored commit that is none", { items: [row("a", { commitSha: CANARY })], nextCursor: null }],
+      ["another worker", { items: [row("a", { workerId: "second" })], nextCursor: null }, { workerId: "worker" }], ["another principal", { items: [{ ...row("a"), submitter: { kind: "operator" } }], nextCursor: null }, { mine: true }],
+      ["no success", { items: [row("a", { phase: "completed" })], nextCursor: null }, { succeeded: true }], ["the wrong order", { items: [row("a"), row("b")], nextCursor: null }], ["a request twice", { items: [row("a"), row("a")], nextCursor: null }],
+      ["too many", { items: Array.from({ length: REMOTE_LIST_LIMIT + 1 }, (_, index) => row(`r-${String(99 - index)}`)), nextCursor: null }], ["a cursor from nowhere", { items: [row("a")], nextCursor: "b" }], ["a cursor after nothing", { items: [], nextCursor: "b" }],
+    ];
+    for (const [name, value, input] of cases) {
+      const refused = await answer(value, input);
+      expect(refused, name).toMatchObject(refusal("internal", "invalid_remote_result", null));
+      expect(JSON.stringify(refused), name).not.toContain(CANARY);
+    }
+    expect(await answer(Promise.resolve({ items: [], nextCursor: null }))).toMatchObject(refusal("internal", "remote_verification_not_synchronous", null));
+  });
+
+  it("refuses the whole page for a stored value that is none, and names none of it", async () => {
+    const f = fixture(mode);
+    await f.register();
+    await f.submit();
+    await f.submit();
+    f.broker.state.requests[0]!.commitSha = CANARY;
+    const answer = await f.call("remote_verification.list", f.submitter, { projectId: "project-a" });
+    expect(answer).toMatchObject(refusal("internal", "invalid_remote_result", null));
+    expect(JSON.stringify(answer)).not.toContain(CANARY);
+  });
+
+  it("shows a caller the request behind a submission whose outcome it never learned", async () => {
+    const f = fixture(mode);
+    await f.register();
+    const create = f.broker.createRemoteVerificationRequest.bind(f.broker);
+    vi.spyOn(f.broker, "createRemoteVerificationRequest").mockImplementationOnce(request => { create(request); throw new Error(CANARY); });
+    expect(await f.call("remote_verification.submit", f.submitter, f.submission(), "key-1")).toMatchObject({ ok: false, error: { category: "outcome_unknown", effect: "unknown", retry: "inspect_first" } });
+    // The same key stays unanswered, and starts nothing.
+    expect(await f.call("remote_verification.submit", f.submitter, f.submission(), "key-1")).toMatchObject(refusal("outcome_unknown", "previous_attempt_outcome_unknown", "unknown"));
+    const { items } = await f.ok("remote_verification.list", f.submitter, { projectId: "project-a", mine: true });
+    expect(items).toMatchObject([{ own: true, workerId: "worker", commitSha: SHA, presetId: PRESET, phase: "pending" }]);
+    expect(await f.ok("remote_verification.get", f.submitter, { requestId: items[0]!.requestId })).toMatchObject({ own: true, phase: "pending" });
+    expect(JSON.stringify(items)).not.toContain("key-1");
+  });
+
   it("serves the worker's protocol to workers alone and everything else to everyone but them", async () => {
-    const f = fixture(mode), absent = (id: RemoteOperationId) => refusal("not_found", "operation_not_registered", id.includes("get") ? null : "not_started");
+    const f = fixture(mode), absent = (id: RemoteOperationId) => refusal("not_found", "operation_not_registered", f.definitions[id].kind === "read" ? null : "not_started");
     for (const id of remoteOperationIds) {
       const isProtocol = workerProtocolIds.some(each => each === id);
       expect([...f.definitions[id].excludedListeners ?? []].sort(), id).toEqual(isProtocol ? ["api", "mcp", "offline", "unix"] : ["offline", "worker"]);
@@ -513,6 +642,42 @@ describe("the two principals in account mode", () => {
     await unchanged(f, () => f.call("remote_verification.submit", reader, f.submission()), refusal("forbidden", "permission_denied"));
   });
 
+  it("lists a project's requests for those who run tests on it, agents included, and answers another as for no project", async () => {
+    const f = fixture("better-auth"), bob = f.agent("bob", "api", "operator"), reader = f.human("rita", "reader"), stranger = f.human("zoe"), operator = { context: f.world.operator() };
+    const list = (caller: Caller, input: object = {}) => f.call("remote_verification.list", caller, { projectId: "project-a", ...input });
+    await f.register();
+    const { requestId } = await f.submit(), local = await f.submit({}, operator);
+    for (const caller of [bob, f.admin]) {
+      const answer = await list(caller);
+      expect(answer).toMatchObject({ ok: true, value: { items: [{ own: false }, { own: false }] } });
+      expect(JSON.stringify(answer)).not.toMatch(/"(?:sam|exe|operator)"/);
+      expect(await list(caller, { mine: true })).toMatchObject({ ok: true, value: { items: [], nextCursor: null } });
+    }
+    expect(await list(f.submitter, { mine: true })).toMatchObject({ ok: true, value: { items: [{ requestId, own: true }] } });
+    expect(await list(operator, { mine: true })).toMatchObject({ ok: true, value: { items: [{ requestId: local.requestId, own: true }] } });
+    expect(await list(reader)).toMatchObject(refusal("forbidden", "permission_denied", null));
+    expect(await list(stranger)).toMatchObject(refusal("not_found", "resource_not_found", null));
+    expect(await list(stranger)).toEqual(await list(stranger, { projectId: "missing" }));
+    // A cursor is no way to ask about a project the caller cannot see.
+    expect(await list(stranger, { cursor: requestId })).toEqual(await list(stranger));
+  });
+
+  it("decides again before a page that was read earlier is released, and releases none that changed since", async () => {
+    const f = fixture("better-auth"), input = { projectId: "project-a" };
+    await f.register();
+    await f.submit();
+    const page = await f.ok("remote_verification.list", f.submitter, input), commit = vi.fn();
+    const release = () => f.runner.readRelease(f.definitions["remote_verification.list"], f.submitter.context, input,
+      { eligible: () => true, connected: () => true, deadline: Number.MAX_SAFE_INTEGER, expectedCanonical: canonicalJson(page), commit });
+    expect(await release()).toMatchObject({ status: "committed" });
+    expect(commit).toHaveBeenCalledExactlyOnceWith(page);
+    await f.submit();
+    expect(await release()).toMatchObject({ status: "refused", error: { reason: "release_payload_changed" } });
+    f.world.grants.revokeAll(A("sam"));
+    expect(await release()).toMatchObject({ status: "refused", error: { category: "not_found", reason: "resource_not_found" } });
+    expect(commit).toHaveBeenCalledOnce();
+  });
+
   it("lets an administrator and the operator end a request whose submitter lost the role or the account", async () => {
     const f = fixture("better-auth"), operator = { context: f.world.operator() };
     await f.register();
@@ -552,6 +717,11 @@ describe("a request of an old release", () => {
     expect(await f.call("remote_verification.get", operator, { requestId: "legacy" })).toMatchObject(refusal("conflict", "remote_request_unmapped", null));
     for (const caller of [f.submitter, f.admin]) expect(await f.call("remote_verification.get_logs", caller, { requestId: "legacy" })).toMatchObject(refusal("not_found", "resource_not_found", null));
     expect((await f.polled()).assignments).toEqual([]);
+    expect(await f.ok("remote_verification.list", operator, { projectId: "project-a" })).toEqual({ items: [], nextCursor: null });
+    // Mapped to a project it is one of that project's, its submitter's own, and never a success of the new registration.
+    f.broker.state.requests[0]!.projectId = "project-a";
+    expect(await f.ok("remote_verification.list", f.submitter, { projectId: "project-a", mine: true })).toMatchObject({ items: [{ requestId: "legacy", projectId: "project-a", own: true, attempt: null }] });
+    expect(await f.ok("remote_verification.list", f.submitter, { projectId: "project-a", succeeded: true })).toEqual({ items: [], nextCursor: null });
   });
 
   it("keeps its output readable when its worker cut a line inside a surrogate pair", async () => {

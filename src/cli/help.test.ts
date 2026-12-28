@@ -321,12 +321,12 @@ describe("CLI help and version", () => {
 
   it("names exactly the remote-verification and worker actions the CLI parses, and points the removed ones elsewhere (D3-12)", async () => {
     const actions = [...REMOTE_VERIFICATION_USAGE.matchAll(/(?:^Usage: remote-verification |\| )([a-z-]+)/g)].map((match) => match[1]);
-    expect(actions).toEqual(["submit", "status", "logs", "cancel", "inspect", "reconcile"]);
+    expect(actions).toEqual(["submit", "list", "status", "logs", "cancel", "inspect", "reconcile"]);
     const section = (command: string) => {
       const lines = CLI_HELP.split("\n"), start = lines.findIndex((text) => text.startsWith(`  ${command} `));
       return lines.slice(start, lines.findIndex((text, index) => index > start && /^ {2}\S/.test(text))).join(" ").replace(/\s+/g, " ");
     };
-    for (const action of ["submit PROJECT_ID --worker ID --commit SHA --preset ID", "status REQUEST_ID", "logs REQUEST_ID", "cancel REQUEST_ID",
+    for (const action of ["submit PROJECT_ID --worker ID --commit SHA --preset ID", "list PROJECT_ID [--mine] [--worker ID] [--succeeded] [--cursor ID]", "After an uncertain submit, run list PROJECT_ID --mine", "--succeeded searches only the next 200 matching requests", "status REQUEST_ID", "logs REQUEST_ID", "cancel REQUEST_ID",
       "inspect [--attempt-id ID]", "reconcile --attempt-id ID --operation-id ID", "--idempotency-key KEY", "--remote-verification-config FILE"]) {
       expect(section("remote-verification"), action).toContain(action);
     }

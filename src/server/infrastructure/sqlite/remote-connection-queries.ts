@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import type { RemoteConnectionStore, WorkerReceipt, WorkerReceiptSummary, WorkerRecoveryJournal } from "@/server/modules/remote-verification";
+import type { RemoteConnectionStore, RemoteRequestSearch, WorkerReceipt, WorkerReceiptSummary, WorkerRecoveryJournal } from "@/server/modules/remote-verification";
 import { remoteAssignmentSchema, type RemoteWorkerReport } from "@/shared/contracts/remote-verification";
 
 function payload<T>(row: unknown): T | null {
@@ -20,6 +20,58 @@ const REMOVABLE_RECEIPT = `json_extract(payload_json, '$.reports[#-1].phase') IN
   AND (json_extract(payload_json, '$.reports[#-1].execution.cleanup') IN ('confirmed','not_required')
     OR json_extract(payload_json, '$.reports[#-1].execution.cleanup') IS NULL AND json_type(payload_json, '$.recovery') IS NULL
       AND NOT EXISTS (SELECT 1 FROM json_each(payload_json, '$.reports') WHERE json_extract(value, '$.phase') IN ('running','succeeded')))`;
+/**
+ * How many of the newest requests a search for successes examines. A success is
+ * told by the latest attempt, which no index of the requests holds, so without
+ * this bound a rare one would be looked for in a project's whole history.
+ */
+const SUCCESS_WINDOW = 200;
+const SUCCEEDED = `r.phase='completed' AND EXISTS (SELECT 1 FROM remote_verification_attempts a JOIN remote_workers w ON w.id=a.worker_id
+  WHERE a.id=(SELECT id FROM remote_verification_attempts WHERE request_id=r.id ORDER BY sequence DESC LIMIT 1)
+    AND a.phase='succeeded' AND a.worker_generation=w.generation AND w.status='active')`;
+const matching = (table: string, { requestedBy, workerId }: RemoteRequestSearch) =>
+  [...(workerId === undefined ? [] : [`${table}.worker_id=@workerId`]), ...(requestedBy === undefined ? [] : [`${table}.requested_by=@requestedBy`])];
+
+/**
+ * The newest `@window` requests of a project, of a worker and a submitter if
+ * named, optionally only those before one request. Its sources are the project
+ * itself and every old remote identity mapped to it, and any number of those
+ * may exist. The statement therefore merges the sources instead of reading a
+ * page of each: it takes every source's newest request, keeps the newest
+ * `@window` of these (a source beyond them cannot reach the result), and then
+ * replaces each request it returns by the next one of the same source. That is
+ * one index seek for each identity and each result, and SQLite never holds
+ * more than `@window` + 1 requests at once.
+ *
+ * The indexes are named: without statistics SQLite may prefer the submitter's
+ * unique key and sort that principal's requests of every project. The `+` keeps
+ * both columns of the comparison in the index: between two columns SQLite would
+ * apply no affinity, and then it seeks by the time alone.
+ */
+export function requestHistorySql(search: RemoteRequestSearch, continued: boolean): string {
+  const index = `remote_verification_requests_history${search.workerId === undefined ? "" : "_worker"}${search.requestedBy === undefined ? "" : "_submitter"}`;
+  const columns = "r.project_id,r.identity_project_id,r.created_at,r.id", before = continued ? "(@at,@id)" : null;
+  const newest = (source: string, end: string | null) => `r.rowid=(SELECT h.rowid FROM remote_verification_requests h INDEXED BY ${index}
+      WHERE ${[source, ...matching("h", search), ...(end ? [`(h.created_at,h.id)<${end}`] : [])].join(" AND ")} ORDER BY h.created_at DESC,h.id DESC LIMIT 1)`;
+  return `WITH RECURSIVE merged(project_id,identity_project_id,created_at,id) AS (
+    SELECT ${columns} FROM remote_verification_requests r WHERE ${newest("h.project_id=@projectId AND h.identity_project_id IS NULL", before)}
+    UNION ALL
+    SELECT * FROM (SELECT ${columns} FROM remote_project_identities i INDEXED BY remote_project_identities_parent CROSS JOIN remote_verification_requests r
+      WHERE i.parent_project_id=@projectId AND ${newest("h.project_id IS NULL AND h.identity_project_id=i.id", before)}
+      ORDER BY r.created_at DESC,r.id DESC LIMIT @window)
+    UNION ALL
+    SELECT ${columns} FROM merged m CROSS JOIN remote_verification_requests r
+      WHERE ${newest("h.project_id IS m.project_id AND h.identity_project_id IS m.identity_project_id", "(+m.created_at,+m.id)")}
+    ORDER BY 3 DESC,4 DESC LIMIT @window
+  ) SELECT id FROM merged ORDER BY created_at DESC,id DESC`;
+}
+/** Those of the given requests that belong to the search, newest first. */
+export function requestSelectionSql(search: RemoteRequestSearch): string {
+  const conditions = [`(r.project_id=@projectId OR EXISTS (SELECT 1 FROM remote_project_identities i INDEXED BY remote_project_identities_parent
+      WHERE i.parent_project_id=@projectId AND i.id=r.identity_project_id))`, ...matching("r", search), ...(search.succeeded ? [SUCCEEDED] : [])];
+  return `SELECT r.id,r.created_at FROM json_each(@ids) c CROSS JOIN remote_verification_requests r ON r.id=c.value
+    WHERE ${conditions.join(" AND ")} ORDER BY r.created_at DESC,r.id DESC LIMIT @limit`;
+}
 /** Borrows the singleton owner's SQLite connection. */
 export class RemoteConnectionQueries implements RemoteConnectionStore {
   private readonly pendingCursors = new Map<string, [string, string]>();
@@ -56,6 +108,14 @@ export class RemoteConnectionQueries implements RemoteConnectionStore {
     if (last) this.pendingCursors.set(workerId, [last.created_at, last.id]);
     else this.pendingCursors.delete(workerId);
     return rows.filter(row => row.worker_id === workerId && row.deliverable).map(row => row.id);
+  }
+  projectRequests(search: RemoteRequestSearch, cursor: string | null, limit: number): string[] | null {
+    const selected = (ids: string[]) => this.database.prepare(requestSelectionSql(search)).all({ ...search, limit, ids: JSON.stringify(ids) }) as Array<{ id: string; created_at: string }>;
+    const anchor = cursor === null ? undefined : selected([cursor]).at(0);
+    if (cursor !== null && !anchor) return null;
+    const newest = this.database.prepare(requestHistorySql(search, anchor !== undefined)).pluck()
+      .all({ ...search, window: search.succeeded ? SUCCESS_WINDOW : limit, at: anchor?.created_at, id: anchor?.id }) as string[];
+    return search.succeeded ? selected(newest).map(row => row.id) : newest;
   }
   cancellationAttempts(workerId: string, limit = 100): string[] {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new RangeError("invalid_cancellation_page_limit");

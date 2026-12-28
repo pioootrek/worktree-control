@@ -1,6 +1,6 @@
 ---
 audience: "owner, contributors, and coding agents"
-last_reviewed: "2026-12-26"
+last_reviewed: "2026-12-28"
 source_of_truth: "remote verification and worker direction from the owner discussion on 2026-09-05"
 status: "active"
 ---
@@ -463,19 +463,52 @@ its new requests end with `admission_failed`.
 
 ```bash
 worktree-control remote-verification submit BROKER_PROJECT_ID --worker build-worker --commit FULL_COMMIT_SHA --preset node:test --idempotency-key KEY
+worktree-control remote-verification list BROKER_PROJECT_ID --mine --worker build-worker
 worktree-control remote-verification status REQUEST_ID
 worktree-control remote-verification logs REQUEST_ID
 worktree-control remote-verification cancel REQUEST_ID
 ```
 
 Use a full 40 or 64 character commit ID. A repeated submission with the same
-key and input returns the first answer, with the same request ID and
-`phase: pending`; read the current state with `status`. A correction uses a new
+key and input returns the first answer while the controller retains it as a
+success, with the same request ID and `phase: pending`. An unknown outcome is
+answered differently, as described below. Read the current state with `status`. A correction uses a new
 SHA and a new key. MCP clients use `remote_verification_submit`,
-`remote_verification_get`, `remote_verification_get_logs` and
+`remote_verification_list`, `remote_verification_get`, `remote_verification_get_logs` and
 `remote_verification_cancel` on `/mcp/operations`.
 
-Submitting and reading need `tests:run` on the project. A request can be
+`list` shows one project's requests, newest first, 20 at a time, with every
+submitter's requests. `--mine` keeps your own, `--worker ID` those of one
+worker. In `open` and `token` mode all
+clients share the installation's identity, so `--mine` does not separate them.
+It does not name the submitter. Pass `nextCursor` to `--cursor` for the next
+page, with the same filters. Without `--succeeded`, paging reaches the whole
+history.
+
+`--succeeded` searches only the next 200 newest requests after the cursor that
+match the project, `--worker` and `--mine`, and keeps the successes under an
+active worker's current generation, with their dates. An empty answer, or no
+next page, says nothing about older successes: for the complete history, leave
+the flag out. A worker withdrawn and registered again may keep its generation,
+so a success is not the same as the project's current registration, and it does
+not show that the worker is set up correctly now.
+
+**When you do not know whether a submission arrived**, look before you retry.
+This applies after a lost answer, 503 `finalization_unconfirmed` or 409
+`outcome_unknown` with `inspect_first`, and after
+`previous_attempt_outcome_unknown`.
+
+1. Run `list BROKER_PROJECT_ID --mine`.
+2. Compare the time, the full SHA, the preset and the worker, and read a likely
+   request with `status`.
+3. If nothing matches, the submission may still be running. List again.
+
+The list cannot tell which request belongs to your key, and two identical
+submissions look alike. The same key may keep answering
+`previous_attempt_outcome_unknown`. Submit with a new key only when you mean to
+create a new request.
+
+Submitting, listing and reading need `tests:run` on the project. A request can be
 cancelled by its submitter, by an administrator and by the local operator, who
 uses the CLI. Another account gets `not_submitter`. If the submitter loses
 `tests:run`, a request the worker has not reported on is not delivered. It goes

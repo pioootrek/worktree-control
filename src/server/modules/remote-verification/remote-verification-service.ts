@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
-  INSTALLATION_MAX_WORKERS, PROJECT_MAX_WORKERS, WORKER_CONTACT_MS, WORKER_MAX_PROJECTS, type RemoteInput,
+  INSTALLATION_MAX_WORKERS, PROJECT_MAX_WORKERS, REMOTE_LIST_LIMIT, WORKER_CONTACT_MS, WORKER_MAX_PROJECTS, type RemoteInput,
 } from "@/shared/contracts/remote-operations";
 import type { RemoteResult } from "@/shared/contracts/remote-results";
 import { REMOTE_VERIFICATION_PROTOCOL, type RemoteAssignment, type RemotePollResult } from "@/shared/contracts/remote-verification";
@@ -14,7 +14,7 @@ const MAX_CANCELLATIONS = 100;
 
 export type RemoteBrokerRecords = Omit<RemoteVerificationStore, "updateRemoteVerificationAttempt" | "markRemoteVerificationAttemptsUncertain">;
 export type RemoteBrokerConnection = Pick<RemoteConnectionStore,
-  "atomic" | "contact" | "pendingRequests" | "cancellationAttempts" | "requestCancellation" | "cancellationRequested" | "latestReport">;
+  "atomic" | "contact" | "pendingRequests" | "projectRequests" | "cancellationAttempts" | "requestCancellation" | "cancellationRequested" | "latestReport">;
 
 export interface RemoteBrokerContext {
   /** Whether the project exists and is not archived. */
@@ -57,13 +57,27 @@ export class RemoteVerificationService {
     return request;
   }
 
+  /** The request with its latest report. */
   status(requestId: string) {
+    const state = this.state(requestId);
+    return { ...state, report: state.attempt && this.connection.latestReport(state.attempt.id) };
+  }
+
+  /** One page of the project's requests, newest first; `requestedBy` keeps one principal's. No report is read. */
+  list({ projectId, workerId, succeeded, cursor }: RemoteInput<"remote_verification.list">, requestedBy: string | undefined) {
+    const found = this.connection.projectRequests({ projectId, workerId, succeeded, requestedBy }, cursor ?? null, REMOTE_LIST_LIMIT + 1);
+    // One code for a cursor that is unknown, of another project or of another search: it must not tell which.
+    if (!found) throw refuse("invalid_cursor");
+    const shown = found.slice(0, REMOTE_LIST_LIMIT);
+    return { items: shown.map(requestId => this.state(requestId)), nextCursor: found.length > shown.length ? shown.at(-1)! : null };
+  }
+
+  private state(requestId: string) {
     const request = this.request(requestId), worker = this.records.getRemoteWorker(request.workerId);
     const attempt = this.records.findRemoteVerificationAttemptForRequest(request.id);
     return {
       request, attempt, cancellationRequested: this.connection.cancellationRequested(request.id), workerLastContactAt: worker?.lastContactAt ?? null,
       executionUncertain: attempt !== null && !isTerminalAttempt(attempt.phase) && (attempt.phase === "uncertain" || !this.connected(worker?.lastContactAt ?? null)),
-      report: attempt && this.connection.latestReport(attempt.id),
     };
   }
 

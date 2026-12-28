@@ -13,6 +13,7 @@ import type { OperationCredential } from "@/features/operations/operation-client
 import { useI18n } from "@/i18n/provider";
 import { PROJECT_MAX_WORKERS } from "@/shared/contracts/remote-operations";
 import type { ProjectWorker } from "@/shared/contracts/remote-results";
+import { RequestHistory } from "./request-history";
 import type { SentRegistration } from "./saved-steps";
 import { useAgents } from "./use-agents";
 import { useRegistration } from "./use-registration";
@@ -28,9 +29,10 @@ const NO_WORKERS: ProjectWorker[] = [];
 
 /**
  * The machines that run the tests of one project: which can take work now, and for whoever holds `workers:manage` their
- * registration, up to the first contact of the other machine. A token is neither shown nor asked for here.
+ * registration, up to the first contact of the other machine; and the tests that were sent to them. A token is neither
+ * shown nor asked for here.
  */
-export function WorkersView({ credential, coordination, onSessionLost, owner, mode, project, manage, presets, places, notify }: {
+export function WorkersView({ credential, coordination, onSessionLost, owner, mode, project, manage, manages, presets, places, notify }: {
   credential: OperationCredential;
   coordination: TabCoordination;
   onSessionLost: () => void;
@@ -39,6 +41,8 @@ export function WorkersView({ credential, coordination, onSessionLost, owner, mo
   mode: WorkerMode;
   project: { projectId: string; name: string; archived: boolean };
   manage: boolean;
+  /** `manage` is known, and not only offered until the controller decides. */
+  manages: boolean;
   presets: KnownPresets;
   places: WorkerPlaces;
   notify: (message: string) => void;
@@ -49,7 +53,7 @@ export function WorkersView({ credential, coordination, onSessionLost, owner, mo
   const observer = useRef<ObserveWorkers | null>(null);
   /** Whose first contact the page on screen waits for. */
   const awaited = useRef<string | null>(null);
-  const { value, askedAt, receivedAt, failure, refresh } = useWorkers(session, projectId, observer, awaited);
+  const { value, askedAt, receivedAt, failure, reads, refresh } = useWorkers(session, projectId, observer, awaited);
   const workers = value ?? NO_WORKERS;
   const { move } = useFocusPlace();
 
@@ -111,7 +115,7 @@ export function WorkersView({ credential, coordination, onSessionLost, owner, mo
   } else if (shown?.kind === "setup") {
     // Until a list asked for after the registration arrives, the one here has the presets and the account from before it.
     const current = askedAt >= registration.began;
-    content = <WorkerSetup worker={(current && value.find(({ workerId }) => workerId === shown.workerId)) || null} reason={shown.reason} current={current} project={project} mode={mode} agents={agents} places={places} onClose={back} />;
+    content = <WorkerSetup worker={(current && value.find(({ workerId }) => workerId === shown.workerId)) || null} reason={shown.reason} current={current} session={session} reads={reads} project={project} mode={mode} agents={agents} places={places} onClose={back} />;
   } else if (value.length === 0) {
     content = (
       <ViewEmpty title={t("workers.none")} action={register}
@@ -132,6 +136,8 @@ export function WorkersView({ credential, coordination, onSessionLost, owner, mo
     <div className="grid min-w-0 grid-cols-1 gap-5 wrap-break-word" data-workers-view>
       {failure && <div className="grid gap-1"><ViewStale at={receivedAt} onRefresh={refresh} /><p className="text-xs text-muted-foreground">{failure.message}</p></div>}
       {content}
+      {/* Also without a worker: what was sent to one that is gone stays. */}
+      {shown === null && <RequestHistory session={session} projectId={projectId} mode={mode} manages={manages} workers={value} reads={reads} notify={notify} />}
     </div>
   );
 }

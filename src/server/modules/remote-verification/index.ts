@@ -14,7 +14,7 @@ export type {
   PrepareRemoteVerificationWorkspaceInput,
 } from "./contracts";
 
-export type { RemoteConnectionStore, WorkerReceipt, WorkerReceiptSummary } from "./connection-contracts";
+export type { RemoteConnectionStore, RemoteRequestSearch, WorkerReceipt, WorkerReceiptSummary } from "./connection-contracts";
 export { RemoteVerificationWorker, hasUnconfirmedRemoteExecution, owesReports, fingerprint, type RemoteWorkerExchangeEvent, type RemoteWorkerExecution, type RemoteWorkerTransport } from "./remote-worker";
 
 export { summarizeReceipt } from "./connection-contracts";

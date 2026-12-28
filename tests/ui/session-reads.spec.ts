@@ -22,7 +22,7 @@ import { openView } from "./shell-actions";
  * | Tests     | `project.worktrees` of the selected registration, `test_run.history_list`; with the test form also `config.read` and `test_preset.list` |
  * | Resources | `config.read`, `project.worktrees` of the selected registration, `storage.read` of known trees, `test_run.history_list`; while a server runs `runtime.metrics` each 5 s; Sessions `diagnostics.mcp` each 5 s |
  * | Logs      | `config.read`; the lines are the view's own read           |
- * | Workers   | none; the view reads `project.status` of the project each 15 s, and with its form open the test form's `test_preset.list` |
+ * | Workers   | none; the view reads `project.status` of the project and then `remote_verification.list` each 15 s, and with its form open the test form's `test_preset.list`; with "All projects" nothing until a project is chosen in the view |
  * | DEV vault | none; the view reads `vault.list` of the selected registration, and values only when asked |
  * | Exports   | none; the view reads `user_backup.overview`, the results when their tab opens and content only when asked |
  * | Analysis, Knowledge | none; what they show they read themselves |
@@ -94,7 +94,7 @@ const OTHER_STARTS: Array<[view: string, own: string[], scan: string[], left: st
   ["tests", ["test_run.history_list api"], ["project.worktrees api"], ["config.read api", "storage.read api"]],
   ["resources", ["config.read api", "test_run.history_list api"], scanOf("api"), []],
   ["logs", ["config.read api"], [], scanOf("api")],
-  ["workers", [], [], ["config.read api", ...scanOf("api")], ["project.status p-api"]],
+  ["workers", [], [], ["config.read api", ...scanOf("api")], ["project.status p-api", "remote_verification.list p-api"]],
   ["vault", [], [], ["config.read api", ...scanOf("api")], ["vault.list api"]],
   ["exports", [], [], ["config.read api", ...scanOf("api")], ["user_backup.overview"]],
   ["backups", [], [], ["config.read api", ...scanOf("api")], ["backup.overview", "backup.remote_status"]],

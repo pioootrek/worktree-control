@@ -34,6 +34,7 @@ import { answerSubscription, installEventStreams, isEventSubscription, quiet, ty
 import { answerSystem, createSystem, isSystemOperation, type FixtureSystem, type RetainedAnswers, type SystemCall, type SystemRegistration, type SystemStore } from "./system-fixture";
 import { answerBackups, createBackups, isBackupOperation, type BackupCall, type FixtureBackups } from "./backup-fixture";
 import { answerWorkers, createWorkers, isWorkerRegistration, workersOf, type FixtureWorkers, type WorkerCall, type WorkerStore } from "./worker-fixture";
+import { answerRequests, createRequests, isRequestOperation, type FixtureRequests, type RequestCall, type RequestStore } from "./remote-request-fixture";
 import type { ProjectWorker } from "../../src/shared/contracts/remote-results";
 import { answerUserBackups, createUserBackups, isUserBackupOperation, type FixtureUserBackups, type UserBackupCall } from "./user-backup-fixture";
 import { answerVault, createVault, isVaultOperation, type FixtureVault, type VaultCall } from "./vault-fixture";
@@ -276,6 +277,8 @@ export interface AccountFixture {
   backups: FixtureBackups;
   /** The workers (D3-12): what is registered, every registration as it arrived, and a test's controls. */
   workers: FixtureWorkers;
+  /** The remote requests: what is stored, every read and cancellation as it arrived, and a test's controls. */
+  requestHistory: FixtureRequests;
   /** The event subscriptions as they arrived, and a test's refusal of the next ones. */
   events: FixtureEventSubscriptions;
   /** The installation's server limit and occupied slots. */
@@ -1297,6 +1300,15 @@ const workerStoreOf = (fixture: AccountFixture): WorkerStore => ({
   },
 });
 
+const requestStoreOf = (fixture: AccountFixture): RequestStore => ({
+  principal: fixture.session?.principal.id ?? "", manages: fixture.installationPermissions.includes("workers:manage"),
+  runs(projectId) {
+    const project = fixture.projects.find(entry => entry.projectId === projectId);
+    return project ? permissionsOf(project).includes("tests:run") : null;
+  },
+  worker: workerId => fixture.workers.stored.find(worker => worker.workerId === workerId) ?? null,
+});
+
 const PROJECT_READS = new Set(["session.describe", "project.list", "project.status", "project.worktrees"]);
 
 /** Loads the real static export into Chromium against the closed account API fixture. */
@@ -1340,6 +1352,7 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     userBackups: createUserBackups(),
     backups: createBackups(),
     workers: createWorkers(),
+    requestHistory: createRequests(),
     events: { calls: [], refusal: null },
     serverCapacity: { enabled: false, limit: 2, used: 0, available: null, holders: [] },
     testQueue: { limit: 1, running: 0, queued: 0 },
@@ -1455,6 +1468,11 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
         authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, coordination: headers["coordination-session"] ?? null,
       } : null;
       if (workerCall) fixture.workers.calls.push(workerCall);
+      const requestCall: RequestCall | null = operation !== null && isRequestOperation(operation) ? {
+        operation, body, idempotencyKey: headers["idempotency-key"] ?? null,
+        authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, coordination: headers["coordination-session"] ?? null,
+      } : null;
+      if (requestCall) fixture.requestHistory.calls.push(requestCall);
       if (fixture.holds.has(url.pathname)) { held.push({ path: url.pathname, route }); return; }
       const fail = (status: number, code: string) => route.fulfill({ status, json: { code, error: `Fixture ${code}` } });
       const requireSession = () => {
@@ -1744,6 +1762,15 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
               const refused = leaked ? publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null)
                 : fixture.coordination.admit(request, operation, cookieCredential());
               const answer = await answerWorkers(fixture.workers, workerCall, refused, () => workerStoreOf(fixture), retainedSystem, fixture.errors);
+              return (answer === "abort" ? route.abort("connectionreset")
+                : route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } })).catch(() => undefined);
+            }
+            if (requestCall) {
+              const leaked = requestCall.authorization !== null || requestCall.productToken !== null;
+              if (leaked) fixture.errors.push(`Remote request ${requestCall.operation} carried a credential header`);
+              const refused = leaked ? publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null)
+                : fixture.coordination.admit(request, operation, cookieCredential());
+              const answer = await answerRequests(fixture.requestHistory, requestCall, refused, () => requestStoreOf(fixture), retainedSystem, fixture.errors);
               return (answer === "abort" ? route.abort("connectionreset")
                 : route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } })).catch(() => undefined);
             }

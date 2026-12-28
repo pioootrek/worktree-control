@@ -1,6 +1,6 @@
 ---
 audience: "people using the Worktree Control dashboard"
-last_reviewed: "2026-12-26"
+last_reviewed: "2026-12-28"
 source_of_truth: "views, project choice, command palette, keyboard shortcuts, copying and comparisons in the dashboard"
 status: "active"
 ---
@@ -22,7 +22,7 @@ The sidebar lists the views your session may use.
 | **Test analysis** | See how long tests take, and compare two runs | `g` `a` |
 | **Resources** | Check disk use and the memory and CPU of servers, delete a `.next` directory | `g` `r` |
 | **Logs** | Read and search server output | `g` `l` |
-| **Workers** | See the other machines that run a project's tests, register one and connect it. See [Workers](#workers) | `g` `m` |
+| **Workers** | See the other machines that run a project's tests and the requests sent to them, register a worker and connect it. See [Workers](#workers) | `g` `m` |
 | **Configuration** | Change environment profiles, HTTPS, Godot Web and test presets of one registration | `g` `c` |
 | **Knowledge** | Read and write tasks, discussions and memory | `g` `k` |
 | **DEV vault** | Keep development credentials of one registration: read, copy, change and compare its entries. See the [Vault guide](dev-environment-vault.md#use-the-dashboard) | `g` `v` |
@@ -187,6 +187,33 @@ project get no work and can only be withdrawn.
 A form you have begun waits in the tab when you open another view or sign in
 again. If the answer to a registration was lost, send the same one again; it is
 never saved twice.
+
+### Tests sent to workers
+
+Below the workers, **Tests sent to workers** lists the selected project's remote
+requests, newest first, 20 to a page, also when the project has no registered
+worker. It needs `tests:run`. With **All projects**, choose the project under
+**Project's tests**; this includes projects without a registration on this
+installation, and archived ones. Each row shows the state, the reason of a
+failure, the preset, the worker, the time of submission, and the request ID and
+full commit SHA, which you can copy. **Newer** and **Older** change pages.
+**Only mine** keeps your own requests; with the installation token or in `open`
+mode it is called **Only sent by this installation** and covers all its clients.
+Use the list to find a request when you are not sure that a submission arrived,
+and see [what to compare](remote-verification-plan.md#check-the-worker-and-submit-a-check).
+
+**Cancel…** appears on your own request while it can still be cancelled and,
+with `workers:manage`, on anyone's. It asks you to confirm. A request that no
+worker has taken is cancelled at once. For a test that a worker already has, the
+cancellation is only requested until the worker confirms it, and the test may go
+on or even finish. If the answer is lost, check the state in the list.
+
+A worker's **Setup** page shows an earlier successful test of this project, with
+its date and commit, when the worker has reported and the page ends with the
+command that sends a test. It is history, not proof that the current
+configuration works. It looks only at the 200 newest requests of this project
+and worker, so showing none does not mean there never was one; see the list for
+the whole history.
 
 ## Installation backups
 

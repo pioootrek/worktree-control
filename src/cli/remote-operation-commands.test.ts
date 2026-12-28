@@ -16,6 +16,10 @@ const status = { ...request, phase: "assigned", updatedAt: AT, own: true, cancel
   report: { attemptId: "attempt-1", sequence: 3, phase: "failed", localRunId: "run-1", exitCode: 1, signal: null } };
 const logs = { requestId: "request-1", attemptId: "attempt-1", sequence: 3, logs: ["ok 1", "\u001b[31mnot ok 2\u001b[0m\r\u202eabc", "tab\there"] };
 const cancel = { requestId: "request-1", phase: "assigned", cancellationRequested: true };
+const { report: _report, workerLastContactAt: _contact, ...summary } = status;
+void _report; void _contact;
+const listed = { ...summary, phase: "completed", attempt: { ...status.attempt, phase: "succeeded", failureKind: null, errorCode: null } };
+const page = (...items: object[]) => ({ items, nextCursor: null });
 const registered = { workerId: "worker-1", name: "Build machine", projectId: "project-1", presetIds: ["node:build", "node:test"], accountId: null, generation: 1 };
 
 interface Case { args: string[]; operation: (typeof remoteOperationIds)[number]; write: boolean; input: object; answer: object; wrong: object[] }
@@ -30,6 +34,10 @@ const cases: Case[] = [
     input: { projectId: "project-1", workerId: "worker-1", name: "Build machine", presetIds: ["node:test", "node:build"] }, answer: registered,
     // An account nobody asked for is as wrong as another worker.
     wrong: [{ workerId: "other" }, { projectId: "other" }, { name: "Other" }, { presetIds: ["node:test"] }, { presetIds: ["node:test", "node:lint"] }, { accountId: "agent-1" }].map(change => ({ ...registered, ...change })) },
+  { args: ["remote-verification", "list", "project-1", "--mine", "--worker", "worker-1", "--succeeded", "--cursor", "request-9"], operation: "remote_verification.list", write: false,
+    input: { projectId: "project-1", mine: true, workerId: "worker-1", succeeded: true, cursor: "request-9" }, answer: page(listed),
+    // A request outside a filter would be taken for the one that was looked for.
+    wrong: [{ projectId: "other" }, { workerId: "other" }, { own: false }, { attempt: status.attempt }, { phase: "assigned", attempt: null }].map(change => page({ ...listed, ...change })) },
 ];
 
 const cleanup: Array<() => void | Promise<void>> = [];
@@ -104,7 +112,9 @@ describe("remote verification and worker arguments", () => {
   it("answers any other form with the usage of its command", () => {
     const submit = cases[0]!.args, register = cases[4]!.args;
     for (const args of [["remote-verification"], ["remote-verification", "submit"], ["remote-verification", "unknown", "x"], ["remote-verification", "status"], ["remote-verification", "status", "a", "b"],
-      ["remote-verification", "status", "a", "--idempotency-key", KEY], ["remote-verification", "logs", "a", "--worker", "w"], submit.slice(0, -1), submit.slice(0, -2), [...submit, "--preset", "node:build"],
+      ["remote-verification", "status", "a", "--idempotency-key", KEY], ["remote-verification", "logs", "a", "--worker", "w"],
+      ["remote-verification", "list"], ["remote-verification", "list", "a", "b"], ["remote-verification", "list", "a", "--mine", "--mine"], ["remote-verification", "list", "a", "--cursor"],
+      ["remote-verification", "list", "a", "--commit", SHA], ["remote-verification", "list", "a", "--idempotency-key", KEY], ["remote-verification", "status", "a", "--mine"], submit.slice(0, -1), submit.slice(0, -2), [...submit, "--preset", "node:build"],
       [...submit, "--text", "--text"], [...submit, "--account", "a"], [...submit, "--idempotency-key"], [...submit, "--idempotency-key", KEY, "--idempotency-key", KEY], [...submit, "--constructor", "x"]]) {
       expect(parseError(args).message, args.join(" ")).toBe(REMOTE_VERIFICATION_USAGE);
     }
@@ -121,9 +131,19 @@ describe("remote verification and worker arguments", () => {
       [["worker", "register", "project-1", "--worker", "worker-1", "--name", "n", "--preset", "node:test", "--preset", "node:test"], REMOTE_INVALID_INPUT],
       [["remote-verification", "cancel", "request-1", "--idempotency-key", "with space"], "invalid_idempotency_key"],
     ] as const) expect(parseError([...args]).error, args.join(" ")).toMatchObject({ category: "invalid_request", reason, effect: "not_started" });
-    const read = parseError(["remote-verification", "status", "bad request"]);
-    expect(read.error).toMatchObject({ category: "invalid_request", reason: REMOTE_INVALID_INPUT, effect: null });
-    expect(`${read.message}${JSON.stringify(read.error)}`).not.toContain("bad request");
+    for (const args of [["status", "bad request"], ["list", "project-1", "--cursor", "bad request"], ["list", "project-1", "--worker", "bad request"]]) {
+      const read = parseError(["remote-verification", ...args]);
+      expect(read.error, args.join(" ")).toMatchObject({ category: "invalid_request", reason: REMOTE_INVALID_INPUT, effect: null });
+      expect(`${read.message}${JSON.stringify(read.error)}`).not.toContain("bad request");
+    }
+  });
+
+  it("lists everything of a project unless a filter was asked for", () => {
+    const { input, success } = parseRemoteOperationCommand(["remote-verification", "list", "project-1"]);
+    expect(input).toEqual({ projectId: "project-1" });
+    expect(success(page())).toBe(true);
+    expect(success(page({ ...listed, workerId: "other", own: false, attempt: status.attempt }))).toBe(true);
+    expect(success(page({ ...listed, projectId: "other" }))).toBe(false);
   });
 
   it("withdraws a project only on request and passes the account and the executor change on", () => {
@@ -168,6 +188,23 @@ describe("remote verification and worker commands on the private socket", () => 
     expect(seen).toHaveLength(2); expect(f.lines).toEqual([]);
   });
 
+  it("finds the request of a submission whose answer was lost, without submitting again", async () => {
+    const f = fixture(), mine = { ...listed, requestId: "request-7", phase: "pending", attempt: null };
+    const seen = await controller(f, ({ path }) => path.endsWith("submit") ? null : { body: path.endsWith("list") ? page(mine) : { ...status, requestId: "request-7" } });
+    expect((await refusal(f.run(...cases[0]!.args, "--idempotency-key", KEY))).error).toMatchObject({ reason: "admin_outcome_unknown", retry: "inspect_first", effect: "unknown" });
+    await f.run("remote-verification", "list", "project-1", "--mine");
+    const [found] = (JSON.parse(f.lines[0]!) as { items: { requestId: string; commitSha: string }[] }).items;
+    expect(found).toMatchObject({ requestId: "request-7", commitSha: SHA });
+    await f.run("remote-verification", "status", found!.requestId);
+    expect(seen.map(({ path }) => path.replace("/api/operations/remote_verification.", ""))).toEqual(["submit", "list", "get"]);
+  });
+
+  it("passes the refusal of a cursor through as it came", async () => {
+    const f = fixture(), error = { category: "invalid_request", status: 400, reason: "invalid_cursor", retry: "none", effect: null };
+    await controller(f, () => ({ status: 400, body: { error } }));
+    expect((await refusal(f.run("remote-verification", "list", "project-1", "--cursor", "request-9"))).error).toEqual(error);
+  });
+
   it("reads the full output of a run, which exceeds an ordinary response", async () => {
     const body = { ...logs, logs: Array.from({ length: 200 }, () => "x".repeat(2000)) }, f = fixture();
     await controller(f, () => ({ body }));
@@ -207,6 +244,31 @@ describe("readable output", () => {
     expect(f.lines[3]).toContain("Cancellation: requested");
     expect(f.lines[4]).toContain("Presets:      node:build, node:test");
     expect(f.lines[4]).toContain("Acts as:      the installation");
+  });
+
+  it("lists one block for each request and the cursor of the next page", () => {
+    vi.stubEnv("LC_ALL", "C");
+    try {
+      const text = (raw: object) => remoteResultText("remote_verification.list", raw);
+      expect(text(page(listed))).toBe(["Request:      request-1", "State:        completed", "Yours:        yes", "Worker:       worker-1", `Commit:       ${SHA}`, "Preset:       node:test",
+        `Submitted:    ${AT}`, "Attempt:      succeeded", `Finished:     ${AT}`].join("\n"));
+      const uncertain = text(page({ ...listed, phase: "assigned", own: false, attempt: { ...status.attempt, phase: "running", failureKind: null, errorCode: null, finishedAt: null }, cancellationRequested: true, executionUncertain: true }));
+      expect(uncertain).toMatch(/^Yours: +no$[^]*^Attempt: +running\nCancellation: requested\nWarning: +the end of this execution is not confirmed/m);
+      expect(text(page({ ...listed, attempt: { ...status.attempt, failureKind: "setup", errorCode: "dependency_lockfile_outdated" } })))
+        .toContain("Error:        setup: dependency_lockfile_outdated\nReason:       pnpm-lock.yaml does not match package.json.");
+      const ids = Array.from({ length: 20 }, (_, index) => `request-${String(40 - index)}`);
+      const blocks = text({ items: ids.map(requestId => ({ ...listed, requestId })), nextCursor: ids[19] }).split("\n\n");
+      expect(blocks.slice(0, 20).map(block => block.split("\n")[0])).toEqual(ids.map(requestId => `Request:      ${requestId}`));
+      expect(blocks.slice(20)).toEqual(["Next page:    --cursor request-21"]);
+      expect(text(page())).toBe("No matching request. A submission that is still running may appear later.");
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("does not present a requested cancellation as an end", () => {
+    const text = (change: object) => remoteResultText("remote_verification.cancel", { ...cancel, ...change });
+    expect(text({})).toMatch(/^Cancellation: requested, the end is not confirmed yet$/m);
+    expect(text({ phase: "cancelled" })).toMatch(/^Cancellation: requested$/m);
+    expect(text({ phase: "completed", cancellationRequested: false })).toMatch(/^Cancellation: not requested$/m);
   });
 
   it("escapes control and direction characters of remote output, one line for each", () => {

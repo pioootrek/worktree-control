@@ -1,10 +1,12 @@
 import type { RemoteWorkerReport } from "@/shared/contracts/remote-verification";
-import type { RemoteConnectionStore } from "../connection-contracts";
+import type { RemoteConnectionStore, RemoteRequestSearch } from "../connection-contracts";
 import type {
   RemoteVerificationAttempt, RemoteVerificationRequest, RemoteVerificationStore, RemoteWorkerProject, RemoteWorkerRegistration,
 } from "../contracts";
 
 const terminal = ["succeeded", "failed", "cancelled"];
+/** The window of a search for successes, as `RemoteConnectionStore.projectRequests` states it. */
+const successWindow = 200;
 
 /**
  * The broker's records in memory, by the contract of `RemoteVerificationStore`
@@ -12,7 +14,7 @@ const terminal = ["succeeded", "failed", "cancelled"];
  * `writes` names every change in order, so a test can prove there was none.
  */
 export class MemoryRemoteBroker implements RemoteVerificationStore, Pick<RemoteConnectionStore,
-  "atomic" | "contact" | "pendingRequests" | "cancellationAttempts" | "requestCancellation" | "cancellationRequested" | "report" | "latestReport" | "saveReport"> {
+  "atomic" | "contact" | "pendingRequests" | "projectRequests" | "cancellationAttempts" | "requestCancellation" | "cancellationRequested" | "report" | "latestReport" | "saveReport"> {
   state = {
     workers: {} as Record<string, RemoteWorkerRegistration>, projects: [] as RemoteWorkerProject[],
     requests: [] as RemoteVerificationRequest[], attempts: [] as RemoteVerificationAttempt[],
@@ -77,6 +79,21 @@ export class MemoryRemoteBroker implements RemoteVerificationStore, Pick<RemoteC
   pendingRequests(workerId: string) {
     return this.state.requests.filter(request => request.workerId === workerId && (request.phase === "pending"
       || this.findRemoteVerificationAttemptForRequest(request.id)?.phase === "assigned")).map(request => request.id);
+  }
+  projectRequests({ projectId, requestedBy, workerId, succeeded }: RemoteRequestSearch, cursor: string | null, limit: number) {
+    const history = this.state.requests.filter(request => request.projectId === projectId
+      && (requestedBy === undefined || request.requestedBy === requestedBy) && (workerId === undefined || request.workerId === workerId))
+      .sort((left, right) => left.createdAt === right.createdAt ? left.id < right.id ? 1 : -1 : left.createdAt < right.createdAt ? 1 : -1);
+    const selected = (request: RemoteVerificationRequest) => {
+      if (!succeeded) return true;
+      const attempt = this.findRemoteVerificationAttemptForRequest(request.id), worker = this.state.workers[request.workerId];
+      return request.phase === "completed" && attempt?.phase === "succeeded" && worker?.status === "active" && attempt.workerGeneration === worker.generation;
+    };
+    const anchor = history.findIndex(request => request.id === cursor);
+    if (cursor !== null && (anchor < 0 || !selected(history[anchor]!))) return null;
+    // The window counts requests before their success is told; without a cursor `anchor` is -1.
+    const next = history.slice(anchor + 1);
+    return (succeeded ? next.slice(0, successWindow).filter(selected) : next).slice(0, limit).map(request => request.id);
   }
   cancellationAttempts(workerId: string, limit = 100) {
     return this.state.attempts.filter(attempt => attempt.workerId === workerId && !terminal.includes(attempt.phase)

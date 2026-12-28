@@ -15,7 +15,7 @@ import type { SqliteStateStore } from "../sqlite-store";
 export interface RemoteVerificationStorage { records: RemoteVerificationStore; connection: RemoteConnectionStore }
 
 const CATEGORY = {
-  remote_request_not_found: "not_found", remote_request_unmapped: "conflict",
+  remote_request_not_found: "not_found", remote_request_unmapped: "conflict", invalid_cursor: "invalid_request",
   project_archived: "conflict", worker_unavailable: "conflict", preset_unavailable: "conflict",
   worker_not_registered: "forbidden", not_assigned: "forbidden",
   stale_report: "conflict", report_conflict: "conflict", invalid_evidence: "conflict", invalid_transition: "conflict",
@@ -31,6 +31,20 @@ function answered<T>(action: () => T): T {
     if (error instanceof OperationError || databaseFailure(error)) throw error;
     throw new OperationError("internal", "remote_verification_failed");
   }
+}
+
+/** What `get` and `list` release of a request alike. */
+function released({ request, attempt, cancellationRequested, executionUncertain }: Omit<ReturnType<RemoteVerificationService["status"]>, "report" | "workerLastContactAt">) {
+  // The contract names a request's project; only its output and its cancellation remain for a request without one.
+  if (request.projectId === null) throw new RemoteVerificationError("remote_request_unmapped");
+  const { id: requestId, projectId, workerId, commitSha, presetId, phase, createdAt, updatedAt } = request;
+  return {
+    requestId, projectId, workerId, commitSha, presetId, phase, createdAt, updatedAt, cancellationRequested, executionUncertain,
+    attempt: attempt && {
+      attemptId: attempt.id, phase: attempt.phase, executedCommitSha: attempt.executedCommitSha, failureKind: attempt.failureKind, errorCode: attempt.errorCode,
+      acceptedAt: attempt.acceptedAt, lastReportedAt: attempt.lastReportedAt, finishedAt: attempt.finishedAt,
+    },
+  };
 }
 
 /** The principal ID a request and a registration keep, and the principal it stands for. */
@@ -87,20 +101,13 @@ export function remoteVerificationPorts({ storage, store, mode, now, id = random
       return { requestId, projectId: projectId!, workerId, commitSha, presetId, phase, createdAt };
     }),
     get: requestId => answered(() => {
-      const { request, attempt, report, ...facts } = broker().status(requestId);
-      // The contract names a request's project; only its output and its cancellation remain for a request without one.
-      if (request.projectId === null) throw new RemoteVerificationError("remote_request_unmapped");
-      const { id: _id, requestedBy: _requestedBy, ...released } = request;
-      void _id; void _requestedBy;
+      const status = broker().status(requestId), { report, workerLastContactAt } = status;
       const withoutLogs = () => { const { logs: _logs, ...rest } = report!; void _logs; return rest; };
-      return {
-        ...released, projectId: request.projectId, requestId, ...facts,
-        attempt: attempt && {
-          attemptId: attempt.id, phase: attempt.phase, executedCommitSha: attempt.executedCommitSha, failureKind: attempt.failureKind, errorCode: attempt.errorCode,
-          acceptedAt: attempt.acceptedAt, lastReportedAt: attempt.lastReportedAt, finishedAt: attempt.finishedAt,
-        },
-        report: report && withoutLogs(),
-      };
+      return { ...released(status), workerLastContactAt, report: report && withoutLogs() };
+    }),
+    list: (input, caller) => answered(() => {
+      const { items, nextCursor } = broker().list(input, input.mine ? principalIdOf(caller) : undefined);
+      return { items: items.map(item => ({ submitter: principalOf(item.request.requestedBy), request: released(item) })), nextCursor };
     }),
     logs: requestId => answered(() => {
       const { attempt, report } = broker().status(requestId);

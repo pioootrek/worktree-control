@@ -1,4 +1,4 @@
-import { REMOTE_COLUMNS_BEFORE, REMOTE_REBUILT_TABLES, remoteRegistrationFenceTriggers } from "../remote-registration-migration";
+import { REMOTE_COLUMNS_BEFORE, REMOTE_HISTORY_INDEXES, REMOTE_REBUILT_TABLES, remoteRegistrationFenceTriggers } from "../remote-registration-migration";
 import { rebuildStatements, rebuildTables } from "../table-rebuild";
 import { testRunOriginTriggers } from "../test-run-origin-migration";
 import { claimCutoverTriggers } from "../claim-cutover-migration";
@@ -75,6 +75,8 @@ export function rewindRemoteRegistrations(database: Database.Database): void {
   rebuilding(database, () => {
     for (const trigger of remoteRegistrationFenceTriggers) database.exec(`DROP TRIGGER IF EXISTS ${trigger.name}`);
     database.exec("DROP TABLE remote_worker_projects");
+    // The rebuild below restores the indexes it finds, and these name columns that step 62 does not have.
+    for (const index of Object.keys(REMOTE_HISTORY_INDEXES)) database.exec(`DROP INDEX ${index}`);
     rebuildTables(database, "step-62", REMOTE_REBUILT_TABLES.map(table => {
       const columns = REMOTE_COLUMNS_BEFORE[table];
       return {

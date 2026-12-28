@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-12-27"
+last_reviewed: "2026-12-28"
 source_of_truth: "accepted disposition of every current operation under the unreleased authorization contract; Knowledge task 040062b4, discussion 8a2683b8, replies e06943b7, 42019833, ce8aa214 and 29cf8fa5"
 status: "active"
 ---
@@ -525,13 +525,15 @@ OPEN-24).
 
 ### 3.12 Remote verification and workers
 
-All nine are built in D3-12 on the integration branch. The
+Nine are built in D3-12 on the integration branch;
+`remote_verification.list` was added after slice E. The
 [contract](authorization-contract.md#remote-verification-and-the-worker-protocol-d3-12)
 states what is implemented.
 
 | Id | Kind | Resources | Requirement | Needs | Flags | Commit | Retain | Surfaces | Projection and notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `remote_verification.submit` | mutation | `project` | `tests:run on project` | - | - | declared: unknown or unavailable worker and preset are refused before the record | yes | H M C | Records the submitter. The commit is immutable once recorded. |
+| `remote_verification.list` | read | `project` | `tests:run on project` | - | - | - | no | H M C | One project, 20 per page, newest first, filters before the limit; `succeeded` alone searches only the next 200 matching requests. Every submitter's requests, without naming the submitter. Allowlist: the fields of `get` without the report and the worker's last contact. |
 | `remote_verification.get` | read | `request` (kind `remote_request`) | `tests:run on request` | `remote_request` | - | - | no | H M C | Request, attempt, cancellation flag, uncertainty flag, bounded latest report. Field allowlist ([section 4.9](#49-sensitive-output-allowlists)). |
 | `remote_verification.get_logs` | read | `request` (kind `remote_request`) | `tests:run on request` | `remote_request` | - | - | no | H M C | Last uploaded output only. Field allowlist. |
 | `remote_verification.cancel` | mutation | `request` (kind `remote_request`) | `allOf(tests:run on request, request_submitter on request)` | `remote_request`, `request_submitter` | - | declared: unknown request refused before the intent | yes | H M C | Persists intent even when the worker is offline. |
@@ -756,6 +758,7 @@ result.
 | Phase | Operation | Authorization |
 | --- | --- | --- |
 | Submit | `remote_verification.submit` | `tests:run` on the project; the submitter is stored |
+| List | `remote_verification.list` | `tests:run` on the project; every row belongs to it; `own` compares the stored submitter with the caller, never an identity from the input |
 | Read, cancel | `remote_verification.get`, `get_logs`, `cancel` | `tests:run` on the request (kind `remote_request`, resolves to its project and version); cancel adds `request_submitter` (the caller is the stored submitter, or holds installation `workers:manage`: owner decision of 2026-12-27) |
 | Assign new work | `worker.poll` | two evaluations: the executor's own context (in better-auth, an authenticated agent account holding `executor`; in open and token mode, the installation actor on the worker listener; in every mode bound to an active registration and its generation, not to a session; `worker:execute` on the request's project; project and preset compatibility) and, separately, the stored submitter's current grants (`tests:run`) through an application authorization interface, without replacing the executor's context; the assignment is recorded; each item is released on its own |
 | Deliver cancellation | within the worker exchange (`worker.poll`, `worker.report`) | the persisted cancellation intent is delivered to the assignment's worker; it is not authorization to start new work |
@@ -848,6 +851,7 @@ DTO to fill it.
 | `test_run.logs` | redacted bounded lines | application output may still hold secrets |
 | `test_run.admin_inspect` | bounded ownership, persistence and resolution evidence | see [section 4.7](#47-administrative-stop-and-inspect) |
 | `godot_web.status` | export state and counts, the previewed worktree (as in `project.status`) | error text: `logs:read`; configured paths and commands: `config:read` |
+| `remote_verification.list` | per request: the fields of `get` below without the report and the worker's last contact | submitter, key, account, generation and worker secrets: never |
 | `remote_verification.get`, `get_logs` | request, attempt, flags, bounded latest report; last uploaded output | authentication material and assignment secrets: never |
 | `diagnostics.mcp` | counts and states | tokens, session secrets, grants: never |
 | `user_export.recovery_list`, `recovery_preview` | execution ids, states, sizes, times; the confirmation in `recovery_preview` | owner, project, paths and contents |
@@ -1268,8 +1272,8 @@ All numbers below were taken from the tables of this file by text extraction
 | 3.9 Vault | 6 | 3 | 0 | 3 | 0 |
 | 3.10 Backups and exports | 17 | 9 | 1 | 7 | 0 |
 | 3.11 Accounts and roles | 13 | 3 | 0 | 10 | 0 |
-| 3.12 Remote verification and workers | 9 | 3 | 0 | 6 | 0 |
-| **Total** | **150** | **61** | **5** | **81** | **3** |
+| 3.12 Remote verification and workers | 10 | 4 | 0 | 6 | 0 |
+| **Total** | **151** | **62** | **5** | **81** | **3** |
 
 There is no `wait` kind. Of the 81 mutations, 75 retain (9 of them
 secret-safe: `config.environment_values_set`, `profile.values_set`,
@@ -1297,19 +1301,20 @@ stream). Changes against it:
 | Added: profile structure and values | `config.environment_structure_set`, `config.environment_values_set`, `profile.structure_save`, `profile.values_set`, `test_profile.structure_save`, `test_profile.values_set` |
 | Added: value reads | `config.environment_values_read`, `profile.values_read`, `test_profile.values_read` |
 | Added: capacity detail | `capacity.detail_read` |
+| Added: remote request list (after slice E) | `remote_verification.list` |
 | Added: import by destination | `project.create_from_import` (`knowledge.project_import` stays for the existing project) |
 | Added: coordination sessions | `coordination.open`, `coordination.renew`, `coordination.close` |
 | Kind changed to `query` | `project.worktrees`, `test_preset.list`, `test_run.lookup_intent`, `directory.browse`, `diagnostics.mcp`, `backup.preview` |
 | Kind changed from `wait` to bounded `stream` | `project.wait`, `test_run.wait` |
 | Renamed | none; `vault.write` never was an id (the ids are `vault.import` and `vault.update`) |
 
-139 - 3 + 14 = 150. Requirements, notes or flags changed for many other
+139 - 3 + 15 = 151. Requirements, notes or flags changed for many other
 operations (for example `vault.list`, `vault.audit`, `test_queue.set`,
 `test_run.admin_inspect`, `test_preset.list`, `godot_web.rebuild`,
 `storage.refresh`); the page does not list every cell edit.
 
 Target operations that no row's disposition column names as its replacement,
-because the records require them and the matrix has no equivalent row (12):
+because the records require them and the matrix has no equivalent row (13):
 
 | Operation | Why it exists |
 | --- | --- |
@@ -1319,12 +1324,14 @@ because the records require them and the matrix has no equivalent row (12):
 | `account.get` | Part of the account projection (rows 11.9, 11.13). |
 | `test_run.lookup_intent` | Contract v1 amendment 3 and answer d (task `6d680061`). No matrix row. |
 | `vault.recover_key` | Contract v1. No earlier operation; built in D3-9. |
+| `remote_verification.list` | Added after slice E: finds a request after an uncertain submission (owner decision `855b7101`). No matrix row. |
 | `coordination.open`, `coordination.renew`, `coordination.close` | OPEN-2: the claim, run and worker predicates need coordination sessions. No matrix row; named in rows 1.13 and 1.6 only as the mechanism. |
 | `test_profile.values_read` | Closes the secrets-only gap (`ce8aa214` F5); today test-profile values are not readable at all. |
 
 Operations named in the disposition cell of no row, anywhere in section 5:
 `admin_role.revoke`, `coordination.open`, `coordination.renew`,
-`coordination.close`, `test_run.lookup_intent`, `vault.recover_key`. They have no
+`coordination.close`, `test_run.lookup_intent`, `vault.recover_key`,
+`remote_verification.list`. They have no
 row because the matrix has none; they exist because the records require them.
 
 ### 6.2 Rows per disposition class
@@ -1648,7 +1655,7 @@ operator command, so that no account reaches the permission through it.
 | `claims:manage` | `claim.acquire`, `claim.renew`, `claim.release`; holder identities in `project.list`, `project.status`, `capacity.read`, `test_run.admin_inspect` (p) |
 | `runtime:control` | `runtime.start`, `runtime.restart`, `runtime.stop`, `runtime.switch`, `godot_web.rebuild` |
 | `runtime:administer` | `claim.force_release`, `runtime.force_stop`, `test_run.admin_stop`; audit in `test_run.admin_inspect` (p) |
-| `tests:run` | `test_run.enqueue`, `test_run.cancel`, `test_run.lookup_intent`, `remote_verification.submit`, `remote_verification.get`, `remote_verification.get_logs`, `remote_verification.cancel`; the stored submitter's `tests:run` at `worker.poll` (second evaluation) |
+| `tests:run` | `test_run.enqueue`, `test_run.cancel`, `test_run.lookup_intent`, `remote_verification.submit`, `remote_verification.list`, `remote_verification.get`, `remote_verification.get_logs`, `remote_verification.cancel`; the stored submitter's `tests:run` at `worker.poll` (second evaluation) |
 | `tests:read` | `test_preset.list`, `test_run.read`, `test_run.logs`, `test_run.wait`, `test_run.history_list`, `test_run.summary`, `test_run.metrics`, `test_run.compare`, `test_run.admin_inspect` |
 | `knowledge:read` | `knowledge.memories`, `memory`, `search`, `task_context`, `check_context_export`, `threads`, `reply`, `thread`, `replies`, `tasks`, `task`, `relations`, `history`, `task_state`; as the second term of every Knowledge write, `approve_memory` and `export_context` |
 | `knowledge:write` | `knowledge.create_memory`, `update_memory`, `archive_memory`, `restore_memory`, `supersede_memory`, `create_thread`, `create_reply`, `create_task`, `task_from_thread`, `update_task`, `update_task_state` |

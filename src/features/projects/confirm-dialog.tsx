@@ -14,7 +14,7 @@ import type { ForceTargetState } from "@/features/projects/use-force-target";
  * a stop, a restart or a switch. The dialog only asks; the action it confirms is sent by the caller, and the
  * controller decides whether it may happen. Focus returns through `onCloseAutoFocus`.
  */
-export function ConfirmDialog({ open, onOpenChange, title, description, confirmLabel, instead, disabled = false, onConfirm, onCloseAutoFocus, children }: {
+export function ConfirmDialog({ open, onOpenChange, title, description, confirmLabel, instead, mark, disabled = false, onConfirm, onCloseAutoFocus, children }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
@@ -22,6 +22,8 @@ export function ConfirmDialog({ open, onOpenChange, title, description, confirmL
   confirmLabel: string;
   /** What the user will rather do: closes the dialog as the main answer, in place of "Cancel". */
   instead?: string;
+  /** An attribute that names the confirming button. */
+  mark?: `data-${string}`;
   disabled?: boolean;
   onConfirm: () => void;
   onCloseAutoFocus?: (event: Event) => void;
@@ -39,7 +41,7 @@ export function ConfirmDialog({ open, onOpenChange, title, description, confirmL
         {children}
         <AlertDialogFooter>
           {instead === undefined && <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>}
-          <AlertDialogAction variant={instead === undefined ? "default" : "outline"} disabled={disabled} onClick={onConfirm}>{confirmLabel}</AlertDialogAction>
+          <AlertDialogAction variant={instead === undefined ? "default" : "outline"} disabled={disabled} onClick={onConfirm} {...(mark === undefined ? {} : { [mark]: "" })}>{confirmLabel}</AlertDialogAction>
           {instead !== undefined && <AlertDialogCancel variant="default">{instead}</AlertDialogCancel>}
         </AlertDialogFooter>
       </AlertDialogContent>

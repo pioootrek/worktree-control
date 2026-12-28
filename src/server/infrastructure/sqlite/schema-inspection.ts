@@ -1,4 +1,4 @@
-import { REMOTE_REBUILT_TABLES, REMOTE_REGISTRATION_VERSION, remoteRegistrationChecksum, remoteRegistrationMigration } from "./remote-registration-migration";
+import { REMOTE_HISTORY_INDEXES, REMOTE_REBUILT_TABLES, REMOTE_REGISTRATION_VERSION, remoteRegistrationChecksum, remoteRegistrationMigration } from "./remote-registration-migration";
 import { testRunOriginMigration, testRunOriginChecksum } from "./test-run-origin-migration";
 import { claimAuditIndex, claimCutoverChecksum, claimCutoverMigration } from "./claim-cutover-migration";
 import { securityFenceMigration, securityFenceChecksum } from "./security-fence-migration";
@@ -378,6 +378,12 @@ export function inspectSchema(database: Database.Database, ceiling?: number): Sc
   }
   const auditIndex = database.prepare("SELECT sql FROM sqlite_master WHERE name='claim_audit_history'").pluck().get();
   if (auditIndex !== (version >= 61 ? claimAuditIndex : undefined)) refuse("claim audit index");
+  // The request list names these with INDEXED BY, so without one it fails. They are on
+  // tables older than the step, whose indexes are not compared above.
+  const namedIndex = database.prepare("SELECT sql FROM sqlite_master WHERE name=?").pluck();
+  for (const [name, columns] of Object.entries(REMOTE_HISTORY_INDEXES)) {
+    if (namedIndex.get(name) !== (version >= REMOTE_REGISTRATION_VERSION ? `CREATE INDEX ${name} ON ${columns}` : undefined)) refuse(`remote history index ${name}`);
+  }
   const ownershipIndex = database.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='one_active_reservation_per_project'").get() as {sql:string}|undefined;
   if (!ownershipIndex || !/createuniqueindex(?:ifnotexists)?one_active_reservation_per_projectonreservations\(project_id\)wherereleased_atisnull/i.test(ownershipIndex.sql.replace(/\s+/g,""))) refuse();
   const actualTriggers = database.prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger'").all() as Array<{name:string;sql:string}>;

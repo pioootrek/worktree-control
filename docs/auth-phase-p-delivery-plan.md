@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of auth unification"
-last_reviewed: "2026-12-27"
+last_reviewed: "2026-12-28"
 source_of_truth: "P(b) D3 delivery plan implementing the owner-accepted order of revision 5"
 status: "reference"
 ---
@@ -668,7 +668,8 @@ state or worktree status protects the worktree from cleanup, as the snapshot did
 
 D3-12b takes the registry from 143 to 150, adds schema step 63 and worker
 protocol 2. The [contract](authorization-contract.md#remote-verification-and-the-worker-protocol-d3-12)
-describes them.
+describes them. After slice E, the read `remote_verification.list` takes the
+registry to 151 and adds indexes to step 63.
 
 | Retired with D3-12 | Replacement |
 | --- | --- |

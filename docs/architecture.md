@@ -1,6 +1,6 @@
 ---
 audience: "contributors implementing the controller and user interface"
-last_reviewed: "2026-12-27"
+last_reviewed: "2026-12-28"
 source_of_truth: "runtime, persistence, configuration, and distribution decisions"
 status: "active"
 ---
@@ -2056,6 +2056,15 @@ every worker and advances the generation of each registered one, so no restored
 registration or assignment works. Registering a revoked worker again drops its
 other projects. The migration is in
 `remote-registration-migration.ts`.
+
+Step 63 also has five indexes for `remote_verification.list`: four order requests
+newest first by project or remote identity of mapped old requests, alone, by
+submitter, by worker and by both, and one finds a project's identities. A page
+is merged from these sources without scanning other projects' history or loading
+reports. The indexes add no column and change neither the fence nor the worker
+protocol. Step 63 is
+provisional, so rebuild any disposable database that an earlier build of it
+migrated.
 
 At every controller start, an attempt in phase `preparing` or `running`, or one
 left by an earlier release, becomes `uncertain`. An assignment without a report
