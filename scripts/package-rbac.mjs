@@ -2109,8 +2109,8 @@ const backupEvidence = { worker: [], offline: [], roles: null };
 /** D3-12: the recovery of a stopped worker; the controller lock is its authority, so it has no tool and no listener. */
 const WORKER_RECOVERY_OPERATIONS = ["worker.recovery_inspect", "worker.recovery_reconcile"];
 const workerRecoveryEvidence = { worker: [], offline: [] };
-/** D3-12: the four remote verification tools, in operation-ID order. None is `M†`: every caller may submit where its role allows. */
-const REMOTE_TOOLS = ["remote_verification_cancel", "remote_verification_get", "remote_verification_get_logs", "remote_verification_submit"];
+/** D3-12: the five remote verification tools, in operation-ID order. None is `M†`: every caller may submit where its role allows. */
+const REMOTE_TOOLS = ["remote_verification_cancel", "remote_verification_get", "remote_verification_get_logs", "remote_verification_list", "remote_verification_submit"];
 /** `worker_register` is `M†`. The protocol of the worker itself is served on the worker listener alone and has no tool. */
 const WORKER_REGISTER_TOOL = "worker_register", WORKER_PROTOCOL = ["worker.poll", "worker.report"];
 /** The two paths of protocol 1. */
@@ -2126,7 +2126,7 @@ const REMOTE_OPERATIONS = [...REMOTE_TOOLS.map(name => name.replace("remote_veri
 const LOCAL_OPERATION_TOOLS = [...BACKUP_TOOLS, ...CAPACITY_TOOLS, ...CLAIM_TOOLS, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, "knowledge_create_thread", ...PROFILE_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait",
   "project_worktrees", "registration_attach", "registration_detach", "registration_move", ...REMOTE_TOOLS, ...RUNTIME_TOOLS, "runtime_logs_read", "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS,
   ...USER_BACKUP_TOOLS, ...VAULT_TOOLS.filter(name => !VAULT_FULL_AUTHORITY_TOOLS.includes(name))];
-/** A better-auth agent lists 120 tools, including all Knowledge tools except approval. */
+/** A better-auth agent lists 121 tools, including all Knowledge tools except approval. */
 const OPERATION_TOOLS = withKnowledgeOperationTools(LOCAL_OPERATION_TOOLS, false);
 /** D3-1b: the five role tools, like the account tools listed to full authority only (`M†`). */
 const ROLE_TOOLS = ["admin_role_grant", "admin_role_revoke", "role_grant", "role_list", "role_revoke"];
@@ -2135,12 +2135,12 @@ const LOCAL_FULL_TOOLS = ["account_create", "account_disable", "account_enroll",
   "project_worktrees", "registration_attach", "registration_detach", "registration_move", ...REMOTE_TOOLS, "role_grant", "role_list", "role_revoke", ...RUNTIME_TOOLS, "runtime_logs_read", "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS,
   ...USER_BACKUP_TOOLS, ...VAULT_TOOLS, WORKER_REGISTER_TOOL];
 assert.deepEqual([...ACCOUNT_TOOLS, ...ROLE_TOOLS, ...VAULT_FULL_AUTHORITY_TOOLS, WORKER_REGISTER_TOOL, ...LOCAL_OPERATION_TOOLS].sort(byOperation), LOCAL_FULL_TOOLS);
-/** Full authority lists 136 tools, including all 32 Knowledge tools. */
+/** Full authority lists 137 tools, including all 32 Knowledge tools. */
 const FULL_TOOLS = withKnowledgeOperationTools(LOCAL_FULL_TOOLS, true);
-assert.equal(LOCAL_FULL_TOOLS.length, 105); assert.equal(LOCAL_OPERATION_TOOLS.length, 90); assert.equal(TEST_RUN_TOOLS.length, 14); assert.equal(SYSTEM_TOOLS.length, 12); assert.equal(BACKUP_TOOLS.length, 9); assert.equal(KNOWLEDGE_CONTENT_TOOLS.length, 26);
+assert.equal(LOCAL_FULL_TOOLS.length, 106); assert.equal(LOCAL_OPERATION_TOOLS.length, 91); assert.equal(TEST_RUN_TOOLS.length, 14); assert.equal(SYSTEM_TOOLS.length, 12); assert.equal(BACKUP_TOOLS.length, 9); assert.equal(KNOWLEDGE_CONTENT_TOOLS.length, 26);
 assert.equal(KNOWLEDGE_ATTACHMENT_TOOLS.length, 5); assert.equal(RETIRED_LEGACY_KNOWLEDGE.length, 37); assert.equal(PROJECT_MUTATION_TOOLS.length, 6);
 assert.deepEqual([...PROJECT_MUTATION_TOOLS].sort(), PROJECT_MUTATION_TOOLS); assert.deepEqual([...LOCAL_OPERATION_TOOLS].sort(byOperation), LOCAL_OPERATION_TOOLS);
-assert.equal(FULL_TOOLS.length, 136); assert.equal(OPERATION_TOOLS.length, 120);
+assert.equal(FULL_TOOLS.length, 137); assert.equal(OPERATION_TOOLS.length, 121);
 assert(PROJECT_MUTATION_TOOLS.every(name => FULL_TOOLS.includes(name) && OPERATION_TOOLS.includes(name)), "Every caller lists the six project mutations.");
 /** D3-3c: the one bounded wait, listed to every caller right after project_status (it is not `M†`). */
 const PROJECT_WAIT_TOOL = "project_wait";
@@ -2153,7 +2153,7 @@ const FORCE_OPERATIONS = ["claim.force_release", "runtime.force_stop"];
 const EVENTS_SUBSCRIBE = "events.subscribe";
 /** D3-10b: served on the private socket and offline alone, because their input is a path on this host. */
 const TRANSFER_OPERATIONS = ["knowledge.project_export", "knowledge.project_import", "project.create_from_import"];
-const REGISTRY_OPERATIONS = 150, COORDINATION_OPERATIONS = 3;
+const REGISTRY_OPERATIONS = 151, COORDINATION_OPERATIONS = 3;
 // The single ones are the event stream (API alone), the rebind of the remote repository and the recovery of a worker
 // (offline alone), and the worker protocol (worker listener alone).
 assert.equal(FULL_TOOLS.length + COORDINATION_OPERATIONS + FORCE_OPERATIONS.length + TRANSFER_OPERATIONS.length + [EVENTS_SUBSCRIBE, BACKUP_OFFLINE_ONLY, ...WORKER_RECOVERY_OPERATIONS, ...WORKER_PROTOCOL].length, REGISTRY_OPERATIONS);
@@ -2168,7 +2168,7 @@ knowledgeChecks.evidence.catalogue = { full: FULL_TOOLS.length, agent: OPERATION
   contentTools: KNOWLEDGE_CONTENT_TOOLS.length, attachmentTools: KNOWLEDGE_ATTACHMENT_TOOLS.length, retiredLegacy: RETIRED_LEGACY_KNOWLEDGE.length,
   projectMutationTools: PROJECT_MUTATION_TOOLS.length, registry: { operations: REGISTRY_OPERATIONS, tools: FULL_TOOLS.length, coordination: COORDINATION_OPERATIONS, excludedForce: FORCE_OPERATIONS, transfers: TRANSFER_OPERATIONS, apiOnly: EVENTS_SUBSCRIBE, offlineOnly: [BACKUP_OFFLINE_ONLY, ...WORKER_RECOVERY_OPERATIONS], workerOnly: WORKER_PROTOCOL },
   fullAuthorityOnly: KNOWLEDGE_FULL_AUTHORITY_TOOLS, order: "operation ID" };
-/** The operations catalogue of one MCP caller in `mode`: 136 tools for the installation, 120 for a better-auth agent. */
+/** The operations catalogue of one MCP caller in `mode`: 137 tools for the installation, 121 for a better-auth agent. */
 const mcpToolsFor = mode => mode === "better-auth" ? OPERATION_TOOLS : FULL_TOOLS;
 /** A syntactically valid account ID that names no principal of the fixture. */
 const MISSING_ACCOUNT = "missing-account";
@@ -6298,7 +6298,7 @@ try {
     provider: { ...providerEvidence, operations: ["account.enroll", "account.recover"], retiredCommands: ["auth provider enroll", "auth provider recover"] },
     tokens: { ...tokenEvidence, delivered: issuedTokens.length, removedIssuers: "identity issue-agent-token, revoke-token, issue-runtime-credential, rotate-runtime-credential",
       workers: "none: a worker presents the installation token or an agent account's token (D3-12)" },
-    remoteVerification: { tools: [...REMOTE_TOOLS, WORKER_REGISTER_TOOL], workerListenerOnly: WORKER_PROTOCOL, cli: "remote-verification submit|status|logs|cancel, worker register", ...remoteEvidence },
+    remoteVerification: { tools: [...REMOTE_TOOLS, WORKER_REGISTER_TOOL], workerListenerOnly: WORKER_PROTOCOL, cli: "remote-verification submit|list|status|logs|cancel, worker register", ...remoteEvidence },
     coordination: { ...coordinationEvidence, secretForm: "wcs_<session ID>_<64 hex>, never reported", cli: "session open|renew|close over the private socket" },
     durationMs: steps.reduce((sum, entry) => sum + (entry.ms ?? 0), 0) };
   const evidenceText = JSON.stringify(snapshot);

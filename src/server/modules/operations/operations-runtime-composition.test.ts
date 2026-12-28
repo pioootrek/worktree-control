@@ -558,12 +558,12 @@ describe("real operations composition under strict admission", () => {
     expect([...projectTransferIds].sort()).toEqual(EXPECTED_PROJECT_TRANSFER_IDS);
     // D3-11: the ten operations of the installation backups.
     expect([...backupOperationIds].sort()).toEqual(EXPECTED_BACKUP_IDS);
-    // D3-12: the seven operations of remote verification.
+    // D3-12: the eight operations of remote verification.
     expect([...remoteOperationIds].sort()).toEqual(EXPECTED_REMOTE_IDS);
     expect(new Set(all).size).toBe(all.length);
     // D3-12: the two recovery operations of a stopped worker.
     expect([...workerRecoveryOperationIds].sort()).toEqual(EXPECTED_WORKER_RECOVERY_IDS);
-    expect(all).toHaveLength(150);
+    expect(all).toHaveLength(151);
     const testRunKinds: Record<string, string> = { "test_run.wait": "stream", "test_run.lookup_intent": "query" };
     for (const id of EXPECTED_TEST_RUN_IDS) {
       const kind = testRunMutationIds.some(mutation => mutation === id) ? "mutation" : testRunKinds[id] ?? "read";
@@ -594,7 +594,7 @@ describe("real operations composition under strict admission", () => {
       expect([...(c.registry.get(id)?.excludedListeners ?? [])].sort(), id).toEqual(id === "backup.remote_rebind" ? ["api", "mcp", "unix", "worker"] : offlineBackups.includes(id) ? ["worker"] : ["offline", "worker"]);
     }
     for (const id of EXPECTED_REMOTE_IDS) {
-      expect(c.registry.get(id)?.kind, id).toBe(id.includes(".get") ? "read" : "mutation");
+      expect(c.registry.get(id)?.kind, id).toBe(id.includes(".get") || id === "remote_verification.list" ? "read" : "mutation");
       expect([...(c.registry.get(id)?.excludedListeners ?? [])].sort(), id).toEqual(EXPECTED_WORKER_PROTOCOL_IDS.includes(id) ? ["api", "mcp", "offline", "unix"] : ["offline", "worker"]);
     }
     for (const id of EXPECTED_PROJECT_TRANSFER_IDS) {
@@ -646,7 +646,7 @@ describe("real operations composition under strict admission", () => {
       const expected = listener === "worker" ? ["session.describe", ...protocol] : listener === "offline" ? all.filter(id => !offlineExcluded.includes(id) && !EXPECTED_REMOTE_IDS.includes(id))
         : listener === "mcp" ? all.filter(id => id !== events && !offlineOnly.includes(id) && !protocol.includes(id) && !humanOnly.includes(id) && !EXPECTED_PROJECT_TRANSFER_IDS.includes(id)) : listener === "unix" ? all.filter(id => id !== events && !offlineOnly.includes(id) && !protocol.includes(id))
           : all.filter(id => !offlineOnly.includes(id) && !protocol.includes(id) && !EXPECTED_PROJECT_TRANSFER_IDS.includes(id));
-      expect(expected).toHaveLength(listener === "worker" ? 3 : listener === "offline" ? 63 : listener === "mcp" ? 139 : listener === "unix" ? 144 : 142);
+      expect(expected).toHaveLength(listener === "worker" ? 3 : listener === "offline" ? 63 : listener === "mcp" ? 140 : listener === "unix" ? 145 : 143);
       for (const id of offlineExcluded) {
         expect(availableOn(id, listener), `${id} ${listener}`).toBe(id === events ? listener === "api" : listener !== "worker" && listener !== "offline" && !(listener === "mcp" && humanOnly.includes(id)));
       }
@@ -872,7 +872,7 @@ describe("project and registration mutations (D3-3b)", () => {
     const built = f.build({ projectMutations: configured });
     for (const id of projectMutationIds) expect(built.registry.get(id)?.kind, id).toBe("mutation");
     expect(built.registry.ids()).toEqual(f.composition!.registry.ids());
-    expect(built.registry.ids()).toHaveLength(150);
+    expect(built.registry.ids()).toHaveLength(151);
     // Both runtime hooks are required on configured options; a missing or non-function one fails the composition.
     for (const projectMutations of [
       { ...configured, registrationSettled: undefined }, { ...configured, registrationDetached: undefined },

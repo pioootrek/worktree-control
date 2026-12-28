@@ -267,9 +267,9 @@ function databaseBytes(f: KnowledgeFixture): string {
 }
 
 describe("provider account operations: routing and the MCP catalogue", () => {
-  it("declares one strict M† descriptor per operation, in the registry's order: 136 tools for full authority, 120 for everyone else", async () => {
+  it("declares one strict M† descriptor per operation, in the registry's order: 137 tools for full authority, 121 for everyone else", async () => {
     const w = await world("open");
-    expect(FULL_TOOLS).toHaveLength(136); expect(ORDINARY_TOOLS).toHaveLength(120);
+    expect(FULL_TOOLS).toHaveLength(137); expect(ORDINARY_TOOLS).toHaveLength(121);
     expectCatalogueIsRegistryWithoutProtocol(w.composed.registry.idsOn("mcp"));
     expect(ACCOUNT_PROVIDER_OPERATION_IDS.map(toolOf)).toEqual(PROVIDER_TOOLS);
     expect(operationsMcpCatalogue(true).map(tool => tool.name)).toEqual(FULL_TOOLS);

@@ -270,10 +270,10 @@ describe("operations MCP catalogue with the Knowledge content and attachment too
     expect(unfrozen).toEqual([]);
   });
 
-  it("lists 136 tools for full authority and 120 otherwise", () => {
-    expect(OPERATIONS_MCP_TOOLS).toHaveLength(136);
-    expect(operationsMcpCatalogue(true)).toHaveLength(136);
-    expect(operationsMcpCatalogue(false)).toHaveLength(120);
+  it("lists 137 tools for full authority and 121 otherwise", () => {
+    expect(OPERATIONS_MCP_TOOLS).toHaveLength(137);
+    expect(operationsMcpCatalogue(true)).toHaveLength(137);
+    expect(operationsMcpCatalogue(false)).toHaveLength(121);
     // Every other caller sees exactly the catalogue without the 16 handwritten M† operations, in the same order.
     expect(ALL_FULL_AUTHORITY_ONLY).toHaveLength(16);
     expect(OPERATIONS_MCP_TOOLS.filter(isFullAuthorityTool).map(tool => tool.operation)).toEqual([...ALL_FULL_AUTHORITY_ONLY]);
@@ -433,6 +433,32 @@ describe("operations MCP catalogue with the project and registration mutations (
     });
     expect(description).toMatch(/exactly one of projectId and registrationId/);
     expect(description).toMatch(/afterWorktreePath/);
+  });
+});
+
+describe("operations MCP catalogue with the list of remote requests", () => {
+  it("lists it for every caller as a read with its filters, between the output and the submission", () => {
+    for (const fullAuthority of [true, false]) {
+      expect(operationsMcpCatalogue(fullAuthority).map(tool => tool.name).filter(name => name.startsWith("remote_verification_")), String(fullAuthority))
+        .toEqual(["remote_verification_cancel", "remote_verification_get", "remote_verification_get_logs", "remote_verification_list", "remote_verification_submit"]);
+    }
+    const schema = toolOf("remote_verification.list").inputSchema;
+    expect(schema.additionalProperties).toBe(false);
+    expect(schema.required).toEqual(["projectId"]);
+    // No filter by a submitter: `mine` is decided by the credential.
+    expect(Object.keys(schema.properties).sort(byCodeUnits)).toEqual(["cursor", "mine", "projectId", "succeeded", "workerId"]);
+    expect(schema.properties).toMatchObject({ mine: { type: "boolean" }, succeeded: { type: "boolean" }, cursor: { type: "string" }, workerId: { type: "string" } });
+  });
+
+  it("sends an uncertain submission to the list and never to a second submission", () => {
+    const description = (id: string) => toolOf(`remote_verification.${id}`).description;
+    expect(description("submit")).toMatch(/inspect_first, previous_attempt_outcome_unknown included/);
+    expect(description("submit")).toMatch(/do not submit again: find the request with remote_verification_list\. A new idempotencyKey starts a new request\./);
+    // What the list cannot say: who is meant by "mine" without accounts, that an empty page is final, and that an old success still holds.
+    expect(description("list")).toMatch(/in open and token mode every caller shares one identity/);
+    expect(description("list")).toMatch(/No match while the submit may still be running proves nothing: list again\./);
+    expect(description("list")).toMatch(/they do not prove that its setup works now/);
+    expect(description("cancel")).toMatch(/cancellationRequested alone does not confirm the end/);
   });
 });
 

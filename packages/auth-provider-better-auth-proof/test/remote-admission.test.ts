@@ -1,6 +1,9 @@
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AuthenticationRequestBudget } from "@/server/bootstrap/authentication-request-budget";
 import { activateCoordinationSessions } from "@/server/bootstrap/coordination-activation";
@@ -17,7 +20,9 @@ import { TestJobManager } from "@/server/test-job-manager";
 import { createOperationsHttp } from "@/server/transports/operations-http";
 import { createOperationsMcp } from "@/server/transports/operations-mcp";
 import { createRemoteVerificationServer } from "@/server/transports/remote-verification-http";
+import type { RemoteResult } from "@/shared/contracts/remote-results";
 import type { RemoteAssignment, RemotePollResult, RemoteWorkerReport } from "@/shared/contracts/remote-verification";
+import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import type { ProofFaultInjection } from "../src/index";
 import { seedAgentWithToken, seedKnowledgeProject, seedProjectRole, SEED_AUTHOR } from "./account-seeds";
 import { loadProof, readCommitted } from "./fixture";
@@ -49,7 +54,7 @@ async function mounted(f: Pick<StrictProof, "store" | "run">, now: () => number 
     mcp,
     call: (operation: string, token: string, input: object) => request(api, `/api/operations/${operation}`, token, JSON.stringify(input)).completed,
     /** One exchange of the worker protocol. Without `input` the body stays open. */
-    protocol: (operation: "worker.poll" | "worker.report", token: string, input?: object) =>
+    protocol: (operation: "worker.poll" | "worker.report" | "remote_verification.list", token: string, input?: object) =>
       request(worker.server, `/api/operations/${operation}`, token, input && JSON.stringify({ version: 2, workerId: "worker", ...input })),
     close: async () => { http.stop(); mcp.stop(); await Promise.all([http.drain(), mcp.drain(), worker.close()]); },
   };
@@ -98,6 +103,145 @@ async function session(r: Awaited<ReturnType<typeof remote>>) {
   const answer = async (name: string, args: object) => (await send(handle, "tools/call", { name, arguments: args })).body!;
   return Object.assign(async (name: string, args: object) => (await answer(name, args)).result!, { answer });
 }
+
+/** The real MCP client of an agent, over a loopback listener of the operations MCP. */
+async function agentClient(r: Awaited<ReturnType<typeof remote>>, token: string) {
+  const server = createServer((incoming, response) => { void r.operations.mcp.handle(incoming, response); });
+  await new Promise<void>(resolve => { server.listen(0, "127.0.0.1", resolve); });
+  let losing: string | null = null;
+  const client = new Client({ name: "strict-remote-agent", version: "1" });
+  await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp/operations`), {
+    requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    fetch: async (url, init) => {
+      const response = await fetch(url, init);
+      if (losing === null || typeof init?.body !== "string" || (JSON.parse(init.body) as { params?: { name?: string } }).params?.name !== losing) return response;
+      // The controller has answered completely; the caller learns nothing of it.
+      losing = null; await response.arrayBuffer();
+      throw new TypeError("connection lost");
+    },
+  }));
+  const call = async <T>(name: string, args: object) => {
+    const result = await client.callTool({ name, arguments: { ...args } });
+    expect(result.isError, name).not.toBe(true);
+    return result.structuredContent as T;
+  };
+  return {
+    call, tools: async () => new Map((await client.listTools()).tools.map(tool => [tool.name, tool.description ?? ""])),
+    list: (input: object) => call<RemoteResult<"remote_verification.list">>("remote_verification_list", input),
+    get: (requestId: string) => call<RemoteResult<"remote_verification.get">>("remote_verification_get", { requestId }),
+    /** The call is made and answered, and its answer does not arrive. */
+    lost: async (name: string, args: object) => { losing = name; await expect(call(name, args)).rejects.toThrow("connection lost"); expect(losing).toBeNull(); },
+    close: async () => { await client.close(); server.closeAllConnections(); await new Promise<void>(resolve => { server.close(() => { resolve(); }); }); },
+  };
+}
+
+describe("finding a request again", () => {
+  it("lets an agent recover from lost and uncertain answers with its own MCP tools, without a second request", async () => {
+    const f = await strictProof(), r = await remote(f), agent = await agentClient(r, r.submitter.token);
+    try {
+      // The descriptions are all an agent has to go by.
+      const tools = await agent.tools();
+      expect(tools.get("remote_verification_submit")).toMatch(/inspect_first, previous_attempt_outcome_unknown included.*do not submit again.*remote_verification_list/);
+      expect(tools.get("remote_verification_list")).toMatch(/mine=true.*createdAt.*commitSha.*presetId.*workerId.*remote_verification_get/);
+      const matching = async ({ commitSha, presetId, workerId }: typeof r.submission) =>
+        (await agent.list({ projectId: r.project.id, mine: true })).items.filter(item => item.commitSha === commitSha && item.presetId === presetId && item.workerId === workerId);
+      const recovered = async (submission: typeof r.submission) => {
+        const [found, ...others] = await matching(submission);
+        expect(others).toEqual([]);
+        expect(await agent.get(found!.requestId)).toMatchObject({ ...submission, requestId: found!.requestId, own: true, phase: "pending" });
+        return found!.requestId;
+      };
+
+      // A cancellation of assigned work: its answer is lost, and the read tells the intent from the end.
+      expect(await r.assigned()).toHaveLength(1);
+      await agent.lost("remote_verification_cancel", { requestId: r.requestId });
+      expect(await agent.get(r.requestId)).toMatchObject({ phase: "assigned", cancellationRequested: true, attempt: { finishedAt: null } });
+
+      // The answer alone was lost: the list names the request the key still answers with.
+      const answered = { ...r.submission, commitSha: "b".repeat(40) };
+      await agent.lost("remote_verification_submit", { ...answered, idempotencyKey: "lost-answer" });
+      expect(requests(f)).toBe(2);
+      const first = await recovered(answered);
+      expect(await agent.call("remote_verification_submit", { ...answered, idempotencyKey: "lost-answer" })).toMatchObject({ requestId: first });
+
+      // The controller could not record the outcome either: the key never answers, and only the list finds the request.
+      await f.run(() => ownedFixtureDatabase(f.store).exec(`CREATE TEMP TRIGGER fixture_lost_outcome BEFORE UPDATE ON main.operation_idempotency
+        WHEN NEW.operation_id='remote_verification.submit' AND NEW.state='completed' BEGIN SELECT RAISE(ABORT, 'fixture lost outcome'); END`));
+      const uncertain = { ...r.submission, commitSha: "c".repeat(40) };
+      await agent.lost("remote_verification_submit", { ...uncertain, idempotencyKey: "lost-outcome" });
+      await f.run(() => ownedFixtureDatabase(f.store).exec("DROP TRIGGER temp.fixture_lost_outcome"));
+      for (let time = 0; time < 2; time += 1) {
+        await expect(agent.call("remote_verification_submit", { ...uncertain, idempotencyKey: "lost-outcome" })).rejects.toMatchObject({ code: -32000,
+          data: { category: "outcome_unknown", reason: "previous_attempt_outcome_unknown", retry: "inspect_first", effect: "unknown" } });
+      }
+      const second = await recovered(uncertain);
+      expect(second).not.toBe(first);
+      expect(requests(f)).toBe(3);
+      await agent.lost("remote_verification_cancel", { requestId: second });
+      expect(await agent.get(second)).toMatchObject({ phase: "cancelled", cancellationRequested: true });
+
+      // A new key is a new request, and nothing in the list says which key made which.
+      const { requestId } = await agent.call<RemoteResult<"remote_verification.submit">>("remote_verification_submit", { ...answered, idempotencyKey: "deliberate" });
+      expect((await matching(answered)).map(item => item.requestId).sort()).toEqual([first, requestId].sort());
+      expect(requests(f)).toBe(4);
+    } finally { await agent.close(); await r.operations.close(); await closeStrictProof(f); }
+  });
+
+  it("shows a project's requests to whoever may submit there, page by page, and nothing to anyone else", async () => {
+    const f = await strictProof(), r = await remote(f), projectId = r.project.id;
+    const others = await f.run(() => {
+      const foreign = seedKnowledgeProject(f.store, "foreign");
+      const colleague = seedAgentWithToken(f.store, "colleague"), reader = seedAgentWithToken(f.store, "reader"), outsider = seedAgentWithToken(f.store, "outsider");
+      seedProjectRole(f.store, colleague.agentId, projectId, "operator"); seedProjectRole(f.store, reader.agentId, projectId, "reader");
+      seedProjectRole(f.store, outsider.agentId, foreign.id, "operator");
+      return { foreign, colleague, reader, outsider };
+    });
+    const list = (token: string, input: object) => r.operations.call("remote_verification.list", token, input);
+    const colleague = await agentClient(r, others.colleague.token);
+    try {
+      const seen = await list(others.colleague.token, { projectId });
+      expect(seen).toMatchObject({ status: 200, body: { items: [{ requestId: r.requestId, projectId, own: false, phase: "pending", attempt: null }], nextCursor: null } });
+      expect(await colleague.list({ projectId })).toEqual(seen.body);
+      for (const { agentId } of [r.submitter, r.executor]) expect(JSON.stringify(seen.body)).not.toContain(agentId);
+      expect(await colleague.list({ projectId, mine: true })).toEqual({ items: [], nextCursor: null });
+      // What is listed is not thereby the caller's to cancel.
+      await expect(colleague.call("remote_verification_cancel", { requestId: r.requestId })).rejects.toMatchObject({ data: { category: "forbidden", reason: "not_submitter", effect: "not_started" } });
+
+      expect(await list(others.reader.token, { projectId })).toMatchObject({ status: 403, body: { error: { category: "forbidden", reason: "permission_denied" } } });
+      const hidden = await list(others.outsider.token, { projectId });
+      expect(hidden).toMatchObject({ status: 404, body: { error: { category: "not_found", reason: "resource_not_found" } } });
+      expect((await list(others.outsider.token, { projectId: "missing-project" })).body).toEqual(hidden.body);
+      // A cursor tells nothing about another project's request.
+      const cursor = await list(others.outsider.token, { projectId: others.foreign.id, cursor: r.requestId });
+      expect(cursor).toMatchObject({ status: 400, body: { error: { category: "invalid_request", reason: "invalid_cursor" } } });
+      expect((await list(others.outsider.token, { projectId: others.foreign.id, cursor: "missing-request" })).body).toEqual(cursor.body);
+      expect(await list(others.colleague.token, { projectId, submitter: r.submitter.agentId })).toMatchObject({ status: 400, body: { error: { reason: "invalid_remote_input" } } });
+      // Not even the worker's own account lists on the listener of the workers.
+      expect(await r.operations.protocol("remote_verification.list", r.executor.token, {}).completed).toMatchObject({ status: 404, body: { error: { reason: "operation_not_found" } } });
+
+      // One instant for all: the ID alone orders them.
+      const at = new Date(Date.now() + 1000).toISOString(), ids = Array.from({ length: 21 }, (_, index) => `page-${String(20 - index).padStart(2, "0")}`);
+      await f.run(() => { for (const id of ids) f.store.createRemoteVerificationRequest({ ...r.submission, id, requestedBy: r.submitter.agentId, phase: "pending", createdAt: at, updatedAt: at }); });
+      const page = await colleague.list({ projectId });
+      expect(page.items.map(item => item.requestId)).toEqual(ids.slice(0, 20));
+      expect(page.nextCursor).toBe(ids[19]);
+      const last = await colleague.list({ projectId, cursor: page.nextCursor });
+      expect({ ids: last.items.map(item => item.requestId), nextCursor: last.nextCursor }).toEqual({ ids: [ids[20], r.requestId], nextCursor: null });
+    } finally { await colleague.close(); await r.operations.close(); await closeStrictProof(f); }
+  });
+
+  it("refuses a list whose caller lost its role while it waited for admission", async () => {
+    const faults: ProofFaultInjection = {}, f = await strictProof(faults), r = await remote(f);
+    const hold = pauseProvisioning(f, faults, "rollback");
+    try {
+      await hold.paused;
+      const revoked = f.run(() => seedProjectRole(f.store, r.submitter.agentId, r.project.id, "operator", false));
+      const listing = r.operations.call("remote_verification.list", r.submitter.token, { projectId: r.project.id });
+      hold.resume(); await hold.pending; await revoked;
+      expect(await listing).toMatchObject({ status: 404, body: { error: { category: "not_found", reason: "resource_not_found" } } });
+    } finally { hold.resume(); await hold.pending; await r.operations.close(); await closeStrictProof(f); }
+  });
+});
 
 describe("strict remote protocol and worker persistence", () => {
   it("admits queued MCP submissions and cancellations once and cancels pending work before delivery without an attempt", async () => {
