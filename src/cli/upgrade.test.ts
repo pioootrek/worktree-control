@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +9,7 @@ import { createFencedAt49, openStoreAt49 } from "../server/infrastructure/sqlite
 import { SecurityFenceBackupError, SecurityFenceError } from "../server/infrastructure/sqlite/security-fence";
 import { boundedFindings, OWNER_CONTINUITY_OPENING_GUIDANCE, UpgradeError, UpgradeOwnerContinuityOpeningError } from "../server/infrastructure/sqlite/upgrade-contract";
 import { OwnerContinuityInvariantError } from "../server/infrastructure/sqlite/database-validation";
+import { rehearsalRoot } from "../server/infrastructure/sqlite/maintenance-scratch";
 import { ProviderAdminError } from "../server/modules/authentication";
 import * as composition from "../server/bootstrap/upgrade-maintenance";
 import { projectIdNotice } from "../server/infrastructure/sqlite/upgrade-project-ids";
@@ -227,9 +228,35 @@ describe("upgrade CLI runner: through the composition", () => {
     const { planHash } = composition.inspectUpgrade(paths, undefined, TARGET);
     const { body, lines } = await run(["upgrade", "apply", "--expect", planHash!, "--backup-dir", blocked], paths);
     expect(lines).toEqual([]);
-    expect(body).toEqual({ code: "upgrade_backup_failed", error: "upgrade_backup_failed: The pre-upgrade backup could not be written or validated; nothing was changed. Next step: upgrade apply.", nextStep: "upgrade apply" });
+    expect(body).toEqual({ code: "upgrade_backup_failed", error: expect.stringMatching(/^upgrade_backup_failed: The pre-upgrade backup could not be written or validated; nothing was changed\. .* Next step: upgrade apply\.$/), nextStep: "upgrade apply" });
+    // What the operator can check: room, the directory's mode, and what an interrupted attempt leaves.
+    for (const guidance of ["free space", "mode 0700", ".partial-"]) expect(body!.error).toContain(guidance);
     expect(JSON.stringify(body)).not.toMatch(/sentinel|\/tmp|cli-upgrade-/);
   }, 30_000);
+
+  it("prints a refused rehearsal as its category and the kept backup's name, without paths or entries, and applies once the operator resolved it", async () => {
+    const paths = resolveAppPaths(join(temporary(), "data-sentinel")), backups = join(temporary(), "backup-sentinel");
+    createFencedAt49(paths.databasePath);
+    const { planHash } = composition.inspectUpgrade(paths, undefined, TARGET), scratch = rehearsalRoot(join(realpathSync(paths.dataDirectory), "state.sqlite3"));
+    // A directory of someone else's at the rehearsal's pathname: a refusal without any injected fault.
+    mkdirSync(scratch, { mode: 0o700 }); writeFileSync(join(scratch, "entry-sentinel"), "content-sentinel", { mode: 0o600 });
+    const args = ["upgrade", "apply", "--expect", planHash!, "--backup-dir", backups], { body, lines } = await run(args, paths);
+    expect(lines).toEqual([]);
+    const kept = readdirSync(backups);
+    expect(kept).toEqual([expect.stringMatching(/^pre-upgrade-v49-[0-9a-f-]{36}$/)]);
+    // Nothing committed, so no such flag; the state says that an upgrade is still what the database needs.
+    expect(body).toEqual({ code: "upgrade_rehearsal_failed", error: expect.stringMatching(/^upgrade_rehearsal_failed: .* Next step: upgrade inspect\.$/), nextStep: "upgrade inspect", state: "upgrade_needed",
+      details: { findings: [{ table: "rehearsal", id: "storage", problem: expect.stringContaining(".rehearsal") }, { table: "backup", id: kept[0], problem: expect.any(String) }], count: 2, truncated: false } });
+    expect(JSON.stringify(body)).not.toMatch(/sentinel|\/tmp|cli-upgrade-/);
+    expect(readdirSync(scratch)).toEqual(["entry-sentinel"]);
+    // Inspecting, as the body says, gives the same plan; the operator moves the directory away.
+    const inspected = await run(["upgrade", "inspect"], paths);
+    expect(JSON.parse(inspected.lines.join("\n"))).toMatchObject({ state: "upgrade_needed", planHash });
+    rmSync(scratch, { recursive: true });
+    const applied = await run(args, paths);
+    expect(applied.body).toBeNull();
+    expect(JSON.parse(applied.lines.join("\n"))).toMatchObject({ state: "current", alreadyApplied: false, planHash });
+  }, 60_000);
 
   it("runs at the supported target by default; without a database it refuses with the generic body and creates none", async () => {
     const { paths } = absent(), lines: string[] = [];

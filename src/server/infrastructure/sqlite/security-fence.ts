@@ -17,10 +17,11 @@ import { readUpgradeMarker } from "./upgrade-state";
 import { observeRestoreHandoff } from "./restore-handoff-observation";
 import { OWNER_CONTINUITY_VERSION, OwnerContinuityError, ownerContinuityFailure, readOwnerIdentity, type OwnerContinuityReason } from "./owner-continuity-migration";
 import { OWNER_CONTINUITY_OPENING_GUIDANCE } from "./upgrade-contract";
+import { claimScratchDatabase, type RehearsalReport } from "./maintenance-scratch";
 
 export type SecurityUpgradeReceipt = z.infer<typeof upgradeSchema>;
 export type SecurityFenceCode = "security_fence_owner_running" | "security_fence_establishment_required" | "security_fence_recovery_required" | "security_fence_pending" | "security_fence_preflight_changed"
-  | "security_fence_backup_failed" | "security_fence_operator_collision";
+  | "security_fence_backup_failed" | "security_fence_rehearsal_failed" | "security_fence_operator_collision";
 /**
  * Where a fence failure arose. `admission`: the ordinary opening's check;
  * `announce`, `prepare`, `commit`, `rollback` and `confirm`: the phases of one
@@ -114,6 +115,21 @@ export class SecurityFenceBackupError extends SecurityFenceError {
     super("security_fence_backup_failed");
     this.message = "security_fence_backup_failed: The pre-establishment backup failed; nothing was changed. Run protected offline auth fence inspect, then establish again with its current preflight.";
     this.name = "SecurityFenceBackupError";
+  }
+}
+/**
+ * Establishment refused because its rehearsal on a private copy of the bound
+ * backup stopped (see `maintenance-rehearsal.ts`), before the last preflight
+ * and the pending witness. The database, its WAL and the backup are unchanged
+ * and nothing is pending, as after {@link SecurityFenceBackupError}.
+ * `rehearsal` is bounded and safe to show; the first failure stays the
+ * `cause`. Only `establishSqliteSecurityFence` throws it.
+ */
+export class SecurityFenceRehearsalError extends SecurityFenceError {
+  constructor(readonly rehearsal: RehearsalReport, cause: unknown) {
+    super("security_fence_rehearsal_failed", undefined, undefined, cause);
+    this.message = "security_fence_rehearsal_failed: The establishment stopped at its rehearsal on a private copy of the backup; nothing was changed and the backup was kept. Run protected offline auth fence inspect, then establish again with its current preflight.";
+    this.name = "SecurityFenceRehearsalError";
   }
 }
 /**
@@ -730,9 +746,9 @@ export class SecurityFence implements SqliteExecutionBoundary {
   /**
    * Runs the one explicit schema transaction of a maintenance or upgrade run
    * (`initializeSchema`, with its acts) with one fresh E1. The adapter
-   * registered by {@link registerMaintenanceObserver} or
-   * {@link registerUpgradeObserver} is required and used once; nothing
-   * falls back to an unowned write.
+   * registered by {@link registerMaintenanceObserver},
+   * {@link registerUpgradeObserver} or {@link registerRehearsalObserver} is
+   * required and used once; nothing falls back to an unowned write.
    */
   static maintenanceTransaction<T>(database:Database.Database,transaction:()=>T):T {
     const epoch=maintenanceEpochs.get(database);
@@ -785,6 +801,16 @@ export class SecurityFence implements SqliteExecutionBoundary {
       if (hash(record.file) !== hash(fileIdentity(path)) || record.installation !== point.installation || record.epoch !== point.epoch
         || hash(record.policy) !== hash(policy(database)) || record.owner !== ownerIdentity(database) || record.restore !== restore(path)) throw new Error();
     } catch { throw new SecurityFenceError("security_fence_recovery_required"); }
+    maintenanceEpochs.set(database, new MaintenanceEpoch(database, target < FENCE_EPOCH_VERSION));
+  }
+  /**
+   * The rehearsal's counterpart of the two registrations above, which need this
+   * run's pending witness. A rehearsal has none: it is accepted only for the
+   * connection `withScratchDatabase` opened on the private copy it made itself
+   * (`claimScratchDatabase`), once. It reads and writes no witness.
+   */
+  static registerRehearsalObserver(database: Database.Database, target: number): void {
+    if (!claimScratchDatabase(database)) throw new FenceTransactionError("unowned");
     maintenanceEpochs.set(database, new MaintenanceEpoch(database, target < FENCE_EPOCH_VERSION));
   }
   /** The upgrade's counterpart of {@link maintenanceReceipt}: the witness of the

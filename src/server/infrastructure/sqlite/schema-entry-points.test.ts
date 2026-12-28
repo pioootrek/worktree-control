@@ -15,6 +15,8 @@ import { parseManifest } from "./backup-validation";
 import { cancelRemoteWork, interruptTestRuns, releaseReservations, revokeCredentials, revokeOldGrants } from "./authority-reset";
 import { applySqliteUpgrade, inspectSqliteUpgrade } from "./upgrade-maintenance";
 import { upgradeTarget } from "./upgrade-plan";
+import { rehearsalRoot, withScratchDatabase } from "./maintenance-scratch";
+import { SecurityFence } from "./security-fence";
 import { schemaAt49 } from "./fixtures/released-schema";
 
 /**
@@ -52,8 +54,12 @@ import { schemaAt49 } from "./fixtures/released-schema";
  *    entry; each entry point of ENTRY_OCCURRENCES is written only in the file
  *    and context listed: the upgrade and the establishment with a backup only
  *    from their CLI commands, the admission check only from the constructor of
- *    `OwnedSqliteDatabase`. A string literal equal to an entry point's name is
- *    refused everywhere, and so is an `export *` of a module that carries one.
+ *    `OwnedSqliteDatabase`. The maintenance rehearsal is confined the same way:
+ *    it runs only from the upgrade's apply and the fence's maintenance, on a
+ *    copy only it can open, and the fence constructs its one-transaction epoch
+ *    owner only in its three registrations. A string literal equal to an entry
+ *    point's name is refused everywhere, and so is an `export *` of a module
+ *    that carries one.
  * 4. Openings: every construction of `SqliteStateStore` and
  *    `OwnedSqliteDatabase`, every direct `better-sqlite3` open and every call
  *    of `acquireDatabaseOwnership` is listed in OPENINGS with its file,
@@ -407,6 +413,7 @@ const BOOTSTRAP_FENCE = "src/server/bootstrap/security-maintenance.ts", FENCE_CO
 const PROTECTED_FIXTURE = `${SQLITE}/fixtures/protected-security.ts`;
 const SQLITE_FENCE = `${SQLITE}/security-maintenance.ts`, SQLITE_UPGRADE = `${SQLITE}/upgrade-maintenance.ts`, SQLITE_API = `${SQLITE}/index.ts`;
 const SQLITE_ADMISSION = `${SQLITE}/ordinary-admission.ts`, OWNED = `${SQLITE}/owned-database.ts`;
+const BINDING = `${SQLITE}/backup-binding.ts`, SCRATCH = `${SQLITE}/maintenance-scratch.ts`, REHEARSAL = `${SQLITE}/maintenance-rehearsal.ts`, FENCE = `${SQLITE}/security-fence.ts`;
 /** The only importers of the upgrade's composition and its runner. */
 const MOUNTED_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   [UPGRADE_COMPOSITION]: [UPGRADE_RUNNER, PROTECTED_FIXTURE],
@@ -425,10 +432,19 @@ const ENTRY_OCCURRENCES: Readonly<Record<string, Readonly<Record<string, readonl
   applySqliteUpgrade: { [SQLITE_UPGRADE]: ["declaration"], [SQLITE_API]: ["re-export"], [UPGRADE_COMPOSITION]: ["import", "body of applyUpgrade"] },
   runUpgradeCommand: { [UPGRADE_RUNNER]: ["declaration"], [CLI_ENTRY]: ["import", "body of main"] },
   assertOrdinaryAdmission: { [SQLITE_ADMISSION]: ["declaration"], [OWNED]: ["import", "body of OwnedSqliteDatabase.constructor"] },
+  // The rehearsal: from a bound backup to one armed transaction on a copy of it, each link used in one place.
+  bindMaintenanceBackup: { [BINDING]: ["declaration", "body of takeBoundBackup"], [SQLITE_FENCE]: ["import", "body of establishSqliteSecurityFence"], [SQLITE_UPGRADE]: ["import", "body of applyUpgrade"] },
+  rehearseMaintenance: { [REHEARSAL]: ["declaration"], [SQLITE_FENCE]: ["import", "body of maintenance"], [SQLITE_UPGRADE]: ["import", "body of applyUpgrade"] },
+  withScratchDatabase: { [SCRATCH]: ["declaration"], [REHEARSAL]: ["import", "body of rehearseMaintenance"] },
+  claimBoundSnapshot: { [BINDING]: ["declaration"], [SCRATCH]: ["import", "body of withScratchDatabase"] },
+  claimScratchDatabase: { [SCRATCH]: ["declaration"], [FENCE]: ["import", "body of SecurityFence.registerRehearsalObserver"] },
+  registerRehearsalObserver: { [FENCE]: ["signature of SecurityFence.registerRehearsalObserver"], [REHEARSAL]: ["body of rehearseMaintenance"] },
+  // Module level: its class and the registry of armed connections.
+  MaintenanceEpoch: { [FENCE]: ["module level", "body of SecurityFence.registerMaintenanceObserver", "body of SecurityFence.registerUpgradeObserver", "body of SecurityFence.registerRehearsalObserver"] },
 });
 const ENTRY_NAMES: ReadonlySet<string> = new Set(Object.keys(ENTRY_OCCURRENCES));
 /** Modules that define or re-export an entry point: an `export *` of one would carry it without naming it. */
-const ENTRY_CARRIERS = Object.freeze([BOOTSTRAP_FENCE, SQLITE_FENCE, SQLITE_UPGRADE, SQLITE_API, SQLITE_ADMISSION, UPGRADE_RUNNER]);
+const ENTRY_CARRIERS = Object.freeze([BOOTSTRAP_FENCE, SQLITE_FENCE, SQLITE_UPGRADE, SQLITE_API, SQLITE_ADMISSION, UPGRADE_RUNNER, BINDING, SCRATCH, REHEARSAL, FENCE]);
 /**
  * The context of a name: `string literal`; `import` or `aliased import` (an
  * import specifier with `as`); `re-export`, `aliased export` or `local export`
@@ -504,9 +520,10 @@ const OPENINGS: ReadonlyArray<Opening & { class: OpeningClass; why: string }> = 
   { file: "src/server/controller-backup.ts", kind: "acquireDatabaseOwnership", context: "body of restoreControllerBackup", args: "databasePath", class: "maintenance", why: "offline restore" },
   { file: "src/server/controller-storage.ts", kind: "SqliteStateStore.open", context: "body of openControllerStore", args: "databasePath,controllerLock", class: "ordinary", why: "controller start" },
   { file: "src/server/controller-storage.ts", kind: "SqliteStateStore.open", context: "body of openCurrentControllerStore", args: "databasePath,controllerLock", class: "ordinary", why: "service install's pre-bootstrap" },
-  { file: `${SQLITE}/backup-binding.ts`, kind: "better-sqlite3", context: "body of takeBoundBackup", args: "file,{readonly:true,fileMustExist:true}", class: "maintenance", why: "reads the maintenance backup's copy" },
+  { file: `${SQLITE}/backup-binding.ts`, kind: "better-sqlite3", context: "body of bindMaintenanceBackup", args: "file,{readonly:true,fileMustExist:true}", class: "maintenance", why: "reads the maintenance backup's copy" },
   { file: `${SQLITE}/backup-validation.ts`, kind: "better-sqlite3", context: "body of validateSnapshot", args: "path,{readonly:true,fileMustExist:true}", class: "maintenance", why: "snapshot verification" },
   { file: `${SQLITE}/backup-validation.ts`, kind: "better-sqlite3", context: "body of stageVerifiedBackup", args: "path,{fileMustExist:true}", class: "maintenance", why: "restore staging" },
+  { file: SCRATCH, kind: "better-sqlite3", context: "body of withScratchDatabase", args: "file,{fileMustExist:true}", class: "maintenance", why: "the disposable copy a maintenance rehearsal made itself" },
   { file: OWNED, kind: "better-sqlite3", context: "body of closeUnverified", args: "path,{readonly:true,fileMustExist:true}", class: "ownership", why: "shields of the verified writable transition" },
   { file: OWNED, kind: "acquireDatabaseOwnership", context: "body of OwnedSqliteDatabase.constructor", args: "path,{inspectOnly:true}", class: "ownership", why: "inspection-only ownership" },
   { file: OWNED, kind: "acquireDatabaseOwnership", context: "body of OwnedSqliteDatabase.constructor", args: "path", class: "ownership", why: "ordinary ownership" },
@@ -622,6 +639,19 @@ describe("schema entry points", () => {
     } finally { memory.close(); }
   });
 
+  it("arms a rehearsal only on a copy it opened itself from an accepted backup", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "schema-entry-"))); temporary.push(root);
+    const live = join(root, "state.sqlite3"), database = new Database(live);
+    try {
+      // Any other connection is refused, whatever file it holds.
+      expect(() => SecurityFence.registerRehearsalObserver(database, SUPPORTED_SCHEMA_VERSION)).toThrow("outside its transaction protocol (unowned)");
+      expect(() => SecurityFence.maintenanceTransaction(database, () => undefined)).toThrow("outside its transaction protocol (unowned)");
+      // A value merely shaped like a bound backup copies nothing.
+      expect(message(() => withScratchDatabase(live, { root }, () => undefined))).toBe("The maintenance rehearsal stopped (io).");
+      expect(existsSync(rehearsalRoot(live))).toBe(false);
+    } finally { database.close(); }
+  });
+
   it("finds no step-module import outside its listed pairs; only the store imports the directory, the grants reader, the account administration port, the role administration port, and the coordination session port. The catalog and registration writer share the claim slot reader", () => {
     const scanned = scan();
     expect(scanned.length).toBeGreaterThan(100);
@@ -728,6 +758,13 @@ describe("schema entry points", () => {
       .toEqual(["establishSecurityFenceWithBackup (body of other)"]);
     expect(names(BOOTSTRAP_FENCE, "export function maintainSecurityFence(paths: AppPaths, command: Command) { return establishSqliteSecurityFence(paths, command, HANDOFF, backup); }"))
       .toEqual(["establishSqliteSecurityFence (body of maintainSecurityFence)"]);
+    // The rehearsal: never from an ordinary opening, and no second place arms an epoch.
+    expect(names(store, ['import { rehearseMaintenance } from "./maintenance-rehearsal";', "export function open(path: string) { rehearseMaintenance(path, backup, 63, run); }"]))
+      .toEqual(["rehearseMaintenance (import)", "rehearseMaintenance (body of open)"]);
+    expect(names(REHEARSAL, "export function other(database: Database) { SecurityFence.registerRehearsalObserver(database, 63); }"))
+      .toEqual(["registerRehearsalObserver (body of other)"]);
+    expect(names(FENCE, "export class SecurityFence { static arm(database: Database) { return new MaintenanceEpoch(database, false); } }"))
+      .toEqual(["MaintenanceEpoch (body of SecurityFence.arm)"]);
     // The upgrade runner: from the CLI entry's main only.
     expect(names(CLI_ENTRY, ['import { runUpgradeCommand } from "./upgrade";', "async function main() { await runUpgradeCommand(args, paths, write, options); }"])).toEqual([]);
     expect(names(CLI_ENTRY, "async function handleServiceCommand() { await runUpgradeCommand(args, paths, write, options); }"))

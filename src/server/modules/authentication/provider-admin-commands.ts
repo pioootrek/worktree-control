@@ -37,6 +37,7 @@ const messages = {
   security_fence_pending: "Security checkpoint publication is unconfirmed; use protected offline auth fence inspect.",
   security_fence_preflight_changed: "Security preflight changed; inspect again before explicit recovery.",
   security_fence_backup_failed: "The pre-establishment backup failed; nothing was changed. Run auth fence inspect, then establish again.",
+  security_fence_rehearsal_failed: "The establishment stopped at its rehearsal on a private copy of the backup; nothing was changed and the backup was kept. Run auth fence inspect, then establish again.",
   security_fence_operator_collision: "A principal already holds the reserved operator ID; it is never converted or replaced. Nothing was changed. Keep the database, its witness and backups; resolve the conflict through a reviewed migration of that principal before establishing or resuming.",
   invalid_input: "Invalid protected provider administration input.",
   recovery_unavailable: "The loaded authentication provider does not support explicit factor recovery.",
@@ -66,7 +67,15 @@ export type ProviderAdminErrorCode = keyof typeof messages;
  * Set only by the offline account provider path; a definite outcome carries none.
  */
 export type ProviderAdminUncertainEffect = "unknown" | "cleanup_unconfirmed";
+/** Why an establishment's rehearsal stopped, as the fence reports it: bounded and fixed, checked again before it is shown. */
+const rehearsalSchema = z.object({
+  category: z.string().regex(/^[a-z]{1,32}$/), guidance: z.string().min(1).max(400), scratchRemains: z.boolean(),
+  backup: z.string().regex(/^pre-establishment-v\d{1,4}-[0-9a-f-]{36}$/).nullable(),
+});
+export type ProviderAdminRehearsal = z.infer<typeof rehearsalSchema>;
 export class ProviderAdminError extends Error {
+  /** Only with `security_fence_rehearsal_failed`. */
+  rehearsal?: ProviderAdminRehearsal;
   constructor(readonly code: ProviderAdminErrorCode, readonly committed?: true, readonly cleanupConfirmed?: false,
     readonly effect?: ProviderAdminUncertainEffect) {
     super(messages[code]); this.name = "ProviderAdminError";
@@ -86,6 +95,7 @@ export function providerAdminFailure(error: unknown): ProviderAdminError {
       error.code === "disposal_unconfirmed" ? false : undefined);
     // A fence that waits only for space on the disk has its own fixed advice; the code's would send to a recovery.
     if (code === "security_fence_pending" && (error as { waitsForSpace?: unknown }).waitsForSpace === true) failure.message = error.message;
+    if (code === "security_fence_rehearsal_failed") failure.rehearsal = rehearsalSchema.safeParse((error as { rehearsal?: unknown }).rehearsal).data;
     return failure;
   }
   const admission = databaseAdmissionFailure(error);
@@ -96,5 +106,7 @@ export function providerAdminErrorBody(error: unknown) {
   const safe = providerAdminFailure(error);
   return { code: safe.code, error: safe.message, ...(safe.committed ? { committed: true as const } : {}),
     ...(safe.cleanupConfirmed === false ? { cleanupConfirmed: false as const } : {}),
-    ...(safe.effect === "unknown" || safe.effect === "cleanup_unconfirmed" ? { effect: safe.effect } : {}) };
+    ...(safe.effect === "unknown" || safe.effect === "cleanup_unconfirmed" ? { effect: safe.effect } : {}),
+    ...(safe.rehearsal ? { rehearsal: { category: safe.rehearsal.category, guidance: safe.rehearsal.guidance,
+      ...(safe.rehearsal.scratchRemains ? { scratchRemains: true as const } : {}), ...(safe.rehearsal.backup ? { backup: safe.rehearsal.backup } : {}) } } : {}) };
 }

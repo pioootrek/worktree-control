@@ -42,6 +42,15 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ### Changed
 
+- **`upgrade apply` and `auth fence establish` rehearse first on the
+  authorization integration branch.** They run their database transaction on a
+  private copy of their new backup before fencing the live database, so a
+  failure the data causes no longer requires a resume that revokes credentials.
+  The new refusals are `upgrade_rehearsal_failed` and
+  `security_fence_rehearsal_failed`. The command needs extra free space beside
+  the database and stays offline longer. A passed rehearsal does not guarantee
+  the live run. See
+  [the rehearsal](docs/authentication.md#rehearsal-before-the-database-is-fenced).
 - **pnpm's file for a remote worker no longer has to be executable**, because the
   worker runs it through Node. It has to be a readable regular file that not
   everybody can write to.

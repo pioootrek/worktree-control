@@ -7,7 +7,7 @@ export { getOwnedRestoreStatus, prepareOwnedRestore, recoverOwnedRestore, restor
 export { BACKUP_RECORD_LIMIT, FINISHED_RESTORE_HANDOFF_STATES, parseBackupRecord, recordHash, restoreHandoffSchema, storedPrincipalKey, type RestoreHandoff } from "./restore-handoff-record";
 export { openRemoteRecoveryInspection } from "./remote-connection-inspection";
 
-export { OWNER_CONTINUITY_GUIDANCE, SecurityFence, SecurityFenceBackupError, SecurityFenceError, SecurityFenceOwnerContinuityError, SecurityFenceOwnerContinuityOpeningError, securityRecoveryBoundary, type FenceObserver } from "./security-fence";
+export { OWNER_CONTINUITY_GUIDANCE, SecurityFence, SecurityFenceBackupError, SecurityFenceError, SecurityFenceOwnerContinuityError, SecurityFenceOwnerContinuityOpeningError, SecurityFenceRehearsalError, securityRecoveryBoundary, type FenceObserver } from "./security-fence";
 export { loadOperationKey, OperationKeyError, operationKeyPath } from "./operation-fingerprint-key";
 export { OPERATION_IDEMPOTENCY_LIMITS, type OperationIdempotencyRepair } from "./operation-idempotency-queries";
 export { establishSqliteSecurityFence, maintainSqliteSecurityFence, type SecurityMaintenanceCommand, type SecurityMaintenanceResult } from "./security-maintenance";

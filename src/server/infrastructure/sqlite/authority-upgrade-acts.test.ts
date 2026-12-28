@@ -1,8 +1,8 @@
 // test-tier: heavy (durable SQLite migrations)
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
@@ -62,6 +62,15 @@ const planFile = (paths: AppPaths) => upgradePlanPath(canonical(paths));
 const read = <T,>(paths: AppPaths, operation: (database: Database.Database) => T) => {
   const database = unmanagedFixtureDatabase(paths.databasePath, { readonly: true });
   try { return operation(database); } finally { database.close(); }
+};
+/**
+ * Whether `database` is open on the installation's own file, by device and inode. The upgrade first runs its whole
+ * transaction on a private copy of the backup, so a fault meant for after the pending witness names its file.
+ */
+const onSource = (paths: AppPaths, database: Database.Database) => {
+  if (database.memory) return false;
+  const source = statSync(paths.databasePath), opened = statSync(database.name, { throwIfNoEntry: false });
+  return opened !== undefined && opened.dev === source.dev && opened.ino === source.ino;
 };
 /** The database and WAL bytes, the witness and the plan file: what a refusal must leave unchanged. */
 const files = (paths: AppPaths) => {
@@ -572,7 +581,7 @@ describe("authority acts: apply to the version this release supports", () => {
       const result = exec.call(this, source);
       // A claim that ends between the two computations of the plan, for another reason than step 61. Step 60 is late
       // enough for a fenced write (step 54 replaced the historical triggers) and early enough for step 61 not to see it.
-      if (released === 0 && !this.memory && source.includes("CREATE TABLE registration_claim_slots")) {
+      if (released === 0 && source.includes("CREATE TABLE registration_claim_slots") && onSource(paths, this)) {
         released = this.prepare("UPDATE reservations SET released_at=?,released_by='fixture' WHERE project_id=? AND released_at IS NULL").run(PAST, ids.registrationA).changes;
       }
       return result;
@@ -1431,8 +1440,10 @@ describe("authority acts: the test-run recovery's prediction", () => {
     let faults = 0;
     vi.spyOn(TestRunQueries.prototype, "markInterruptedTestRuns").mockImplementation(function (this: TestRunQueries) {
       original.call(this);
+      const { database } = this as unknown as { database: Database.Database };
+      if (!onSource(paths, database)) return;
       faults++;
-      fault((this as unknown as { database: Database.Database }).database);
+      fault(database);
     });
     expect(await failure(() => apply(paths, noted))).toMatchObject({ code: "upgrade_outcome_uncertain", nextStep: "auth fence resume", committed: false, state: "fenced" });
     expect(faults).toBe(1);
@@ -1455,7 +1466,7 @@ describe("authority acts: interrupted apply and resume", () => {
     const exec = Database.prototype.exec;
     vi.spyOn(Database.prototype, "exec").mockImplementation(function (this: Database.Database, source: string) {
       // The second authority act: the grant revocation and every mapping act already ran.
-      if (source.includes("UPDATE principal_credentials SET status='revoked'")) { failed++; throw new Error("fixture act fault"); }
+      if (source.includes("UPDATE principal_credentials SET status='revoked'") && onSource(paths, this)) { failed++; throw new Error("fixture act fault"); }
       return exec.call(this, source);
     } as typeof exec);
     expect(await failure(() => apply(paths, noted))).toMatchObject({ code: "upgrade_outcome_uncertain", nextStep: "auth fence resume", committed: false, state: "fenced" });
@@ -1469,6 +1480,61 @@ describe("authority acts: interrupted apply and resume", () => {
     await apply(paths, inspection.planHash!);
     read(paths, database => expect(grantsOf(database)).toEqual([expect.objectContaining({ account_id: ids.owner, role: "admin" })]));
   }, 30_000);
+
+  /** Faults every run of the transaction meets, whatever file it is on; the first run is the rehearsal's. */
+  const DETERMINISTIC: Array<[string, (database: Database.Database, source: string, ids: Ids) => void, string[]]> = [
+    ["the plan check after the steps refuses", (database, source, ids) => {
+      if (source.includes("CREATE TABLE registration_claim_slots")) {
+        database.prepare("UPDATE reservations SET released_at=?,released_by='fixture' WHERE project_id=? AND released_at IS NULL").run(PAST, ids.registrationA);
+      }
+    }, ["upgrade upgrade_plan_unproposed", "plan review"]],
+    ["an act throws an error of its own", (_database, source) => { if (source.includes("UPDATE principal_credentials SET status='revoked'")) throw new Error("fixture act fault at /secret/path"); }, []],
+  ];
+  it.each(DETERMINISTIC)("refuses before the pending witness when %s, changing nothing, and the same plan applies once the cause is gone", async (_name, fault, causes) => {
+    const { paths, ids } = authorityWorld();
+    const { planHash } = inspectSqliteUpgrade(paths, SUPPORTED_SCHEMA_VERSION);
+    const before = files(paths), calls: string[] = [], struck = new Set<string>();
+    let onInstallation = 0;
+    const exec = Database.prototype.exec;
+    vi.spyOn(Database.prototype, "exec").mockImplementation(function (this: Database.Database, source: string) {
+      const result = exec.call(this, source);
+      if (!this.memory && /CREATE TABLE registration_claim_slots|UPDATE principal_credentials SET status='revoked'/.test(source)) {
+        if (onSource(paths, this)) onInstallation++; else struck.add(this.name);
+        fault(this, source, ids);
+      }
+      return result;
+    } as typeof exec);
+    const begin = vi.spyOn(SecurityFence, "beginUpgrade");
+    const refusal = await applySqliteUpgrade(paths, { expect: planHash! }, backups(paths, calls), SUPPORTED_SCHEMA_VERSION).then(() => undefined, (error: unknown) => error as Error);
+    expect(refusal).toMatchObject({ name: "UpgradeError", code: "upgrade_rehearsal_failed", nextStep: "upgrade inspect", committed: false, state: "upgrade_needed" });
+    const { details } = await failure(() => { throw refusal; });
+    // The rehearsal's own category first, then the refusal behind it when the upgrade itself refused.
+    expect(details!.findings.map(finding => `${finding.table} ${finding.id}`)).toEqual(["rehearsal transaction", ...causes]);
+    expect(details).toMatchObject({ count: 1 + causes.length, truncated: false });
+    expect(begin).not.toHaveBeenCalled();
+    expect(onInstallation).toBe(0);
+    vi.restoreAllMocks();
+    // Bounded and safe: neither the raw message nor the copy's or the installation's path is reported.
+    expect(struck.size).toBe(1);
+    const [copied] = struck, report = `${refusal!.message}${JSON.stringify(refusal)}`;
+    for (const secret of ["fixture act fault", "/secret/path", copied, paths.dataDirectory]) expect(report).not.toContain(secret);
+    // The database, its WAL, the witness and the plan are as they were; the copy is gone, the backup stays.
+    expect(files(paths)).toEqual(before);
+    expect(existsSync(dirname(copied)) ? readdirSync(dirname(copied)) : []).toEqual([]);
+    expect(calls).toHaveLength(1);
+    const kept = new Database(join(calls[0], "state.sqlite3"), { readonly: true, fileMustExist: true });
+    try { expect(inspectSchema(kept).version).toBe(RELEASED_SCHEMA_VERSION); } finally { kept.close(); }
+    // No quarantine and no new inspect: the plan the operator read applies, and every effect happens once.
+    await expect(applySqliteUpgrade(paths, { expect: planHash! }, backups(paths, calls), SUPPORTED_SCHEMA_VERSION))
+      .resolves.toMatchObject({ state: "current", alreadyApplied: false, planHash, schemaVersion: SUPPORTED_SCHEMA_VERSION });
+    expect(calls).toHaveLength(2);
+    read(paths, database => {
+      expect(grantsOf(database)).toEqual([expect.objectContaining({ account_id: ids.owner, role: "admin", scope_kind: "installation" })]);
+      expect(database.prepare("SELECT count(*) FROM controller_audit_events WHERE event_type='authentication.upgrade_applied'").pluck().get()).toBe(1);
+      expect(database.prepare("SELECT released_by,count(*) AS n FROM reservations GROUP BY released_by ORDER BY released_by").all())
+        .toEqual([{ released_by: "fixture", n: 1 }, { released_by: "system:claim-cutover", n: 3 }]);
+    });
+  }, 60_000);
 
   it("deletes every grant on resume after a completed upgrade, and the next upgrade grants admin again", async () => {
     const { paths, ids } = authorityWorld();

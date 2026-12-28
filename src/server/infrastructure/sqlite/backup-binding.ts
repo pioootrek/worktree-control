@@ -1,9 +1,8 @@
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import type { OwnedSqliteDatabase } from "./owned-database";
 import { inspectSchema } from "./schema-inspection";
-import { BACKUP_LIMITS, parseManifest, readBoundedJson, validateBackup } from "./backup-validation";
+import { BACKUP_LIMITS, parseManifest, readBoundedJson, validateBackup, type ControllerBackupManifest } from "./backup-validation";
 
 /**
  * The maintenance backup bound to one run: the explicit offline upgrade's
@@ -23,6 +22,32 @@ export interface MaintenanceBackupSource { backup(destination: string, options?:
  * only as a copy of this source made in this run (see {@link takeBoundBackup}).
  */
 export type MaintenanceBackup = (source: MaintenanceBackupSource, context: { database: string; schemaVersion: number }) => Promise<{ root: string; manifest: unknown }>;
+/**
+ * What the binding uses of the run's `OwnedSqliteDatabase`: its Backup API copy
+ * and its connection. Not that class, because its module depends on the fence,
+ * and the fence on the scratch database that claims a bound backup. The shape
+ * proves no ownership: that rests on the only two callers, the establishment
+ * and the upgrade, which `schema-entry-points.test.ts` pins and which pass the
+ * owner they opened under both locks.
+ */
+interface MaintenanceOwner extends Pick<MaintenanceBackupSource, "backup"> { readonly database: Database.Database }
+
+/** A backup this module accepted as this run's bound copy. Only {@link bindMaintenanceBackup} makes one; its shape alone is no proof. */
+export interface BoundBackup { readonly root: string }
+/** The accepted database file: where it is, which file it is, and the size and digest of the accepted manifest. */
+export interface BoundSnapshot {
+  readonly file: string;
+  readonly identity: { readonly device: number; readonly inode: number };
+  readonly database: Readonly<ControllerBackupManifest["database"]>;
+}
+const accepted = new WeakMap<BoundBackup, BoundSnapshot>();
+/** The snapshot of a backup accepted here, handed out once; anything else is refused. */
+export function claimBoundSnapshot(backup: BoundBackup): BoundSnapshot {
+  const snapshot = accepted.get(backup);
+  if (!snapshot) throw new Error("The backup is not an unused bound backup of this run.");
+  accepted.delete(backup);
+  return snapshot;
+}
 
 /** The checkpoint row, or "absent" when the database has no `security_checkpoint` table (a pre-fence database). */
 function checkpoint(database: Database.Database): { installation: string; epoch: string } | undefined | "absent" {
@@ -63,7 +88,11 @@ function sameCheckpoint(copy: ReturnType<typeof checkpoint>, live: ReturnType<ty
  * snapshot returns to the callback and compared with the returned tree, would;
  * that is possible later work, not part of this binding.
  */
-export async function takeBoundBackup(owner: OwnedSqliteDatabase, path: string, source: number, ceiling: number, backup: MaintenanceBackup): Promise<string> {
+export async function takeBoundBackup(owner: MaintenanceOwner, path: string, source: number, ceiling: number, backup: MaintenanceBackup): Promise<string> {
+  return (await bindMaintenanceBackup(owner, path, source, ceiling, backup)).root;
+}
+/** {@link takeBoundBackup}, returning the accepted backup itself, which one rehearsal may copy. */
+export async function bindMaintenanceBackup(owner: MaintenanceOwner, path: string, source: number, ceiling: number, backup: MaintenanceBackup): Promise<BoundBackup> {
   const taken: { calls: number; settled: boolean; snapshot?: { device: number; inode: number }; running?: Promise<void> } = { calls: 0, settled: false };
   const api: MaintenanceBackupSource = {
     backup: (destination, options) => {
@@ -105,5 +134,7 @@ export async function takeBoundBackup(owner: OwnedSqliteDatabase, path: string, 
   try {
     if (inspectSchema(copy, ceiling).version !== source || !sameCheckpoint(checkpoint(copy), checkpoint(owner.database))) throw new Error("The snapshot is not of this source's current state.");
   } finally { copy.close(); }
-  return created.root;
+  const bound: BoundBackup = Object.freeze({ root: created.root });
+  accepted.set(bound, { file, identity: snapshot, database: manifest.database });
+  return bound;
 }

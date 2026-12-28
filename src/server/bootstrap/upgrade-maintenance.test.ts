@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import * as crypto from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -13,6 +13,8 @@ import { securityFenceRoot } from "../infrastructure/sqlite/security-fence";
 import { inspectSchema } from "../infrastructure/sqlite/schema-inspection";
 import { parseManifest, readBoundedJson, validateBackup, BACKUP_LIMITS } from "../infrastructure/sqlite/backup-validation";
 import { upgradePlanPath } from "../infrastructure/sqlite/upgrade-plan";
+import { UpgradeError } from "../infrastructure/sqlite/upgrade-contract";
+import { rehearsalRoot } from "../infrastructure/sqlite/maintenance-scratch";
 import { applyUpgrade, inspectUpgrade } from "./upgrade-maintenance";
 
 // The collision case fixes the backup's UUID; every other test uses the real one.
@@ -153,5 +155,53 @@ describe("upgrade bootstrap composition", () => {
       expect(readdirSync(directory)).toEqual([`pre-upgrade-v49-${uuid}`]);
       expect(readdirSync(existing)).toEqual(["operator.txt"]);
     }, CYCLE);
+
+    it("is refused when the existing directory is open to others, names the mode it needs, and neither repairs nor uses it", async () => {
+      const paths = installation(), directory = join(temporary(), "backups");
+      mkdirSync(directory, { mode: 0o700 }); chmodSync(directory, 0o755);
+      const planHash = await refusedApply(paths, directory);
+      const error = await failure(() => applyUpgrade(paths, { expect: planHash }, OPTIONS(directory), TARGET));
+      expect(error).toMatchObject({ code: "upgrade_backup_failed", message: expect.stringContaining("0700") });
+      expect(lstatSync(directory).mode & 0o777).toBe(0o755);
+      expect(readdirSync(directory)).toEqual([]);
+      // What the message asks for is enough.
+      chmodSync(directory, 0o700);
+      expect(await applyUpgrade(paths, { expect: planHash }, OPTIONS(directory), TARGET)).toMatchObject({ state: "current", alreadyApplied: false });
+    }, 2 * CYCLE);
   });
+
+  it.each([["the released schema 49", installation, 49], ["schema 63 with a pending marker", pendingAtTarget, 63]] as const)
+  ("a transaction refused for %s stops at its rehearsal: the refusal names the kept backup, everything is as it was, and the same plan applies", async (_name, build, source) => {
+    const paths = build(), directory = join(temporary(), "backups"), scratch = rehearsalRoot(canonical(paths));
+    const planHash = inspectUpgrade(paths, undefined, TARGET).planHash!, before = files(paths), prepare = Database.prototype.prepare, refusedOn: string[] = [];
+    // The last act of the schema transaction, refused on every connection: without a rehearsal it would fail after the pending witness.
+    vi.spyOn(Database.prototype, "prepare").mockImplementation(function (this: Database.Database, statement: string) {
+      if (statement.startsWith("INSERT INTO controller_audit_events") && statement.includes("'authentication.upgrade_applied'")) {
+        refusedOn.push(this.name); throw new UpgradeError("upgrade_plan_unproposed", "upgrade inspect");
+      }
+      return prepare.call(this, statement);
+    } as typeof prepare);
+    const error = await applyUpgrade(paths, { expect: planHash }, OPTIONS(directory), TARGET).then(() => undefined, (thrown: unknown) => thrown);
+    vi.restoreAllMocks();
+    expect(refusedOn).toEqual([join(scratch, "state.sqlite3")]);
+    const kept = readdirSync(directory);
+    expect(kept).toEqual([expect.stringMatching(new RegExp(`^pre-upgrade-v${source}-[0-9a-f-]{36}$`))]);
+    expect(error).toBeInstanceOf(UpgradeError);
+    const { code, nextStep, committed, state, details, message } = error as UpgradeError;
+    expect({ code, nextStep, committed, state }).toEqual({ code: "upgrade_rehearsal_failed", nextStep: "upgrade inspect", committed: false, state: "upgrade_needed" });
+    expect(details).toMatchObject({ count: 3, truncated: false });
+    expect(details!.findings.map(finding => [finding.table, finding.id])).toEqual([["rehearsal", "transaction"], ["backup", kept[0]], ["upgrade", "upgrade_plan_unproposed"]]);
+    // The backup's generated name, and no path to it or to the installation.
+    for (const path of [directory, paths.dataDirectory]) expect(`${message} ${JSON.stringify(details)}`).not.toContain(path);
+    // Database, WAL, witness and plan are as they were, the copy is gone, and the backup is valid at the source's schema.
+    expect(files(paths)).toEqual(before);
+    expect(existsSync(scratch)).toBe(false);
+    const manifest = validTree(join(directory, kept[0]!), source);
+    expect(inspectUpgrade(paths, undefined, TARGET)).toMatchObject({ state: "upgrade_needed", schemaVersion: source, planHash });
+    const result = await applyUpgrade(paths, { expect: planHash }, OPTIONS(directory), TARGET);
+    expect(result).toMatchObject({ state: "current", alreadyApplied: false, planHash, schemaVersion: TARGET });
+    // The retry wrote its own backup beside the first, which stays as it was.
+    expect(readdirSync(directory).map(name => join(directory, name)).sort()).toEqual([join(directory, kept[0]!), result.backup!].sort());
+    expect(validTree(join(directory, kept[0]!), source)).toEqual(manifest);
+  }, 2 * CYCLE);
 });

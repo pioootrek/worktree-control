@@ -42,6 +42,9 @@ const untouched = (paths: AppPaths) => {
   const wal = `${paths.databasePath}-wal`;
   return { database: sha(paths.databasePath), wal: existsSync(wal) && lstatSync(wal).size > 0 ? sha(wal) : "empty", fence: existsSync(securityFenceRoot(canonical(paths))) };
 };
+/** Every file below the data directory. */
+const dataFiles = (paths: AppPaths) => readdirSync(paths.dataDirectory, { recursive: true, withFileTypes: true })
+  .filter(entry => !entry.isDirectory()).map(entry => join(entry.parentPath, entry.name)).sort();
 const OPTIONS = (directory: string) => ({ directory, applicationVersion: "0.0.0-fixture" });
 const establish = (paths: AppPaths, directory: string) =>
   establishSecurityFenceWithBackup(paths, { action: "establish", expect: maintainSecurityFence(paths, { action: "inspect" }).preflight }, OPTIONS(directory));
@@ -91,5 +94,38 @@ describe("fence establishment with a pre-establishment backup", () => {
     // The database still needs establishment, which inspect reports with its own code.
     expect(maintainSecurityFence(paths, { action: "inspect" })).toMatchObject({ code: "security_fence_establishment_required", establishmentAllowed: true, schemaVersion: 40 });
     expect(await establish(paths, join(root, "usable"))).toMatchObject({ trusted: true, changed: true, backup: expect.stringContaining(join(root, "usable", "pre-establishment-v40-")) });
+  }, CYCLE);
+
+  it("refuses a database the schema steps cannot migrate as security_fence_rehearsal_failed, keeps the backup, and establishes once it is repaired", async () => {
+    const paths = preFence(), root = temporary(), directory = join(root, "backups");
+    const edit = (sql: string) => { const database = unmanagedFixtureDatabase(paths.databasePath); try { database.exec(sql); } finally { database.close(); } };
+    // Valid at schema 40; the rule on credentials and principal kinds of step 42 refuses it.
+    edit(`INSERT INTO remote_principals(id,kind,status) VALUES('unmigratable-agent','agent','active');
+      INSERT INTO principal_credentials(id,principal_id,kind,label,token_prefix,verifier_hash,status,created_at)
+      VALUES('unmigratable-credential','unmigratable-agent','worker_token','fixture','fixture','${"a".repeat(64)}','active','2026-11-01T00:00:00.000Z')`);
+    const inspected = maintainSecurityFence(paths, { action: "inspect" }), before = untouched(paths), files = dataFiles(paths);
+    expect(inspected).toMatchObject({ establishmentAllowed: true, schemaVersion: 40 });
+    let error: unknown;
+    try { await establish(paths, directory); } catch (caught) { error = caught; }
+    expect(error).toMatchObject({ code: "security_fence_rehearsal_failed", committed: false });
+    // Neither the error nor the operator's body repeats a path, a stored value or the internal message.
+    const body = providerAdminErrorBody(error);
+    for (const secret of [root, paths.dataDirectory, "unmigratable", "application invariant"])
+      expect(`${(error as Error).message}\n${JSON.stringify(error)}\n${JSON.stringify(body)}`, secret).not.toContain(secret);
+    // The source, its absent witness and the preflight are as they were; no copy is left in the data or backup directory.
+    expect(untouched(paths)).toEqual(before);
+    expect(before.fence).toBe(false);
+    expect(dataFiles(paths)).toEqual(files);
+    expect(maintainSecurityFence(paths, { action: "inspect" })).toEqual(inspected);
+    const entries = readdirSync(directory);
+    expect(entries).toEqual([expect.stringMatching(/^pre-establishment-v40-[0-9a-f-]{36}$/)]);
+    // The operator learns the category, what to do and the backup's name; the copy is gone, so nothing says that it remains.
+    expect(body).toEqual({ code: "security_fence_rehearsal_failed", error: expect.any(String), rehearsal: { category: "transaction", guidance: expect.any(String), backup: entries[0] } });
+    const backup = join(directory, entries[0]!);
+    validateBackup(backup, parseManifest(readBoundedJson(join(backup, "manifest.json"), BACKUP_LIMITS.manifestBytes, true)), true);
+    edit("UPDATE principal_credentials SET kind='agent_token' WHERE id='unmigratable-credential'");
+    const result = await establish(paths, directory);
+    expect(result).toMatchObject({ trusted: true, changed: true, quarantined: false, schemaVersion: 63 });
+    expect(readdirSync(directory).sort()).toEqual([entries[0]!, result.backup!.slice(directory.length + 1)].sort());
   }, CYCLE);
 });

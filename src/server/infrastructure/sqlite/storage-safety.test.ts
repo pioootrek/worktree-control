@@ -185,6 +185,41 @@ describe("SQLite storage safety", () => {
     if(failure==="attachment") expect(readdirSync(target)).toEqual([]);
   });
 
+  it("refuses a failing rehearsal with a committed WAL after SIGKILL and its attachments untouched, then establishes the same installation", async () => {
+    const f=fixture(); const target=join(f.root,"backups");
+    // Valid at schema 24; step 42's rule on credentials and principal kinds refuses it, on every run.
+    raw(f.paths.databasePath,db=>db.exec(`INSERT INTO remote_principals(id,kind,status) VALUES('old-agent','agent','active');
+      INSERT INTO principal_credentials(id,principal_id,kind,label,token_prefix,verifier_hash,status,created_at)
+      VALUES('old-credential','old-agent','worker_token','fixture','fixture','${"a".repeat(64)}','active','2026-11-01T00:00:00.000Z');`));
+    await crashWalWriter(f.paths.databasePath, false);
+    const before=readFileSync(f.paths.databasePath), walBefore=readFileSync(`${f.paths.databasePath}-wal`);
+    const attachment=join(f.paths.knowledgeAttachmentDirectory,f.sha256!.slice(0,2),f.sha256!);
+    const expected=maintainSecurityFence(f.paths,{action:"inspect"},49).preflight;
+    const establish=()=>establishSecurityFenceWithBackup(f.paths,{action:"establish",expect:expected},{directory:target,applicationVersion:"isolated-test"},49);
+    for (const attempt of [1,2]) {
+      await expect(establish(),`attempt ${attempt}`).rejects.toMatchObject({code:"security_fence_rehearsal_failed",committed:false,rehearsal:{category:"transaction",scratchRemains:false}});
+      expect(readFileSync(f.paths.databasePath)).toEqual(before);
+      expect(readFileSync(`${f.paths.databasePath}-wal`)).toEqual(walBefore);
+      expect(existsSync(`${f.paths.databasePath}.security`)).toBe(false);
+      expect(existsSync(`${f.paths.databasePath}.rehearsal`)).toBe(false);
+      expect(existsSync(`${f.paths.databasePath}.owner.lock`)).toBe(false);
+      expect(existsSync(f.paths.controllerLockPath)).toBe(false);
+      expect(readFileSync(attachment,"utf8")).toBe("fixture attachment");
+      // Each run keeps its complete backup, the WAL's row included, and nothing else.
+      const backups=readdirSync(target);
+      expect(backups).toHaveLength(attempt);
+      for (const backup of backups) {
+        expect(backup).toMatch(/^pre-establishment-v24-/);
+        const snapshot=unmanagedFixtureDatabase(join(target,backup,"state.sqlite3"),{readonly:true});
+        try { expect(inspectSchema(snapshot).version).toBe(24); expect(snapshot.prepare("SELECT name FROM projects").get()).toEqual({name:"Committed in WAL"}); } finally { snapshot.close(); }
+      }
+      expect(maintainSecurityFence(f.paths,{action:"inspect"},49)).toMatchObject({trusted:false,establishmentAllowed:true,preflight:expected});
+    }
+    raw(f.paths.databasePath,db=>db.exec("UPDATE principal_credentials SET kind='agent_token' WHERE id='old-credential'"));
+    const store=await openProtectedUpgradeFixture(f.paths.databasePath,options(f.paths.knowledgeAttachmentDirectory,target));
+    try { expect(store.schemaVersion()).toBe(49); expect(store.getProject("kept")?.name).toBe("Committed in WAL"); } finally { store.close(); }
+  }, 30_000);
+
   it("migrates with backups disabled without requiring a destination or attachment storage", async () => {
     const f=fixture(); rmSync(f.paths.knowledgeAttachmentDirectory,{recursive:true});
     const store=await openProtectedUpgradeFixture(f.paths.databasePath,options(f.paths.knowledgeAttachmentDirectory));
