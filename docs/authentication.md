@@ -2114,7 +2114,8 @@ moves the MCP endpoint. Plan the change with the people whose agents connect.
    ```
 
    It reports `state: "current"` and `schemaVersion: 63`, after writing its own
-   `pre-upgrade-v49-<UUID>` backup into that directory.
+   `pre-upgrade-v49-<UUID>` backup into that directory and
+   [rehearsing](#rehearsal-before-the-database-is-fenced) the upgrade on a copy.
 
 7. **Account mode only: replace the provider.** The `0.2.0` provider cannot
    enroll or recover accounts in this build. Run step 1 of
@@ -2179,6 +2180,61 @@ to the clients. Continue at step 7. In `better-auth`, resume also removes
 passwords and second factors, so after that step
 [restore each person's sign-in and grant roles again](#after-an-unclean-stop-or-a-storage-failure).
 For any other error, follow its `nextStep`.
+
+The following two errors happen before the database is fenced. The database,
+its witness, credentials and plan are unchanged, so no resume is needed.
+
+- `upgrade_backup_failed`. Check that the backup directory has free space for
+  the database and attachments. An existing directory must belong to you with
+  mode `0700`, and no parent may be writable by group or others. An interrupted
+  attempt can leave a hidden `.partial-` directory, which is not a usable
+  backup. Apply again with the same plan hash.
+- `upgrade_rehearsal_failed`. The backup of this run was kept. Fix the cause
+  named in `details`, run `worktree-control upgrade inspect` and apply the plan
+  hash it reports. See the
+  [rehearsal](#rehearsal-before-the-database-is-fenced).
+
+### Rehearsal before the database is fenced
+
+`upgrade apply` and `auth fence establish --backup-dir` run their database
+transaction on a private copy of the backup they just made, before they fence
+the live database. A problem that the data itself causes then stops the command
+without revoking anything. Inspection, `auth fence resume`, an already applied
+plan and establishment on a trusted fence run no rehearsal.
+
+Plan for the following on the volume that holds the database.
+
+- Free space of at least the database size plus 16 MiB for the copy. After the
+  rehearsal the command also checks for the space that the live run's changes
+  need. These checks cannot rule out running out of space later.
+- A longer stop, by one database copy and one more run of the transaction and
+  validation. The increase has not been measured.
+
+The backup directory needs its own space. Every attempt takes a new backup and
+none is deleted, so remove the old ones yourself when you no longer need them.
+
+The copy is in the private directory `<database>.rehearsal` beside the
+database. It holds the same secrets as a backup. The command removes it, also
+after a failure. After a crash, the next attempt that reaches the rehearsal
+removes it, but only when the directory carries the private marker that the
+command wrote for this database before the copy. A directory with files and no
+such marker is never removed automatically, even when it holds only a private
+`state.sqlite3`. The same applies after you move the data directory to another
+path. Inspect such a directory and move it away yourself.
+
+The error names one of these causes.
+
+| Category | What to do |
+| --- | --- |
+| `transaction` or `validation` | The same run would have fenced the database. Retrying without a change can fail again. Keep the database, witness and backup, and use the `details` to find the cause. |
+| `capacity` | Free space on the database volume, then try again. |
+| `io` | Check the disk, memory and permissions of the database volume, then try again. |
+| `storage` | The `.rehearsal` directory holds something unexpected, lacks this database's marker or is not private to you. Nothing in it was removed. Inspect it, move it away and try again. |
+| `cleanup` | The rehearsal passed, but the copy remains. Remove the directory, or let the next attempt remove it. |
+
+A passed rehearsal does not guarantee the live run. For example, a claim can
+expire between the two, or the disk can fill. A failure after fencing is still
+recovered as described above.
 
 ### Owner accounts at upgrade
 
@@ -2303,7 +2359,8 @@ worktree-control upgrade apply --expect <plan hash> --backup-dir /private/backup
 reports: its hash, the operator's lines and the review. A
 [decisions file](#upgrade-decisions) changes the project mapping.
 `upgrade apply` writes `pre-upgrade-v<source schema>-<UUID>` into
-the backup directory first, then executes exactly the inspected plan. Its
+the backup directory first, [rehearses](#rehearsal-before-the-database-is-fenced)
+the plan on a private copy of it, then executes exactly the inspected plan. Its
 errors are `UpgradeError` bodies (`code`, `error`, `nextStep`, `state`,
 `committed` and bounded `details` when they apply); see
 [the explicit offline upgrade](architecture.md#explicit-offline-upgrade-integration-branch-only).
@@ -3666,8 +3723,10 @@ external witness or restore evidence. Inspect and preserve a verified applicatio
 backup before this explicit adoption. On the integration branch `--backup-dir`
 is required (one non-blank directory, made absolute; refused for `inspect` and
 `resume`): establishment first writes `pre-establishment-v<source schema>-<UUID>`
-there and accepts it only as this run's copy of this source, then migrates the
-structure to schema 63 with the upgrade marker `pending`. For a trusted fence,
+there and accepts it only as this run's copy of this source,
+[rehearses](#rehearsal-before-the-database-is-fenced) the migration on a private
+copy of it, then migrates the structure to schema 63 with the upgrade marker
+`pending`. For a trusted fence,
 the command checks for an [operator ID collision](#operator-id-collisions)
 before returning `changed: false`. It takes no backup and writes nothing to
 the directory. After establishment, resume or a trusted no-op, `nextStep` is
@@ -3751,7 +3810,12 @@ Neutral fixed errors distinguish `security_fence_establishment_required`,
 On the integration branch, `auth fence establish --backup-dir` refuses a backup
 that fails, does not validate or is not this run's copy with
 `security_fence_backup_failed`: nothing was changed and no witness was written;
-inspect, then establish again.
+inspect, then establish again. A stopped
+[rehearsal](#rehearsal-before-the-database-is-fenced) is
+`security_fence_rehearsal_failed`. It also changes nothing, keeps the backup and
+reports `rehearsal.category`, fixed `rehearsal.guidance` and, when available,
+the backup name. Fix the cause, inspect and establish again with the new
+preflight.
 Tests cover raw/supported rollback, native provider recovery, corrupt/missing
 witnesses, filesystem synchronization faults, SQL rollback, idle rechecks and
 real child-process crashes. See the historical implementation reference for

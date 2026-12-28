@@ -1600,7 +1600,9 @@ transaction. It refuses transaction control inside `exec` before running the
 batch. Use a transaction function for core writes. A provider can issue
 `BEGIN`, `COMMIT` and `ROLLBACK` as separate prepared statements so the
 owner can observe each transition. Offline maintenance and upgrade each
-register a single-use owner for their schema transaction.
+register a single-use owner for their schema transaction. A
+[rehearsal](#rehearsal-before-the-pending-witness) registers one on its private
+copy, which has no witness.
 
 The internal `FenceTransactionError` distinguishes a missing owner (`unowned`),
 a write outside a transaction (`autocommit`), a transaction that ended inside
@@ -2107,7 +2109,7 @@ machinery is in `upgrade-plan.ts` and `upgrade-maintenance.ts` under
 `upgrade inspect [--decisions <file>]` and `upgrade apply --expect <plan hash>
 --backup-dir <dir>` (see [Composition and commands](#composition-and-commands)).
 Every entry point needs a schema target of at least 50 and at most the
-supported 61, and refuses others as unsupported before any lock or file. A
+supported 63, and refuses others as unsupported before any lock or file. A
 format-2 witness once written is read, verified and carried forward by ordinary
 fenced writes. The project mapping acts and the authority acts are described
 below.
@@ -2210,18 +2212,21 @@ and refuses links and unknown entries.
    tree of this one, a tree made without the provided snapshot or after a
    second snapshot, and this run's file overwritten in place with an older
    state are all refused as `upgrade_backup_failed`.
-6. Take the source image (the bytes of the database and its WAL) and then the
-   preflight, which must equal the base again. The Backup API writes neither
-   file through the read-only connection; a probe confirmed this for an empty
+6. [Rehearse](#rehearsal-before-the-pending-witness) the transaction of step 10
+   on a private copy of that backup. A failure is `upgrade_rehearsal_failed`
+   (not committed, state "upgrade needed", next step `upgrade inspect`).
+7. Take the source image (the bytes of the database and its WAL) and then the
+   preflight, which must equal the base again. Neither the Backup API, through
+   the read-only connection, nor the rehearsal writes either file. A probe confirmed the former for an empty
    WAL and for a WAL left by a crashed writer.
-7. Publish a pending witness with the upgrade receipt. When the publication
+8. Publish a pending witness with the upgrade receipt. When the publication
    fails, the fence decides the outcome, not the point of failure: the witness
    and the source are read again under the locks still held. A trusted fence
    whose preflight still equals the base means the witness was not replaced,
    and the result is `upgrade_witness_unchanged` (not committed, state "upgrade
    needed", next step `upgrade apply`). Anything else, including a witness
    renamed into place before a failed directory sync, is uncertain.
-8. Switch to writing, which only this point does. Under the locks, require
+9. Switch the live database to writing, which only this point does. Under the locks, require
    again that no restore other than a verified one exists (and synchronise a
    verified journal's directories, which is all recovery does for it), and
    normalise the modes of the database and its sidecars as ordinary ownership
@@ -2233,7 +2238,7 @@ and refuses links and unknown entries.
    or any write the reopened database must be the inspected one. Its file
    identity, checkpoint, policy, owner and restore must equal the pending
    witness's copy of the trusted record, and its source image must equal step
-   6's. A mismatch leaves the pending witness and is `upgrade_source_changed`
+   7's. A mismatch leaves the pending witness and is `upgrade_source_changed`
    (not committed, state "fenced", next step `auth fence resume`).
 
    No refusal writes the file it refused, nor the inspected file wherever it
@@ -2266,12 +2271,12 @@ and refuses links and unknown entries.
    reader's open and read, or no reader to be able to read the file there (it
    was overwritten in place, or a hot journal was planted beside it). The
    refused file may keep an empty WAL and a shared-memory index.
-9. In one schema transaction, run the structural steps, the proposal
+10. In one schema transaction, run the structural steps, the proposal
    recomputed at the target (a difference aborts), the plan's acts in
    order, the marker update to `complete` with the plan hash, and last an
    `authentication.upgrade_applied` audit event. That event carries the receipt
    and the plan hash and is this run's commit evidence.
-10. Validate at the target, publish the pending and then the confirmed witness,
+11. Validate at the target, publish the pending and then the confirmed witness,
     and delete the plan file. `upgradeReceipt` confirms only the database the
     pending witness was published for: the epoch changes in the transaction,
     the installation and the file identity do not.
@@ -2279,7 +2284,10 @@ and refuses links and unknown entries.
 | Failure point | Database | Witness | Operator's next step |
 | --- | --- | --- | --- |
 | An unfinished restore (step 1, or inspect) | unchanged | unchanged | `auth fence inspect`, which completes the restore, then resume |
-| Before the pending witness (steps 1–6) | unchanged | unchanged | apply again with the same plan |
+| The backup failed (step 5) | unchanged | unchanged | `upgrade_backup_failed`. Fix the cause, then apply again with the same plan |
+| The rehearsal stopped (step 6) | unchanged | unchanged | `upgrade_rehearsal_failed`. Fix the named cause, then inspect and apply |
+| Another refusal before the pending witness (steps 1–7) | unchanged | unchanged | follow the error's `nextStep` |
+| The process stopped before the pending witness | unchanged | unchanged | apply again with the same plan |
 | Publication failed, witness not replaced | unchanged | unchanged | apply again with the same plan |
 | Publication failed after the rename | unchanged | pending | `auth fence resume` at the target, then inspect and apply |
 | The reopened database is not the inspected one | not written | pending | `auth fence resume` at the target, then inspect and apply |
@@ -2302,7 +2310,8 @@ version or its audit event. The codes are `upgrade_unsupported`,
 the state), `upgrade_owner_changed`, `upgrade_plan_missing`,
 `upgrade_plan_invalid`, `upgrade_plan_foreign`, `upgrade_plan_mismatch`,
 `upgrade_base_changed`, `upgrade_step_mismatch`, `upgrade_plan_storage`,
-`upgrade_backup_failed`, `upgrade_restore_unfinished`,
+`upgrade_backup_failed`, `upgrade_rehearsal_failed`,
+`upgrade_restore_unfinished`,
 `upgrade_witness_unchanged`, `upgrade_source_changed` and
 `upgrade_outcome_uncertain`, and for the project mapping
 `upgrade_decisions_invalid`, `upgrade_plan_unproposed`, `upgrade_plan_bounds`
@@ -2323,6 +2332,89 @@ hash and compare as before. A binary that knows only format 1 refuses a format-2
 record as recovery required instead of misreading it. An upgrade never writes
 `receipt` or `recoveredAt`. They keep the last establish or resume, and
 `securityRecoveryBoundary` returns the same value before and after an upgrade.
+
+#### Rehearsal before the pending witness
+
+A failure after the pending witness is recovered by `auth fence resume`, which
+revokes credentials and grants. `upgrade apply` and `auth fence establish
+--backup-dir` therefore run their schema transaction once on a disposable copy
+of their own bound backup first. The order is checks, bound backup, rehearsal,
+last preflight, pending witness and live transaction. `upgrade inspect`,
+`auth fence inspect`, `auth fence resume`, an already applied plan, a refused
+state, a trusted fence and establishment without a backup run no rehearsal.
+
+The upgrade rehearses the schema steps, the recomputed proposal, the plan's
+acts, the marker and the audit event. Establishment rehearses its structural
+schema transaction. The rehearsal uses the live run's durability settings and
+epoch rules, commits, and then runs the same durability and database
+validation. It has its own receipt, clock and epoch. It neither reads nor
+writes a witness. `maintenance-rehearsal.ts` runs it, and
+`maintenance-scratch.ts` owns the copy. The fence arms a schema transaction
+without a pending witness only once, for the connection that module opened.
+
+The copy is `state.sqlite3` in the directory `<database>.rehearsal` (mode
+`0700`), beside the database and on its volume, with SQLite's `-wal`, `-shm`
+and `-journal` files and a marker `rehearsal.json` (mode `0600`). Attachments
+are not copied. The database is
+streamed from the bound backup and checked against the size and SHA-256 of the
+manifest that the binding accepted. The backup is only read. The copy holds the
+same secrets as a backup until it is removed.
+
+The marker is the durable proof that a rehearsal of this database made the
+directory. It holds a format number, a purpose and a SHA-256 binding over the
+canonical paths of the database and the directory. It is written and
+synchronized before the copy, and removed last, after the removal of the copy is
+synchronized.
+
+The run removes the copy and its directory, also after a failure. After a
+crash, the next `apply` or `establish` that reaches its rehearsal removes
+leftovers only when every entry is the marker or one of the four database files,
+each a regular, private file of this user with one link, and the marker holds
+exactly this database's bytes. An empty directory, or one holding only a marker
+whose write was cut short, has no copy and is also removed. Everything else is
+refused in the `storage` category and nothing is removed. A nonempty directory
+without the marker is never cleaned, even when it holds only a private
+`state.sqlite3`. Leftovers of a data directory that moved to another path after
+a crash are refused too.
+
+A stopped rehearsal has one category. A host fault decides it before the stage
+does, so a full disk inside the transaction is `capacity`.
+
+| Category | Meaning |
+| --- | --- |
+| `transaction` | a check, step, act or the commit failed on the copy, including a fault right after its commit |
+| `validation` | the copy committed, then failed durability or database validation |
+| `capacity` | no space for the copy, or not enough for the live run |
+| `io` | the host failed to copy, open or read, for example an I/O, memory or permission fault |
+| `storage` | the rehearsal directory is unsafe, holds unexpected entries or lacks this database's marker |
+| `cleanup` | the rehearsal passed, but the copy could not be removed |
+
+Two admission checks guard the database volume. Before the copy, free space
+must be at least the size of the backup's database plus 16 MiB. After a passed
+rehearsal and its cleanup, it must be at least the size of the copy's WAL and
+shared-memory files, plus the growth of the database file over the live file,
+plus 16 MiB. SQLite's temporary files in the system temporary directory are
+used but not measured. A real out-of-space failure is still handled. The
+offline time grows by one database copy and one more run of the transaction and
+validation. This increase has not been measured.
+
+A stopped rehearsal leaves the database, WAL, witness, credentials, plan file
+and backup unchanged. Each attempt that reaches the backup takes a new one, and
+none is deleted.
+
+`upgrade_rehearsal_failed` lists in `details` the category with fixed guidance,
+a `cleanup` finding when another failure also left the copy behind, the kept
+backup's generated name and, when an `UpgradeError` stopped the rehearsal, that
+code and its findings. Establishment returns
+`security_fence_rehearsal_failed` with `committed` false and a `rehearsal`
+object. The object has `category`, `guidance`, `scratchRemains` when true and
+the generated `backup` name when available. Neither response carries a raw
+error message or path.
+
+A passed rehearsal does not guarantee the live run. The live run has its own
+clock, so a claim can expire between the two runs. Space, I/O or a crash can
+also stop it after the witness. That failure remains
+`upgrade_outcome_uncertain` or `security_fence_pending`.
 
 #### Composition and commands
 
@@ -3063,16 +3155,19 @@ Establishment follows this order:
    database at the same schema version. A digest of the snapshot's logical
    content, taken before control of the snapshot returns to the backup function
    and compared afterwards, would detect it; that is possible later work.
-3. The preflight again, which must equal `--expect`.
-4. The pending witness, the migration and the receipts, as without a backup.
+3. The [rehearsal](#rehearsal-before-the-pending-witness) of the structural
+   transaction on a private copy of that backup.
+4. The preflight again, which must equal `--expect`.
+5. The pending witness, the migration and the receipts, as without a backup.
 
 A backup that fails, does not validate or is not this run's is refused as
 `SecurityFenceBackupError` with its own code, `security_fence_backup_failed`;
 `auth fence inspect` still reports the database as
-`security_fence_establishment_required`. Only this path throws the code. A moved
-preflight after the backup is `security_fence_preflight_changed`. In both cases
-the database file and its WAL are unchanged, no witness is written, and
-establish can run again. A failure after the pending witness leaves the backup
+`security_fence_establishment_required`. A stopped rehearsal is
+`security_fence_rehearsal_failed`. Only this path throws these two codes. A moved
+preflight after the backup is `security_fence_preflight_changed`. In all three
+cases the database file and its WAL are unchanged, no witness is written, and
+establish can run again once the cause is fixed. A failure after the pending witness leaves the backup
 in place. `inspect` and `resume` take no backup.
 
 Establish without a backup guarantees the same, and in both, other files may
@@ -3080,4 +3175,4 @@ change. Before the status is checked, ordinary ownership may create its lock
 files, recover an interrupted restore and narrow file modes. A read-only SQLite
 open may create an empty WAL and a shared-memory file. A refused run with a
 backup may also leave output of the backup function behind, such as a complete
-or partial backup tree.
+or partial backup tree, and a rehearsal copy that could not be removed.
