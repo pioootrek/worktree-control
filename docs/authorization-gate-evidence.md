@@ -1,6 +1,6 @@
 ---
 audience: "authorization unification implementers and reviewers"
-last_reviewed: "2026-12-19"
+last_reviewed: "2026-12-28"
 source_of_truth: "D1a-10 executable gate inventory; accepted plan in Knowledge task 040062b4"
 status: "active"
 ---
@@ -73,15 +73,15 @@ Gate rows: 191. Artifact cells: 21.
 | Composition: changed fingerprint after mint | `src/server/modules/operations/operations-runtime-composition.test.ts` | `refuses a changed %s after mint` | `node:check` | proven before this step |
 | Listeners API/unix: allowed matrix | `src/server/modules/operations/http-boundary-conformance.test.ts` | `full wire matrix in %s, with no credential use recorded` | `node:test:operations-mcp` | proven before this step |
 | Listeners API/unix: denied matrix and exact public reasons | `src/server/modules/operations/http-boundary-conformance.test.ts` | `full wire matrix in %s, with no credential use recorded` | `node:test:operations-mcp` | proven before this step |
-| Listeners API/unix: legacy startup and unknown_mode (source start: installed CLI cannot select legacy) | `src/server/modules/operations/http-boundary-conformance.test.ts` | `real legacy startup refuses all mounted operations and CLI with a consistent fence` | `node:test:operations-mcp` | added in this step |
+| Listeners API/unix: unsupported active mode answers unknown_mode (injected in the listener fixture; a real start refuses the stored mode) | `src/server/modules/operations/http-boundary-conformance.test.ts` | `full wire matrix in %s, with no credential use recorded` | `node:test:operations-mcp` | added in this step |
 | Listeners API/unix: no other authenticator | `src/server/modules/operations/http-boundary-conformance.test.ts` | `full wire matrix in %s, with no credential use recorded` | `node:test:operations-mcp` | proven before this step |
 | Listeners worker: allowed matrix | `src/server/modules/operations/http-boundary-conformance.test.ts` | `stored credential matrix in %s; the retired protocol answers no credential` | `node:test:operations-mcp` | proven before this step |
 | Listeners worker: denied matrix and exact public reasons | `src/server/modules/operations/http-boundary-conformance.test.ts` | `stored credential matrix in %s; the retired protocol answers no credential` | `node:test:operations-mcp` | proven before this step |
-| Listeners worker: legacy startup and unknown_mode (source start: installed CLI cannot select legacy) | `src/server/modules/operations/http-boundary-conformance.test.ts` | `real legacy startup refuses all mounted operations and CLI with a consistent fence` | `node:test:operations-mcp` | added in this step |
+| Listeners worker: unsupported active mode answers unknown_mode (injected in the listener fixture; a real start refuses the stored mode) | `src/server/modules/operations/http-boundary-conformance.test.ts` | `stored credential matrix in %s; the retired protocol answers no credential` | `node:test:operations-mcp` | added in this step |
 | Listeners worker: the retired protocol authenticates nobody | `src/server/modules/operations/http-boundary-conformance.test.ts` | `stored credential matrix in %s; the retired protocol answers no credential` | `node:test:operations-mcp` | proven before this step |
 | Listeners MCP: allowed matrix | `src/server/modules/operations/http-boundary-conformance.test.ts` | `stored matrix in %s on every method` | `node:test:operations-mcp` | proven before this step |
 | Listeners MCP: denied matrix and exact public reasons | `src/server/modules/operations/http-boundary-conformance.test.ts` | `stored matrix in %s on every method` | `node:test:operations-mcp` | proven before this step |
-| Listeners MCP: legacy startup and unknown_mode (source start: installed CLI cannot select legacy) | `src/server/modules/operations/http-boundary-conformance.test.ts` | `real legacy startup refuses all mounted operations and CLI with a consistent fence` | `node:test:operations-mcp` | added in this step |
+| Listeners MCP: unsupported active mode answers unknown_mode (injected in the listener fixture; a real start refuses the stored mode) | `src/server/modules/operations/http-boundary-conformance.test.ts` | `stored matrix in %s on every method` | `node:test:operations-mcp` | added in this step |
 | Listeners MCP: no other authenticator | `src/server/modules/operations/http-boundary-conformance.test.ts` | `stored matrix in %s on every method` | `node:test:operations-mcp` | proven before this step |
 | Listeners API/unix: duplicate credentials | `src/server/modules/operations/http-boundary-conformance.test.ts` | `preserves duplicate and mixed raw credentials` | `node:test:operations-mcp` | proven before this step |
 | Listeners API/unix: mixed credentials | `src/server/modules/operations/http-boundary-conformance.test.ts` | `preserves duplicate and mixed raw credentials` | `node:test:operations-mcp` | proven before this step |
@@ -132,7 +132,7 @@ Gate rows: 191. Artifact cells: 21.
 | Admission API/unix: contention | `src/server/modules/operations/http-boundary-conformance.test.ts` | `answers a retryable refusal during real provider-storage contention on both operations listeners, while an unknown API path answers its 404 at once` | `node:test:operations-mcp` | proven before this step |
 | Admission worker: contention | `src/server/modules/operations/http-boundary-conformance.test.ts` | `real admission contention keeps its retryable public reason` | `node:test:operations-mcp` | proven before this step |
 | Admission MCP: contention | `src/server/modules/operations/http-boundary-conformance.test.ts` | `real admission contention and aborted admission preserve exact reasons` | `node:test:operations-mcp` | proven before this step |
-| Legacy API/unix: unchanged routes | `src/server/modules/operations/http-boundary-conformance.test.ts` | `keeps the remaining legacy paths working in legacy mode (unix executor stubbed)` | `node:test:operations-mcp` | proven before this step |
+| Unsupported active mode API/unix: socket commands and page remain, browser status refused | `src/server/modules/operations/http-boundary-conformance.test.ts` | `keeps the socket commands and the page under an unsupported mode, and refuses the browser status (unix executor stubbed)` | `node:test:operations-mcp` | proven before this step |
 | Release HTTP: pause after runner before real write | `src/server/modules/operations/http-boundary-conformance.test.ts` | `cookie release recomputes after runner completion: %s` | `node:test:operations-mcp` | proven before this step |
 | Release HTTP: configuration | `src/server/modules/operations/http-boundary-conformance.test.ts` | `cookie release recomputes after runner completion: %s` | `node:test:operations-mcp` | proven before this step |
 | Release HTTP: maintenance | `src/server/modules/operations/http-boundary-conformance.test.ts` | `cookie release recomputes after runner completion: %s` | `node:test:operations-mcp` | proven before this step |
@@ -232,7 +232,7 @@ Gate rows: 191. Artifact cells: 21.
 | Release after runner completion worker: provider configuration | `src/server/modules/operations/http-boundary-conformance.test.ts` | `fresh release after runner completion rechecks %s` | `node:test:operations-mcp` | not applicable: provider-only configuration does not fence agent authority; the named configuration case retains a fresh successful DTO |
 | API no cookie boundary: open/token/better-auth before body but with mint admission | `src/server/modules/operations/http-boundary-conformance.test.ts` | `API %s without a cookie boundary refuses before body and provider slots but uses mint admission` | `node:test:operations-mcp` | added in this step |
 | Worker legacy header names: recognized token semantics | `src/server/modules/operations/http-boundary-conformance.test.ts` | `worker %s recognized tokens in legacy header names retain bearer semantics` | `node:test:operations-mcp` | added in this step |
-| Legacy real startup: API/unix/worker/MCP/CLI socket and offline (source start: installed CLI cannot select legacy) | `src/server/modules/operations/http-boundary-conformance.test.ts` | `real legacy startup refuses all mounted operations and CLI with a consistent fence` | `node:test:operations-mcp` | added in this step |
+| Stored legacy mode: real start refused without leaving an admin socket or controller lock, offline CLI refused, stored policy unchanged | `src/server/modules/operations/http-boundary-conformance.test.ts` | `a stored legacy mode stops the real start before any listener and refuses the CLI, and stays as stored` | `node:test:operations-mcp` | added in this step |
 | Listing: complete serialized DTO byte bound | `src/server/modules/operations/session-describe.test.ts` | `accounts for the complete DTO when the last project puts it %i bytes over budget` | `node:check` | added in this step |
 | Listing: equal prefix across listener widths | `src/server/modules/operations/session-describe.test.ts` | `keeps the same prefix across API, MCP and worker at a listener-width boundary` | `node:check` | added in this step |
 | Listing: MCP SDK serialized message and DTO byte bounds | `src/server/modules/operations/mcp-request-adapter.test.ts` | `measures 500 full-authority projects with %i-byte IDs against both default DTO bounds` | `node:test:operations-mcp` | added in this step |
@@ -279,11 +279,17 @@ listener, refusal and timed step. The provider proof also runs separately.
 The Community smoke preset additionally runs `operations-installed-token-and-local`,
 `operations-installed-mcp-token` and `operations-installed-offline-token` in
 `scripts/package-smoke.mjs`. D1a-10 strengthens its API mode/listener assertions.
-The public mode setter cannot select `legacy`. The `node:test:operations-mcp`
-fixture saves that policy through the store's fenced API, closes the store and
-starts the controller from its source entry point. It checks the full
-`unknown_mode` response on all four listeners and both CLI paths, then reopens
-the fixture database to verify that its witness still matches.
+No current writer stores the retired `legacy` mode, and a controller refuses to
+start on it with `upgrade_authentication_unsupported`. The
+`node:test:operations-mcp` fixture stores a token and then changes the stored mode
+on the owner's fenced connection. The source-entry CLI must refuse both
+`session describe` and `start` with that code, leave no service access file, admin
+socket or controller lock, and keep the stored policy byte for byte. No listener
+starts, so this case makes no wire claim. The `unknown_mode` responses come from
+the listener matrices, which inject the mode into otherwise real listeners.
+`src/cli/session-describe.test.ts` covers the CLI socket path in
+`a controller running an unsupported mode refuses unknown_mode on the real unix listener without fallback`.
+The explicit conversion to `token` belongs to the upgrade and is outside this gate.
 
 Added raw MCP requests
 and refusal probes are timed in existing script reports; exact runtime growth
@@ -317,8 +323,8 @@ The exceptions are:
   - `lets exactly the composition import the Knowledge content ports, which stay on the module's public index`
   - `lets exactly the composition import the project mutation ports, which stay on the module's public index`
   - `lets exactly the composition construct the project mutations, once`
-- `real legacy startup refuses all mounted operations and CLI with a consistent fence`:
-  40 s, real CLI startup, TLS listener and multiple CLI subprocesses.
+- `a stored legacy mode stops the real start before any listener and refuses the CLI, and stays as stored`:
+  60 s, real CLI subprocesses, including a refused start.
 
 - `bounds the listing, omits invalid IDs and includes archived projects`: 20 s,
   inserts 500 durable rows.
@@ -330,7 +336,7 @@ The exceptions are:
   15 s, production timer.
 - `deadline cancels work held after mint, retains ownership, and shutdown joins work before SQLite and lock release`:
   15 s, production timer.
-- `MCP deadline retains capacity until real work settles; legacy requests retain independent admission`:
+- `MCP deadline retains capacity until real work settles; the removed address answers meanwhile`:
   30 s, production timer.
 - `%s production timeouts remain documented; real slow headers and request expiry refuse before mint`:
   40 s, real Node header/request expiry.
@@ -370,8 +376,8 @@ The final Gate quotes the D1a-5a refusal-only API cookie ordering, but D1a-5b
 subsequently mounted supported API cookies with a shared initiating slot,
 admission and provider resolution. On 2026-11-20 the lead directed this audit to
 treat 5a as a historical intermediate gate. Its four rows retain explicit
-no-body/no-budget/no-admission/no-provider assertions on legacy API and the
-unix, worker and MCP mounts. In open/token API mode, and better-auth without a
+no-body/no-budget/no-admission/no-provider assertions on the API under an injected
+`legacy` mode and the unix, worker and MCP mounts. In open/token API mode, and better-auth without a
 configured public origin/cookie boundary, the body is not read; mint uses
 admission before refusing `credential_in_open_mode`,
 `credential_not_accepted_here` and `invalid_credential` respectively. Those
@@ -390,8 +396,8 @@ MCP snapshots and adapter console sinks. The `wts_<uuid>_<secret>` public token
 part embeds the credential row UUID; that exact substring is checked too.
 CLI and unix operators have no wrong/revoked credential path; unix credential
 probes assert `credential_on_local_listener` instead. The CLI refusal is a real
-post-runner release refusal on socket and `unknown_mode` offline. Cookie wrong
-and revoked session probes assert `invalid_credential`.
+post-runner release refusal on socket and `upgrade_authentication_unsupported`
+offline. Cookie wrong and revoked session probes assert `invalid_credential`.
 
 Restore handoff evidence distinguishes malformed content from unreadability.
 The unreadable case uses a valid handoff record. It checks mode 000 on
