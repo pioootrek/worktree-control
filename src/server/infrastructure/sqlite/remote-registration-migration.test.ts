@@ -289,7 +289,7 @@ describe("schema step 63: worker registrations and requests for projects", () =>
     database.exec(`DROP INDEX ${name}`);
     expect(refusal(() => inspectSchema(database)), "missing").toContain(refused);
     for (const wrong of [`CREATE INDEX ${name} ON ${table}(id)`, exactIndex.replace("CREATE INDEX", "CREATE UNIQUE INDEX"),
-      columns.includes(" WHERE ") ? exactIndex.slice(0, exactIndex.indexOf(" WHERE ")) : `${exactIndex} WHERE id <> ''`]) {
+      `${exactIndex} WHERE id <> ''`]) {
       database.exec(wrong);
       expect(refusal(() => inspectSchema(database)), wrong).toContain(refused);
       database.exec(`DROP INDEX ${name}`);
@@ -301,6 +301,11 @@ describe("schema step 63: worker registrations and requests for projects", () =>
     expect(inspectSchema(older)).toEqual({ version: 62, fresh: false });
     older.exec(`CREATE INDEX ${name} ON ${table}(id)`);
     expect(refusal(() => inspectSchema(older)), "before its step").toContain(refused);
+  });
+
+  it("adds five indexes for the request list, and none on the attempts", () => {
+    expect(Object.keys(REMOTE_HISTORY_INDEXES)).toHaveLength(5);
+    expect(indexes(memory(), ["remote_verification_attempts"])).toEqual(indexes(memory(62), ["remote_verification_attempts"]));
   });
 
   it("is rewound by the synthetic fixture to the exact schema 62, and not with a registration in it", () => {

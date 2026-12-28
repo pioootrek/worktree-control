@@ -110,15 +110,13 @@ const rebuilds = REMOTE_REBUILT_TABLES.map(table => ({
  * A project's requests by time, with and without a submitter and a worker.
  * Exactly one of the two project columns is set, so one index serves a project
  * and an old remote identity: the other column is compared with NULL. An
- * attempt that succeeded is found by its worker's generation, and an identity
- * by the project it is mapped to.
+ * identity is found by the project it is mapped to.
  */
 export const REMOTE_HISTORY_INDEXES = Object.freeze({
   remote_verification_requests_history: "remote_verification_requests(project_id, identity_project_id, created_at, id)",
   remote_verification_requests_history_submitter: "remote_verification_requests(project_id, identity_project_id, requested_by, created_at, id)",
   remote_verification_requests_history_worker: "remote_verification_requests(project_id, identity_project_id, worker_id, created_at, id)",
   remote_verification_requests_history_worker_submitter: "remote_verification_requests(project_id, identity_project_id, worker_id, requested_by, created_at, id)",
-  remote_verification_attempts_succeeded: "remote_verification_attempts(worker_id, worker_generation, request_id) WHERE phase = 'succeeded'",
   remote_project_identities_parent: "remote_project_identities(parent_project_id, id)",
 });
 

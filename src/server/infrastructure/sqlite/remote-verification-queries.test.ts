@@ -14,7 +14,7 @@ import { legacyRemote } from "./fixtures/legacy-remote";
 import { openStoreAt49 } from "./fixtures/released-schema";
 import { SqliteStateStore } from "./index";
 import { initializeSchema } from "./migrations";
-import { RemoteConnectionQueries, requestHistorySql, requestSelectionSql, successesSql } from "./remote-connection-queries";
+import { RemoteConnectionQueries, requestHistorySql, requestSelectionSql } from "./remote-connection-queries";
 import { RemoteVerificationQueries } from "./remote-verification-queries";
 import { inspectSchema } from "./schema-inspection";
 import { quarantineAuthority } from "./security-maintenance";
@@ -472,6 +472,12 @@ describe("a project's requests, newest first", () => {
     for (const id of ["worker-1", "worker-2"]) for (const projectId of ["project-a", "project-b"]) w.store.saveRemoteWorkerRegistration(worker({ id }), project({ workerId: id, projectId }), "installation");
     return w;
   }
+  /** Maps old remote identities to projects, as an upgrade act does. */
+  function map(database: Database.Database, parents: ReadonlyArray<readonly [identity: string, parent: string]>) {
+    database.exec("UPDATE project_mapping_clock SET value=value+1 WHERE singleton=1");
+    const update = database.prepare("UPDATE remote_project_identities SET parent_project_id=?,mapping_version=(SELECT value FROM project_mapping_clock WHERE singleton=1) WHERE id=?");
+    for (const [identity, parent] of parents) update.run(parent, identity);
+  }
   /** Every page of a search, one after the other. */
   function pages(connection: RemoteConnectionQueries, search: RemoteRequestSearch, size: number): string[][] {
     const result: string[][] = [];
@@ -487,10 +493,7 @@ describe("a project's requests, newest first", () => {
   it("finds its own and its mapped identities' requests, under every filter and on every page, and nobody else's", () => {
     const w = registered(), { database, store, connection } = w, old = legacyRemote(database);
     for (const id of ["mapped-1", "mapped-2", "elsewhere", "unmapped"]) old.identity(id);
-    database.exec("UPDATE project_mapping_clock SET value=value+1 WHERE singleton=1");
-    for (const [id, parent] of [["mapped-1", "project-a"], ["mapped-2", "project-a"], ["elsewhere", "project-b"]]) {
-      database.prepare("UPDATE remote_project_identities SET parent_project_id=?,mapping_version=(SELECT value FROM project_mapping_clock WHERE singleton=1) WHERE id=?").run(parent, id);
-    }
+    map(database, [["mapped-1", "project-a"], ["mapped-2", "project-a"], ["elsewhere", "project-b"]]);
     const all: Array<{ id: string; at: string; project: string | null; by: string; worker: string; succeeded: boolean }> = [];
     const homes = [["project-a", null], ["project-b", null], ["project-a", "mapped-1"], ["project-a", "mapped-2"], ["project-b", "elsewhere"], [null, "unmapped"]] as const;
     for (let index = 0; index < 72; index++) {
@@ -552,19 +555,84 @@ describe("a project's requests, newest first", () => {
     expect(connection.projectRequests(inA, null, 21)).toEqual(["open", "repeated", "failed", "good"]);
   });
 
-  it("finds a success in this project behind more successes elsewhere than it examines one by one", () => {
+  it("merges any number of mapped identities in order, with two statements a page", () => {
+    const { database, store, connection } = registered(), old = legacyRemote(database), identities = 300, all: Array<{ id: string; at: string }> = [];
+    const name = (index: number) => `many-${String(index).padStart(3, "0")}`;
+    const add = (id: string, second: number, identity?: string) => {
+      const row = { id, at: at(second) };
+      if (identity) old.request({ id, identity, workerId: "worker-1", requestedBy: "agent-1", at: row.at });
+      else store.createRemoteVerificationRequest(request(id, { createdAt: row.at, updatedAt: row.at }));
+      all.push(row);
+    };
+    for (let index = 0; index < identities; index++) old.identity(name(index));
+    old.identity("empty");
+    map(database, [...Array.from({ length: identities }, (_, index) => [name(index), "project-a"] as const), ["empty", "project-a"]]);
+    // Each identity is in every round, in another order than its ID, and two of them share an instant.
+    for (let round = 0; round < 2; round++) for (let index = 0; index < identities; index++) add(`${round}-${String((index * 7) % identities).padStart(3, "0")}`, round * identities + Math.floor(index / 2), name((index * 7) % identities));
+    // One identity alone has the newest page, and the project a request between the rounds and the oldest one.
+    for (let index = 0; index < 30; index++) add(`burst-${String(index).padStart(2, "0")}`, 1000 + index, name(150));
+    add("project-middle", 200); add("project-oldest", -1);
+    const expected = all.sort((left, right) => left.at === right.at ? left.id < right.id ? 1 : -1 : left.at < right.at ? 1 : -1).map(row => row.id);
+    expect(pages(connection, inA, 50).flat()).toEqual(expected);
+    expect(pages(connection, { ...inA, workerId: "worker-1", requestedBy: "agent-1" }, 200).flat()).toEqual(expected);
+
+    const prepare = vi.spyOn(database, "prepare");
+    expect(connection.projectRequests(inA, null, 21)).toEqual(expected.slice(0, 21));
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(connection.projectRequests(inA, expected[20]!, 21)).toEqual(expected.slice(21, 42));
+    expect(prepare).toHaveBeenCalledTimes(3);
+  });
+
+  it("looks for successes among the 200 newest requests of the search after the cursor, of all sources together", () => {
+    const w = registered(), { database, store, connection } = w, old = legacyRemote(database);
+    old.identity("mapped-1"); old.identity("mapped-2");
+    map(database, [["mapped-1", "project-a"], ["mapped-2", "project-a"]]);
+    // By position from the newest: successes at 0, 200 and 201. Between them old requests of two identities, and failures of the project by another worker.
+    const own = (id: string, position: number, phase: "succeeded" | "failed", workerId = "worker-1") => {
+      store.createRemoteVerificationRequest(request(id, { workerId, createdAt: at(1000 - position) }));
+      finish(w, id, phase, { workerId });
+    };
+    own("first", 0, "succeeded");
+    for (let position = 1; position < 200; position++) {
+      if (position % 2) old.request({ id: `old-${position}`, identity: position % 4 === 1 ? "mapped-1" : "mapped-2", workerId: "worker-1", requestedBy: "agent-1", at: at(1000 - position), phase: "completed" });
+      else own(`failed-${position}`, position, "failed", "worker-2");
+    }
+    own("edge", 200, "succeeded"); own("beyond", 201, "succeeded");
+    const successes = (cursor: string | null, change: Partial<RemoteRequestSearch> = {}) => connection.projectRequests({ ...inA, succeeded: true, ...change }, cursor, 21);
+    expect(successes(null)).toEqual(["first"]);
+    expect(successes("first")).toEqual(["edge"]);
+    expect(successes("edge")).toEqual(["beyond"]);
+    expect(successes("beyond")).toEqual([]);
+    // Requests of another worker do not use up the window of this one's.
+    expect(successes(null, { workerId: "worker-1" })).toEqual(["first", "edge", "beyond"]);
+    expect(successes(null, { workerId: "worker-2" })).toEqual([]);
+    // A cursor is still one of the search's own successes, wherever it lies.
+    expect(successes("failed-2")).toBeNull();
+    expect(successes("edge", { workerId: "worker-2" })).toBeNull();
+    // The complete history has no such window.
+    expect(pages(connection, inA, 21).flat()).toHaveLength(202);
+  });
+
+  it("finds a project's rare success whatever succeeded elsewhere, and pages many of them", () => {
     const w = registered(), { store, connection } = w;
     store.createRemoteVerificationRequest(request("here"));
     finish(w, "here", "succeeded");
-    for (let index = 0; index < 201; index++) { store.createRemoteVerificationRequest(request(`there-${index}`, { projectId: "project-b", createdAt: at(index) })); finish(w, `there-${index}`, "succeeded"); }
+    for (let index = 0; index < 201; index++) {
+      const id = `there-${String(index).padStart(3, "0")}`;
+      store.createRemoteVerificationRequest(request(id, { projectId: "project-b", createdAt: at(index) }));
+      finish(w, id, "succeeded");
+    }
     for (const search of [inA, { ...inA, workerId: "worker-1" }]) {
       expect(connection.projectRequests({ ...search, succeeded: true }, null, 21)).toEqual(["here"]);
       expect(connection.projectRequests({ ...search, succeeded: true }, "here", 21)).toEqual([]);
     }
-    expect(connection.projectRequests({ projectId: "project-b", succeeded: true }, null, 2)).toEqual(["there-200", "there-199"]);
+    const inB = { projectId: "project-b", succeeded: true };
+    expect(pages(connection, inB, 21).flat()).toEqual(Array.from({ length: 201 }, (_, index) => `there-${String(200 - index).padStart(3, "0")}`));
+    const page = broker(w).list(inB, undefined);
+    expect([page.items.length, page.nextCursor]).toEqual([20, "there-181"]);
   });
 
-  it("reads one page of requests and no report, and does not read the history for a success that is not there", () => {
+  it("reads one page of requests and no report, also for a success that is not there", () => {
     const w = registered(), { database, store, connection } = w;
     for (let index = 0; index < 25; index++) { store.createRemoteVerificationRequest(request(`r-${String(index).padStart(2, "0")}`, { createdAt: at(index) })); finish(w, `r-${String(index).padStart(2, "0")}`, "failed"); }
     connection.requestCancellation("r-24", T2);
@@ -579,37 +647,42 @@ describe("a project's requests, newest first", () => {
     expect(() => broker(w).list({ ...inA, cursor: "missing" }, undefined)).toThrowError(expect.objectContaining({ code: "invalid_cursor" }));
     const statements = () => prepare.mock.calls.map(([sql]) => String(sql));
     expect(statements().some(sql => sql.includes("remote_verification_requests_history"))).toBe(true);
+    expect(statements().join()).not.toContain("remote_verification_reports");
     prepare.mockClear();
     expect(connection.projectRequests({ ...inA, workerId: "worker-1", succeeded: true }, null, 21)).toEqual([]);
-    expect(statements().some(sql => sql.includes("remote_verification_requests_history"))).toBe(false);
+    expect(statements()).toHaveLength(2);
     expect(statements().join()).not.toContain("remote_verification_reports");
   });
 
-  it("seeks one project or identity by the index of each filter, in order, without a sort or a scan", () => {
+  it("seeks each source by the index of the filters, in order, without a scan or a sort of its history", () => {
     const { database } = registered();
-    const values = { source: "project-a", projectId: "project-a", requestedBy: "agent-1", workerId: "worker-1", ids: "[]", at: T0, id: "r", limit: 21 };
-    const plan = (sql: string) => (database.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(values) as Array<{ detail: string }>).map(row => row.detail);
-    for (const requestedBy of [undefined, "agent-1"]) for (const workerId of [undefined, "worker-1"]) for (const succeeded of [undefined, true]) for (const continued of [false, true]) {
-      const search = { projectId: "project-a", requestedBy, workerId, succeeded };
+    const values = { projectId: "project-a", requestedBy: "agent-1", workerId: "worker-1", ids: "[]", at: T0, id: "r", limit: 21, window: 21 };
+    const plan = (sql: string) => database.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(values) as Array<{ id: number; parent: number; detail: string }>;
+    const tables = /^SCAN (?:h|r|i|a|w|remote_\w+)\b/;
+    for (const requestedBy of [undefined, "agent-1"]) for (const workerId of [undefined, "worker-1"]) {
       const index = `remote_verification_requests_history${workerId ? "_worker" : ""}${requestedBy ? "_submitter" : ""}`;
-      const columns = ["project_id=?", "identity_project_id=?", ...(workerId ? ["worker_id=?"] : []), ...(requestedBy ? ["requested_by=?"] : []), ...(continued ? ["(created_at,id)<(?,?)"] : [])];
-      for (const source of ["project", "identity"] as const) {
-        const details = plan(requestHistorySql(search, source, continued)), name = `${source} ${JSON.stringify({ ...search, continued })}\n${details.join("\n")}`;
-        expect(details.filter(detail => detail.startsWith("SEARCH r ") && detail.endsWith(`INDEX ${index} (${columns.join(" AND ")})`)), name).toHaveLength(1);
-        expect(details.filter(detail => /SCAN|TEMP B-TREE/.test(detail) && !/^SCAN CONSTANT ROW/.test(detail)), name).toEqual([]);
+      const equal = ["project_id=?", "identity_project_id=?", ...(workerId ? ["worker_id=?"] : []), ...(requestedBy ? ["requested_by=?"] : [])], before = "(created_at,id)<(?,?)";
+      const seek = (...columns: string[]) => `SEARCH h USING COVERING INDEX ${index} (${columns.join(" AND ")})`;
+      for (const continued of [false, true]) {
+        const rows = plan(requestHistorySql({ projectId: "project-a", requestedBy, workerId }, continued)), name = rows.map(row => row.detail).join("\n");
+        const seeks = rows.filter(row => row.detail.startsWith("SEARCH h "));
+        // The project's newest, an identity's newest, and the next one of either.
+        const first = continued ? seek(...equal, before) : seek(...equal);
+        expect(seeks.map(row => row.detail).sort(), name).toEqual([first, first, seek(...equal, before)].sort());
+        // Nothing beside a seek, such as a sort, inside its subquery.
+        for (const each of seeks) expect(rows.filter(row => row.parent === each.parent), name).toEqual([each]);
+        expect(rows.filter(row => row.detail.startsWith("SEARCH r ")).map(row => row.detail), name).toEqual(Array(3).fill("SEARCH r USING INTEGER PRIMARY KEY (rowid=?)"));
+        expect(rows.filter(row => row.detail.startsWith("SEARCH i ")).map(row => row.detail), name).toEqual(["SEARCH i USING COVERING INDEX remote_project_identities_parent (parent_project_id=?)"]);
+        expect(rows.filter(row => tables.test(row.detail)), name).toEqual([]);
       }
-      // The given requests are looked up by ID; only they are sorted.
-      const selection = plan(requestSelectionSql(search, continued)), name = selection.join("\n");
-      expect(selection.some(detail => /^SEARCH r USING .*INDEX \S+ \(id=\?\)/.test(detail)), name).toBe(true);
-      expect(selection.filter(detail => detail.includes("SCAN") && !detail.startsWith("SCAN c ")), name).toEqual([]);
+      for (const succeeded of [undefined, true]) {
+        // The given requests are looked up by ID; only they are sorted.
+        const selection = plan(requestSelectionSql({ projectId: "project-a", requestedBy, workerId, succeeded })).map(row => row.detail), name = selection.join("\n");
+        expect(selection.some(detail => /^SEARCH r USING .*INDEX \S+ \(id=\?\)/.test(detail)), name).toBe(true);
+        expect(selection, name).toContain("SEARCH i USING COVERING INDEX remote_project_identities_parent (parent_project_id=? AND id=?)");
+        expect(selection.filter(detail => tables.test(detail)), name).toEqual([]);
+      }
     }
-    for (const workerId of [undefined, "worker-1"]) {
-      const details = plan(successesSql({ projectId: "project-a", workerId })), name = details.join("\n");
-      expect(details.some(detail => detail.startsWith("SEARCH a ") && detail.includes("remote_verification_attempts_succeeded (worker_id=? AND worker_generation=?)")), name).toBe(true);
-      // Without a worker only the short table of workers is read whole.
-      expect(details.filter(detail => detail.includes("SCAN")).map(detail => detail.split(" ")[1]), name).toEqual(workerId ? [] : ["w"]);
-    }
-    expect(plan("SELECT id FROM remote_project_identities WHERE parent_project_id=@projectId ORDER BY id").join()).toMatch(/remote_project_identities_parent \(parent_project_id=\?\)$/);
   });
 });
 
