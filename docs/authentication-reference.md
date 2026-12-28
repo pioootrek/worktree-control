@@ -278,17 +278,20 @@ configured module. Restored or unconfirmed provenance refuses recovery before
 loading and leaves pending markers intact. This preserves the restore refusal;
 it does not implement the external P3 recovery/revocation fence.
 
-The shared identity checks the exact runtime-owned actor and current stored
-session, subject mapping, principal and protection evidence on every admitted
-authorization. It also checks that the pinned configuration is still valid and
-unchanged. Expiry, logout, recovery, revocation, account disablement, maintenance
-and disposal deny retained actors without depending on notification delivery.
-The browser adapter repeats the configuration guard after admission and before
+Two checks decide whether a session is served, and each surface makes both on
+every admitted request. The lifetime checks that it is not stopping and that the
+pinned configuration is still valid and unchanged. The current-session check
+then covers the stored session, subject mapping, principal and protection
+evidence: the browser adapter asks the runtime about the exact actor it issued,
+and the operation runner reads the same evidence through its own verifier.
+Expiry, logout, recovery, revocation, account disablement, maintenance and
+disposal deny retained actors without depending on notification delivery. The
+browser adapter repeats the configuration guard after admission and before
 response release. Body reads remain outside admission. Accepted preparation and
-administration drain through one disposal before SQLite closes; uncertain cleanup
-retains ownership and the same rejected disposal promise. Reserved cleanup may
-settle only this runtime's own unpublished sessions after the fence; it cannot
-admit new authentication or sweep restored pending rows.
+administration drain through one disposal before SQLite closes; uncertain
+cleanup retains ownership and the same rejected disposal promise. Reserved
+cleanup may settle only this runtime's own unpublished sessions after the fence;
+it cannot admit new authentication or sweep restored pending rows.
 
 Internal browser preparation requires a canonical HTTPS origin equal to the
 protected provider configuration. Its explicit controller engineering bounds are

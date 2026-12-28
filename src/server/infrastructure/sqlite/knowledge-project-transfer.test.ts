@@ -28,7 +28,7 @@ function fixture(root:string){
   // The project takes the first ID and the writer's token credential (a UUID) the second.
   const ids=["project-1","00000000-0000-4000-8000-000000000002","thread-1","reply-1","task-1","relation-1","memory-1","attachment-1","temporary-1"];
   let next=0; const id=()=>ids[next++]!; const store=new SqliteStateStore(join(root,"state.sqlite3")); const accounts=tokenModeIdentity(store,()=>"2026-09-14T10:00:00.000Z",id,()=>"a".repeat(64)),{installation}=accounts;
-  const project=addKnowledgeProject(store, "Portable", installation);
+  const project=addKnowledgeProject(store, "Portable", installation, "2026-09-14T10:00:00.000Z", id());
   const writer=scopedAgent(store,accounts,{id:WRITER,projectId:project.id,permissions:["knowledge:read","knowledge:write","knowledge:export","knowledge:import","attachments:read","attachments:write"]}).actor;
   // The records as the operations path writes them (D3-2b), with the writer as the author the runner hands the domain.
   const knowledge=knowledgeContent(store,{author:{principalId:WRITER,authenticationMethod:"agent_token"},clock:()=>"2026-09-14T10:00:00.000Z",id}); const thread=knowledge.thread({projectId:project.id,title:"Decision",body:"Keep knowledge separate."});

@@ -2,8 +2,7 @@
 // Finite and fixture-owned: every request goes to the fixture's own controller, socket or CLI, and nothing is retried.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { removedMcpRequest } from "./package-install.mjs";
-import { UNKNOWN_API_PATH } from "./unknown-api-path.mjs";
+import { removedMcpRequest, UNKNOWN_API_PATH } from "./package-install.mjs";
 
 /** This module's own URL: package-rbac.mjs reads only the line numbers of its stack frames that name exactly this URL. */
 export const KNOWLEDGE_MODULE_URL = import.meta.url;

@@ -12,14 +12,13 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
-import { installProductionPrefix, installedSqlite, productionInstallEnvironment, proveRemovedMcpAddress, removedMcpRequest } from "./package-install.mjs";
+import { installProductionPrefix, installedSqlite, productionInstallEnvironment, proveRemovedMcpAddress, removedMcpRequest, UNKNOWN_API_PATH } from "./package-install.mjs";
 import { PUBLIC_BASELINE, verifyPublicBaseline } from "./package-artifact.mjs";
 import { assertReleasePair, PROVIDER_RELEASE_FILES, shrinkwrapClosure } from "./provider-release.mjs";
 import {
   byOperation, createKnowledgeAcceptance, KNOWLEDGE_ATTACHMENT_TOOLS, KNOWLEDGE_CONTENT_TOOLS, KNOWLEDGE_FULL_AUTHORITY_TOOLS, KNOWLEDGE_MODULE_URL, KNOWLEDGE_TOOLS,
   RETIRED_LEGACY_KNOWLEDGE, withKnowledgeOperationTools,
 } from "./package-rbac-knowledge.mjs";
-import { UNKNOWN_API_PATH } from "./unknown-api-path.mjs";
 const exec = promisify(execFile);
 const repository = resolve(import.meta.dirname, "..");
 // Baselines: `public-0.1.1` (default) fetches the exact registry release and checks

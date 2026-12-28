@@ -3,6 +3,16 @@ import { writeFile, realpath, lstat } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
+/**
+ * The whole answer an installed controller gives on an API path that does not
+ * exist; `src/shared/contracts/unknown-api-path.ts` in the source. It stands
+ * here because package-smoke.mjs is delivered with this file alone.
+ */
+export const UNKNOWN_API_PATH = Object.freeze({
+  code: "not_found",
+  error: "This API path does not exist. Operations are at /api/operations/{id}.",
+});
+
 /** Shared production-prefix provisioning; callers own finite commands and cleanup. */
 export async function productionInstallEnvironment(root, environment = process.env) {
   const forwarded = Object.fromEntries([

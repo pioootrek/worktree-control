@@ -416,14 +416,14 @@ describe("real API and unix acceptance", () => {
       else if (credential !== "none") headers.Authorization = `Bearer ${credential === "installation" ? f.installation : credential === "agent" ? f.agent : credential === "stored-worker" ? f.storedLegacy[0].secret : credential === "unknown-machine" ? f.unknownMachine : "unrecognized"}`;
       const r = await f.send(listener, { headers }).reply;
       // A product header names the same credential as the bearer of that shape.
-      const presented = credential.replace(/-(?:old-)?header$/, "").replace("old-header", "header");
+      const presented = !credential.endsWith("header") ? credential : credential.startsWith("installation-") ? "installation" : credential.startsWith("agent-") ? "agent" : "header";
       const accepted = f.drivers[listener].acceptedCredentials.includes(presented);
       if (accepted) {
         expect(r.status).toBe(200); expect(r.body).toMatchObject({ mode, listener, actor: { kind: listener === "unix" ? "operator" : mode === "better-auth" ? "agent" : "installation" } });
         expect(r.headers["cache-control"]).toBe("no-store");
       } else {
         const reason = credential === "cookie" ? listener === "unix" || mode === "legacy" ? "provider_cookie_not_supported" : mode === "open" ? "credential_in_open_mode" : mode === "token" ? "credential_not_accepted_here" : "invalid_credential" : mode === "legacy" ? "unknown_mode"
-          : listener === "unix" ? "credential_on_local_listener" : presented === "header" ? "legacy_credential" : credential === "two-headers" ? "mixed_credentials" : credential === "unknown" ? "unrecognized_credential"
+          : credential === "two-headers" ? "mixed_credentials" : listener === "unix" ? "credential_on_local_listener" : presented === "header" ? "legacy_credential" : credential === "unknown" ? "unrecognized_credential"
           : mode === "open" ? "credential_in_open_mode" : credential === "none" ? "credential_required"
           : mode === "better-auth" && presented === "installation" ? "installation_token_in_account_mode"
           : mode === "better-auth" ? "invalid_credential" : "credential_not_accepted_here";

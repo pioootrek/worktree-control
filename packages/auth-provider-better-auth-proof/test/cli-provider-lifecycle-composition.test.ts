@@ -144,8 +144,15 @@ type Fixture = Awaited<ReturnType<typeof compositionFixture>>;
 const archive = (client: BrowserClient, f: Fixture, key = "provider-composition", cookie = client.cookieHeader()) =>
   client.call("/api/operations/project.archive", { body: { projectId: f.project.id, expectedRevision: 2 }, headers: { "idempotency-key": key }, cookie });
 const archived = (f: Fixture) => ({ project: { projectId: f.project.id, name: "Existing project", status: "archived", revision: 3 } });
-/** Whether the actor is current on this lifetime's runtime, with no effect. */
-const current = (f: Fixture, actor: ProviderSessionActor) => currentProviderActor(f.store.admission, f.activeRuntime(), actor);
+/**
+ * The two checks this lifetime's surfaces make in one admitted phase before they serve a session, with no effect: the
+ * lifetime may serve sessions at all (not stopping, the pinned configuration valid and unchanged, the runtime ready),
+ * and its runtime still knows this actor. The runtime alone does not read the configuration.
+ */
+const heldSessions = (f: Fixture) => ({ isCurrentProviderSession: (actor: ProviderSessionActor, now: string) =>
+  f.composition.providerSessionEligible() && f.activeRuntime().isCurrentProviderSession(actor, now) });
+/** The account of an actor both checks accept, or a refusal. */
+const current = (f: Fixture, actor: ProviderSessionActor) => currentProviderActor(f.store.admission, heldSessions(f), actor);
 const projectState = (f: Fixture) => f.run(() => { const project = f.store.getKnowledgeProject(f.project.id)!; return { status: project.status, revision: project.revision }; });
 async function actor(f: Fixture, client: BrowserClient): Promise<ProviderSessionActor> {
   const result = await f.activeRuntime().authenticate(new Headers({ cookie: client.cookie }));
@@ -220,10 +227,10 @@ describe("production shared provider composition", () => {
     try {
       expect(await f.enroll()).toMatchObject(f.receipt()); http = await f.listen(); await http.client.authenticated(); const retained = await actor(f, http.client);
       const cookie = http.client.cookieHeader();
-      // The actor's check in a fresh admitted operation after the wait, as a browser route makes it before it answers.
+      // Both checks in a fresh admitted operation after the wait, as a browser route makes them before it answers.
       const afterWait = f.run(async () => {
         await f.store.admission.idle(async () => { waiting.open(); await resume.opened; });
-        return f.activeRuntime().isCurrentProviderSession(retained, new Date().toISOString());
+        return heldSessions(f).isCurrentProviderSession(retained, new Date().toISOString());
       });
       await waiting.opened;
       if (reason === "logout") expect((await http.client.call("/api/auth/sign-out", { body: {} })).status).toBe(200);
@@ -362,6 +369,10 @@ describe("production shared provider composition", () => {
       writeFileSync(path, "{}", { mode: 0o600 });
       await expect(current(f, retained)).rejects.toMatchObject({ code: "invalid_credential" });
       expect((await http.client.session()).status).toBeGreaterThanOrEqual(400);
+      // The operations route refuses the same cookie before anything is written.
+      expect(await archive(http.client, f, "invalid-configuration")).toMatchObject({ status: 503, body: { error: expect.objectContaining({ category: "unavailable" }) } });
+      expect(f.changes).toEqual([]);
+      expect(await projectState(f)).toEqual({ status: "active", revision: 2 });
       writeFileSync(path, material, { mode: 0o600 });
     } finally { await http?.close(); await f.cleanup(); }
   });

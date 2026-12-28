@@ -10,8 +10,7 @@ import { basename, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
-import { productionInstallEnvironment, installProductionPrefix, installedSqlite, proveRemovedMcpAddress, verifyInstalledDriver } from "./package-install.mjs";
-import { UNKNOWN_API_PATH } from "./unknown-api-path.mjs";
+import { productionInstallEnvironment, installProductionPrefix, installedSqlite, proveRemovedMcpAddress, UNKNOWN_API_PATH, verifyInstalledDriver } from "./package-install.mjs";
 
 const exec = promisify(execFile);
 const STEP_TIMEOUT = 45_000;

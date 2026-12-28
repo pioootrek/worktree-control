@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { acquireControllerLock } from "@/server/controller-lock";
+import { AuthenticationService } from "@/server/modules/authentication";
 import { OPERATOR_PRINCIPAL_ID } from "@/server/modules/identity";
 import { executeLocalHubImport, exportKnowledgeProject, importKnowledgeProject, prepareProjectImport, type HubImportPlan } from "@/server/modules/knowledge";
 import { SqliteStateStore } from "./index";
@@ -57,7 +58,7 @@ describe("attachment publication process interruption", () => {
       try {
         // The quarantine removed the restored installation token; only the
         // explicit protected issuance of a fresh one restores authority.
-        if(!status.trusted)expect(holdsInstallationToken(store, metadata.token)).toBe(false);
+        if(!status.trusted){expect(holdsInstallationToken(store, metadata.token)).toBe(false);new AuthenticationService(store).generateToken("fixture");}
         const installation=installationActor(store);
         expect(installation).toMatchObject({ principalKind: "installation", authenticationMethod: "installation_token" });
         const target = operation === "hub" ? "imported" : metadata.projectId;
