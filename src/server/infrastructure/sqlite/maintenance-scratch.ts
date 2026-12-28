@@ -34,12 +34,12 @@ export const rehearsalMarker = (database: string) =>
  * path, stored value or library message.
  */
 const GUIDANCE = {
-  transaction: "The checks, schema steps, data acts or commit were refused or failed on the private copy. The same run would have fenced the database. Trying again without a change can fail the same way.",
-  validation: "The private copy committed, but then failed its durability or database validation. The same run would have fenced the database. Trying again without a change can fail the same way.",
+  transaction: "The checks, schema steps, data acts or commit were refused or failed on the private copy. The same run could have fenced the database. Trying again without a change can fail the same way.",
+  validation: "The private copy committed, but then failed its durability or database validation. The same run could have fenced the database. Trying again without a change can fail the same way.",
   capacity: "There is not enough free space on the volume that holds the database, for the private copy or for what the run itself needs. Free some space, then try again.",
   io: "The host could not copy, open or read the private copy: a file, disk, memory or permission fault, not a verdict about the database. Check the volume that holds the database, then try again.",
   storage: "The private directory beside the database whose name ends in .rehearsal is not private to this user, holds something unexpected or carries no proof that a rehearsal of this database made it. Nothing in it was removed. Inspect it and move it away, then try again.",
-  cleanup: "The private copy could not be removed from the directory beside the database whose name ends in .rehearsal. It holds the same secrets as a backup. Remove that directory, or let the next attempt remove it.",
+  cleanup: "The removal of the private copy was not confirmed. The directory beside the database whose name ends in .rehearsal may remain, and may hold the same secrets as a backup. Try again: the next attempt removes what it can prove is its own. If it refuses the directory, inspect what is in it before you move or remove anything.",
 } as const;
 export type RehearsalCategory = keyof typeof GUIDANCE;
 export const rehearsalGuidance = (category: RehearsalCategory): string => GUIDANCE[category];
