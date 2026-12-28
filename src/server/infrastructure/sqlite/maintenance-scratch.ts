@@ -118,11 +118,11 @@ function removeScratch(live: string): void {
 /**
  * Copies the bound backup's database (never its attachments) into a new
  * private file, checked against the manifest the binding accepted, opens it
- * and runs `use`. Whatever happens, the connection is then closed and the copy
+ * and runs `rehearse`. Whatever happens, the connection is then closed and the copy
  * removed; a copy that could not be removed fails the rehearsal. The backup is
  * only read, and can be used for one rehearsal.
  */
-export function withScratchDatabase<T>(live: string, backup: BoundBackup, use: (database: Database.Database) => T): T {
+export function withScratchDatabase<T>(live: string, backup: BoundBackup, rehearse: (database: Database.Database) => T): T {
   const root = rehearsalRoot(live), file = join(root, REHEARSAL_FILES[0]!);
   const snapshot = rehearsalStage("io", () => claimBoundSnapshot(backup));
   rehearsalStage("storage", () => removeScratch(live));
@@ -140,7 +140,7 @@ export function withScratchDatabase<T>(live: string, backup: BoundBackup, use: (
       return new Database(file, { fileMustExist: true });
     });
     unarmed.add(opened);
-    result = use(opened);
+    result = rehearse(opened);
   } catch (error) { failure = asRehearsalError(error, "io"); }
   try {
     if (database) unarmed.delete(database);

@@ -18,7 +18,7 @@ import {
   UPGRADE_PLAN_FORMAT, UPGRADE_PLAN_KIND, UPGRADE_PLAN_LIMITS, UpgradeError, upgradePlanPath, upgradeTarget, validateUpgradeProposal, writeUpgradePlan,
   type UpgradeAct, type UpgradeNextStep, type UpgradePlan, type UpgradeState,
 } from "./upgrade-plan";
-import { boundedFindings, OWNER_CONTINUITY_NEXT_STEP, UpgradeOwnerContinuityOpeningError, type UpgradeFindings } from "./upgrade-contract";
+import { boundedFindings, OWNER_CONTINUITY_NEXT_STEP, UpgradeOwnerContinuityOpeningError, type UpgradeFinding, type UpgradeFindings } from "./upgrade-contract";
 import { readUpgradeMarker, UPGRADE_NEXT_STEP, upgradeState, type UpgradeMarkerState } from "./upgrade-state";
 import { inspectProjectIds, type ProjectIdReport } from "./upgrade-project-ids";
 import { SECURITY_FENCE_SCHEMA_VERSION } from "./migration-registry";
@@ -298,7 +298,7 @@ function upgradeTransaction(database: Database.Database, fresh: boolean, plan: U
  */
 function rehearsalRefusal(error: unknown, backup: BoundBackup): UpgradeError {
   const report = rehearsalReport(error, backup), cause = refusalCause((error as { cause?: unknown }).cause);
-  const findings = [{ table: "rehearsal", id: report.category, problem: report.guidance }];
+  const findings: UpgradeFinding[] = [{ table: "rehearsal", id: report.category, problem: report.guidance }];
   if (report.scratchRemains && report.category !== "cleanup") findings.push({ table: "rehearsal", id: "cleanup", problem: rehearsalGuidance("cleanup") });
   if (report.backup) findings.push({ table: "backup", id: report.backup, problem: "the validated backup of this run, which was kept" });
   return new UpgradeError("upgrade_rehearsal_failed", "upgrade inspect", false, "upgrade_needed", boundedFindings([...findings, ...cause?.findings ?? []], findings.length + (cause?.count ?? 0)));

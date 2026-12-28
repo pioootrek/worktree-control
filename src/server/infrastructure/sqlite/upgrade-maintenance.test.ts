@@ -51,6 +51,13 @@ const temporary = (prefix: string) => { const root = mkdtempSync(join(tmpdir(), 
 /** The canonical database path the owner and the fence use. */
 const canonical = (paths: AppPaths) => join(realpathSync(paths.dataDirectory), "state.sqlite3");
 const witnessPath = (paths: AppPaths) => join(securityFenceRoot(canonical(paths)), "witness.json");
+/** Whether the open descriptor is the file or directory now at `path`; false while nothing is there. */
+const isOpenAt = (fd: number, path: string) => {
+  const at = fs.lstatSync(path, { throwIfNoEntry: false });
+  if (!at) return false;
+  const open = fs.fstatSync(fd);
+  return open.dev === at.dev && open.ino === at.ino;
+};
 const witness = (paths: AppPaths) => JSON.parse(readFileSync(witnessPath(paths), "utf8")).payload as Record<string, unknown> & { format: number; state: string; upgrade?: { receipt: string; plan: string; at: string } };
 const planFile = (paths: AppPaths) => upgradePlanPath(canonical(paths));
 const read = <T,>(paths: AppPaths, operation: (db: Database.Database) => T) => { const db = unmanagedFixtureDatabase(paths.databasePath, { readonly: true }); try { return operation(db); } finally { db.close(); } };
@@ -889,7 +896,7 @@ describe("explicit offline upgrade: interrupted apply", () => {
     });
     vi.spyOn(fs, "fsyncSync").mockImplementation(fd => {
       // The directory sync that would make the rename durable.
-      if (stage === "sync" && !injected && published === state && fs.realpathSync(`/proc/self/fd/${fd}`) === securityFenceRoot(canonical(paths))) {
+      if (stage === "sync" && !injected && published === state && isOpenAt(fd, securityFenceRoot(canonical(paths)))) {
         injected = true; throw Object.assign(new Error("fixture fsync fault"), { code: "EIO" });
       }
       sync(fd);
@@ -1461,7 +1468,7 @@ describe("explicit offline upgrade: interrupted apply", () => {
       let injected = false;
       vi.spyOn(spied, call).mockImplementation((...args: unknown[]) => {
         const fd = args[0] as number;
-        if (fs.readlinkSync(`/proc/self/fd/${fd}`) === file && fs.fstatSync(fd).size > 0) { injected = true; throw Object.assign(new Error("fixture-row-content"), { code }); }
+        if (isOpenAt(fd, file) && fs.fstatSync(fd).size > 0) { injected = true; throw Object.assign(new Error("fixture-row-content"), { code }); }
         return original(...args);
       });
       return () => injected;
