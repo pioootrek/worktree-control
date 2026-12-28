@@ -49,6 +49,15 @@ every 3 while the setup page waits for the first contact of its worker. A failed
 read is repeated more slowly, unless access was refused. A hidden tab reads
 nothing.
 
+`workers/use-requests.ts` reads one page of the tests sent to those workers. It
+has no timer: it follows the reads of `useWorkers`, so a view that shows the
+history mounts both. An answer belongs to its project, filter and page alone.
+Without a chosen registration, `workers/remote-history.tsx` offers the projects
+by name, because one may have no registration here; it reads only the chosen
+one. `workers/request-model.ts` says what a request's state is: a cancellation
+stays a request until the worker confirms it, and an earlier success is shown
+with its date, never as proof of the present configuration.
+
 A fact Git could not read is unknown, never "clean" or "not merged"
 (`projects/worktree-insights.ts`): such a worktree is not offered for cleanup.
 

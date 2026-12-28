@@ -1,19 +1,23 @@
 "use client";
 
-import { ArrowLeft, ChevronDown, CircleCheck, LoaderCircle, TriangleAlert, Unplug, UserCog, Users } from "lucide-react";
+import { ArrowLeft, ChevronDown, CircleCheck, History, LoaderCircle, TriangleAlert, Unplug, UserCog, Users } from "lucide-react";
 import { useId, useState, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Label } from "@/components/ui/label";
+import { Value } from "@/components/value";
 import { formatAge } from "@/components/view-state";
 import { useNow } from "@/features/exports/when";
 import type { TranslationKey } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
-import type { ProjectWorker } from "@/shared/contracts/remote-results";
+import type { ProjectWorker, RemoteRequestItem } from "@/shared/contracts/remote-results";
 import { namedAccount, type Agents } from "./use-agents";
+import { endedAt } from "./request-model";
+import { useRequests } from "./use-requests";
+import type { WorkersSession } from "./use-workers-session";
 import {
   COMMANDS, standingOf, workerConfiguration, workerMapping, workerPresets, type SetupReason, type WorkerMode,
 } from "./worker-model";
@@ -36,12 +40,14 @@ const INTRO = {
  * What is left to do on the other machine after a registration, until it reports for the first time. The page follows
  * that by itself. A token is described and never shown: this page has none.
  */
-export function WorkerSetup({ worker, reason, current, project, mode, agents, places, onClose }: {
+export function WorkerSetup({ worker, reason, current, session, reads, project, mode, agents, places, onClose }: {
   /** Null while the read after the registration is on its way, or once somebody withdrew it. */
   worker: ProjectWorker | null;
   reason: SetupReason | null;
   /** The list was asked for since the registration was accepted: an earlier one still says what the worker was. */
   current: boolean;
+  session: WorkersSession;
+  reads: number;
   project: { projectId: string; name: string };
   mode: WorkerMode;
   agents: Agents;
@@ -50,6 +56,13 @@ export function WorkerSetup({ worker, reason, current, project, mode, agents, pl
 }) {
   const { t } = useI18n();
   const id = useId();
+  const steps = STEPS[reason ?? "known"];
+  // A worker that has never reported has run nothing. Asked for anew with every visit, and dropped by a failed read or
+  // another account: a success says what happened then, and only the last answer says that it did.
+  const proof = worker !== null && worker.lastContactAt !== null && steps !== EVERY_STEP && steps.includes("try")
+    ? { projectId: project.projectId, workerId: worker.workerId, succeeded: true } : null;
+  const { page, failure } = useRequests(session, proof, reads, worker?.accountId ?? "");
+  const success = failure === null ? page?.items[0] ?? null : null;
   const heading = <h2 id={`${id}-heading`} tabIndex={-1} className="text-lg font-semibold wrap-anywhere outline-none" data-worker-heading>{t("workers.setup.title", { name: worker?.name ?? "" })}</h2>;
   const back = <Button type="button" variant="ghost" size="sm" className={cn(WRAPS_SMALL, "-ml-2 w-fit")} onClick={onClose} data-worker-back><ArrowLeft aria-hidden />{t("workers.backToList")}</Button>;
   if (worker === null) {
@@ -61,8 +74,8 @@ export function WorkerSetup({ worker, reason, current, project, mode, agents, pl
       </section>
     );
   }
-  const steps = STEPS[reason ?? "known"];
-  const intro = reason === null ? "workers.setup.known" : INTRO[reason];
+  const adds = steps.includes("mapping");
+  const intro = reason === null ? "workers.setup.known" : adds && success ? "workers.setup.ran" : INTRO[reason];
   const parts = { worker, project, mode, agents, places };
 
   return (
@@ -72,7 +85,8 @@ export function WorkerSetup({ worker, reason, current, project, mode, agents, pl
         {heading}
         <p className="max-w-prose text-sm text-muted-foreground">{t(intro)}</p>
       </div>
-      <Contact worker={worker} adds={steps.includes("mapping")} sends={steps.includes("try")} mode={mode} agents={agents} places={places} />
+      <Contact worker={worker} adds={adds} ran={success !== null} sends={steps.includes("try")} mode={mode} agents={agents} places={places} />
+      {success && <Success request={success} />}
       <Steps steps={steps} {...parts} />
       {steps !== EVERY_STEP && (
         <Collapsible className="grid min-w-0 grid-cols-1 gap-5" data-worker-every-step>
@@ -191,11 +205,30 @@ function Steps({ steps, worker, project, mode, agents, places }: { steps: readon
   );
 }
 
+/** A test of this project that the worker once ran: a fact with a date, which says nothing of its configuration now. */
+function Success({ request }: { request: RemoteRequestItem }) {
+  const { t, locale } = useI18n();
+  const now = useNow();
+  const at = Date.parse(endedAt(request));
+  return (
+    <div role="note" className="flex min-w-0 items-start gap-3 text-sm" data-worker-success={request.requestId}>
+      <History aria-hidden className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
+      <div className="grid min-w-0 grid-cols-1 gap-1">
+        <p className="max-w-prose font-medium wrap-anywhere">{t("workers.setup.success", { preset: request.presetId, date: new Date(at).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" }), age: formatAge(locale, at, now) })}</p>
+        <Value kind="commit" value={request.commitSha} />
+        <p className="max-w-prose text-muted-foreground">{t("workers.setup.successHint")}</p>
+      </div>
+    </div>
+  );
+}
+
 /** Whether the other machine has reported, said again as soon as that changes. */
-function Contact({ worker, adds, sends, mode, agents, places }: {
+function Contact({ worker, adds, ran, sends, mode, agents, places }: {
   worker: ProjectWorker;
-  /** Its machine has yet to be told of this project. */
+  /** Its machine may have yet to be told of this project. */
   adds: boolean;
+  /** It has run a test of this project before. */
+  ran: boolean;
   /** The page ends with the command that sends a test. */
   sends: boolean;
   mode: WorkerMode;
@@ -208,7 +241,7 @@ function Contact({ worker, adds, sends, mode, agents, places }: {
   const standing = standingOf(worker, { mode, archived: false });
   const why = hindranceText(standing, typeof worker.accountId === "string" ? namedAccount(agents, worker.accountId) : worker.accountId, mode, t);
   const good = standing === "working", waiting = standing === "waiting";
-  const hint = why ?? (good ? adds ? t("workers.contact.joinedHint") : sends ? t("workers.contact.workingHint") : null : t(waiting ? "workers.contact.waitingHint" : "workers.why.silent"));
+  const hint = why ?? (good ? adds ? ran ? null : t("workers.contact.joinedHint") : sends ? t("workers.contact.workingHint") : null : t(waiting ? "workers.contact.waitingHint" : "workers.why.silent"));
   const Icon = good ? CircleCheck : waiting ? LoaderCircle : standing === "silent" ? Unplug : TriangleAlert;
   return (
     <div className="grid min-w-0 grid-cols-1 gap-2">
@@ -216,7 +249,7 @@ function Contact({ worker, adds, sends, mode, agents, places }: {
         className={cn("flex min-w-0 items-start gap-3 rounded-lg border px-4 py-3 text-sm", good ? "border-success-foreground/30 bg-success text-success-foreground" : !waiting && "border-warning-foreground/25 bg-warning text-warning-foreground")}>
         <Icon aria-hidden className={cn("mt-0.5 size-5 shrink-0", waiting && "animate-spin motion-reduce:animate-none")} />
         <div className="grid min-w-0 grid-cols-1 justify-items-start gap-1">
-          <p className="font-medium">{t(good ? adds ? "workers.contact.joined" : "workers.contact.working" : waiting ? "workers.contact.waiting" : standing === "silent" ? "workers.contact.silent" : "workers.contact.stopped", { age: worker.lastContactAt === null ? "" : formatAge(locale, Date.parse(worker.lastContactAt), now) })}</p>
+          <p className="font-medium">{t(good ? adds ? ran ? "workers.contact.connected" : "workers.contact.joined" : "workers.contact.working" : waiting ? "workers.contact.waiting" : standing === "silent" ? "workers.contact.silent" : "workers.contact.stopped", { age: worker.lastContactAt === null ? "" : formatAge(locale, Date.parse(worker.lastContactAt), now) })}</p>
           {hint !== null && <p className="max-w-prose wrap-anywhere">{hint}</p>}
           {standing === "role" && places.roles && <Button type="button" variant="outline" size="sm" className={cn(WRAPS_SMALL, "mt-1 text-foreground")} onClick={places.roles}><UserCog aria-hidden />{t("workers.openRoles")}</Button>}
         </div>

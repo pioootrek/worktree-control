@@ -250,7 +250,8 @@ import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attach
  * the preview under the read rules, the four writes under the single-send and key rules of a project mutation.
  *
  * Workers (D3-12). `projectWorkers` reads the workers of a project, which `project.status` names with `tests:run`;
- * `registerWorker` sends `worker.register` under the single-send and key rules of a project mutation.
+ * `registerWorker` sends `worker.register` under the single-send and key rules of a project mutation. `remoteRequests`
+ * reads one page of the tests sent to them, and `cancelRemoteRequest` asks to cancel one under the same rules.
  *
  * Nothing here sends to the retired `/api/knowledge` route: every request is
  * `POST /api/operations/{id}`. `tabCoordinationEnd` gives the handle's end
@@ -1855,6 +1856,52 @@ export async function registerWorker(credential: OperationCredential, input: Rem
       try { result = decodeRemoteResult("worker.register", answer); } catch { throw malformed(); }
       const samePresets = result.presetIds.length === request.presetIds.length && request.presetIds.every(id => result.presetIds.includes(id));
       if (result.projectId !== request.projectId || result.workerId !== request.workerId || result.name !== request.name || result.accountId !== (request.accountId ?? null) || !samePresets) throw mismatched();
+      return result;
+    } catch (error) {
+      throw sentWriteFailure(error);
+    }
+  }, true);
+}
+
+/**
+ * One page of the project's remote requests, newest first. Every request must fit the search that was sent, and the
+ * cursor must name the last one: a page of another project or worker is never shown as an answer.
+ */
+export async function remoteRequests(credential: OperationCredential, input: RemoteInput<"remote_verification.list">, signal?: AbortSignal, tab?: TabCoordination): Promise<RemoteResult<"remote_verification.list">> {
+  const prepared = prepare(credential);
+  const raw = plainInput(input);
+  let serialized: string;
+  let request: RemoteInput<"remote_verification.list">;
+  try { serialized = JSON.stringify(raw); request = parseRemoteInput("remote_verification.list", JSON.parse(serialized)); } catch { throw localError("invalid_input"); }
+  return coordinated(prepared, tab, signal, async presentation => {
+    const answer = await post(prepared, "remote_verification.list", raw, signal, { ...(presentation === undefined ? {} : { presentation }), serialized });
+    let page: RemoteResult<"remote_verification.list">;
+    try { page = decodeRemoteResult("remote_verification.list", answer); } catch { throw malformed(); }
+    const { items, nextCursor } = page;
+    if (new Set(items.map(({ requestId }) => requestId)).size !== items.length || (nextCursor !== null && nextCursor !== items.at(-1)?.requestId)) throw malformed();
+    if (items.some(({ projectId, workerId, own, phase, attempt }) => projectId !== request.projectId || (request.workerId !== undefined && workerId !== request.workerId)
+      || (request.mine === true && !own) || (request.succeeded === true && (phase !== "completed" || attempt?.phase !== "succeeded")))) throw mismatched();
+    return page;
+  });
+}
+
+/**
+ * Asks to cancel one remote request. It is sent at most once under its key and reports an unclassified failure after
+ * sending with the effect `unknown`. The receipt says whether the request is closed or its worker still has to confirm.
+ */
+export async function cancelRemoteRequest(credential: OperationCredential, requestId: string,
+  options: { idempotencyKey: string; signal?: AbortSignal; tab?: TabCoordination }): Promise<RemoteResult<"remote_verification.cancel">> {
+  const prepared = prepare(credential);
+  const { idempotencyKey, signal, tab } = options;
+  if (!isIdempotencyKey(idempotencyKey)) throw localError("invalid_idempotency_key");
+  const input = { requestId };
+  try { parseRemoteInput("remote_verification.cancel", input); } catch { throw localError("invalid_input"); }
+  return coordinated(prepared, tab, signal, async presentation => {
+    try {
+      const answer = await post(prepared, "remote_verification.cancel", input, signal, { ...(presentation === undefined ? {} : { presentation }), mutation: true, idempotencyKey });
+      let result: RemoteResult<"remote_verification.cancel">;
+      try { result = decodeRemoteResult("remote_verification.cancel", answer); } catch { throw malformed(); }
+      if (result.requestId !== requestId) throw mismatched();
       return result;
     } catch (error) {
       throw sentWriteFailure(error);

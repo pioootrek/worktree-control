@@ -13,6 +13,8 @@ interface State {
   askedAt: number;
   receivedAt: number;
   failure: WorkersFailure | null;
+  /** How many reads have ended, however they did: what else the page shows of the project is read after each. */
+  reads: number;
 }
 export interface WorkersRead extends State { refresh: () => void }
 
@@ -25,10 +27,10 @@ const FOCUS_REST_MS = 2_000;
 /**
  * The workers of a project. No event tells of a worker's contact, so they are read again at a steady pace while the page
  * is shown, more often while the user waits for the first contact of one, `awaited`. A failure keeps what was read, as
- * stale, unless access itself was refused.
+ * stale, unless access itself was refused. This is the only timer of the view: `useRequests` follows its `reads`.
  */
 export function useWorkers(session: WorkersSession, projectId: string, observer: RefObject<ObserveWorkers | null>, awaited: RefObject<string | null>): WorkersRead {
-  const [state, setState] = useState<State>({ value: undefined, askedAt: 0, receivedAt: 0, failure: null });
+  const [state, setState] = useState<State>({ value: undefined, askedAt: 0, receivedAt: 0, failure: null, reads: 0 });
   const reader = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -53,13 +55,13 @@ export function useWorkers(session: WorkersSession, projectId: string, observer:
           if (controller.signal.aborted) return;
           failures = 0;
           wait = nextReadIn(value ?? [], awaited.current, attempt);
-          setState({ value, askedAt, receivedAt: Date.now(), failure: null });
+          setState(({ reads }) => ({ value, askedAt, receivedAt: Date.now(), failure: null, reads: reads + 1 }));
           observer.current?.(value ?? [], askedAt);
         } catch (cause) {
           if (controller.signal.aborted) return;
           if (!(cause instanceof WorkersFailure)) throw cause;
           wait = rereadIn(cause.read, failures++);
-          setState(current => ({ ...current, value: cause.read === "access" ? undefined : current.value, failure: cause }));
+          setState(current => ({ ...current, value: cause.read === "access" ? undefined : current.value, failure: cause, reads: current.reads + 1 }));
         }
       } while (again);
       busy = false;

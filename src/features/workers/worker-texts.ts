@@ -28,6 +28,14 @@ export function registrationFailureText(kind: Exclude<FailureKind, "session">, r
   return other === null ? t(FAILURE_KEYS[kind]) : `${t(FAILURE_KEYS[kind])} ${t(other)}`;
 }
 
+/** What a refused cancellation of a test says. While its outcome is open, nothing here claims that nothing changed. */
+export function cancellationFailureText(kind: Exclude<FailureKind, "session">, reason: string | null, t: Translate): string {
+  if (kind === "committed" || kind === "unknown") return t("workers.requests.cancelOpen");
+  if (kind === "access") return t("workers.requests.cancelDenied");
+  const other = reasonKey(reason);
+  return other === null ? t(FAILURE_KEYS[kind]) : `${t(FAILURE_KEYS[kind])} ${t(other)}`;
+}
+
 export const PROBLEM_KEYS = Object.freeze({
   name: "workers.problem.name", nameLong: "workers.problem.nameLong", nameControl: "workers.problem.nameControl",
   id: "workers.problem.id", idTaken: "workers.problem.idTaken", presets: "workers.problem.presets", presetsMany: "workers.problem.presetsMany", account: "workers.problem.account",

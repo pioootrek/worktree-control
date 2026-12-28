@@ -36,6 +36,7 @@ import { useWorkspaceActions } from "./use-workspace-actions";
 import { UserMenu } from "./user-menu";
 import type { ViewId } from "./view-address";
 import { existsFor, firstView, VIEWS } from "./views";
+import { withRemoteHistory } from "./workers-page";
 
 const SIDEBAR_STORAGE = "sidebar";
 
@@ -185,20 +186,27 @@ export function WorkspaceShell({ session, who, onSignOut }: {
   } else if (!views.includes(current)) {
     const name = t(current.label);
     content = <ViewEmpty title={current.permission && existsFor(current, access) ? t("shell.viewDenied", { view: name, permission: current.permission }) : t("shell.viewAbsent", { view: name })} />;
-  } else if (current.ofProjects && projects.length === 0 && !useful) {
+  } else {
+    const without = current.ofProjects && projects.length === 0 && !useful;
     // An empty registry answer offers registration; a refused or incomplete one is not an empty installation.
-    content = projectsUnavailable || incompleteProjects.length > 0 ? null
+    const missing = !without || projectsUnavailable || incompleteProjects.length > 0 ? null
       : creatable ? <EmptyState buttonRef={emptyTrigger} onAdd={trigger => openProjectDialog("create", { trigger })} onManage={trigger => openProjectDialog("manage", { trigger })} />
         : registryProjects.length > 0 ? (
           <ViewEmpty title={t("shell.noRegistrations")} description={registryProjects.map(({ name }) => name).join(", ")}
             action={manageable && <Button ref={emptyTrigger} variant="outline" onClick={event => openProjectDialog("manage", { trigger: event.currentTarget })}><FolderCog aria-hidden />{t("project.manage")}</Button>} />
         )
           : <ViewEmpty title={t("shell.noProjects")} />;
-  } else {
+    // What was sent to a project's workers can be read without a registration of it.
+    const shows = !without || (view === "workers" && withRemoteHistory(registryProjects, access).length > 0);
     content = (
-      <current.Page session={session} workspace={workspace} actions={actions} all={all} selected={selected} shown={shown}
-        selectionKey={all ? ALL_PROJECTS : selected?.project.id} testForm={testForm} setTestForm={setTestForm} resources={{ view: resourceView, setView: setResourceView }}
-        openLogs={openLogs} openView={openView} takeSearchFocus={takeSearchFocus} rolesProject={address.rolesProject} onRestoring={onRestoring} openProjectDialog={manageable ? openProjectDialog : null} />
+      <>
+        {missing}
+        {shows && (
+          <current.Page session={session} workspace={workspace} actions={actions} all={all} selected={selected} shown={shown}
+            selectionKey={all ? ALL_PROJECTS : selected?.project.id} testForm={testForm} setTestForm={setTestForm} resources={{ view: resourceView, setView: setResourceView }}
+            openLogs={openLogs} openView={openView} takeSearchFocus={takeSearchFocus} rolesProject={address.rolesProject} onRestoring={onRestoring} openProjectDialog={manageable ? openProjectDialog : null} />
+        )}
+      </>
     );
   }
 
