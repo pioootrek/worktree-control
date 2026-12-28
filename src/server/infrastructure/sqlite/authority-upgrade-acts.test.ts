@@ -550,6 +550,19 @@ describe("authority acts: apply to the version this release supports", () => {
       .toEqual([{ released_by: "fixture", n: 1 }, { released_by: "system:claim-cutover", n: 3 }]);
   }, 30_000);
 
+  it("keeps a claim that an owner with the name of step 61 released long ago apart from the claims that step releases", async () => {
+    const { paths, ids } = authorityWorld();
+    tamper(paths, database => expect(database.prepare("UPDATE reservations SET released_by='system:claim-cutover' WHERE released_at IS NOT NULL").run().changes).toBe(1));
+    const inspection = inspectSqliteUpgrade(paths, SUPPORTED_SCHEMA_VERSION);
+    expect(review(inspection).reservations).toEqual({ active: 3, released: 1, releases: 3 });
+    const mapping = inspection.review!.mapping as { registrations: Array<{ id: string; inventory: { reservations: number; activeReservations: number } }> };
+    expect(mapping.registrations.find(entry => entry.id === ids.registrationB)!.inventory).toMatchObject({ reservations: 2, activeReservations: 1 });
+    await expect(applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths), SUPPORTED_SCHEMA_VERSION))
+      .resolves.toMatchObject({ state: "current", alreadyApplied: false, schemaVersion: SUPPORTED_SCHEMA_VERSION });
+    expect(read(paths, database => database.prepare("SELECT released_by,count(*) AS n,count(DISTINCT released_at) AS instants FROM reservations GROUP BY released_by").all()))
+      .toEqual([{ released_by: "system:claim-cutover", n: 4, instants: 2 }]);
+  }, 30_000);
+
   it("names the refusal behind an uncertain outcome, by its code and findings", async () => {
     const { paths, ids } = authorityWorld();
     const inspection = inspectSqliteUpgrade(paths, SUPPORTED_SCHEMA_VERSION);
