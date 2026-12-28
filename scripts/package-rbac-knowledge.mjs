@@ -2,6 +2,7 @@
 // Finite and fixture-owned: every request goes to the fixture's own controller, socket or CLI, and nothing is retried.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { removedMcpRequest } from "./package-install.mjs";
 
 /** This module's own URL: package-rbac.mjs reads only the line numbers of its stack frames that name exactly this URL. */
 export const KNOWLEDGE_MODULE_URL = import.meta.url;
@@ -70,27 +71,8 @@ export function withKnowledgeOperationTools(local, fullAuthority) {
   return Object.freeze([...local, ...merged].sort(byOperation));
 }
 
-/**
- * The answers of the legacy surfaces to a retired operation (D3-3b): /api/knowledge is a retired route, the fixed
- * 404 after the cookie, credential and boundary refusals and before legacy authentication; the legacy /mcp session
- * answers every name as an unknown tool.
- */
+/** /api/knowledge is a retired route: the fixed 404 after the cookie, credential and boundary refusals. */
 const RETIRED_HTTP = Object.freeze({ status: 404, body: Object.freeze({ code: "not_found" }) });
-const retiredTool = name => [true, [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }]];
-/** What a legacy /mcp session of an agent answers to every tool request: it serves no tool methods. */
-const NO_TOOL_METHODS = [-32601, "MCP error -32601: Method not found"];
-/** The legacy session's tool list for one kind of caller: empty for the installation, no such method for an agent. */
-export async function legacySessionListsNoTool(client, label, { installation }) {
-  if (installation) return assert.deepEqual((await client.listTools()).tools, [], `${label}: the legacy session lists no tool`);
-  const refused = await client.listTools().then(() => null, error => error);
-  assert.deepEqual([refused?.code, refused?.message], NO_TOOL_METHODS, `${label}: the legacy session serves no tool list`);
-}
-/** One retired name on a legacy session: an unknown tool for the installation, no such method for an agent. */
-export async function legacyToolRetired(client, name, input, label, { installation }) {
-  const { result, error } = await client.callTool({ name, arguments: input }).then(value => ({ result: value }), failure => ({ error: failure }));
-  if (installation) assert.deepEqual([result?.isError, result?.content], retiredTool(name), `${label}: ${name} is an unknown legacy tool`);
-  else assert.deepEqual([error?.code, error?.message], NO_TOOL_METHODS, `${label}: ${name} reaches no legacy tool method`);
-}
 
 /**
  * The Knowledge part of the installed acceptance. `ctx` supplies the fixture's own primitives:
@@ -116,7 +98,7 @@ export function createKnowledgeAcceptance(ctx) {
   };
   /** One stateless JSON-RPC tools/call on /mcp/operations; the transport answers every call with HTTP 200. */
   const rpc = secret => async (name, args, id = 61) => {
-    const reply = await fetch(ctx.mcpURL() + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+    const reply = await fetch(ctx.mcpURL(), { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
       ...(secret ? { Authorization: `Bearer ${secret}` } : {}) }, body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }) });
     assert.equal(reply.status, 200, `tools/call ${name} is answered over HTTP 200`);
     return reply.json();
@@ -175,32 +157,31 @@ export function createKnowledgeAcceptance(ctx) {
   const legacyRecords = key => observe(db => db.prepare("SELECT count(*) n FROM knowledge_idempotency WHERE idempotency_key=?").get(key).n);
 
   /**
-   * The legacy surfaces after the D3-3b cutover, for one authenticated caller. Each of the 37 operations is the fixed
-   * 404 of the retired /api/knowledge route and no tool of the legacy /mcp session, which has none left since D3-12:
-   * an unknown tool for the installation, an unknown method for an agent. The session's ping is the positive control:
-   * the caller holds a working legacy session, so the refusal is the retired name and not the credential. The three lifecycle names are sent with the project's
-   * current revision and a key, the input that would have archived, restored or linked before D3-3b: the project
-   * keeps its status and revision, no legacy idempotency record is retained, and nothing is written.
-   * `call(operation, input)` is the caller's /api/knowledge.
+   * The two former addresses of the Knowledge operations, for one authenticated caller. Each of the 37 operations is the
+   * fixed 404 of the retired /api/knowledge route; a former tool call is the fixed 410 of the removed MCP address. The
+   * same credential reads its session on /mcp/operations, so neither answer is about the credential. The three lifecycle
+   * names are sent with the project's current revision and a key, the input that would have archived, restored or linked
+   * before D3-3b: the project keeps its status and revision, no legacy idempotency record is retained, and nothing is
+   * written. `call(operation, input)` is the caller's /api/knowledge, `secret` its bearer (null in open mode).
    */
-  async function legacySurface(label, { client, call, authority, projectId }) {
-    const before = knowledgeState(), project = projectRow(projectId), caller = { installation: authority === "installation" };
+  async function legacySurface(label, { secret, call, authority, projectId }) {
+    const before = knowledgeState(), project = projectRow(projectId), listener = new URL(ctx.mcpURL()).origin;
     assert.equal(project?.status, "active", `${label}: the probes' project is active`);
-    assert.deepEqual(await client.ping(), {}, `${label}: the legacy session answers`);
-    await legacySessionListsNoTool(client, label, caller);
+    assert.equal(released(await rpc(secret)("session_describe", {}), `${label}: the caller's session`).actor.kind, authority, `${label}: the credential works on /mcp/operations`);
     const key = "installed-legacy-retired-lifecycle";
     for (const name of RETIRED_LEGACY_KNOWLEDGE) {
       const input = LEGACY_PROJECT_LIFECYCLE.includes(name) ? { projectId, idempotencyKey: key, expectedRevision: project.revision,
         ...(name === "link_runtime" ? { runtimeProjectId: "installed-retired-registration" } : {}) } : { projectId };
       // The route is retired before any parsing, so one envelope serves every name and input.
       assert.deepEqual(await call(name, input), RETIRED_HTTP, `${label}: /api/knowledge ${name} is a retired route`);
-      await legacyToolRetired(client, `knowledge_${name}`, input, label, caller);
     }
+    // The removed address reads no message, so one former tool call stands for every name.
+    await removedMcpRequest(listener, { credential: secret, message: { jsonrpc: "2.0", id: 62, method: "tools/call", params: { name: "knowledge_project", arguments: { projectId } } } });
     assert.deepEqual(projectRow(projectId), project, `${label}: the project is neither archived, restored nor revised`);
     assert.equal(legacyRecords(key), 0, `${label}: no legacy idempotency record was retained`);
-    assert.deepEqual(knowledgeState(), before, `${label}: the legacy probes wrote nothing`);
-    evidence.legacy.push({ label, authority, retired: RETIRED_LEGACY_KNOWLEDGE.length, http: "404 not_found (retired route)", mcp: caller.installation ? "unknown tool (-32602)" : "method not found (-32601)",
-      listed: 0, positiveControl: "the legacy session's ping; the lifecycle names with the current revision left the project unchanged", written: false });
+    assert.deepEqual(knowledgeState(), before, `${label}: the probes wrote nothing`);
+    evidence.legacy.push({ label, authority, retired: RETIRED_LEGACY_KNOWLEDGE.length, http: "404 not_found (retired route)", mcp: "410 (removed address, one probe)",
+      positiveControl: "session_describe of the same credential on /mcp/operations; the lifecycle names with the current revision left the project unchanged", written: false });
   }
 
   // D3-2c attachments ------------------------------------------------------------------------------------------------

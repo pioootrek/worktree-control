@@ -97,10 +97,6 @@ export class RecoveryMcp {
     if (response.isError) throw new Error("fixture_mcp_operation_refused");
     return JSON.parse(part.text) as T;
   }
-  async refused(name: string, args: Record<string, unknown>, expectedCode: string): Promise<boolean> {
-    const response = await this.client.callTool({ name, arguments: args }, undefined, { timeout: 10_000 });
-    return response.isError === true && JSON.stringify(response.content).includes(expectedCode);
-  }
   close() { return this.client.close(); }
 }
 
@@ -202,15 +198,15 @@ export class RecoveryInstallation {
       throw error;
     }
   }
-  /** The operations endpoint as the installation, or the retired legacy endpoint. */
-  async mcp(path: "/mcp" | "/mcp/operations" = "/mcp/operations") {
+  /** An MCP session as the installation. */
+  async mcp() {
     const client = new Client({ name: "full-cli-recovery-fixture", version: "1" });
     const mcp = new RecoveryMcp(client); this.clients.push(mcp);
-    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${this.mcpPort}${path}`), {
+    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${this.mcpPort}/mcp/operations`), {
       requestInit: { headers: { Authorization: `Bearer ${this.installationToken}` } },
     }), { timeout: 10_000 });
     const names = (await client.listTools(undefined, { timeout: 10_000 })).tools.map(tool => tool.name);
-    if (path === "/mcp/operations" && !["test_preset_list", "remote_verification_submit"].every(name => names.includes(name))) throw new Error("fixture_mcp_tools_missing");
+    if (!["test_preset_list", "remote_verification_submit"].every(name => names.includes(name))) throw new Error("fixture_mcp_tools_missing");
     return mcp;
   }
   /**

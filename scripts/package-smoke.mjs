@@ -10,7 +10,7 @@ import { basename, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
-import { productionInstallEnvironment, installProductionPrefix, installedSqlite, verifyInstalledDriver } from "./package-install.mjs";
+import { productionInstallEnvironment, installProductionPrefix, installedSqlite, proveRemovedMcpAddress, verifyInstalledDriver } from "./package-install.mjs";
 
 const exec = promisify(execFile);
 const STEP_TIMEOUT = 45_000;
@@ -64,7 +64,6 @@ const startedAt = Date.now();
 const steps = [];
 let root;
 let controller;
-let client;
 let forcedCleanup = false;
 let failureMessage;
 
@@ -641,12 +640,26 @@ async function main() {
     }
   });
 
-  const unauthorized = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
-  check(unauthorized.status === 401, "MCP accepted an unauthorized request.");
   const { Client } = await import(pathToFileURL(join(packageRoot, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm", "client", "index.js")));
   const { StreamableHTTPClientTransport } = await import(pathToFileURL(join(packageRoot, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm", "client", "streamableHttp.js")));
-  client = new Client({ name: "portable-package-smoke", version: "1.0.0" });
-  await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+  // The removed address answers every method and credential alike; the credentials are decided on /mcp/operations.
+  await step("mcp-removed-address", async () => {
+    const listener = `http://127.0.0.1:${mcpPort}`, wrong = `wsi_${randomUUID()}_${"0".repeat(64)}`;
+    const requests = await proveRemovedMcpAddress(listener, [null, token, wrong]);
+    const list = async secret => {
+      const response = await fetch(`${listener}/mcp/operations`, { method: "POST", signal: AbortSignal.timeout(10_000), headers: { "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream", ...(secret ? { Authorization: `Bearer ${secret}` } : {}) }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
+      return { status: response.status, body: await response.json() };
+    };
+    for (const [secret, reason] of [[null, "credential_required"], [wrong, "invalid_credential"]]) {
+      const refused = await list(secret);
+      check(refused.status === 401 && refused.body.error?.reason === reason, `Installed /mcp/operations did not refuse a request as ${reason}.`);
+    }
+    const accepted = await list(token);
+    check(accepted.status === 200 && accepted.body.result?.tools?.length > 0, "Installed /mcp/operations refused the installation token.");
+    const response = await fetch(`http://127.0.0.1:${dashboardPort}/api/operations/diagnostics.mcp`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: "{}" });
+    check(response.status === 200 && (await response.json()).mcp?.removedAddressRequests === requests, "Installed diagnostics do not count the requests to the removed address.");
+  });
   await step("operations-installed-mcp-token", async () => {
     const operations = new Client({ name: "portable-operations", version: "1" });
     try {
@@ -714,7 +727,6 @@ async function main() {
       check(!projects.isError && Array.isArray(projects.structuredContent.items) && "nextCursor" in projects.structuredContent, "Installed MCP project list differs.");
     } finally { await operations.close(); }
   });
-  check(client.getServerVersion()?.version === metadata.version, "MCP server version does not match the installed package.");
   // D3-1e (row 1.R): the three project resources are views of project.list, project.status and project.worktrees on
   // /mcp/operations. D3-3b: the fixture's one registration belongs to the project `projects create` made with it, so
   // the full-authority installation sees one project.list item with that project ID, which contributes its status and
@@ -886,11 +898,9 @@ async function main() {
     const error = JSON.parse(refused.stderr.trim().split("\n").at(-1)).error;
     check(error?.category === "invalid_request" && error.reason === "invalid_project_wait", "Installed projects wait did not refuse a timeout over 20 s as invalid_project_wait.");
   });
-  // The legacy /mcp session no longer serves identity, project reads, claims, runtime operations, test runs, their
-  // wait and the test queue, storage, logs, capacity and Godot Web (D3-8a), the DEV Vault (D3-9)
-  // or remote verification (D3-12): no tool and no resource is left.
-  await step("legacy-mcp-project-reads-removed", async () => {
-    const { McpError } = await import(pathToFileURL(join(packageRoot, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm", "types.js")));
+  // The tool names of the removed address have no alias on /mcp/operations: each is an unknown tool. Its exact tool list
+  // is compared in operations-installed-mcp-token, its resources in operations-installed-mcp-project-resources.
+  await step("mcp-former-tool-names-unknown", async () => {
     const removed = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees",
       "claim_project", "renew_project_claim", "release_project_claim", "start_project", "restart_project", "stop_project",
       "claim_force_release", "runtime_force_stop", "get_project_configuration", "list_test_presets", "set_project_environment",
@@ -900,20 +910,18 @@ async function main() {
       "compare_test_runs", "get_test_queue", "wait_for_status_change",
       "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export", "dev_vault",
       "submit_remote_verification", "get_remote_verification", "get_remote_verification_logs", "cancel_remote_verification"];
-    const tools = (await client.listTools()).tools.map(({ name }) => name);
-    for (const name of removed) {
-      check(!tools.includes(name), `Removed legacy MCP tool is still listed: ${name}`);
-      const result = await client.callTool({ name, arguments: name === "get_identity" || name === "list_projects" ? {} : { projectId: project.id } });
-      check(result.isError === true && result.content.length === 1 && result.content[0].text === `MCP error -32602: Tool ${name} not found`, `Removed legacy MCP tool ${name} is not unknown.`);
-    }
-    check(tools.length === 0, "Legacy MCP tools differ.");
-    check((await client.listResources()).resources.length === 0, "Legacy MCP resources differ.");
-    check((await client.listResourceTemplates()).resourceTemplates.length === 0, "Legacy MCP still lists project resource templates.");
-    // The SDK server sends its McpError's prefixed message, and the SDK client prefixes it again (SDK 1.30.0).
-    for (const uri of ["worktree-switcher://capacity", "worktree-switcher://tests/queue", "worktree-switcher://projects", `worktree-switcher://projects/${project.id}/status`, `worktree-switcher://projects/${project.id}/worktrees`]) {
-      const outcome = await client.readResource({ uri }).then(value => ({ value }), error => ({ error }));
-      check(!("value" in outcome) && outcome.error instanceof McpError && outcome.error.code === -32602 && outcome.error.message === `MCP error -32602: MCP error -32602: Resource ${uri} not found`,
-        `Removed legacy MCP resource ${uri} is not unknown.`);
+    const operations = new Client({ name: "portable-former-names", version: "1" });
+    const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}/mcp/operations`), { fetch: rateLimitedFetch, requestInit: { headers: { Authorization: `Bearer ${token}` } } });
+    const unknown = JSON.stringify({ error: { category: "not_found", status: 404, reason: "operation_not_found", retry: "none", effect: null } });
+    try {
+      await operations.connect(transport);
+      for (const name of removed) {
+        const result = await operations.callTool({ name, arguments: name === "get_identity" || name === "list_projects" ? {} : { projectId: project.id } });
+        check(result.isError === true && JSON.stringify(result.structuredContent) === unknown, `The former MCP tool ${name} is not unknown on /mcp/operations.`);
+      }
+    } finally {
+      if (transport.sessionId) await transport.terminateSession().catch(() => {});
+      await operations.close();
     }
   });
   await step("mcp-runtime", async () => {
@@ -1127,8 +1135,6 @@ async function main() {
     }
   });
 
-  await client.close();
-  client = undefined;
   await stopController();
   await step("operations-installed-offline-token", async () => {
     const dto = JSON.parse((await run(cliCommand, ["session", "describe", ...common], { cwd: root, env: runtimeEnv })).stdout);
@@ -1297,7 +1303,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     process.stderr.write(`Portable package smoke failed: ${failureMessage}\n`);
     process.exitCode = 1;
   } finally {
-    try { await client?.close(); } catch {}
     try { await stopController(); } catch { forcedCleanup = true; }
     if (root) await rm(root, { recursive: true, force: true });
     const reportPath = argument("--report");

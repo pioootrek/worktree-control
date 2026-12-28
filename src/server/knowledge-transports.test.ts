@@ -14,10 +14,7 @@ import { SqliteStateStore } from "./sqlite-store";
 import { scopedAgent, tokenModeIdentity } from "./infrastructure/sqlite/fixtures/token-mode-identity";
 import { DEFAULT_ATTACHMENT_LIMITS } from "./modules/knowledge";
 import { LegacyKnowledgeContentService } from "./modules/knowledge/legacy-content-fixture";
-import { ControlService } from "./control-service";
-import { ProcessManager } from "./process-manager";
 import { createControllerServer } from "./http-server";
-import { createMcpControllerServer } from "./mcp-http-server";
 import { listenAdminSocket } from "./admin-socket";
 import { AuthenticationRequestBudget } from "./bootstrap/authentication-request-budget";
 import { initializeOperationRetention } from "./bootstrap/operation-retention";
@@ -38,8 +35,8 @@ import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
 /**
  * Real Knowledge transports after D3-3b.
  *
- * The legacy `/api/knowledge` route, the legacy `/mcp` Knowledge tools and
- * the legacy `knowledge` CLI names are retired with their last operations,
+ * The legacy `/api/knowledge` route and the legacy `knowledge` CLI names
+ * are retired with their last operations,
  * `archive_project`, `restore_project` and `link_runtime`: every one of the
  * 37 names is a terminal refusal with no authentication, authorization or
  * effect, under token-mode installation and scoped agent credentials alike.
@@ -80,32 +77,18 @@ async function setup() {
   }
   /** Seeds content directly as a released build stored it; never mounted on a transport under test. */
   const seed = new LegacyKnowledgeContentService(store, identity);
-  const git = { list: vi.fn(() => { throw new Error("Knowledge must not scan Git"); }) };
-  const processes = new ProcessManager();
-  // D3-3b: no Knowledge application; the legacy routes and tools serve no Knowledge operation.
-  const service = new ControlService(store, git as never, processes);
   const web = createControllerServer({ identity, authentication, webRoot: directory, host: "127.0.0.1", port: 0, accessToken: "pairing" });
-  const mcp = createMcpControllerServer({ service, identity, authentication, port: 0, accessToken: "legacy" });
-  for (const controller of [web, mcp]) {
-    await new Promise<void>(resolve => controller.server.listen(0, "127.0.0.1", resolve));
-    cleanups.push(() => controller.close());
-  }
+  await new Promise<void>(resolve => web.server.listen(0, "127.0.0.1", resolve));
+  cleanups.push(() => web.close());
   const base = `http://127.0.0.1:${(web.server.address() as AddressInfo).port}`;
-  const endpoint = new URL(`http://127.0.0.1:${(mcp.server.address() as AddressInfo).port}/mcp`);
-  const clients: Client[] = [];
-  for (const [index, token] of agentTokens.entries()) {
-    const client = new Client({ name: `agent-${index}`, version: "1" });
-    await client.connect(new StreamableHTTPClientTransport(endpoint, { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
-    clients.push(client); cleanups.push(() => client.close());
-  }
   /** The retired envelope (D3-3b), as its clients sent it; `token` null sends no credential. */
   const http = (operation: string, input: unknown, token: string | null = installationToken, origin?: string) => fetch(`${base}/api/knowledge`, {
     method: "POST", headers: { ...(token === null ? {} : { Authorization: `Bearer ${token}` }), "Content-Type": "application/json", ...(origin ? { Origin: origin } : {}) },
     body: JSON.stringify({ operation, input }),
   });
   const paths = { serviceAccessPath: join(directory, "access.json"), databasePath: join(directory, "never-open.sqlite3") } as AppPaths;
-  writeServiceAccess(paths.serviceAccessPath, { pid: process.pid, startedAt: new Date().toISOString(), version: "test", dashboardEndpoint: base, mcpEndpoint: endpoint.href, accessUrl: base, logDirectory: directory });
-  return { store, identity, seed, installationToken, installation, project, privateProject, agents, agentTokens, clients, base, http, paths, git, service, databasePath: join(directory, "state.sqlite3") };
+  writeServiceAccess(paths.serviceAccessPath, { pid: process.pid, startedAt: new Date().toISOString(), version: "test", dashboardEndpoint: base, mcpEndpoint: null, accessUrl: base, logDirectory: directory });
+  return { store, identity, seed, installationToken, installation, project, privateProject, agents, agentTokens, base, http, paths, databasePath: join(directory, "state.sqlite3") };
 }
 
 type Fixture = Awaited<ReturnType<typeof setup>>;
@@ -134,8 +117,8 @@ const RETIRED = [...RETIRED_CONTENT, ...RETIRED_ATTACHMENTS, ...RETIRED_LIFECYCL
 /** The CLI names the operations command removed with their replacement; the others run on the operations surface. */
 const REMOVED_CLI_NAMES: ReadonlySet<string> = new Set(["project", "projects", ...RETIRED_LIFECYCLE]);
 
-describe("retired legacy Knowledge HTTP, MCP and CLI (D3-3b)", () => {
-  it("refuses every one of the 37 legacy Knowledge names on the legacy route, the legacy /mcp listener and the local command, before authentication and with no effect", async () => {
+describe("retired legacy Knowledge HTTP and CLI (D3-3b)", () => {
+  it("refuses every one of the 37 legacy Knowledge names on the legacy route and the local command, before authentication and with no effect", async () => {
     const f = await setup(), projectId = f.project.id;
     const thread = f.seed.createThread(projectId, { title: "Seed", body: "Seed" }, { idempotencyKey: "seed-thread" }, f.installation).value;
     const task = seedTask(f, "Retired");
@@ -192,8 +175,6 @@ describe("retired legacy Knowledge HTTP, MCP and CLI (D3-3b)", () => {
         expect(response.status, name).toBe(404);
         expect(await response.json(), name).toEqual({ code: "not_found" });
       }
-      // No /mcp session lists a Knowledge tool, so the tool methods themselves are unknown there.
-      for (const client of f.clients) await expect(client.callTool({ name: `knowledge_${name}`, arguments: input }), name).rejects.toMatchObject({ code: -32601 });
       // The local command names the replacement before any credential, file, lock or request.
       const fetchesBefore = fetches.mock.calls.length;
       await expect(runKnowledgeCommand([name, "--json", JSON.stringify(input)], f.paths, { write: () => undefined }), name)
@@ -220,9 +201,7 @@ describe("retired legacy Knowledge HTTP, MCP and CLI (D3-3b)", () => {
     expect(f.store.getKnowledgeRoleBinding(principalId, projectId)).toBeNull();
     expect(snapshot()).toEqual(before);
     expect(f.store.listProjects()).toEqual([]);
-    expect(f.git.list).not.toHaveBeenCalled();
     // The agents' sessions stay open and authenticated, with nothing registered for them on this listener.
-    for (const client of f.clients) await expect(client.listTools()).rejects.toMatchObject({ code: -32601 });
   });
 
 });

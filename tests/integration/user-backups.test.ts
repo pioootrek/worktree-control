@@ -62,7 +62,6 @@ describe("export schedules in the built controller", () => {
     fixture = await startControllerFixture(0, [], { userBackups: true, backups: true, agents: 1, agentTokenLabels: ["restored credential"] });
     const f = fixture, projectId = f.userBackupProjectId!, agent = f.agentTokens[0]!;
     await f.stop(); await f.writeLegacyKnowledgeGrants([{ principalId: agent.principalId, projectId, permissions: ["knowledge:read"] }]); await f.restart();
-    expect(await f.legacyMcpSession(agent.token)).toEqual({ status: 200, message: null });
     expect(await f.operation("knowledge.create_thread", { projectId, title: "Exported discussion", body: "Scheduled content" }, { key: "content" })).toMatchObject({ status: 200 });
     const copy = await completedCopy(f, "before-schedule");
 
@@ -84,7 +83,6 @@ describe("export schedules in the built controller", () => {
       expect((await overviewOf(f)).schedules[0]).toMatchObject({ version: version + 1, suspended: null, nextAt: expect.any(String) });
     };
     const quarantined = async () => {
-      expect(await f.legacyMcpSession(agent.token)).toEqual({ status: 401, message: "A valid MCP bearer token is required." });
       await f.stop();
       expect(await f.legacyKnowledgeGrants(agent.principalId)).toEqual([expect.objectContaining({ projectId, revokedAt: expect.any(String) })]);
       expect((await f.legacyAgentCredentials(agent.principalId)).map(({ id, status }) => ({ id, status }))).toEqual([{ id: agent.credentialId, status: "revoked" }]);

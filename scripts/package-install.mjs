@@ -30,6 +30,35 @@ export async function installedSqlite(packageRoot) {
 
 function check(value, message) { if (!value) throw new Error(message); }
 
+const REMOVED_MCP_BODY = JSON.stringify({ jsonrpc: "2.0", error: { code: -32000,
+  message: "The MCP address /mcp was removed. Add /operations to its end: /mcp/operations on the same host and port." }, id: null });
+const MCP_INITIALIZE = { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "removed-address", version: "1" } } };
+/**
+ * One request to the removed MCP address of `listener` (its origin), which must get the one terminal answer: 410 with
+ * exactly these bytes, no challenge and no session. It lives beside the installer because the delivered smoke script
+ * carries this module and no other. A failure names the method only, never the credential.
+ */
+export async function removedMcpRequest(listener, { method = "POST", path = "/mcp", credential = null, message = MCP_INITIALIZE } = {}) {
+  const response = await fetch(`${listener}${path}`, { method, signal: AbortSignal.timeout(10_000), headers: { "Content-Type": "application/json",
+    Accept: "application/json, text/event-stream", ...(credential ? { Authorization: `Bearer ${credential}` } : {}) },
+  ...(method === "POST" ? { body: JSON.stringify(message) } : {}) });
+  const body = await response.text();
+  check(response.status === 410, `The removed MCP address answered ${method} with ${response.status} instead of 410.`);
+  check(body === REMOVED_MCP_BODY, `The removed MCP address answered ${method} with another body.`);
+  check(response.headers.get("content-type") === "application/json" && response.headers.get("cache-control") === "no-store"
+    && ["mcp-session-id", "www-authenticate", "set-cookie", "location"].every(name => !response.headers.has(name)),
+  `The removed MCP address answered ${method} with a challenge, a session or other headers.`);
+}
+/** Every credential of `credentials` (null for none) with GET, POST and DELETE, and the two other spellings of the address. Returns the number of requests. */
+export async function proveRemovedMcpAddress(listener, credentials) {
+  let requests = 0;
+  for (const credential of credentials) for (const method of ["GET", "POST", "DELETE"]) {
+    await removedMcpRequest(listener, { method, credential }); requests += 1;
+  }
+  for (const path of ["/mcp/", "/mcp?session=1"]) { await removedMcpRequest(listener, { path }); requests += 1; }
+  return requests;
+}
+
 /** Reads a `WORKTREE_CONTROL_*` script variable, falling back to its deprecated `WORKTREE_SWITCHER_*` name. */
 export function scriptEnvironment(name, environment = process.env) {
   if (environment[name] !== undefined) return environment[name];

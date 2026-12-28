@@ -34,7 +34,7 @@ describe.skipIf(process.platform !== "linux")("packaged service command safety",
         "--data-dir", join(root, "installed-data"), "--state-dir", join(root, "installed-state"),
         "--browse-root", join(root, "repos"), "--web-root", "/old/out", "--public-url", "https://control.example.test",
         "--backup-dir", join(root, "backups"), "--backup-interval-seconds", "86400", "--backup-retain-count", "7",
-        "--backup-retain-days", "14", "--backup-max-bytes", "6442450944", "--mcp-max-sessions", "48",
+        "--backup-retain-days", "14", "--backup-max-bytes", "6442450944",
       ],
     });
     await writeFile(legacy, original);
@@ -61,11 +61,24 @@ describe.skipIf(process.platform !== "linux")("packaged service command safety",
     const { stdout } = await run(["install", "--print"]);
     for (const pair of ['"--host" "127.0.0.1"', '"--port" "49151"', '"--backup-interval-seconds" "86400"',
       '"--backup-retain-count" "7"', '"--backup-retain-days" "14"', '"--backup-max-bytes" "6442450944"',
-      '"--public-url" "https://control.example.test"', '"--mcp-max-sessions" "48"']) expect(stdout).toContain(pair);
+      '"--public-url" "https://control.example.test"']) expect(stdout).toContain(pair);
     expect(stdout).toContain(`"--data-dir" "${join(root, "installed-data")}"`);
     expect(stdout).toContain(`"--state-dir" "${join(root, "installed-state")}"`);
     expect(stdout).toContain(`"--web-root" "${join(repository, "out")}"`);
     expect(stdout).not.toContain('"0.0.0.0"');
+    await unchanged();
+  });
+
+  it("drops the retired MCP session options of an installed unit, lists them and refuses a typed one", async () => {
+    original = original.replace('"6442450944"', '"6442450944" "--mcp-max-sessions" "48" "--mcp-drain-seconds" "120"');
+    await writeFile(legacy, original);
+    const { stdout } = await run(["install", "--print"]);
+    expect(stdout).toContain('Service setting change: --mcp-max-sessions: ["48"] -> (removed; it no longer has any effect)');
+    expect(stdout).toContain('Service setting change: --mcp-drain-seconds: ["120"] -> (removed; it no longer has any effect)');
+    expect(stdout.split("\n").find(line => line.startsWith("ExecStart="))).not.toMatch(/--mcp-(max|drain)/);
+    await expect(run(["install"])).rejects.toThrow("--yes");
+    await expect(run(["install", "--mcp-max-sessions", "8", "--print"])).rejects.toThrow("--mcp-max-sessions no longer has any effect");
+    expect((await run(["install", "--unset", "--mcp-max-sessions", "--print"])).stdout).toContain("ExecStart=");
     await unchanged();
   });
 

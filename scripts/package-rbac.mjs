@@ -12,12 +12,12 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
-import { installProductionPrefix, installedSqlite, productionInstallEnvironment } from "./package-install.mjs";
+import { installProductionPrefix, installedSqlite, productionInstallEnvironment, proveRemovedMcpAddress, removedMcpRequest } from "./package-install.mjs";
 import { PUBLIC_BASELINE, verifyPublicBaseline } from "./package-artifact.mjs";
 import { assertReleasePair, PROVIDER_RELEASE_FILES, shrinkwrapClosure } from "./provider-release.mjs";
 import {
   byOperation, createKnowledgeAcceptance, KNOWLEDGE_ATTACHMENT_TOOLS, KNOWLEDGE_CONTENT_TOOLS, KNOWLEDGE_FULL_AUTHORITY_TOOLS, KNOWLEDGE_MODULE_URL, KNOWLEDGE_TOOLS,
-  legacySessionListsNoTool, legacyToolRetired, RETIRED_LEGACY_KNOWLEDGE, withKnowledgeOperationTools,
+  RETIRED_LEGACY_KNOWLEDGE, withKnowledgeOperationTools,
 } from "./package-rbac-knowledge.mjs";
 const exec = promisify(execFile);
 const repository = resolve(import.meta.dirname, "..");
@@ -224,21 +224,27 @@ const accepting = port => new Promise((accept, reject) => { const socket = creat
   socket.once("connect", () => { socket.destroy(); accept(true); }); socket.once("error", error => error.code === "ECONNREFUSED" ? accept(false) : reject(error)); });
 /** The operation that decides on nothing but the credential. */
 const sessionURL = () => endpoint + "/api/operations/session.describe";
-/** One request to `url` with a bearer, or without a credential: a POST for {@link sessionURL}, a GET otherwise. */
-const bearerProbe = (url, token) => fetch(url, { headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-  ...(url === sessionURL() ? { method: "POST", body: "{}" } : {}) });
+/** One request to `url` with a bearer, or without a credential: a POST for {@link sessionURL}, an unbound tool list for `mcpURL`, a GET otherwise. */
+const bearerProbe = (url, token) => fetch(url, { headers: { "Content-Type": "application/json", ...(url === mcpURL ? { Accept: "application/json, text/event-stream" } : {}),
+  ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+...(url === sessionURL() ? { method: "POST", body: "{}" } : url === mcpURL ? { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) } : {}) });
+/** The origin of the MCP listener, whose removed address `/mcp` answers 410. */
+const mcpListener = () => new URL(mcpURL).origin;
+/** Why a running token-mode controller refuses a bearer: another installation token is checked and fails, any other class is not accepted at all. */
+const tokenModeRefusal = token => token.startsWith("wsi_") ? "invalid_credential" : "credential_not_accepted_here";
 /**
- * The product's authentication refusal of a bearer credential: status 401 with the server's own JSON
- * body (over MCP, the JSON-RPC error of an invalid bearer token). A request that does not reach the
- * product throws, and any other status or body fails the step.
+ * The product's authentication refusal of a bearer credential: status 401 with exactly the operations refusal
+ * `reason` on the operations API and `/mcp/operations`, and the server's own JSON error elsewhere. The removed `/mcp`
+ * says nothing about the same credential. A request that does not reach the product throws, and any other status or
+ * body fails the step.
  */
-async function credentialRejected(url, token, message = "A revoked or pre-upgrade credential must be rejected by authentication") {
+async function credentialRejected(url, token, reason, message = "A revoked or pre-upgrade credential must be rejected by authentication") {
   const response = await bearerProbe(url, token), text = await response.text();
   assert.equal(response.status, 401, `${message} (${url}).`);
   const body = JSON.parse(text);
-  if (url === mcpURL) assert.deepEqual(body.error, { code: -32000, message: "A valid MCP bearer token is required." });
-  else if (url === sessionURL()) assert.equal(body.error.category, "unauthenticated", "The refusal is the operation's own.");
+  if (url === mcpURL || url === sessionURL()) assert.deepEqual(body, operationRefusal(reason), "The refusal is the operation's own.");
   else assert.equal(typeof body.error, "string", "The refusal is the controller's own JSON error body.");
+  if (url === mcpURL) await removedMcpRequest(mcpListener(), { credential: token });
 }
 /**
  * The retired legacy knowledge route for one bearer (D3-3b): the fixed 404 not_found for every credential, valid,
@@ -426,8 +432,8 @@ async function assertNoCoordinationLeak(label, outputs = []) {
 let repositories = null;
 /** Every caller and surface that read the real repositories, and whether it was permitted. */
 const repositoryEvidence = [];
-/** D3-1e: every caller that exercised the project resources on /mcp/operations, and every legacy /mcp removal probe. */
-const resourceEvidence = [], legacyReadEvidence = [];
+/** D3-1e: every caller that exercised the project resources on /mcp/operations, and every caller that probed the removed address /mcp. */
+const resourceEvidence = [], removedAddressEvidence = [];
 /**
  * D3-1e (#28), D3-3b, D3-7, D3-8a, D3-8b, D3-9 and D3-10: the removed client routes and the operations that replace them. Each route is a terminal 404,
  * answered after the fixed cookie, credential and boundary refusals and before legacy authentication, admission or any
@@ -535,7 +541,7 @@ async function workerListenerConfig(excluded, exposure = {}) {
  */
 async function start(cli = currentCli, assets = currentRoot, fault, options = [], exposure) {
   // The fixture's own three listeners never share a port: each later draw excludes the earlier ones.
-  const port = await freePort(), mcpPort = await freePort([port]); endpoint = `http://127.0.0.1:${port}`; mcpURL = `http://127.0.0.1:${mcpPort}/mcp`;
+  const port = await freePort(), mcpPort = await freePort([port]); endpoint = `http://127.0.0.1:${port}`; mcpURL = `http://127.0.0.1:${mcpPort}/mcp/operations`;
   const workerArgs = [];
   if (cli === currentCli) {
     workerArgs.push("--remote-verification-config", await workerListenerConfig([port, mcpPort], exposure));
@@ -798,7 +804,7 @@ async function coordinationOverSocket(mode, secret) {
   const api = await fetch(endpoint + "/api/operations/project.list", { method: "POST", headers: { "Content-Type": "application/json", ...network,
     "Coordination-Session": file.record.secret }, body: "{}" });
   assert.equal(api.status, 401); assert.deepEqual(await api.json(), operationRefusal("invalid_coordination_session"), `${label}: the unix secret on the API listener`);
-  const mcp = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...network,
+  const mcp = await fetch(mcpURL, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...network,
     "Mcp-Session-Id": file.record.secret }, body: JSON.stringify({ jsonrpc: "2.0", id: 51, method: "tools/list" }) });
   assert.equal(mcp.status, 200);
   assert.deepEqual(await mcp.json(), { jsonrpc: "2.0", id: 51, error: { code: -32000, message: "invalid_coordination_session", data: operationRefusal("invalid_coordination_session").error } },
@@ -820,7 +826,7 @@ async function coordinationOverSocket(mode, secret) {
     // A real SDK session of this mode's network caller, used once, to resume after the restart.
     const { Client, StreamableHTTPClientTransport } = operationsSdk;
     const before = new Client({ name: "installed-coordination-restart", version: "1" }); clients.push(before);
-    const transport = new StreamableHTTPClientTransport(new URL(mcpURL + "/operations"), { requestInit: { headers: network } });
+    const transport = new StreamableHTTPClientTransport(new URL(mcpURL), { requestInit: { headers: network } });
     await before.connect(transport);
     const handle = transport.sessionId, mcpId = coordinationSecret(handle, `${label} mcp`);
     assert(!(await before.callTool({ name: "session_describe", arguments: {} })).isError);
@@ -853,7 +859,7 @@ async function coordinationOverSocket(mode, secret) {
     assert(current.first_used_at === row.first_used_at && current.last_activity_at >= row.last_activity_at && current.closed_at === null, `${label}: the resumed read is a later use`);
     row = current;
     const after = new Client({ name: "installed-coordination-resumed", version: "1" }); clients.push(after);
-    const resumed = new StreamableHTTPClientTransport(new URL(mcpURL + "/operations"), { sessionId: handle, requestInit: { headers: network } });
+    const resumed = new StreamableHTTPClientTransport(new URL(mcpURL), { sessionId: handle, requestInit: { headers: network } });
     await after.connect(resumed);
     const described = await after.callTool({ name: "session_describe", arguments: {} });
     assert(!described.isError && described.structuredContent.listener === "mcp" && described.structuredContent.mode === mode, `${label}: the resumed MCP session`);
@@ -1103,7 +1109,7 @@ async function operationMcp(mode, secret) {
     /** The stored binding of an MCP session of this caller, without its times. */
     const mcpBinding = row => ({ listener: row.listener, path: row.path, actor: row.actor_kind, mode: row.mode, account: row.account_id !== null, credential: row.credential_id !== null });
     const expectedBinding = { listener: "mcp", path: MCP_COORDINATION_PATH[mode], actor: actorKind, mode, account: mode === "better-auth", credential: true };
-    const deleteHandle = handle => fetch(mcpURL + "/operations", { method: "DELETE", headers: { ...network, "Mcp-Session-Id": handle } });
+    const deleteHandle = handle => fetch(mcpURL, { method: "DELETE", headers: { ...network, "Mcp-Session-Id": handle } });
     const notLive = id => ({ jsonrpc: "2.0", id, error: { code: -32000, message: "coordination_session_not_live", data: operationRefusal("coordination_session_not_live").error } });
     // Same stateless JSON-RPC requests as the authentication guide; also keep the real SDK client below.
     // D1c-2: the initialize opens a session and delivers its handle in `Mcp-Session-Id` alone; the following raw
@@ -1114,7 +1120,7 @@ async function operationMcp(mode, secret) {
       { jsonrpc: "2.0", id: 2, method: "tools/list" },
       { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "session_describe", arguments: {} } },
     ]) {
-      const response = await fetch(mcpURL + "/operations", { method: "POST", headers: rpcHeaders, body: JSON.stringify(message) });
+      const response = await fetch(mcpURL, { method: "POST", headers: rpcHeaders, body: JSON.stringify(message) });
       assert.equal(response.status, 200); const text = await response.text(), reply = JSON.parse(text); assert.equal(reply.id, message.id); assert.equal(reply.error, undefined);
       const handle = response.headers.get("mcp-session-id");
       if (message.method === "initialize") {
@@ -1139,16 +1145,16 @@ async function operationMcp(mode, secret) {
     const rawClosed = coordinationRow(rawId);
     assert.deepEqual({ ...rawClosed, closed_at: null, retain_until: null }, rawOpened, `mcp/${mode}: DELETE changes only the terminal fields`);
     assert.equal(rawClosed.retain_until, rawClosed.closed_at + COORDINATION_MS.receipt);
-    const staleList = await fetch(mcpURL + "/operations", { method: "POST", headers: { ...rpcHeaders, "Mcp-Session-Id": rawHandle }, body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" }) });
+    const staleList = await fetch(mcpURL, { method: "POST", headers: { ...rpcHeaders, "Mcp-Session-Id": rawHandle }, body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" }) });
     assert.equal(staleList.status, 200); assert.deepEqual(await staleList.json(), notLive(4), `mcp/${mode}: the closed handle binds nothing`);
-    const reinitialized = await fetch(mcpURL + "/operations", { method: "POST", headers: { ...rpcHeaders, "Mcp-Session-Id": rawHandle },
+    const reinitialized = await fetch(mcpURL, { method: "POST", headers: { ...rpcHeaders, "Mcp-Session-Id": rawHandle },
       body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "resumed-initialize", version: "1" } } }) });
     assert.equal(reinitialized.status, 401); assert(reinitialized.headers.get("mcp-session-id") === null);
     assert.deepEqual(await reinitialized.json(), operationRefusal("invalid_coordination_presentation"), `mcp/${mode}: an initialize presenting a handle`);
     assert.deepEqual(coordinationRow(rawId), rawClosed, `mcp/${mode}: the refusals changed nothing`);
     const { Client, StreamableHTTPClientTransport, McpError } = operationsSdk;
     const client = new Client({ name: "installed-operations", version: "1" }); clients.push(client);
-    const transport = new StreamableHTTPClientTransport(new URL(mcpURL + "/operations"), { requestInit: { headers: network } });
+    const transport = new StreamableHTTPClientTransport(new URL(mcpURL), { requestInit: { headers: network } });
     try {
       await client.connect(transport);
       // D1c-2: the SDK keeps its initialize's fresh handle and presents it on every later request; discovery is no use.
@@ -1206,7 +1212,7 @@ async function operationMcp(mode, secret) {
     } finally { await client.close(); }
     // The wire form of a refused resource read: HTTP 200, JSON-RPC -32000 with the request ID, the reason as message and
     // the public error as data, and no contents.
-    const rawRead = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+    const rawRead = await fetch(mcpURL, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
       ...(secret ? { Authorization: `Bearer ${secret}` } : {}) }, body: JSON.stringify({ jsonrpc: "2.0", id: 22, method: "resources/read", params: { uri: resourceUri("missing-project", "status") } }) });
     assert.equal(rawRead.status, 200);
     assert.deepEqual(await rawRead.json(), { jsonrpc: "2.0", id: 22, error: { code: -32000, message: "resource_not_found", data: MISSING_RESOURCE.error } }, `mcp/${mode}: the raw resource refusal`);
@@ -1218,7 +1224,7 @@ async function operationMcp(mode, secret) {
     }
     const threadCall = { jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "knowledge_create_thread",
       arguments: { projectId: firstProjectId(), title: `Installed MCP ${mode} thread`, body: "Written over MCP.", idempotencyKey: `installed-mcp-${mode}` } } };
-    const callThread = async () => (await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+    const callThread = async () => (await fetch(mcpURL, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
       ...(secret ? { Authorization: `Bearer ${secret}` } : {}) }, body: JSON.stringify(threadCall) })).json();
     const mcpThread = await callThread();
     if (mode === "better-auth") {
@@ -1233,16 +1239,16 @@ async function operationMcp(mode, secret) {
     }
     await accountsOverMcp(mode, secret);
     for (const name of ["X-Worktree-Control-Token", "X-Worktree-Switcher-Token"]) {
-      const refused = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", [name]: secret ?? storedCredential },
+      const refused = await fetch(mcpURL, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", [name]: secret ?? storedCredential },
         body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }) });
       assert.equal(refused.status, 401); assert.equal((await refused.json()).error.reason, "legacy_credential");
     }
     if (mode !== "open") {
-      const missing = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      const missing = await fetch(mcpURL, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
       assert.equal(missing.status, 401); assert.deepEqual(await missing.json(), operationRefusal("credential_required"));
     }
-    const refused = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${storedCredential}` },
+    const refused = await fetch(mcpURL, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${storedCredential}` },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "refusal", version: "1" } } }) });
     assert.equal(refused.status, 401);
     assert.deepEqual(await refused.json(), { error: { category: "unauthenticated", status: 401, reason: mode === "better-auth" ? "invalid_credential" : mode === "open" ? "credential_in_open_mode" : "credential_not_accepted_here", retry: "reauthenticate", effect: null } });
@@ -1256,7 +1262,7 @@ async function operationMcp(mode, secret) {
  */
 async function accountsOverMcp(mode, secret) {
   const rpc = async (name, args) => {
-    const response = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+    const response = await fetch(mcpURL, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
       ...(secret ? { Authorization: `Bearer ${secret}` } : {}) }, body: JSON.stringify({ jsonrpc: "2.0", id: 31, method: "tools/call", params: { name, arguments: args } }) });
     return { status: response.status, body: await response.json() };
   };
@@ -1714,7 +1720,7 @@ const toolWait = client => async (operation, input) => {
 };
 /** One raw unbound project_wait request on /mcp/operations: HTTP 200 and the JSON-RPC envelope as sent on the wire. */
 async function rawProjectWait(secret, input, id) {
-  const reply = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+  const reply = await fetch(mcpURL, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
     ...(secret ? { Authorization: `Bearer ${secret}` } : {}) }, body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: PROJECT_WAIT_TOOL, arguments: input } }) });
   assert.equal(reply.status, 200, "A refused raw project_wait is answered over HTTP 200.");
   return reply.json();
@@ -1873,45 +1879,53 @@ async function projectResources(label, client) {
   return { visible, uris: listed.resources.map(resource => resource.uri) };
 }
 /**
- * On /mcp, the old identity, project read, claim, runtime, test-run, system, Vault and remote verification tools and every former
- * resource are gone. An installation session (open or token mode) still answers its tool and resource requests, with
- * empty lists and unknown names; an agent session serves neither.
+ * The MCP tools of the released versions whose names left with the address /mcp. The catalogue of /mcp/operations keeps
+ * no alias of them: each is an unknown tool there.
  */
 const REMOVED_LEGACY_TOOLS = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees",
   "claim_project", "renew_project_claim", "release_project_claim", "start_project", "restart_project", "stop_project",
-  "claim_force_release", "runtime_force_stop",
+  "claim_force_release", "runtime_force_stop", "list_test_presets",
   "run_test", "get_test_run", "get_test_run_status", "get_test_run_summary", "get_test_run_logs", "cancel_test_run", "list_test_runs", "get_test_metrics",
   "compare_test_runs", "get_test_queue", "wait_for_status_change",
   "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export", "dev_vault",
   "submit_remote_verification", "get_remote_verification", "get_remote_verification_logs", "cancel_remote_verification"];
-async function legacyProjectReadsRemoved(label, client, { installation }) {
-  await legacySessionListsNoTool(client, label, { installation });
+/** One unbound JSON-RPC request on /mcp/operations with `secret` as bearer (none in open mode). */
+const operationsRpc = async (secret, method, params) => {
+  const response = await fetch(mcpURL, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+    ...(secret ? { Authorization: `Bearer ${secret}` } : {}) }, body: JSON.stringify({ jsonrpc: "2.0", id: 71, method, params }) });
+  return { status: response.status, body: await response.json() };
+};
+/**
+ * The removed address for one caller of `mode`. No credential, the caller's own, a wrong one and `others` all get the one
+ * 410 with GET, POST and DELETE; none opens a coordination session or records a credential use, and neither the former
+ * tools nor the former resources are reachable by naming them there. Then /mcp/operations decides the same credentials:
+ * the caller's own answers as `actor`, the wrong one and a missing one are refused with their exact reason, and every
+ * former tool name is an unknown tool.
+ */
+async function mcpAddressRemoved(label, mode, secret, actor, others = []) {
+  const sessionIds = () => observe(db => db.prepare("SELECT id FROM coordination_sessions").all().map(row => row.id));
+  const usage = () => observe(db => db.prepare("SELECT id, last_used_at FROM principal_credentials ORDER BY id").all());
+  const wrong = mode === "better-auth" ? `wts_${randomUUID()}_${"0".repeat(64)}` : `wsi_${randomUUID()}_${"0".repeat(64)}`;
   const registrationId = observe(db => db.prepare("SELECT id FROM projects ORDER BY id LIMIT 1").get())?.id ?? MISSING_TOKEN;
+  const sessionsBefore = new Set(sessionIds()), usageBefore = usage();
+  let requests = await proveRemovedMcpAddress(mcpListener(), [null, ...(secret ? [secret] : []), wrong, ...others]);
+  for (const [method, params] of [["tools/list", {}], ["tools/call", { name: "claim_project", arguments: { projectId: registrationId } }], ["resources/list", {}], ["resources/templates/list", {}],
+    ...[RESOURCE_ROOT, QUEUE_RESOURCE, CAPACITY_RESOURCE, resourceUri(registrationId, "status"), resourceUri(registrationId, "worktrees")].map(uri => ["resources/read", { uri }])]) {
+    await removedMcpRequest(mcpListener(), { credential: secret, message: { jsonrpc: "2.0", id: 72, method, params } }); requests += 1;
+  }
+  assert(sessionIds().every(id => sessionsBefore.has(id)), `${label}: the removed address opened no session`);
+  assert.deepEqual(usage(), usageBefore, `${label}: the removed address recorded no credential use`);
+  const described = await operationsRpc(secret, "tools/call", { name: "session_describe", arguments: {} });
+  assert.equal(described.status, 200, `${label}: the caller's credential works on /mcp/operations`);
+  assert.deepEqual([described.body.result?.structuredContent?.actor.kind, described.body.result?.structuredContent?.mode, described.body.result?.structuredContent?.listener], [actor, mode, "mcp"], `${label}: the caller on /mcp/operations`);
+  const reason = mode === "open" ? "credential_in_open_mode" : "invalid_credential";
+  assert.deepEqual(await operationsRpc(wrong, "tools/list"), { status: 401, body: operationRefusal(reason) }, `${label}: a wrong credential on /mcp/operations`);
+  if (mode !== "open") assert.deepEqual(await operationsRpc(null, "tools/list"), { status: 401, body: operationRefusal("credential_required") }, `${label}: no credential on /mcp/operations`);
   for (const name of REMOVED_LEGACY_TOOLS) {
-    await legacyToolRetired(client, name, name === "get_identity" || name === "list_projects" ? {} : { projectId: registrationId }, label, { installation });
+    const reply = await operationsRpc(secret, "tools/call", { name, arguments: name === "get_identity" || name === "list_projects" ? {} : { projectId: registrationId } });
+    assert.equal(reply.status, 200); assert.deepEqual(mcpError(reply.body), operationRefusal("operation_not_found", "not_found", 404, "none"), `${label}: ${name} is an unknown tool`);
   }
-  const rejection = async request => { const outcome = await request().then(value => ({ value }), error => ({ error })); assert(!("value" in outcome), `${label}: a removed resource request resolved`);
-    assert(outcome.error instanceof operationsSdk.McpError, `${label}: a removed resource request rejects with an MCP error`); return outcome.error; };
-  const forms = [RESOURCE_ROOT, QUEUE_RESOURCE, CAPACITY_RESOURCE, resourceUri(registrationId, "status"), resourceUri(registrationId, "worktrees")];
-  const served = client.getServerCapabilities()?.resources !== undefined;
-  if (installation) assert(served, `${label}: the installation's legacy session still answers resource requests`);
-  if (served) {
-    assert.deepEqual((await client.listResources()).resources, [], `${label}: no resource remains`);
-    assert.deepEqual((await client.listResourceTemplates()).resourceTemplates, [], `${label}: no project resource template remains`);
-    // The SDK server sends its McpError's prefixed message, and the SDK client prefixes it again (SDK 1.30.0).
-    for (const uri of forms) {
-      const error = await rejection(() => client.readResource({ uri }));
-      assert.deepEqual([error.code, error.message], [-32602, `MCP error -32602: MCP error -32602: Resource ${uri} not found`], `${label}: ${uri} is an unknown resource`);
-    }
-  } else {
-    for (const request of [() => client.listResources(), () => client.listResourceTemplates(), () => client.readResource({ uri: RESOURCE_ROOT })]) {
-      const error = await rejection(request);
-      assert.deepEqual([error.code, error.message], [-32601, "MCP error -32601: Method not found"], `${label}: the session serves no resources`);
-    }
-  }
-  legacyReadEvidence.push({ label, removedTools: REMOVED_LEGACY_TOOLS, toolAnswer: installation ? "unknown tool (-32602 in an isError result)" : "method not found (-32601)",
-    resources: served ? "served, none listed" : "not served",
-    projectForms: served ? "unknown resource (-32602)" : "method not found (-32601)" });
+  removedAddressEvidence.push({ label, mode, actor, requests, answer: "410 naming /mcp/operations", formerTools: "operation_not_found on /mcp/operations", wrongCredential: reason });
 }
 const cookieJar = () => {
   const cookies = new Map();
@@ -2635,7 +2649,7 @@ const bearerCall = secret => async (operation, input, key) => {
   return { status: reply.status, body: await reply.json() };
 };
 /** knowledge.create_thread over the operations MCP endpoint as one JSON-RPC request with the reserved key argument. */
-const mcpThreadCall = async (secret, input, key, id = 41) => (await fetch(mcpURL + "/operations", { method: "POST",
+const mcpThreadCall = async (secret, input, key, id = 41) => (await fetch(mcpURL, { method: "POST",
   headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${secret}` },
   body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "knowledge_create_thread", arguments: { ...input, idempotencyKey: key } } }) })).json();
 /** The threads one account created. */
@@ -2855,7 +2869,7 @@ async function rolesAgent(admin, humanId) {
   const readerCursor = await projectWaits("api-bearer/better-auth reader", api, projectId, { visible: true, hidden: [neighbourId], invalid: true });
   const tools = new operationsSdk.Client({ name: "installed-role-agent", version: "1" }); clients.push(tools);
   try {
-    await tools.connect(new operationsSdk.StreamableHTTPClientTransport(new URL(mcpURL + "/operations"), { requestInit: { headers: { Authorization: `Bearer ${agent.token}` } } }));
+    await tools.connect(new operationsSdk.StreamableHTTPClientTransport(new URL(mcpURL), { requestInit: { headers: { Authorization: `Bearer ${agent.token}` } } }));
     assert.deepEqual((await tools.listTools()).tools.map(tool => tool.name), OPERATION_TOOLS, "A role-holding agent still lists no account, role or approval tool.");
     await scopedRepositoryReads("mcp/better-auth reader", toolRead(tools), projectId, neighbourId);
     // D3-3c: the same agent's project_wait on its SDK session, the neighbour refused like a missing project as a JSON-RPC error.
@@ -2969,7 +2983,7 @@ const workerOperation = (secret, operation, body, headers) => workerRequest(`/ap
 /** An installed operations SDK client connected with `secret`; close it with {@link closeClient}. */
 async function operationsClient(name, secret) {
   const client = new operationsSdk.Client({ name, version: "1" }); clients.push(client);
-  const transport = new operationsSdk.StreamableHTTPClientTransport(new URL(mcpURL + "/operations"), { requestInit: { headers: secret ? { Authorization: `Bearer ${secret}` } : {} } });
+  const transport = new operationsSdk.StreamableHTTPClientTransport(new URL(mcpURL), { requestInit: { headers: secret ? { Authorization: `Bearer ${secret}` } : {} } });
   operationsTransports.set(client, transport);
   await client.connect(transport);
   return client;
@@ -3656,14 +3670,14 @@ async function testRunRoles(admin, { registrationId, projectId, worktreePath }) 
 }
 /**
  * Every path refuses an agent token that no longer authenticates: the operations API and MCP, the replay of the role
- * agent's earlier Knowledge write on both, the legacy MCP endpoint and the legacy Knowledge endpoint.
+ * agent's earlier Knowledge write on both, and an unbound MCP request; the removed addresses say nothing about it.
  */
 async function tokenRefused(token, label) {
   const { input, key } = roleFixture.write, refused = { status: 401, body: operationRefusal("invalid_credential") };
   assert.deepEqual(await bearerCall(token)("session.describe", {}), refused, `${label}: session.describe`);
   assert.deepEqual(await bearerCall(token)("knowledge.create_thread", input, key), refused, `${label}: the earlier Knowledge write's replay over the API`);
   assert.deepEqual(await mcpThreadCall(token, input, key), refused.body, `${label}: the earlier Knowledge write's replay over MCP`);
-  await credentialRejected(mcpURL, token); await knowledgeRouteRetired(token, roleFixture.projectId);
+  await credentialRejected(mcpURL, token, "invalid_credential"); await knowledgeRouteRetired(token, roleFixture.projectId);
 }
 /**
  * D3-1c, the token lifecycle on the installed package, with the role agent: its one token from the operator's offline
@@ -3845,7 +3859,7 @@ async function tokenLifecycle(admin, humanId) {
       agentCaller: "human_only", workerCredential: { api: "unauthenticated", workerListener: "invalid_credential (session.describe)" },
       workerListener: "operation_not_found before any credential (worker credential, agent token, none)", written: false },
     first: "receipt and token, once", lost: "discarded; the keyed replay is the receipt without the token", conflict: "idempotency_conflict",
-    replaced: { connectedClient: "rejected", api: "invalid_credential", mcp: "invalid_credential", legacyMcp: 401, knowledge: "invalid_credential", earlierWriteReplay: "invalid_credential" },
+    replaced: { connectedClient: "rejected", api: "invalid_credential", mcp: "invalid_credential", removedMcpAddress: 410, knowledge: "invalid_credential", earlierWriteReplay: "invalid_credential" },
     repair: { key: "new", replayed: ["cli", "socket"], lostTokenRefused: true, firstKeyReplay: "original receipt only; the lost token stays revoked" },
     newToken: { authenticates: true, earlierWriteWithoutRole: "resource_not_found", earlierWriteWithRole: "original thread over the API and MCP", replacedTokensWithRole: "invalid_credential" },
     revoke: { changed: true, connectedClient: "rejected", replayed: true, conflict: "idempotency_conflict", redundant: "changed false", replacedToken: "changed false" },
@@ -4453,7 +4467,7 @@ async function projectMutationsInstalled({ installationToken, agentToken }) {
   const sourceRepository = await make("mutation-source"), attachedRepository = await make("mutation-attached");
   const api = bearerCall(installationToken);
   const rpc = async (name, args, secret = installationToken, id = 71) => {
-    const reply = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+    const reply = await fetch(mcpURL, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
       Authorization: `Bearer ${secret}` }, body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }) });
     assert.equal(reply.status, 200, `tools/call ${name} is answered over HTTP 200`);
     return reply.json();
@@ -4679,8 +4693,6 @@ try {
   const { StreamableHTTPClientTransport } = await import(pathToFileURL(join(sdk, "client/streamableHttp.js")));
   const { McpError } = await import(pathToFileURL(join(sdk, "types.js")));
   operationsSdk = { Client, StreamableHTTPClientTransport, McpError };
-  /** A legacy /mcp session; without a token (open mode) it sends no Authorization header. */
-  const connect = async token => { const client = new Client({ name: "installed-rbac", version: "1" }); clients.push(client); await client.connect(new StreamableHTTPClientTransport(new URL(mcpURL), { requestInit: { headers: token ? { Authorization: `Bearer ${token}` } : {} } })); return client; };
   const artifact = await providerArtifact(argument("--provider-dir"));
   assert.equal(digest(await readFile(artifact.path)), artifact.sha256);
   if (argument("--community") && argument("--provider-dir")) {
@@ -4867,16 +4879,15 @@ try {
    * D3-1c, dispositions point 16 (OPEN-19): agent tokens belong to better-auth. With the controller running in token
    * mode, every given account token (`{ id, token, accountId }`: an active agent_token row of that account, issued by
    * account.token_issue in better-auth) authenticates nowhere. The controller's own HTTP authentication (an endpoint
-   * that no longer exists, behind it) and the legacy MCP endpoint refuse it as they refuse a revoked credential, the
-   * retired legacy Knowledge route answers it 404 like every bearer (D3-3b),
-   * and the shared operations API and MCP
+   * that no longer exists, behind it) refuses it as it refuses a revoked credential, the retired legacy Knowledge route
+   * answers it 404 and the removed MCP address 410 like every bearer (D3-3b), and the operations API and /mcp/operations
    * answer credential_not_accepted_here, as for any bearer that is not the installation token. No refusal records a
    * credential use (last_used_at) or changes a credential, account, account grant, account audit or account record row.
    * The positive controls come after that comparison: the given installation token passes that authentication, reads the
    * restored or seeded task with knowledge.task on the operations API and /mcp/operations (D3-2b), reads the
-   * attachment policy with knowledge.attachment_policy on both (D3-2c), holds a legacy MCP session that lists no
-   * Knowledge tool and refuses all 37 legacy Knowledge operations, as the retired route does (D3-3b; the lifecycle names
-   * with the current revision change nothing), and is the installation on the operations API.
+   * attachment policy with knowledge.attachment_policy on both (D3-2c), gets the terminal answers of the retired
+   * Knowledge route and the removed MCP address for all 37 legacy Knowledge operations (the lifecycle names with the
+   * current revision change nothing), and is the installation on the operations API.
    */
   const tokenModeRefusesAccountTokens = async (tokens, installationToken, label) => {
     assert(tokens.length > 0, `${label}: at least one account token is checked`);
@@ -4887,12 +4898,12 @@ try {
     for (const { id, token, accountId } of tokens) {
       assert.deepEqual(observe(db => db.prepare("SELECT principal_id, kind, status, revoked_at FROM principal_credentials WHERE id=?").get(id)),
         { principal_id: accountId, kind: "agent_token", status: "active", revoked_at: null }, `${label}: the refused token is an active agent token of its account`);
-      await credentialRejected(endpoint + "/api/identity/bootstrap", token, message); await credentialRejected(mcpURL, token, message);
+      await credentialRejected(endpoint + "/api/identity/bootstrap", token, null, message); await credentialRejected(mcpURL, token, "credential_not_accepted_here", message);
       await knowledgeRouteRetired(token, knowledge.id);
       assert.deepEqual(await bearerCall(token)("session.describe", {}), { status: 401, body: operationRefusal("credential_not_accepted_here") }, `${label}: operations API`);
       assert.deepEqual(await bearerCall(token)("knowledge.task", { projectId: knowledge.id, taskId: task.value.id }), { status: 401, body: operationRefusal("credential_not_accepted_here") },
         `${label}: the operations content read`);
-      const mcp = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${token}` },
+      const mcp = await fetch(mcpURL, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${token}` },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "token-mode-account-token", version: "1" } } }) });
       assert.equal(mcp.status, 401, `${label}: operations MCP`); assert.deepEqual(await mcp.json(), operationRefusal("credential_not_accepted_here"), `${label}: operations MCP`);
     }
@@ -4901,20 +4912,20 @@ try {
     assert.equal(authenticated.status, 404, `${label}: the installation token passes the authentication that refused the account tokens`);
     await knowledgeChecks.taskRead(`${label}: installation`, installationToken, { projectId: knowledge.id, taskId: task.value.id, title: "Old history", visible: true });
     const operationsAttachmentPolicy = await knowledgeChecks.attachmentPolicyRead(`${label}: installation`, installationToken, { projectId: knowledge.id, visible: true });
-    await knowledgeChecks.legacySurface(`${label}: legacy installation`, { client: await connect(installationToken), call: legacyKnowledgeCall(installationToken),
+    await knowledgeChecks.legacySurface(`${label}: legacy installation`, { secret: installationToken, call: legacyKnowledgeCall(installationToken),
       authority: "installation", projectId: knowledge.id });
     const described = await bearerCall(installationToken)("session.describe", {});
     assert.equal(described.status, 200); assert.deepEqual([described.body.mode, described.body.listener, described.body.actor.kind], ["token", "api", "installation"], `${label}: the installation on the operations API`);
-    return { tokens: tokens.map(entry => entry.id), controllerHttp: 401, legacyMcp: 401, knowledge: "retired route: 404 not_found", operationsApi: "credential_not_accepted_here",
+    return { tokens: tokens.map(entry => entry.id), controllerHttp: 401, removedMcpAddress: 410, knowledge: "retired route: 404 not_found", operationsApi: "credential_not_accepted_here",
       operationsMcp: "credential_not_accepted_here", operationsKnowledgeTask: "credential_not_accepted_here", credentialUseRecorded: false, rowsWritten: false,
-      installation: { controllerHttp: "authenticated", operationsTaskRead: ["api", "mcp"], operationsAttachmentPolicy, legacyKnowledge: "retired (404 route, unknown tools, project unchanged)",
+      installation: { controllerHttp: "authenticated", operationsTaskRead: ["api", "mcp"], operationsAttachmentPolicy, legacyKnowledge: "retired (404 route, 410 MCP address, project unchanged)",
         legacyRetired: `${RETIRED_LEGACY_KNOWLEDGE.length} operations refused on both`, operationsActor: "installation" } };
   };
   /**
    * The same account token in better-auth, where it belongs. Its account holds no account grant and no live legacy
    * grant. The operations API names the agent account, and knowledge.task on the API and /mcp/operations answers like a
-   * missing project (D3-2b), and so does knowledge.attachment_policy (D3-2c). Its legacy MCP session serves no tool
-   * methods, so none of the 37 legacy Knowledge operations is reachable there, and the retired route answers them 404 (D3-3b).
+   * missing project (D3-2b), and so does knowledge.attachment_policy (D3-2c). The 37 legacy
+   * Knowledge operations get the terminal answers of the retired route and the removed MCP address (D3-3b).
    * A failed connection, a protocol error or a rejected call is not a denial and fails the step.
    */
   const betterAuthAgentWithoutGrant = async ({ token, accountId }, label) => {
@@ -4926,8 +4937,8 @@ try {
     assert.deepEqual([described.body.mode, described.body.listener, described.body.actor], ["better-auth", "api", { kind: "agent", accountId }], `${label}: the operations API names the agent account`);
     const operationsKnowledgeTask = await knowledgeChecks.taskRead(`${label}: a credential without a role`, token, { projectId: knowledge.id, taskId: task.value.id, visible: false });
     const operationsAttachmentPolicy = await knowledgeChecks.attachmentPolicyRead(`${label}: a credential without a role`, token, { projectId: knowledge.id, visible: false });
-    await knowledgeChecks.legacySurface(`${label}: legacy agent`, { client: await connect(token), call: legacyKnowledgeCall(token), authority: "agent", projectId: knowledge.id });
-    return { accountId, operationsActor: "agent", operationsKnowledgeTask, operationsAttachmentPolicy, legacyKnowledge: "retired (404 route, no tool methods, project unchanged)",
+    await knowledgeChecks.legacySurface(`${label}: legacy agent`, { secret: token, call: legacyKnowledgeCall(token), authority: "agent", projectId: knowledge.id });
+    return { accountId, operationsActor: "agent", operationsKnowledgeTask, operationsAttachmentPolicy, legacyKnowledge: "retired (404 route, 410 MCP address, project unchanged)",
       knowledge: "retired route: 404 not_found",
       legacyRetired: `${RETIRED_LEGACY_KNOWLEDGE.length} operations refused on both`, accountGrants: 0, liveLegacyGrants: 0 };
   };
@@ -5093,14 +5104,11 @@ try {
     const authorized = await bearerProbe(sessionURL(), installation.token); await authorized.arrayBuffer();
     assert.equal(authorized.status, 200, "Installation token must keep working without a provider.");
     const anonymous = await bearerProbe(sessionURL()); await anonymous.arrayBuffer(); assert.equal(anonymous.status, 401);
-    const installationClient = await connect(installation.token);
-    // D3-8a: the runtime tools have left this endpoint; its session stays open to the installation.
-    assert.deepEqual(await installationClient.ping(), {}, "Installation token must keep working over MCP.");
-    await legacyProjectReadsRemoved("mcp-legacy/token installation", installationClient, { installation: true });
-    await knowledgeChecks.legacySurface("mcp-legacy/token installation", { client: installationClient, call: legacyKnowledgeCall(installation.token), authority: "installation", projectId: knowledge.id });
+    await mcpAddressRemoved("removed-address/token installation", "token", installation.token, "installation", [revokedBefore.token]);
+    await knowledgeChecks.legacySurface("removed-address/token installation", { secret: installation.token, call: legacyKnowledgeCall(installation.token), authority: "installation", projectId: knowledge.id });
     // Rejected over HTTP and MCP: a credential revoked before the upgrade, and after an upgrade every pre-upgrade one.
     const rejected = fresh ? [revokedBefore] : [revokedBefore, oldOwner, oldAgentCredential, revokedAfter];
-    for (const { token } of rejected) for (const url of [sessionURL(), mcpURL]) await credentialRejected(url, token);
+    for (const { token } of rejected) for (const url of [sessionURL(), mcpURL]) await credentialRejected(url, token, tokenModeRefusal(token));
     if (fresh) {
       // D3-1c, dispositions point 16: the seeded agent's one active token came from account.token_issue in better-auth,
       // and the first token-mode start after its issue already refuses it on every path. Its better-auth use is proven
@@ -5187,12 +5195,9 @@ try {
   await step("community-open-mode-without-provider", async () => {
     await json(currentCli, ["auth", "mode", "set", "open"]); await operationOffline("open"); await exposedWorkerListener(); await start();
     await operationApi("open"); await operationSocket("open");
-    // D3-1e: the anonymous legacy session of open mode is the installation's, without identity or project reads.
-    const anonymousLegacy = await connect(null);
-    assert.deepEqual(await anonymousLegacy.ping(), {}, "Open mode keeps the legacy session.");
-    await legacyProjectReadsRemoved("mcp-legacy/open installation", anonymousLegacy, { installation: true });
-    await knowledgeChecks.legacySurface("mcp-legacy/open installation", { client: anonymousLegacy, call: legacyKnowledgeCall(undefined), authority: "installation", projectId: knowledge.id });
-    await closeClient(anonymousLegacy);
+    // Open mode takes no credential: the caller without one is the installation, on /mcp/operations alone.
+    await mcpAddressRemoved("removed-address/open installation", "open", undefined, "installation", [installation.token]);
+    await knowledgeChecks.legacySurface("removed-address/open installation", { secret: null, call: legacyKnowledgeCall(undefined), authority: "installation", projectId: knowledge.id });
     await installationTestRun("open", undefined, { registrationId: repositories.neighbourRegistration, worktreePath: repositories.neighbour, phase: "passed" });
     await installationSystem("open", undefined, { registrationId: repositories.neighbourRegistration, worktreePath: repositories.neighbour });
     await installationEvents("open", undefined, { registrationId: repositories.neighbourRegistration, worktreePath: repositories.neighbour });
@@ -5337,30 +5342,25 @@ try {
       remainingIdentity: [], help: "no removed command advertised; role and admin-role listed", actor: "installation token (token mode)", written: false, bridge: "none" };
   });
   /**
-   * The runtime diagnostics. They ran over the legacy MCP endpoint with an agent's scoped runtime credential, which no
+   * The runtime diagnostics. They ran over the removed MCP address with an agent's scoped runtime credential, which no
    * actor can issue any more; they now run as the installation in token mode (a change of actor, reported) on the
    * operations surfaces: the test run and its logs (D3-7), storage, runtime logs and the server limit (D3-8a).
    */
   await step("installation-token-mcp-runtime-diagnostics", async () => {
     await start();
-    const client = await connect(installation.token);
-    try {
-      // D3-1e: the registration is found with project.list on the operations surface (D3-3b: under the project created
-      // with it; its registration ID is the project ID of the legacy runtime tools); the legacy session serves no identity
-      // or project read.
-      const listed = await bearerRead(installation.token)("project.list", { limit: 50 });
-      assert.equal(listed.status, 200);
-      assert(listed.body.items.some(item => item.projectId === project.projectId && item.registrations.some(entry => entry.registrationId === project.id)),
-        "The finite registration is listed under its own project.");
-      await legacyProjectReadsRemoved("mcp-legacy/token installation diagnostics", client, { installation: true });
-      const presets = await bearerRead(installation.token)("test_preset.list", { registrationId: project.id });
-      assert.equal(presets.status, 200);
-      assert(presets.body.worktrees.some(tree => tree.worktreePath === repo && tree.presets.some(preset => preset.id === "node:test" && preset.enqueueable)));
-      assert(!(await client.listTools()).tools.some(tool => tool.name === "list_test_presets"));
-      await installationTestRun("token", installation.token, { registrationId: project.id, worktreePath: repo, phase: "failed", evidence: "finite test failure evidence" });
-      await installationSystem("token", installation.token, { registrationId: project.id, worktreePath: repo });
-      await installationEvents("token", installation.token, { registrationId: project.id, worktreePath: repo });
-    } finally { await client.close(); clients.splice(clients.indexOf(client), 1); }
+    // D3-1e: the registration is found with project.list on the operations surface (D3-3b: under the project created
+    // with it; its registration ID was the project ID of the released runtime tools).
+    const listed = await bearerRead(installation.token)("project.list", { limit: 50 });
+    assert.equal(listed.status, 200);
+    assert(listed.body.items.some(item => item.projectId === project.projectId && item.registrations.some(entry => entry.registrationId === project.id)),
+      "The finite registration is listed under its own project.");
+    await mcpAddressRemoved("removed-address/token installation diagnostics", "token", installation.token, "installation");
+    const presets = await bearerRead(installation.token)("test_preset.list", { registrationId: project.id });
+    assert.equal(presets.status, 200);
+    assert(presets.body.worktrees.some(tree => tree.worktreePath === repo && tree.presets.some(preset => preset.id === "node:test" && preset.enqueueable)));
+    await installationTestRun("token", installation.token, { registrationId: project.id, worktreePath: repo, phase: "failed", evidence: "finite test failure evidence" });
+    await installationSystem("token", installation.token, { registrationId: project.id, worktreePath: repo });
+    await installationEvents("token", installation.token, { registrationId: project.id, worktreePath: repo });
     if (input.legacyLauncher) await legacyLauncher(installation.token);
     await stop();
     accountEvidence.runtimeDiagnostics = { actor: "installation", mode: "token", previously: "agent scoped runtime credential (retired with owner sponsorship)" };
@@ -5507,14 +5507,11 @@ try {
   });
   // The knowledge-only agent credential in use (the seeded one in the fresh lane, the new one after an upgrade).
   await step("knowledge-credential-ceiling-does-not-gain-new-delegation", async () => {
-    const old = await connect(currentAgentCredential.token);
-    // D3-1e: its legacy session (better-auth) serves no identity or project read; project.list of the same credential
-    // on the operations surface releases nothing (no role), and its resources only the root.
-    await legacyProjectReadsRemoved("mcp-legacy/better-auth agent", old, { installation: false });
-    // D3-2b, D3-2c and D3-3b: nor any Knowledge operation, by route or by tool.
-    await knowledgeChecks.legacySurface("mcp-legacy/better-auth agent", { client: old, call: legacyKnowledgeCall(currentAgentCredential.token), authority: "agent", projectId: knowledge.id });
+    // The agent's token opens /mcp/operations alone; project.list of the same credential releases nothing (no role).
+    await mcpAddressRemoved("removed-address/better-auth agent", "better-auth", currentAgentCredential.token, "agent", [installation.token]);
+    // D3-2b, D3-2c and D3-3b: nor any former Knowledge operation, by route or by address.
+    await knowledgeChecks.legacySurface("removed-address/better-auth agent", { secret: currentAgentCredential.token, call: legacyKnowledgeCall(currentAgentCredential.token), authority: "agent", projectId: knowledge.id });
     assert.deepEqual(await bearerRead(currentAgentCredential.token)("project.list", { limit: 50 }), { status: 200, body: { items: [], nextCursor: null } });
-    await old.close(); clients.splice(clients.indexOf(old), 1);
   });
   // The human admin of the token step stays signed in: the provider limits sign-ins, so no further login here.
   await step("test-run-roles-cancel-takeover-and-queue", () => testRunRoles(tokenAdmin, { registrationId: project.id, projectId: project.projectId, worktreePath: repo }));
@@ -5536,11 +5533,11 @@ try {
         AGENT_MCP_SECRETS_FILE: secrets, WORKTREE_SWITCHER_MCP_HEADER_FILE: headers, BROWSER: "false",
         npm_config_cache: join(root, "proxy-npm-cache"), npm_config_userconfig: join(root, "empty-npmrc"), npm_config_globalconfig: join(root, "empty-global-npmrc") }, stderr: "pipe" });
       await proxy.connect(transport);
-      // D3-1e, D3-7, D3-8a and D3-9: the frozen launcher reaches the legacy session, which lists no tool since D3-12.
-      assert.deepEqual((await proxy.listTools()).tools, []);
+      // The frozen launcher works once its address is /mcp/operations; the former tool names have no alias there.
+      assert((await proxy.listTools()).tools.some(tool => tool.name === "session_describe"));
       for (const name of ["submit_remote_verification", "get_remote_verification", "list_projects", "get_test_queue", "get_server_capacity", "dev_vault"]) {
         const removed = await proxy.callTool({ name, arguments: {} });
-        assert.deepEqual([removed.isError, removed.content], [true, [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }]]);
+        assert.deepEqual([removed.isError, removed.structuredContent], [true, operationRefusal("operation_not_found", "not_found", 404, "none")]);
       }
       const config = { claude: { mcpServers: { "worktree-switcher": { command: fixtureLauncher } } },
         opencode: { mcp: { "worktree-switcher": { type: "local", command: [fixtureLauncher] } } },
@@ -5553,13 +5550,13 @@ try {
   /**
    * D3-1a credential invalidation, reported as a change of actor: the protected identity revoke of a runtime credential
    * (an owner action) is replaced by the operator's account.disable of the disposable agent while its MCP client is
-   * connected. The connected client, the API, legacy MCP and Knowledge then refuse its token; the keyed disable replays
+   * connected. The connected client, the API and MCP then refuse its token; the keyed disable replays
    * on the CLI and the raw socket, and a new key changes nothing.
    */
   await step("operator-disables-connected-agent-invalidation-and-replay", async () => {
     const secret = disposable.token.token, { Client, StreamableHTTPClientTransport } = operationsSdk;
     const connected = new Client({ name: "installed-disposable-agent", version: "1" }); clients.push(connected);
-    await connected.connect(new StreamableHTTPClientTransport(new URL(mcpURL + "/operations"), { requestInit: { headers: { Authorization: `Bearer ${secret}` } } }));
+    await connected.connect(new StreamableHTTPClientTransport(new URL(mcpURL), { requestInit: { headers: { Authorization: `Bearer ${secret}` } } }));
     const described = await connected.callTool({ name: "session_describe", arguments: {} });
     assert(!described.isError); assert.equal(described.structuredContent.actor.kind, "agent"); assert.equal(described.structuredContent.actor.accountId, disposable.id);
     assert.deepEqual((await connected.listTools()).tools.map(tool => tool.name), OPERATION_TOOLS, "A better-auth agent lists no account, role or approval tool.");
@@ -5575,7 +5572,7 @@ try {
     await connected.close().catch(() => {}); clients.splice(clients.indexOf(connected), 1);
     const api = await fetch(endpoint + "/api/operations/session.describe", { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${secret}` }, body: "{}" });
     assert.equal(api.status, 401); assert.deepEqual(await api.json(), operationRefusal("invalid_credential"));
-    await credentialRejected(mcpURL, secret); await knowledgeRouteRetired(secret, knowledge.id);
+    await credentialRejected(mcpURL, secret, "invalid_credential"); await knowledgeRouteRetired(secret, knowledge.id);
     assert.equal(observe(db => db.prepare("SELECT status FROM principal_credentials WHERE id=?").get(disposable.token.id).status), "revoked");
     assert.deepEqual(await json(currentCli, args), disabled, "The connected CLI replays its keyed disable.");
     assert.deepEqual(await socketOperation("account.disable", { accountId: disposable.id }, { "Idempotency-Key": key }), { status: 200, body: disabled }, "The socket replays it.");
@@ -5583,10 +5580,10 @@ try {
     assert.deepEqual(accountAudit(disposable.id), createdThenDisabled("agent", { actor: OPERATOR, method: "local_lock" }, { actor: OPERATOR, method: "local_socket" }, { revokedTokens: 1 }));
     assert.deepEqual(accountRecords().filter(record => record.key.startsWith(key)),
       [{ key, principal: OPERATOR, state: "completed" }, { key: `${key}-again`, principal: OPERATOR, state: "completed" }]);
-    // The installation token never authenticates the legacy MCP endpoint in better-auth mode.
-    const response = await fetch(mcpURL, { method: "POST", headers: { Authorization: `Bearer ${installation.token}`, "Content-Type": "application/json" }, body: "{}" }); assert.equal(response.status, 401);
+    // The installation token never authenticates over MCP in better-auth mode.
+    await credentialRejected(mcpURL, installation.token, "installation_token_in_account_mode");
     accountEvidence.invalidation = { actor: "operator (CLI through the private socket)", replaced: "identity revoke-token of a runtime credential by the retired owner (removed in D3-1c)",
-      target: "disposable agent created by account.create", connectedClient: "rejected", api: "invalid_credential", legacyMcp: 401, knowledge: "invalid_credential",
+      target: "disposable agent created by account.create", connectedClient: "rejected", api: "invalid_credential", mcp: "invalid_credential", removedMcpAddress: 410, knowledge: "invalid_credential",
       revokedTokens: 1, replay: ["cli", "socket"], newKeyChanged: false };
   });
   await step("logout-and-ordinary-restart", async () => {
@@ -6000,21 +5997,20 @@ try {
         for (const token of new Set([installation.token, oldOwner.token, oldAgentCredential.token, revokedBefore.token, revokedAfter.token, disposable.token.token,
           currentAgentCredential.token, roleFixture.agent.token, ...issuedTokens.map(issued => issued.token)])) {
           for (const url of [sessionURL(), mcpURL]) {
-            const denied = await bearerProbe(url, token);
-            await denied.arrayBuffer(); assert.equal(denied.status, 401, "Restoring old data must never revive any prior authority.");
+            await credentialRejected(url, token, tokenModeRefusal(token), "Restoring old data must never revive any prior authority");
           }
         }
         const authorized = await bearerProbe(sessionURL(), freshToken.token);
         await authorized.arrayBuffer(); assert.equal(authorized.status, 200);
-        // The new installation token reads the restored task on the operations API and /mcp/operations (D3-2b); its legacy
-        // session lists no Knowledge tool and refuses all 37 legacy Knowledge operations, and the legacy route is retired (D3-3b).
+        // The new installation token reads the restored task on the operations API and /mcp/operations (D3-2b); the
+        // retired route and the removed MCP address answer all 37 legacy Knowledge operations terminally (D3-3b).
         await knowledgeChecks.taskRead(`${label}-restore installation`, freshToken.token, { projectId: knowledge.id, taskId: task.value.id, title: "Old history", visible: true });
-        await knowledgeChecks.legacySurface(`${label}-restore installation`, { client: await connect(freshToken.token), call: legacyKnowledgeCall(freshToken.token),
+        await knowledgeChecks.legacySurface(`${label}-restore installation`, { secret: freshToken.token, call: legacyKnowledgeCall(freshToken.token),
           authority: "installation", projectId: knowledge.id });
         // The restored registrations read their real worktrees under the new installation token, over HTTP and MCP.
         await repositoryReads(`${label}-restore/api-bearer/token`, bearerRead(freshToken.token), true);
         const operations = new operationsSdk.Client({ name: "restored-operations", version: "1" }); clients.push(operations);
-        await operations.connect(new operationsSdk.StreamableHTTPClientTransport(new URL(mcpURL + "/operations"), { requestInit: { headers: { Authorization: `Bearer ${freshToken.token}` } } }));
+        await operations.connect(new operationsSdk.StreamableHTTPClientTransport(new URL(mcpURL), { requestInit: { headers: { Authorization: `Bearer ${freshToken.token}` } } }));
         await repositoryReads(`${label}-restore/mcp/token`, toolRead(operations), true);
         await stop();
         /**
@@ -6070,13 +6066,12 @@ try {
           "No principal, grant, role or earlier credential changed: only the new token was added, and it is revoked.");
         await start();
         try {
-          await credentialRejected(sessionURL(), restoredToken.token); await credentialRejected(mcpURL, restoredToken.token);
+          for (const url of [sessionURL(), mcpURL]) await credentialRejected(url, restoredToken.token, "credential_not_accepted_here");
           await knowledgeRouteRetired(restoredToken.token, knowledge.id);
           for (const token of new Set([installation.token, oldOwner.token, oldAgentCredential.token, revokedBefore.token, revokedAfter.token, disposable.token.token,
             currentAgentCredential.token, roleFixture.agent.token, ...issuedTokens.map(issued => issued.token)])) {
             for (const url of [sessionURL(), mcpURL]) {
-              const denied = await bearerProbe(url, token);
-              await denied.arrayBuffer(); assert.equal(denied.status, 401, "No earlier token comes back after the renewal and its revoke.");
+              await credentialRejected(url, token, tokenModeRefusal(token), "No earlier token comes back after the renewal and its revoke");
             }
           }
           const kept = await bearerProbe(sessionURL(), freshToken.token);
@@ -6089,11 +6084,11 @@ try {
           earlierTokensRefused: true,
           provider: providerConfiguration === "missing" ? "configured offline with a generated signing secret" : "kept: the restore left authentication-provider.json as it was",
           renewed: { accountId: oldAgent.id, tokenId: restoredToken.id, issuedBy: "operator/local_lock (account.token_issue in better-auth)",
-            authenticated: "operations API and legacy MCP in better-auth, on restored data with no enrolled human", betterAuth, tokenMode,
+            authenticated: "operations API and /mcp/operations in better-auth, on restored data with no enrolled human", betterAuth, tokenMode,
             revokedBy: "operator/local_lock (account.token_revoke in better-auth, then token mode again)", liveTokensAfterRevoke: 0, refusedAfterRevoke: true },
           enrolledHumans: 0, renewedAgentKnowledgeRead: betterAuth.operationsKnowledgeTask, authorityUnchanged: true, installationTokenKept: true });
         knowledgeChecks.evidence.restored.push({ label, installationTaskRead: ["api", "mcp"], installationAttachmentPolicy: tokenMode.installation.operationsAttachmentPolicy,
-          legacy: `${RETIRED_LEGACY_KNOWLEDGE.length} legacy Knowledge operations refused on the retired route and the legacy session; nothing archived`,
+          legacy: `${RETIRED_LEGACY_KNOWLEDGE.length} legacy Knowledge operations refused on the retired route and the removed MCP address; nothing archived`,
           renewedAgentTaskRead: betterAuth.operationsKnowledgeTask, renewedAgentAttachmentPolicy: betterAuth.operationsAttachmentPolicy, renewedAgentLegacy: betterAuth.legacyKnowledge });
       });
     };
@@ -6165,7 +6160,7 @@ try {
   const boundary = tokenEvidence.modeBoundary.at(-1);
   assert.equal(boundary.tokenMode.tokens.length, 3, "The lane agent's token and both new agents' tokens were refused in token mode.");
   assert.deepEqual([boundary.betterAuth.accountId, boundary.betterAuth.operationsKnowledgeTask, boundary.betterAuth.operationsAttachmentPolicy, boundary.betterAuth.knowledge,
-    boundary.betterAuth.legacyKnowledge], [oldAgent.id, "resource_not_found", "resource_not_found", "retired route: 404 not_found", "retired (404 route, no tool methods, project unchanged)"]);
+    boundary.betterAuth.legacyKnowledge], [oldAgent.id, "resource_not_found", "resource_not_found", "retired route: 404 not_found", "retired (404 route, 410 MCP address, project unchanged)"]);
   assert.equal(boundary.tokenMode.installation.operationsAttachmentPolicy, "served (api, mcp)", "The installation token read the attachment policy on both operations surfaces.");
   for (const mode of ["open", "token"]) for (const surface of ["unix", "cli-socket", "cli-offline", "worker-tls", "mcp", "api-bearer"]) {
     assert(accountEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} account and token refusals`);
@@ -6185,13 +6180,13 @@ try {
   assert.equal(providerEvidence.selfRecovery.refusal.effect, "committed", "The self-recovery refusal states that the change committed.");
   await assertNoProviderSecretLeak("end of the lane");
   // D3-1e: the project resources ran on the real SDK client in every mode, for a reader and after its revoke, and every
-  // legacy session probed left without identity and project reads.
+  // kind of caller probed the removed address.
   for (const label of ["mcp/open", "mcp/token", "mcp/better-auth", "mcp/better-auth reader", "mcp/better-auth role agent zero roles", "mcp/better-auth role agent reader revoked"]) {
     assert(resourceEvidence.some(entry => entry.label === label), `project resources: ${label}`);
   }
   assert.deepEqual(resourceEvidence.filter(entry => entry.fullAuthority === true).map(entry => entry.label), ["mcp/token", "mcp/open"], "Only the installation had full authority.");
-  for (const label of ["mcp-legacy/token installation", "mcp-legacy/open installation", "mcp-legacy/token installation diagnostics", "mcp-legacy/better-auth agent"]) {
-    assert(legacyReadEvidence.some(entry => entry.label === label), `legacy removal: ${label}`);
+  for (const label of ["removed-address/token installation", "removed-address/open installation", "removed-address/token installation diagnostics", "removed-address/better-auth agent"]) {
+    assert(removedAddressEvidence.some(entry => entry.label === label), `removed address: ${label}`);
   }
   assert(providerEvidence.leaks.length >= 4 && providerEvidence.leaks.every(entry => entry.found === 0), "Every provider step checked that no password leaked.");
   // D3-1e (#28), D3-3b, D3-7, D3-8a, D3-8b, D3-9, D3-10 and D3-11: every removed client route was probed in every installed mode without a credential, with the
@@ -6209,8 +6204,7 @@ try {
   assert.equal(RETIRED_CLIENT_ROUTES.length, 28, "The two D3-1e, four D3-3b, eight D3-7, seven D3-8a, four D3-8b, one D3-9, one D3-10 and one D3-11 routes are probed.");
   assert(retiredRouteEvidence.every(entry => entry.status === retiredRouteStatus(entry.mode, entry.credential)), "No removed client route answered otherwise.");
   // D3-2b and D3-2c: the Knowledge content and attachment operations ran on the operations surfaces in every installed
-  // mode, the legacy sessions kept only project archive, restore and linking, and the agent, human and operator
-  // authorities were proven.
+  // mode, their former names reached nothing, and the agent, human and operator authorities were proven.
   const knowledgeEvidence = knowledgeChecks.evidence;
   assert.deepEqual([knowledgeEvidence.catalogue?.full, knowledgeEvidence.catalogue?.agent], [FULL_TOOLS.length, OPERATION_TOOLS.length], "The catalogue evidence names both catalogues.");
   for (const key of ["network", "socket", "offline"]) {
@@ -6221,9 +6215,9 @@ try {
   assert.deepEqual(knowledgeEvidence.attachments.filter(entry => entry.surface === "network").map(entry => [entry.mode, entry.actor]).sort(),
     [["better-auth", "agent (no role)"], ["open", "installation"], ["token", "installation"]], "The installation used and the zero-role agent was refused every attachment operation.");
   assert(knowledgeEvidence.attachments.every(entry => entry.operations === 5 && (entry.retainedBytes ?? false) === false), "Every attachment check covered the five operations and retained no bytes.");
-  assert(knowledgeEvidence.legacy.every(entry => entry.retired === 37 && entry.listed === 0 && entry.written === false),
-    "Every legacy session refused all 37 legacy Knowledge operations, listed no Knowledge tool and wrote nothing.");
-  for (const label of ["mcp-legacy/token installation", "mcp-legacy/open installation", "mcp-legacy/better-auth agent"]) {
+  assert(knowledgeEvidence.legacy.every(entry => entry.retired === 37 && entry.written === false),
+    "The retired route and the removed MCP address refused all 37 legacy Knowledge operations and wrote nothing.");
+  for (const label of ["removed-address/token installation", "removed-address/open installation", "removed-address/better-auth agent"]) {
     assert(knowledgeEvidence.legacy.some(entry => entry.label === label), `legacy Knowledge surface: ${label}`);
   }
   assert(knowledgeEvidence.agent?.attachments, "The agent, human and operator Knowledge authorities were proven, attachments included.");
@@ -6297,7 +6291,7 @@ try {
         issued: waitIssued.size, distinct: new Set(waitIssued.values()).size, sharedPrincipalPairs: WAIT_SHARED_PRINCIPAL.map(pair => pair.join(" = ")) },
       refusals: { api: "the HTTP refusal of a missing project", mcp: "JSON-RPC -32000, data = public error (never an isError result)", cli: "the same public error on stderr" },
       notCovered: "access changes during an open wait, waiter limits, cancellation and shutdown stay with the unit and end-to-end wait tests", ...projectWaitEvidence },
-    legacyProjectReads: { endpoint: "/mcp", removed: REMOVED_LEGACY_TOOLS, resources: "worktree-switcher://projects and both templates", sessions: legacyReadEvidence },
+    removedMcpAddress: { address: "/mcp", replacement: "/mcp/operations", formerTools: REMOVED_LEGACY_TOOLS, callers: removedAddressEvidence },
     retiredClientRoutes: { removed: RETIRED_CLIENT_ROUTES.map(({ path, method, replacement }) => ({ path, method, replacement })),
       withoutCookie: "404 after the fixed cookie, credential and boundary refusals, before legacy authentication", providerSession: "401, the unknown-route refusal",
       installationBearerInBetterAuth: "401 invalid_credential, the fixed refusal of another mode's credential", answers: RETIRED_ROUTE_ANSWERS, probes: retiredRouteEvidence },

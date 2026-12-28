@@ -5,16 +5,12 @@ import type { McpDiagnosticsDto } from "@/shared/contracts/system-results";
 
 const CLIENT_COMMAND = "worktree-control config mcp";
 
-/** How an agent reaches the MCP server. */
+/** What a client's configuration needs beside the address, which the panel above shows. */
 export function McpServerFacts({ server, listen }: { server: McpDiagnosticsDto["server"]; listen?: string }) {
   const { t } = useI18n();
   return (
     <div className="grid min-w-0 gap-4 text-sm">
-      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
-        {server.endpoint ? <Value kind="url" value={server.endpoint} label={t("mcp.endpoint")} />
-          : <p className="text-xs"><span className="block text-muted-foreground">{t("mcp.endpoint")}</span>—</p>}
-        {listen && <Value kind="url" value={listen} label={t("accountSystem.listen")} />}
-      </div>
+      {listen && <Value kind="url" value={listen} label={t("accountSystem.listen")} />}
       <dl className="grid grid-cols-2 gap-x-5 gap-y-3 text-xs sm:grid-cols-3">
         {[
           [t("mcp.transport"), t("mcp.streamableHttp")],

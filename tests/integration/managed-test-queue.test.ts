@@ -25,7 +25,7 @@ describe("managed test queue through a real controller", () => {
 
   it("discovers and runs portable Node and Django presets with qualified source and final output", async () => {
     fixture = await startControllerFixture(2, ["node", "django"]);
-    const mcp = await fixture.mcp(undefined, "/mcp/operations");
+    const mcp = await fixture.mcp();
     try {
       const [node, django] = fixture.projects;
       for (const [project, id] of [[node!, "node:test"], [django!, "django:test"]] as const) {
@@ -52,7 +52,7 @@ describe("managed test queue through a real controller", () => {
 
   it("serializes one worktree, runs distinct worktrees concurrently, and honors a lowered limit", async () => {
     fixture = await startControllerFixture(2);
-    const mcp = await fixture.mcp(undefined, "/mcp/operations");
+    const mcp = await fixture.mcp();
     try {
       const [a, b] = fixture.projects;
       expect(await mcp.call<TestRunQueue>("test_queue_set", { limit: 2 })).toMatchObject({ limit: 2 });
@@ -86,7 +86,7 @@ describe("managed test queue through a real controller", () => {
 
   it("starts one run with a short timeout beside a full queue once the short-run slot is on", async () => {
     fixture = await startControllerFixture(2);
-    const mcp = await fixture.mcp(undefined, "/mcp/operations");
+    const mcp = await fixture.mcp();
     try {
       const [a, b] = fixture.projects;
       expect(await mcp.call<TestRunQueue>("test_queue_set", { limit: 1, shortRunSlot: true })).toMatchObject({ limit: 1, shortRunSlot: true });
@@ -111,8 +111,8 @@ describe("managed test queue through a real controller", () => {
 
   it("replays idempotent submissions and restricts cancellation to the creating MCP session", async () => {
     fixture = await startControllerFixture(1);
-    const owner = await fixture.mcp(undefined, "/mcp/operations");
-    const competitor = await fixture.mcp(undefined, "/mcp/operations");
+    const owner = await fixture.mcp();
+    const competitor = await fixture.mcp();
     try {
       const project = fixture.projects[0]!;
       const run = await enqueue(owner, project, project.main, "node:test:hold", "owned-run");

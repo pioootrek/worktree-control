@@ -72,19 +72,6 @@ type Mint = (listener: "api" | "mcp" | "unix" | "worker", presented: PresentedCr
  */
 export type OperationsLargeRequestCredentials = (listener: "api" | "mcp" | "worker", presented: PresentedCredentials, session: VerifiedProviderSession | null) =>
   { readonly ok: true } | { readonly ok: false; readonly error: PublicOperationError };
-/**
- * The shared legacy/new logical-session budget's hold for one legacy MCP
- * session of a credential. `accountId` is the owner whose allowance the
- * session uses (`null`: the installation). `principalId` is the verified
- * machine principal of `credentialId`, checked for revocation separately
- * from the owner; omitted it is the account, and `null` means the session
- * has no machine credential to look up. `onRevoked` is called when that
- * credential is invalidated; a refusal names its scope with bounded retry
- * guidance.
- */
-export type OperationsLegacyCoordination = (accountId: string | null, credentialId: string, onRevoked: () => void, principalId?: string | null) =>
-  | { allowed: true; release?: () => void }
-  | { allowed: false; scope: "global" | "credential" | "rate"; retryAfterSeconds: number };
 /** Value supplied by the one bootstrap composition. No boundary is constructed here. */
 export type OperationsHttpRuntime = { supported: false; mint: Mint } | {
   supported: true; mint: Mint; eligible(): boolean;
@@ -94,11 +81,10 @@ export type OperationsHttpRuntime = { supported: false; mint: Mint } | {
    * while ordinary requests and the unix listener are unchanged.
    */
   largeRequestCredentials?: OperationsLargeRequestCredentials;
-  legacyCoordination?: OperationsLegacyCoordination;
   /**
    * The shared budget's MCP observations for the owner diagnostics read
    * (D1c-3): bounded, read-only, never rejects; `null` when unavailable or in
-   * maintenance. Absent: the diagnostics snapshot carries no `coordination`.
+   * maintenance. Absent: the diagnostics snapshot has `coordination: null`.
    */
   coordinationDiagnostics?: () => Promise<McpCoordinationDiagnostics | null>;
   requestBudget: AuthenticationRequestBudget;

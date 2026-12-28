@@ -10,11 +10,10 @@ const SEVERITY: Record<VerdictTone, number> = { problem: 3, attention: 2, unknow
 
 export interface CapacityReading { value: CapacityView | null; failure: string | null }
 
-/** The places a new MCP session needs: the shared pool, or the legacy limit of a controller that reports no pool. */
+/** The places agents take of those there are; null when the controller could not read them. */
 export function mcpPlaces(body: McpDiagnosticsRead["body"]): { used: number; limit: number } | null {
-  if (!body?.mcp || body.mcp.coordination === null) return null;
-  const { coordination, admission } = body.mcp;
-  return coordination ? { used: coordination.slots, limit: coordination.limit } : { used: admission.admittedSessions, limit: admission.limit };
+  const coordination = body?.mcp?.coordination;
+  return coordination ? { used: coordination.slots, limit: coordination.limit } : null;
 }
 
 function serversPart({ value, failure }: CapacityReading): Part {

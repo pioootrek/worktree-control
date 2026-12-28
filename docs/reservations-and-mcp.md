@@ -1,6 +1,6 @@
 ---
 audience: "product owner and contributors discussing agent coordination"
-last_reviewed: "2026-12-21"
+last_reviewed: "2026-12-27"
 source_of_truth: "implemented reservation and local MCP integration design"
 status: "active"
 ---
@@ -9,21 +9,22 @@ status: "active"
 
 Decision state: the reservation model and local MCP integration are implemented.
 
-The tool lists below describe the release candidate. On the **authorization
-integration branch**, the five identity and project read tools and the three
-project resources have left `/mcp`. Use
-[project_wait](authentication.md#wait-for-a-project-change-integration-branch)
-for a project change. See the
-[project reads on the operations listener](authentication.md#project-resources-on-mcp-integration-branch).
-Use the same operations session for
-[claims and server control](authentication.md#reserve-and-operate-a-server-integration-branch).
-The six legacy claim and server tools below are retired on that branch.
-The configuration and preset tools below also move to
-[registration operations](authentication.md#configure-a-registration-integration-branch).
-The test run and queue tools move to
-[test run operations](authentication.md#run-tests-integration-branch), and
-`wait_for_status_change` is retired. The capacity, log, storage and Godot Web tools move to
-[system operations](authentication.md#storage-capacity-logs-and-godot-web-integration-branch).
+The addresses, tool lists and session limits below describe the release
+candidate. The **authorization integration branch** serves MCP only at
+`/mcp/operations`. See
+[Move MCP clients from `/mcp`](authentication.md#move-mcp-clients-from-mcp-integration-branch)
+before pointing a client at it. There, use:
+
+- [project reads and resources](authentication.md#project-resources-on-mcp-integration-branch)
+  and [project_wait](authentication.md#wait-for-a-project-change-integration-branch);
+- [claims and server control](authentication.md#reserve-and-operate-a-server-integration-branch),
+  on the same session;
+- [registration operations](authentication.md#configure-a-registration-integration-branch)
+  for configuration and presets;
+- [test run operations](authentication.md#run-tests-integration-branch);
+- [system operations](authentication.md#storage-capacity-logs-and-godot-web-integration-branch)
+  for capacity, logs, storage and Godot Web.
+
 An upgrade releases old reservations. Acquire a new claim on the chosen
 registration if you need exclusive access.
 
@@ -120,21 +121,19 @@ status reconciliation must continue to report external changes.
 MCP is an adapter over the same application services used by UI and CLI. It
 does not receive direct filesystem, Git, process, or persistence access.
 
-On the integration branch, use the configured `/mcp/operations` connection
-for [Knowledge content](authentication.md#use-knowledge-content-integration-branch).
-Use `project_list` and `project_status` for discovery, and the same endpoint
-for attachments, project management, registration changes, claims and
-server control, test runs and remote verification. On this branch the original
-`/mcp` endpoint offers no tool or resource.
-A session ID belongs to one endpoint. If a write loses
-its response, check its outcome before changing clients.
-
 The primary local transport is MCP Streamable HTTP on a dedicated loopback-only
-listener:
+listener. Released versions serve it at:
 
 ```text
 http://127.0.0.1:47832/mcp
 ```
+
+On the integration branch the address is
+`http://127.0.0.1:47832/mcp/operations`. It serves
+[Knowledge content](authentication.md#use-knowledge-content-integration-branch),
+attachments, project discovery and management, registration changes, claims and
+server control, test runs and remote verification. If a write loses its
+response, check its outcome before sending it again.
 
 It runs inside the existing controller, so connecting an agent does not create
 another persistent Node.js process. The MCP SDK is loaded lazily on first use.
@@ -180,8 +179,7 @@ and MCP session, and changes only with the visible projection. A cursor grants
 no authority and cannot be used to read another project.
 
 On the integration branch, use [`project_wait`](authentication.md#wait-for-a-project-change-integration-branch)
-on `/mcp/operations` for the project. Scoped `wait_for_status_change` on
-`/mcp` now requires `runId` and rejects `projectId`.
+for the project and `test_run_wait` for a run.
 
 On the release candidate, scoped `wait_for_status_change` accepts exactly one of `projectId` or `runId`,
 plus `cursor` and optional `timeoutMs` (default 10 seconds, maximum 20). A run
@@ -581,6 +579,9 @@ start order. `test_queue.read` counts the short run in `running` and reports it 
 
 ## Session liveness, cleanup and admission
 
+This section describes released versions. For the integration branch, read
+[Sessions on `/mcp/operations`](#sessions-on-mcpoperations-integration-branch).
+
 Three things are separate and end independently:
 
 1. **TCP/SSE disconnect.** A socket or the standalone SSE stream closes, for
@@ -656,24 +657,6 @@ With cleanup active, a replay of 43 hours of production samples peaks at about
 20 retained sessions against 21 physical connections, below both bounds.
 See [MCP diagnostics and measurement](mcp-diagnostics.md).
 
-On the **authorization integration branch**, both `/mcp` and
-`/mcp/operations` also draw from one pool of 64 places with a limit of 32
-per account or installation. An initialization needs a place and an
-available attempt in both rate limits. An owner starts with eight attempts
-and recovers one every ten seconds. The whole installation starts with
-sixteen and recovers one every five seconds. An attempt that passes the
-rate check still counts if startup later fails. Some proxies initialize
-twice per connection. Stagger launches if several clients start together.
-
-On a 503, wait for `Retry-After` before trying another initialize. Keep
-using an established session while it is valid. Check
-[shared MCP capacity](mcp-diagnostics.md#shared-mcp-capacity) for the
-reason for refusals. Use a new operations session within two minutes by
-calling a tool or reading a resource. A ping or a listing alone leaves
-the initial deadline unchanged. If a session expires, establish a new
-one explicitly. Check the outcome of an interrupted write before sending
-it again.
-
 **Agents.** Long work without MCP calls (editing, local builds) must make a
 qualifying call, for example `renew_project_claim` or
 `get_project_status_compact`, at least every 30 minutes. Some renewal tick
@@ -683,6 +666,29 @@ always falls within 10 minutes of the last call, so the lease runs for at least
 claim lapses after at most 45 minutes and another agent may take the project.
 If the MCP transport also stays disconnected for more than 15 minutes, the
 session itself closes; a client then starts a new session and must claim again.
+
+### Sessions on `/mcp/operations` (integration branch)
+
+Sessions share 64 places, with a limit of 32 per account or installation. An
+initialization needs a place and an available attempt in both rate limits. An
+owner starts with eight attempts and recovers one every ten seconds. The whole
+installation starts with sixteen and recovers one every five seconds. An
+attempt that passes the rate check still counts if startup later fails. Some
+proxies initialize twice per connection. Stagger launches if several clients
+start together. None of these limits has an option.
+
+On a 503, wait for `Retry-After` before trying another initialize. Keep
+using an established session while it is valid. Check
+[shared MCP capacity](mcp-diagnostics.md#shared-mcp-capacity) for the
+reason for refusals. Use a new session within two minutes by
+calling a tool or reading a resource. A ping or a listing alone leaves
+the initial deadline unchanged. If a session expires, establish a new
+one explicitly. Check the outcome of an interrupted write before sending
+it again.
+
+The controller renews a session's claim for up to 15 minutes after the last
+qualifying tool call or resource read. See
+[reserve and operate a server](authentication.md#reserve-and-operate-a-server-integration-branch).
 
 ## Security and audit
 

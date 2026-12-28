@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-12-26"
+last_reviewed: "2026-12-27"
 source_of_truth: "shared operations and authorization for the unreleased breaking auth unification, Knowledge task 040062b4"
 status: "active"
 ---
@@ -875,13 +875,15 @@ worker, it can take that worker's queued work and report results for it.
 ### Mounted MCP boundary (D1a-7b)
 
 `createOperationsMcp` handles the exact raw `/mcp/operations` target through
-`operations-path.ts`. The separate loopback MCP listener mounts it before legacy
-routing and authentication. API, unix and worker reserve `/mcp/operations` as
+`operations-path.ts`. The separate loopback MCP listener serves no other
+operation address. `/mcp` and `/mcp/`, with or without a query, answer 410 with
+a JSON-RPC error that names `/mcp/operations`; every other path answers 404.
+Neither refusal authenticates, reads the body or takes a session place. API,
+unix and worker reserve `/mcp/operations` as
 terminal `operation_not_found` for every method. The MCP port likewise refuses
 `/api/operations/...`. The `session_describe` tool returns the current
 authority. The adapter also uses this read internally for protocol metadata.
-The stateful `/mcp` endpoint still owns queued tests. A session on
-`/mcp/operations` owns its claims and cannot extend a legacy session.
+A session on `/mcp/operations` owns its claims.
 Use the same operations session for discovery, reservation and runtime
 control. An acquire receipt starts tracking that session's claim. Replaying
 the receipt leaves the existing renewal timer in place. A qualifying call
@@ -1066,58 +1068,46 @@ visible to the same acceptance table. Unrecognized bearers `unrecognized_credent
 after the shared Origin check, without body, budget, provider or database work.
 Legacy mode is unsupported (`unknown_mode`). Session IDs alone never authenticate.
 
-The legacy MCP endpoint ignores presented credentials in open mode. In
-token mode it accepts installation credentials and retains the deferred
-worker and isolated sandbox paths. It refuses account-issued agent tokens.
-Owner sessions no longer authenticate in any mode. Legacy mode accepts
-its MCP secret and scoped credentials. Better-auth keeps its agent-only
-path. This endpoint requires a session ID after initialize and binds that
-ID to the original authentication key. Operations are request-scoped.
-
-Both surfaces use one legacy Origin function. Neither imposes Host or peer
+The listener and the adapter each check the Origin. Neither imposes Host or peer
 validation, DNS-rebinding checks or a canonical Host requirement; production
 bootstrap binds the MCP listener to 127.0.0.1. The adapter additionally requires
 an absent Origin or the canonical HTTP loopback Origin at the actual socket
-port. The legacy parser accepts a URL with a path, userinfo, query or fragment,
+port. The listener's parser accepts a URL with a path, userinfo, query or fragment,
 an empty Origin, uppercase or normalized host spellings and other URL parser
 normalizations; the adapter requires exact equality with `URL.origin` and
 refuses these noncanonical representations. Both require HTTP and a loopback
 hostname and reject foreign origins or ports. At port 80 the adapter accepts an
-omitted port as effective 80, whereas the legacy parser requires an explicit
+omitted port as effective 80, whereas the listener's parser requires an explicit
 nonempty parsed port (URL normalizes explicit :80 away); the conjunction refuses.
 Duplicate singleton headers are additionally rejected by operations. A duplicate
 Origin is joined by Node and refused first by the shared guard as
 `origin_forbidden` (403); other duplicate transport fields use `invalid_request`
 (400).
-Legacy authentication precedes its Origin check; the new shared Origin check
-precedes credential handling and returns a structured public refusal.
+The listener's Origin check precedes credential handling and returns a
+structured public refusal.
 
-The legacy server has no configured connection or accepted-request limit. Node
+The listener has no configured connection or accepted-request limit. Node
 owns its unchanged defaults: 300000 ms request timeout, 60000 ms headers timeout,
-zero maxRequestsPerSocket (unlimited) and no maxConnections. Legacy logical
-sessions retain their governor (64 globally, 32 per credential by default,
-including initializing/draining sessions), idle/absolute/reconnect deadlines
-and cooperative drain. Both MCP endpoints share a limit of
-64 logical sessions, with up to 32 per account or installation. An
-initialization reservation becomes a counted session on creation. A session
-that loses authority still occupies one slot until its last request settles.
-An independent limit of 32 concurrent requests applies to the operations
-adapter, including unbound calls. This endpoint opens no claims or SSE streams.
-Saturation tests retain 32 pending operations across disconnect and deadline,
-refuse request 33 and still admit the legacy endpoint. Cookie completion reserve
-and pending provider work are inapplicable on MCP; the same conformance suite
-retains their API proofs.
+zero maxRequestsPerSocket (unlimited) and no maxConnections. Sessions share a
+limit of 64, with up to 32 per account or installation. An initialization
+reservation becomes a counted session on creation. A session that loses
+authority still occupies one slot until its last request settles. An
+independent limit of 32 concurrent requests applies to the operations adapter,
+including unbound calls. This endpoint opens no SSE streams. Saturation tests
+retain 32 pending operations across disconnect and deadline and refuse request
+33. Cookie completion reserve and pending provider work are inapplicable on
+MCP; the same conformance suite retains their API proofs.
 
 `stopOperations` fences/aborts synchronously at startup failure, admin-socket
-failure and normal shutdown. `close()` closes the legacy runtime before starting
-Node listener close; legacy failure propagates without closing the listener.
-Repeated calls share one shutdown attempt and result, joining request work, SDK
-disposal and Node completion. Policy close replaces its stopped owner only after
-that owner's drain, independently of legacy cleanup. Legacy failure still reaches
-the caller after both sides settle and clears the policy attempt for retry.
-During policy drain requests receive `listener_capacity`; shutdown prevents
-replacement. SQLite and its lock remain owned until listener cleanup succeeds.
-A never-settling request retains ownership rather than declaring success.
+failure and normal shutdown. `close()` stops admission, closes the Node
+listener and drains the request owner, and reports a failure only after every
+part has settled. Repeated calls share one shutdown attempt and result, joining
+request work, SDK disposal and Node completion. Policy close replaces its
+stopped owner only after that owner's drain. A failed drain reaches the caller
+and clears the policy attempt for retry. During policy drain requests receive
+`listener_capacity`; shutdown prevents replacement. SQLite and its lock remain
+owned until listener cleanup succeeds. A never-settling request retains
+ownership rather than declaring success.
 
 Anonymous callers in open mode can now obtain the operation description and
 `session_describe` tool, including installation authority, mode, listener,
@@ -1127,11 +1117,16 @@ and account modes an unauthenticated or wrongly authenticated caller receives
 only public boundary/protocol refusals, including credential classification,
 mode-specific reasons and pre-authentication Origin/path/method/content-type
 refusals. It receives no successful initialize/list/call payload or project data.
-A valid agent with no roles can describe its own empty authority. The legacy
-secret in legacy mode can still use `/mcp`, but learns only `unknown_mode` on
-the exact operations route. These observations do not authorize live exposure.
+A valid agent with no roles can describe its own empty authority. A caller in
+legacy mode learns only `unknown_mode`. These observations do not authorize live
+exposure.
 
 #### MCP neighbour checklist
+
+The table records the comparison made when D1a-7b mounted the adapter beside
+the `/mcp` endpoint. Slice E removed that endpoint, its session governor and
+the runtime the line references point at, together with the assertions that
+compared the two.
 
 Paths below are relative to `src/server/`; line references identify the legacy
 policy or shared owner. Test names identify executable assertions in
@@ -3383,9 +3378,8 @@ be read at all, the connection of the stream is cut.
 **Accepted timing signals.** Two kinds of change reach every subscriber,
 without a name:
 
-- changes of the whole controller: the server limit, the test queue setting,
-  the start or end of a diagnosed MCP session, and the detachment of a
-  registration that had no project;
+- changes of the whole controller: the server limit, the test queue setting
+  and the detachment of a registration that had no project;
 - more than 128 changed registrations, or more than 128 changed projects,
   within one window of 250 ms. They become one frame with `all`: every
   pending kind of the registrations, or `topology` for the projects.
@@ -4773,7 +4767,7 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   The resolver keeps versions that are never reused for one reference.
 - **Coordination sessions and leases.** [D1c-1](#coordination-authority-d1c-1)
   covers the session store and operations. [D1c-2](auth-phase-p-sessions-plan.md#d1c-2-wire-and-admission-decisions)
-  binds them to the transports and shares admission between MCP endpoints.
+  binds them to the transports and their shared admission.
 - **Resolver adapter for the new kinds.** D3-4a adds `project_claim` and
   `claim` to the SQLite resolver behind an optional claim reader (see
   [Claims and multi-step effects](#claims-and-multi-step-effects)). The

@@ -31,7 +31,6 @@ describe("installed service settings", () => {
     "--backup-dir", "/backups", "--backup-before-migration", "--backup-interval-seconds", "86400",
     "--backup-retain-count", "7", "--backup-retain-days", "14", "--backup-max-bytes", "6442450944",
     "--user-backup-enabled", "--user-backup-target", "one=/one", "--user-backup-target", "two=/two",
-    "--mcp-max-sessions", "48", "--mcp-max-sessions-per-credential", "24",
   ];
   it("inherits every setting during migration and refresh while changing package assets", () => {
     for (const args of [["install"], ["install", "--refresh"]]) {

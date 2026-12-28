@@ -75,11 +75,9 @@ describe("legacy Knowledge retirement (D3-3b)", () => {
     }
   });
 
-  it("deletes the legacy service and the legacy /mcp Knowledge tool registration", () => {
+  it("deletes the legacy service and the tools of the removed /mcp address", () => {
     expect(existsSync(resolve("src/server/modules/knowledge/knowledge-service.ts"))).toBe(false);
-    expect(existsSync(resolve("src/server/transports/mcp/knowledge-tools.ts"))).toBe(false);
-    const runtime = readFileSync(resolve("src/server/transports/mcp/mcp-runtime.ts"), "utf8");
-    expect(runtime).not.toMatch(/registerKnowledgeTools|knowledge-tools/);
+    expect(existsSync(resolve("src/server/transports/mcp"))).toBe(false);
   });
 
   it("deletes the identity administration dispatcher from the identity API and every production source", () => {

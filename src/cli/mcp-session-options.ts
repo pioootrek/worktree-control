@@ -1,50 +1,37 @@
-import { resolveMcpSessionLimits, type McpSessionLimits } from "@/server/modules/mcp-sessions";
+/**
+ * Limits of the MCP session endpoint that no longer exists. A service unit installed while they had
+ * an effect still names them, and a refresh that fails its health check puts that unit back and starts
+ * it with the new binary. So `start` accepts them for good, or such a service would stay down. Nothing
+ * reads their values.
+ */
+export const RETIRED_MCP_SESSION_FLAGS: ReadonlySet<string> = new Set([
+  "--mcp-claim-renewal-idle-minutes",
+  "--mcp-session-idle-minutes",
+  "--mcp-open-session-idle-minutes",
+  "--mcp-reconnect-grace-seconds",
+  "--mcp-drain-seconds",
+  "--mcp-max-sessions",
+  "--mcp-max-sessions-per-credential",
+]);
 
-/** Flag, limit key, milliseconds per unit and the largest accepted value. */
-const flags = {
-  "--mcp-claim-renewal-idle-minutes": { key: "claimRenewalIdleMs", unit: 60_000, max: 1440 },
-  "--mcp-session-idle-minutes": { key: "sessionIdleMs", unit: 60_000, max: 1440 },
-  "--mcp-open-session-idle-minutes": { key: "openSessionIdleMs", unit: 60_000, max: 1440 },
-  "--mcp-reconnect-grace-seconds": { key: "reconnectGraceMs", unit: 1000, max: 3600 },
-  "--mcp-drain-seconds": { key: "drainMs", unit: 1000, max: 600 },
-  "--mcp-max-sessions": { key: "maxSessions", unit: 1, max: 1024 },
-  "--mcp-max-sessions-per-credential": { key: "maxSessionsPerCredential", unit: 1, max: 1024 },
-} as const satisfies Record<string, { key: keyof McpSessionLimits; unit: number; max: number }>;
+/** The value of an option as the service grammar reads it: present, not blank, not another option. */
+export function isCompleteOptionValue(value: string | undefined): value is string {
+  return Boolean(value?.trim()) && !value!.startsWith("-") && !/[\0\r\n]/.test(value!);
+}
 
-type Flag = keyof typeof flags;
-export const MCP_SESSION_VALUE_FLAGS = Object.keys(flags);
-
-/** Explicit MCP session options in their CLI units; omitted values use the controller defaults. */
-export type McpSessionOptions = Partial<Record<Flag, number>>;
-
-export function parseMcpSessionOptions(args: string[], allowed = true): McpSessionOptions {
-  const options: McpSessionOptions = {};
+/**
+ * The retired options `start` was given, each named once, for its warning. An option without a value
+ * is still refused: the argument after it would otherwise be taken for a setting of its own.
+ */
+export function retiredMcpSessionFlags(args: readonly string[], allowed = true): string[] {
+  const found = new Set<string>();
   for (let index = 0; index < args.length; index += 1) {
     const flag = args[index]!;
-    if (!(flag in flags)) continue;
-    if (!allowed) throw new Error("MCP session options apply only to start or service install.");
-    if (flag in options) throw new Error(`Duplicate MCP session option: ${flag}.`);
-    const value = args[index + 1];
-    const { max } = flags[flag as Flag];
-    if (!value || !/^[0-9]+$/.test(value) || Number(value) < 1 || Number(value) > max) {
-      throw new Error(`${flag} requires an integer from 1 to ${max}.`);
-    }
-    options[flag as Flag] = Number(value);
+    if (!RETIRED_MCP_SESSION_FLAGS.has(flag)) continue;
+    if (!allowed) throw new Error(`${flag} no longer has any effect and is accepted only by start.`);
+    if (!isCompleteOptionValue(args[index + 1])) throw new Error(`${flag} requires one value.`);
+    found.add(flag);
     index += 1;
   }
-  mcpSessionLimits(options);
-  return options;
-}
-
-/** Validated limit overrides for the MCP listener. */
-export function mcpSessionLimits(options: McpSessionOptions): Partial<McpSessionLimits> {
-  const limits: Partial<McpSessionLimits> = {};
-  for (const [flag, value] of Object.entries(options) as Array<[Flag, number]>) limits[flags[flag].key] = value * flags[flag].unit;
-  resolveMcpSessionLimits(limits);
-  return limits;
-}
-
-/** Service start arguments for explicitly configured values only, so default changes still apply. */
-export function mcpSessionArguments(options: McpSessionOptions): string[] {
-  return (Object.keys(flags) as Flag[]).flatMap(flag => options[flag] === undefined ? [] : [flag, String(options[flag])]);
+  return [...found];
 }

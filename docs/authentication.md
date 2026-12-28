@@ -1,6 +1,6 @@
 ---
 audience: "people running Worktree Control and choosing how callers authenticate"
-last_reviewed: "2026-12-24"
+last_reviewed: "2026-12-27"
 source_of_truth: "authentication modes, identities, optional account mode and protected recovery for the 0.2.0 release candidate"
 status: "active"
 ---
@@ -28,6 +28,8 @@ membership commands no longer apply on the integration branch. See the
 For browser and CLI changes, see
 [project and identity reads](#replace-old-browser-and-cli-reads-integration-branch)
 and [Knowledge content](#use-knowledge-content-integration-branch).
+If an MCP client is configured with `/mcp`, start with
+[Move MCP clients from `/mcp`](#move-mcp-clients-from-mcp-integration-branch).
 
 ## Describe local authority (integration branch)
 
@@ -246,14 +248,14 @@ deadline to one hour from now, up to eight hours from initialization.
 After expiry, initialize again. If a write lost its reply, check the
 outcome before deciding whether to submit another write.
 
-The two MCP endpoints share 64 places, with up to 32 per account in
+MCP sessions share 64 places, with up to 32 per account in
 account mode. In token and open modes, all callers share one installation
 allowance of 32. Initialization also has a burst limit of eight per owner
 and sixteen overall. The controller restores one attempt every ten seconds
 per owner and one every five seconds overall. Follow `Retry-After` on
 refusal. A closed or revoked session can still occupy a place while its
-last request finishes. The [diagnostic list](mcp-diagnostics.md) covers
-only the older endpoint.
+last request finishes. [MCP diagnostics](mcp-diagnostics.md#shared-mcp-capacity)
+show how many places are taken.
 
 The following raw requests demonstrate that listing tools and describing
 authority also work without presenting the handle. They discard the
@@ -520,13 +522,12 @@ whose answer was lost.
 
 ### Project resources on MCP (integration branch)
 
-Point the MCP client at `/mcp/operations` for identity and project reads. The
-old `/mcp` catalogue no longer includes `get_identity`, `list_projects`,
-`get_project_status`, `get_project_status_compact` or `list_worktrees`. Use
-`session_describe` for authority and `project_list` for discovery. Both
-status tools become `project_status`, with `compact: true` for the shorter
-view. Use `project_worktrees` for worktree discovery. The three project
-resource addresses also moved to the operations endpoint.
+Point the MCP client at `/mcp/operations` for identity and project reads.
+Use `session_describe` for authority and `project_list` for discovery. They
+replace `get_identity` and `list_projects`. `get_project_status` and
+`get_project_status_compact` become `project_status`, with `compact: true`
+for the shorter view. `project_worktrees` replaces `list_worktrees`. The
+three project resources are served on the same endpoint.
 
 **Scoped agents in token mode lose project discovery.** In this mode
 `/mcp/operations` accepts only the installation token. It rejects a scoped
@@ -554,10 +555,8 @@ cursor from `project_list` back to that tool. The resource URI takes no
 query parameters. A registration with a null project ID has no individual
 resource URI.
 
-Test runs, capacity and the test queue still use the original `/mcp`
-session. Its `projectId` argument for a managed server takes the
-**registration ID**. For a registration without a parent, full authority can
-use `test_preset_list` on the operations endpoint to identify worktree paths.
+For a registration without a parent, full authority can use
+`test_preset_list` to identify worktree paths.
 
 ### Reserve and operate a server (integration branch)
 
@@ -817,7 +816,7 @@ A change to a registration beyond the first page also changes the cursor,
 even when the first page looks identical.
 
 To wait for a test run, use [`test_run_wait`](#run-tests-integration-branch).
-The old `wait_for_status_change` tool is gone from `/mcp`.
+The released `wait_for_status_change` tool has no counterpart of that name.
 
 ### Run tests (integration branch)
 
@@ -957,9 +956,6 @@ printf '%s' '{"enabled":true,"limit":2}' |
 | `/api/projects/<id>/storage/…` and `/api/projects/<id>/godot-web…` | `storage.refresh`, `storage.cache_delete`, `godot_web.*` |
 | `worktree-control mcp diagnostics` | `system diagnostics.mcp` |
 | `worktree-control project godot-web` and `project rebuild-web` | `system godot_web.configure` and `system godot_web.rebuild` |
-
-An installation connected to `/mcp` finds no tools there any more. Connect it
-to `/mcp/operations`.
 
 ### Replace old browser and CLI reads (integration branch)
 
@@ -1137,7 +1133,8 @@ For files and capacity, use the same entry points with `attachments`,
 `create_attachment`. For example, to check capacity from the CLI, run
 `worktree-control knowledge attachment_policy --json '{"projectId":"example"}'`.
 
-Move content and attachment clients off `/api/knowledge` and the old `/mcp` catalogue.
+Move content and attachment clients off `/api/knowledge` and
+[the `/mcp` address](#move-mcp-clients-from-mcp-integration-branch).
 Reconcile any write whose result you lost before switching. The new
 operations cannot replay a write from the old idempotency table. Pass
 an optional key as the HTTP `Idempotency-Key` header, the MCP
@@ -1278,21 +1275,10 @@ command uses the same operation as `knowledge threads create`.
 
 ### Set up the first account
 
-On a fresh integration installation, configure the provider and its HTTPS
-origin before creating any accounts. Follow the [provider configuration
-instructions](#turn-on-account-mode) for the private input and the matching
-`--public-url`. Skip the release candidate's owner bootstrap and enrollment
-steps. The integration build checks the configured provider, its storage and
-its ability to serve production accounts even when the account list is empty.
-
-1. As the local operator, run `worktree-control auth mode set better-auth`
-   and restart the controller with the configured HTTPS origin. Check that
-   `worktree-control auth status` reports `activeMode: better-auth`.
-2. Run `worktree-control account create human` and save the returned
-   `account.accountId`.
-3. [Enroll the human](#enroll-or-recover-a-human-account-integration-branch)
-   with `worktree-control account enroll ID --input-file /private/enroll.json`.
-   Sign in at the configured origin.
+[Turn on account mode](#turn-on-account-mode) takes a fresh integration
+installation from the provider build to a signed-in administrator. The
+integration build checks the configured provider, its storage and its ability
+to serve production accounts even when the account list is empty.
 
 Enrollment enables sign-in. A fresh installation has **no administrator**.
 The local operator can [appoint the first administrator](#manage-roles-integration-branch)
@@ -1475,10 +1461,9 @@ agent's roles unchanged.
 
 **Before switching modes**, revoke any token you want to retire.
 An account token works only in `better-auth`. Restarting in `token` mode
-blocks it on the older HTTP and MCP endpoints too. Switching modes does
+blocks it on MCP and the older HTTP endpoints too. Switching modes does
 not revoke the credential. If you return to `better-auth`, an unexpired,
-unrevoked token can work again. The isolated `sandbox` command creates a
-separate temporary credential for use inside its own installation.
+unrevoked token can work again.
 
 Use the agent's account ID from `account get`. Choose a private terminal
 where stdout is neither logged nor recorded.
@@ -1680,6 +1665,77 @@ Creating a human or holding the controller lock does not supply that proof.
 needs an owner session: the operator that holds the lock of the stopped
 controller runs it.
 
+## Move MCP clients from `/mcp` (integration branch)
+
+Released versions serve MCP at `/mcp`. The integration build serves it only
+at `/mcp/operations`, on the same host and port. Change the address in every
+client before or right after the
+[upgrade](#upgrade-an-installation-from-020).
+
+### What an old client sees
+
+Every request to `/mcp` or `/mcp/`, with or without a query string, gets
+`410 Gone` and this JSON-RPC error:
+
+```json
+{"jsonrpc":"2.0","error":{"code":-32000,"message":"The MCP address /mcp was removed. Add /operations to its end: /mcp/operations on the same host and port."},"id":null}
+```
+
+The method and the credential make no difference, because the controller
+answers before authentication. Other unknown paths get `404`.
+
+Many clients show only "410 Gone". The controller therefore counts these
+requests and writes `mcp.removed_address_requested` to its log, at most once
+in ten minutes. The log line holds the count and nothing from the request.
+The **System** view shows a warning with the same count, and
+[`diagnostics.mcp`](mcp-diagnostics.md#integration-branch) returns it as
+`removedAddressRequests`. The count starts again when the controller restarts.
+
+### Change the client
+
+Set the address to `http://127.0.0.1:47832/mcp/operations`, or use your own
+`--mcp-port`. `worktree-control config mcp` prints the address and the header
+for the current mode. The credential depends on the mode.
+
+| Mode | What the client sends |
+| --- | --- |
+| `token` | The installation token. A scoped `wts_` agent token is refused with `credential_not_accepted_here`. |
+| `better-auth` | The agent's own [account token](#manage-agent-tokens-integration-branch). Grant the agent a [project role](#manage-roles-integration-branch). |
+| `open` | Nothing. Remove the `Authorization` header, or the request is refused with `credential_in_open_mode`. |
+| `legacy` | No MCP endpoint serves this mode. Select another mode with `auth mode set`, after `auth token generate` for `token`, and restart. |
+
+The [explicit upgrade](#the-explicit-upgrade-unreleased-integration-build)
+revokes earlier agent tokens and releases claims. In `better-auth`, issue new
+agent tokens and claim again.
+
+Tool names differ on the new address. See the replacements for
+[project reads](#project-resources-on-mcp-integration-branch),
+[claims and server control](#reserve-and-operate-a-server-integration-branch),
+[test runs](#run-tests-integration-branch) and
+[storage, capacity and logs](#storage-capacity-logs-and-godot-web-integration-branch).
+
+The controller no longer creates, reads or prints the `mcp-token` file. An
+existing file stays in the data directory and opens nothing.
+
+### Installed services and old MCP options
+
+Releases from `0.1.1` accept seven session options:
+`--mcp-claim-renewal-idle-minutes`, `--mcp-session-idle-minutes`,
+`--mcp-open-session-idle-minutes`, `--mcp-reconnect-grace-seconds`,
+`--mcp-drain-seconds`, `--mcp-max-sessions` and
+`--mcp-max-sessions-per-credential`. On the integration build they have no
+effect.
+
+- `start` still accepts them, each with a value, and prints a warning that
+  names them. A service definition that carries them keeps starting.
+- `service install` refuses any of them typed on the command line. It drops
+  the ones it finds in the installed definition and lists each as a changed
+  setting. Preview with `--print`. An installed definition changes only with
+  `service install --refresh`. Migrating a legacy `worktree-switcher` service
+  also needs `--yes`.
+
+A [test sandbox](test-sandbox.md) suite also has to follow the new descriptor.
+
 ## What this release provides
 
 Implemented in `0.2.0`:
@@ -1716,11 +1772,11 @@ MCP and the online CLI.
 | `better-auth` | Explicit protected CLI selection after provider setup | Individual human sessions and individual agent credentials; operations without an account-mode route are denied |
 | `legacy` | Installations created before modes existed | Browser pairing token, MCP `mcp-token`, owner sessions for Knowledge |
 
-Scoped agent tokens from `identity` commands work in `legacy`, `token` and
-`better-auth` modes. Owner sessions work in `legacy` and `token` modes; in
-account mode they authorize only protected local administration over the
-private socket. `legacy` is upgrade compatibility only and cannot be selected
-again.
+In `0.2.0`, scoped agent tokens from `identity` commands work in `legacy`,
+`token` and `better-auth` modes. Owner sessions work in `legacy` and `token`
+modes; in account mode they authorize only protected local administration over
+the private socket. `legacy` is upgrade compatibility only and cannot be
+selected again. On the integration branch, `legacy` mode has no MCP endpoint.
 
 ### How a mode is selected
 
@@ -1811,7 +1867,7 @@ Run it in a terminal, save the token, then repeat the command.
   the dashboard without a secret.
 - **CLI against a running controller:** export `WORKTREE_CONTROL_TOKEN`.
   Offline `project` and `auth` commands need no token.
-- **Knowledge and identity administration:** `identity`, `knowledge` and
+- **Knowledge and identity administration (`0.2.0`):** `identity`, `knowledge` and
   `backup` project commands accept `WORKTREE_CONTROL_TOKEN` when no owner or
   knowledge token is set. The installation token retains compatibility administration authority.
   New runtime delegation/credential commands require a real owner session.
@@ -1878,14 +1934,15 @@ credential, and scoped agent tokens keep their grants.
    `worktree-control auth token generate`. Token mode cannot be selected
    without it.
 3. Select the next-start mode: `worktree-control auth mode set token`.
-   Pairing and `mcp-token` keep working in the running legacy boot.
+   Pairing keeps working in the running legacy boot, and so does `mcp-token`
+   in released versions.
 4. Restart explicitly with `worktree-control service restart`. The new boot
    applies token mode and stops accepting pairing and `mcp-token`. Sign in to
    the dashboard with the token in each browser.
 5. Replace the bearer token in installation MCP clients with the installation
    token. In the 0.2.0 release candidate, agents keep their scoped `wts_`
-   tokens. For the integration branch, see the
-   [limits on agent discovery](#project-resources-on-mcp-integration-branch).
+   tokens. For the integration branch, see
+   [Move MCP clients from `/mcp`](#move-mcp-clients-from-mcp-integration-branch).
 6. Export `WORKTREE_CONTROL_TOKEN` where you run online CLI commands.
 
 If a client still fails, run `auth status` to confirm the mode and the token
@@ -1910,8 +1967,9 @@ apply after the upgrade:
   be cancelled by selecting another supported mode; `legacy` is never selectable.
 - **Knowledge exports.** History entries can record the `installation_token`
   and `none` authentication methods. Older versions reject such exports.
-- **Owner bootstrap over HTTP** (`/api/identity/bootstrap`) works only in
-  `legacy` mode. The offline `identity bootstrap-owner` command is unchanged.
+- **Owner bootstrap in `0.2.0`.** `/api/identity/bootstrap` works only in
+  `legacy` mode, and the offline `identity bootstrap-owner` command works as
+  before. The integration build has neither.
 
 New installations differ from earlier releases:
 
@@ -1969,6 +2027,9 @@ An [operator ID collision](#operator-id-collisions) or an
 [unreadable owner identity](#unsupported-account-ids) requires intervention
 before the controller can establish or resume the fence.
 
+To move a `0.2.0` user service, follow
+[Upgrade an installation from 0.2.0](#upgrade-an-installation-from-020).
+
 An ordinary start can [finish confirmation after a crash](#after-an-unclean-stop-or-a-storage-failure)
 before admitting a current installation. Until then, `upgrade inspect` reports
 `fenced` with `nextStep: "start the controller"`. In this case restart normally
@@ -1981,6 +2042,143 @@ validation, never treated as needing the upgrade. A database an earlier
 integration build completed at schema 50 through 62 is upgrade needed, but
 `upgrade inspect` and `upgrade apply` refuse it as `upgrade_intermediate_schema`
 before any plan or backup: such a database is disposable.
+
+### Upgrade an installation from 0.2.0
+
+This is the whole path from a `0.2.0` user service (schema 49) to the
+integration build (schema 63). The build is unreleased and schema steps 50 to
+63 may still change. Use disposable test data in isolated directories, and
+treat the upgraded database as disposable.
+
+Run the commands as the installation's OS user. If you use custom directories,
+add the same `--data-dir` and `--state-dir` to the `backup`, `auth`, `upgrade`,
+`service status`, `account`, `role`, `admin-role`, `projects` and `config mcp`
+commands. `service install` reads them from the installed definition.
+
+The upgrade stops the managed servers and tests, revokes every agent token and
+moves the MCP endpoint. Plan the change with the people whose agents connect.
+
+1. **Build the package** in a checkout of the integration branch:
+
+   ```bash
+   pnpm install --frozen-lockfile
+   pnpm build
+   pnpm package:trial
+   ```
+
+   The tarball is `dist/package-trial/worktree-control-0.2.0.tgz`. That
+   directory must be empty before the last command. The integration build
+   reports version `0.2.0`, like the release, so `--version` cannot tell them
+   apart.
+
+2. **Let the agents finish** on `0.2.0` and stop them. The upgrade releases
+   every claim that is still active, also an expired one. In `legacy` mode,
+   [move to token mode](#move-a-legacy-installation-to-token-mode) now.
+
+3. **Stop the service and back up** with `0.2.0`. Stop a foreground controller
+   with `Ctrl-C` instead. The parent of the new backup directory must be private
+   (mode `0700`) or not exist yet.
+
+   ```bash
+   worktree-control service stop
+   worktree-control service status
+   umask 077
+   worktree-control backup create "$HOME/worktree-control-backups/0.2.0-before-upgrade"
+   ```
+
+   The status must show the service as inactive.
+
+4. **Replace the package** in the prefix that holds `0.2.0`. Do not start it.
+
+   ```bash
+   npm install --global --prefix "$HOME/.local/worktree-control" \
+     ./dist/package-trial/worktree-control-0.2.0.tgz
+   ```
+
+5. **Inspect the upgrade.**
+
+   ```bash
+   worktree-control upgrade inspect
+   ```
+
+   It must report `state: "upgrade_needed"`. Read `planHash`,
+   [`review.accounts`](#owner-accounts-at-upgrade) and
+   `review.authority.reservations`, which counts the claims that the upgrade
+   will release.
+
+6. **Apply the plan** that you read:
+
+   ```bash
+   worktree-control upgrade apply --expect PLAN_HASH \
+     --backup-dir "$HOME/worktree-control-backups/upgrade"
+   ```
+
+   It reports `state: "current"` and `schemaVersion: 63`, after writing its own
+   `pre-upgrade-v49-<UUID>` backup into that directory.
+
+7. **Account mode only: replace the provider.** The `0.2.0` provider cannot
+   enroll or recover accounts in this build. Run step 1 of
+   [Turn on account mode](#turn-on-account-mode), then
+   [configure the new module](#protected-provider-maintenance) with the same
+   origin and `"signingSecret":{"kind":"preserve"}`.
+
+8. **Refresh the service definition**, which also starts the service:
+
+   ```bash
+   worktree-control service install --print
+   worktree-control service install --refresh
+   ```
+
+   The preview lists each
+   [retired MCP option](#installed-services-and-old-mcp-options) that the
+   refresh removes. For a foreground controller, skip both commands and run
+   `worktree-control start` with your usual options.
+
+9. **Check.**
+
+   ```bash
+   worktree-control service status
+   worktree-control auth status
+   worktree-control projects list
+   worktree-control config mcp
+   ```
+
+   The service is active, the mode is the one you had, your projects are
+   listed and the MCP address ends in `/mcp/operations`.
+
+10. **Move the MCP clients.** Change each address to `/mcp/operations` and give
+    each client the [credential for the mode](#change-the-client). The upgrade
+    keeps the installation token. It revokes the agent tokens, so in
+    `better-auth` issue new ones and grant roles, as in step 9 of
+    [Turn on account mode](#turn-on-account-mode). `token` mode accepts no
+    agent token, only the installation token.
+
+Sign in to the dashboard again and claim again where you need to. Remote
+verification brokers and workers must be upgraded together. See
+[worker registration](remote-verification-plan.md#upgrade-an-existing-worker-integration-branch).
+
+#### If apply fails
+
+After `upgrade_outcome_uncertain`, the database is fenced and no ordinary start
+works. `details` name the refusal that stopped the upgrade, when there was one.
+With the service still stopped, resume the fence with your mode (`token`,
+`open` or `better-auth`), then inspect and apply again. Skip the apply if the
+inspection reports `state: "current"`.
+
+```bash
+worktree-control auth fence inspect
+worktree-control auth fence resume --expect PREFLIGHT --mode token
+worktree-control upgrade inspect
+worktree-control upgrade apply --expect PLAN_HASH --backup-dir "$HOME/worktree-control-backups/upgrade"
+```
+
+Resume [revokes every credential and grant](#protected-operator-workflow),
+releases the claims and removes the installation token. In `token` mode, run
+`worktree-control auth token generate` after the apply and give the new token
+to the clients. Continue at step 7. In `better-auth`, resume also removes
+passwords and second factors, so after that step
+[restore each person's sign-in and grant roles again](#after-an-unclean-stop-or-a-storage-failure).
+For any other error, follow its `nextStep`.
 
 ### Owner accounts at upgrade
 
@@ -2081,8 +2279,8 @@ checkpoint.
 ### Ordinary admission
 
 Every ordinary opening (the controller, the service and `service install`, and
-the offline `auth`, `auth provider`, `identity`, `knowledge`, `project`,
-`doctor`, `config mcp`, `remote-verification` and project export and import
+the offline `auth`, `auth provider`, `knowledge`,
+`doctor`, `config mcp`, `remote-verification` and `transfer`
 commands) checks admission before ordinary database writes. A fence refusal
 takes precedence over `upgrade_required`. With a restore handoff pending,
 `service install` does not open the database, so it proceeds, issues no token
@@ -2228,6 +2426,11 @@ through a shared operation.
   together is outside the [fence's protection](#external-security-fence-and-protected-resume-p3b).
 
 ## Owner and agent identities
+
+This section, down to [Account mode](#account-mode-better-auth), describes the
+`0.2.0` release candidate. The integration build removed its `identity`
+commands. There, use [role administration](#manage-roles-integration-branch)
+and [agent tokens](#manage-agent-tokens-integration-branch).
 
 Agent credentials work in `legacy`, `token` and `better-auth` modes. The owner
 session administers them; in account mode it is accepted only by protected
@@ -2668,11 +2871,11 @@ On the integration branch, accounts use the same
 
 | Requirement | How it is checked |
 | --- | --- |
-| Community `0.2.0` with a current security fence | Startup and `auth fence inspect` (`security_fence_current`) |
-| The optional provider, installed from its verified artifact | `auth provider configure` validates the module; startup loads it and checks its contract, storage revision, implementation and Better Auth version |
+| A current security fence | Startup and `auth fence inspect` (`security_fence_current`) |
+| The optional provider. On `0.2.0`, the verified release artifact; on the integration branch, a build from the same checkout as the controller | `auth provider configure` validates the module; startup loads it and checks its contract, storage revision, implementation and Better Auth version |
 | A canonical HTTPS origin served by a reverse proxy | Start with `--host 127.0.0.1 --public-url https://…`; the origin must equal the provider configuration. See [Protect the controller with HTTPS](controller-https.md) |
-| One active owner principal, enrolled with the provider | `auth provider status --principal-id <owner-id>` and `auth mode set better-auth` |
-| A protected owner session for agent administration | `identity bootstrap-owner` (fresh install) or the owner session you already use |
+| `0.2.0` only: one active owner principal, enrolled with the provider | `auth provider status --principal-id <owner-id>` and `auth mode set better-auth` |
+| `0.2.0` only: a protected owner session for agent administration | `identity bootstrap-owner` (fresh install) or the owner session you already use |
 
 The provider supported by `0.2.0` reports provider contract `5`, storage
 revision `3`, implementation `0.0.0-proof.5`, Better Auth `1.7.14` and local
@@ -2680,6 +2883,12 @@ factor reset `v1`. The controller checks the loaded module, not its package
 name.
 
 ### The optional provider artifact
+
+This section describes the `0.2.0` release artifact. Do not use it with the
+integration build. The controller loads it and switches to account mode, but
+`account enroll` and `account recover` answer `provider_unavailable`. Build the
+provider from your checkout instead, as in step 1 of
+[Turn on account mode](#turn-on-account-mode).
 
 The provider is a separate MIT-licensed artifact with bundled third-party
 notices. It is never an npm dependency of `worktree-control` and is not
@@ -2750,6 +2959,141 @@ as the operator.
 
 ### Turn on account mode
 
+These steps are for the unreleased integration build. Use disposable test data
+in isolated directories. On the `0.2.0` release candidate, follow
+[Turn on account mode on 0.2.0](#turn-on-account-mode-on-020). If the database
+comes from a released version, first finish
+[the explicit upgrade](#the-explicit-upgrade-unreleased-integration-build).
+
+Run the steps as the installation's OS user. Keep the controller stopped until
+step 7. If you use custom directories, pass the same `--data-dir` and
+`--state-dir` to every command. Passwords and signing material enter only
+through a private file or a pipe, never arguments, environment variables, chat,
+Git or Knowledge.
+
+1. **Build and install the provider.** Run these commands in the checkout that
+   the controller was built from, after `pnpm install --frozen-lockfile`. The
+   last command needs registry access. The install directory is an example. Use
+   a new private path outside Git working trees.
+
+   ```bash
+   pnpm build:auth-provider
+   umask 077
+   PROVIDER_DIR="$HOME/.local/lib/worktree-control-provider-integration"
+   mkdir -p "$(dirname "$PROVIDER_DIR")"
+   mkdir "$PROVIDER_DIR"
+   tar -xzf dist/private-auth-provider/worktree-control-auth-provider-better-auth-proof-0.0.0.tgz \
+     -C "$PROVIDER_DIR" --strip-components=1 --no-same-owner
+   npm ci --prefix "$PROVIDER_DIR" --omit=dev --ignore-scripts
+   ```
+
+2. **Stop the controller and check the fence.**
+
+   ```bash
+   worktree-control service stop
+   worktree-control auth fence inspect
+   ```
+
+   Stop a foreground controller with `Ctrl-C`, and skip `service stop` if no
+   service is installed. The inspection must report `security_fence_current`.
+   A new installation that no command has opened yet reports
+   `security_fence_pending`. Run `worktree-control auth status`, then inspect
+   again.
+3. **Back up.** Check that the printed `state` is `succeeded`. The parent of
+   the new directory must be private (mode `0700`) or not exist yet.
+
+   ```bash
+   umask 077
+   worktree-control backup create "$HOME/worktree-control-backups/before-accounts"
+   ```
+
+4. **Configure the provider.** Write a private JSON file (mode `0600`, outside
+   any Git working tree):
+
+   ```json
+   {"module":"/home/me/.local/lib/worktree-control-provider-integration/dist/index.js","origin":"https://controller.example","signingSecret":{"kind":"generate"}}
+   ```
+
+   ```bash
+   worktree-control auth provider configure --input-file /private/provider.json
+   ```
+
+   The origin is the HTTPS address users open. `generate` creates the signing
+   secret once. See [Protected provider maintenance](#protected-provider-maintenance)
+   for later changes and for backing up `authentication-provider.json`.
+5. **Select the mode.** The account commands work only in this mode.
+
+   ```bash
+   worktree-control auth mode set better-auth
+   ```
+
+6. **Create and enroll the first person.** After an upgrade, run
+   `worktree-control account list` first. A former owner is already a human
+   account, so do not create a second one for that person.
+
+   ```bash
+   worktree-control account create human
+   ```
+
+   Save the returned `account.accountId`. Write
+   `{"email":"…","name":"…","password":"…"}` to a private file (password 12 to
+   256 characters) in a directory only you can access, then enroll and delete
+   the file:
+
+   ```bash
+   worktree-control account enroll HUMAN_ID --input-file /private/enroll.json
+   ```
+
+7. **Start with the HTTPS origin.** Set up the reverse proxy as in
+   [Protect the controller with HTTPS](controller-https.md), then install and
+   start the user service, or refresh the installed one:
+
+   ```bash
+   worktree-control service install --refresh --host 127.0.0.1 --public-url https://controller.example
+   worktree-control auth status
+   ```
+
+   `auth status` must report `activeMode: better-auth`. For a foreground
+   controller, run
+   `worktree-control start --host 127.0.0.1 --public-url https://controller.example`
+   and leave it running. Without a matching `--public-url`, startup refuses with
+   `Account authentication requires a canonical HTTPS --public-url.`
+8. **Appoint the administrator.** A fresh installation has none. Check that the
+   account is active and enrolled, and copy `account.adminRevision` into `REV`:
+
+   ```bash
+   worktree-control account get HUMAN_ID
+   worktree-control admin-role grant HUMAN_ID --expected-revision REV
+   ```
+
+   Sign in at the HTTPS origin.
+9. **Connect the agents.** Nothing is granted by default, and the installation
+   token stops working. `projects list` shows the project IDs. Create a
+   project with `projects create --name NAME` if there is none. For each agent,
+   copy the top-level `revision` of `role list` into `REV`:
+
+   ```bash
+   worktree-control projects list
+   worktree-control account create agent
+   worktree-control role list PROJECT_ID
+   worktree-control role grant PROJECT_ID AGENT_ID operator --expected-revision REV
+   worktree-control account token-issue AGENT_ID --label "Build agent"
+   worktree-control config mcp
+   ```
+
+   `token-issue` prints the token once. Read
+   [Manage agent tokens](#manage-agent-tokens-integration-branch) before you
+   run it where output is recorded. Put the token in the agent's secret store,
+   in place of the placeholder that `config mcp` prints. Give other people
+   [project roles](#manage-roles-integration-branch) the same way.
+10. **Verify.** Each person can sign in and sees their projects. Each agent
+    connects at `/mcp/operations`. An installation token gets `401`.
+
+A failed start leaves the selection in place. Fix the reported requirement, or
+choose another mode explicitly (see [Leave account mode](#leave-account-mode)).
+
+#### Turn on account mode on 0.2.0
+
 Run these steps as the installation's OS user, with the controller stopped, on
 the same data and state directories the controller uses. Pass the same
 `--data-dir` and `--state-dir` to every command if you use custom paths.
@@ -2758,8 +3102,7 @@ never arguments, environment variables, chat, Git or Knowledge.
 
 1. **Stop the controller and back it up.** `worktree-control service stop` (or
    stop the foreground process), then
-   `worktree-control backup create <new-private-directory>`. On the integration
-   branch check that the printed `state` is `succeeded`.
+   `worktree-control backup create <new-private-directory>`.
 2. **Check the fence.** `worktree-control auth fence inspect` must report
    `security_fence_current`. A new installation that no command has opened yet
    reports `security_fence_pending`; run `worktree-control auth status`, then
@@ -2770,7 +3113,8 @@ never arguments, environment variables, chat, Git or Knowledge.
    installation without an owner, run `worktree-control identity bootstrap-owner`
    and save the printed owner session privately. Never create a second owner on
    an existing installation.
-4. **Install the provider** as shown above.
+4. **Install the provider** as shown in
+   [the optional provider artifact](#the-optional-provider-artifact).
 5. **Configure the provider.** Write a private JSON file (mode `0600`, outside
    any Git working tree), then:
 
@@ -2854,8 +3198,8 @@ credential, session, role and delegation revocation remain immediate. Converted
 operations retain their existing admission, wait, dispatch and delivery checks.
 Selecting the next boot's mode never changes the running boot's authority.
 
-`identity` commands on an active RBAC controller use its private admin socket and
-require a current owner credential. They invoke the same identity application
+In `0.2.0`, `identity` commands on an active RBAC controller use its private
+admin socket and require a current owner credential. They invoke the same identity application
 operations as offline administration. No second database connection is opened.
 This supports explicit issue/rotate/revoke without a restart or a public owner
 bootstrap route. `identity recover-owner` remains a stopped-controller operation.
@@ -2863,11 +3207,18 @@ Provider password/factor recovery uses the existing protected provider commands.
 
 ### Protected provider maintenance
 
-The protected local commands are:
+The integration build has two protected local commands:
 
 ```text
 auth provider status [--principal-id ID]
 auth provider configure --input-stdin
+```
+
+It manages people with the `account` commands. See
+[Retire owner sessions](#retire-owner-sessions-integration-branch). `0.2.0` has
+these two and also:
+
+```text
 auth provider owner create
 auth provider human create
 auth provider human list [--limit 1..20] [--after ID]
@@ -2927,7 +3278,7 @@ exports do not include it. A restored database is refused by the
 [security fence](#external-security-fence-and-protected-resume-p3b) until a
 protected resume removes restored passwords and sessions.
 
-`owner create` writes one stable active owner and ID-only transactional audit,
+In `0.2.0`, `owner create` writes one stable active owner and ID-only transactional audit,
 with no credential, token, role or grant. Any existing owner, including revoked,
 prevents creation. Status reports none/single/ambiguous; existing installations
 choose an active ID explicitly. Enrollment input is exactly `{email,name,password}`;
@@ -2947,7 +3298,7 @@ It preserves principal/provider IDs, authorization grants/bindings and tombstone
 principals/mappings are not reactivated. Session revocation is immediate despite
 a pending next-start mode selection.
 
-Online commands use the existing owner-only Unix socket and store. Configure,
+Online commands use the existing owner-only Unix socket and store. In `0.2.0`, configure,
 status, principal creation, human lists/disable and membership commands do not
 import provider code. The first explicit enroll or
 recover loads one retained runtime; concurrent commands share initialization.
@@ -2975,6 +3326,11 @@ account administration are not provided.
 
 
 ### Ordinary humans and Knowledge memberships (A3-I24)
+
+This section describes the `0.2.0` release candidate. On the integration
+branch, these commands are removed. Use
+[account administration](#manage-accounts-integration-branch) and
+[role administration](#manage-roles-integration-branch).
 
 The protected operator can create an ordinary `human`, enroll it separately with
 `{email,name,password}`, and assign reader/operator access to a typed Knowledge
@@ -3405,8 +3761,7 @@ the detailed test boundaries.
 and refuses every request until it can:
 
 - HTTP and MCP answer `503` with `database_unavailable`, and with
-  `Retry-After: 1` when repeating the request is safe. A call inside an open
-  session of the older `/mcp` endpoint gets an MCP error with the same reason. A
+  `Retry-After: 1` when repeating the request is safe. A
   valid credential is never called invalid because of it, so do not replace
   tokens; sessions stay.
 - The dashboard still opens. It says that the controller cannot use its data now
@@ -3502,7 +3857,7 @@ accounts, principals, history and audit, but it removes authority:
 - running test runs are marked interrupted.
 
 On this unreleased integration build, resume is not the last step. After it,
-the start and every offline `auth`, `auth provider` and `identity` command are
+the start and every offline `auth` and `auth provider` command are
 refused with `upgrade_required` until the explicit upgrade has run. The order
 is: resume, `upgrade inspect`, `upgrade apply`, then credentials and grants,
 as in

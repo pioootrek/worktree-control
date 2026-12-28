@@ -5,7 +5,7 @@ import type { AuthenticationMode } from "../../shared/contracts/operations";
 /**
  * Bootstrap helpers of the coordination runtime (D1c-2): the unix operator's
  * binding header value, the initialize decision of a budget ticket as a
- * refusal, and the two revocation callbacks the shared coordination budget
+ * refusal, and the revocation callback the shared coordination budget
  * asks before it reclaims slots. `buildOperationsRuntime` composes them; this
  * file opens nothing and keeps no state.
  */
@@ -170,31 +170,20 @@ export interface CoordinationRevocationOptions {
 export interface CoordinationRevocation {
   /** Whether a stored row's credential is proven permanently invalid. */
   revoked(row: CoordinationRow): boolean;
-  /**
-   * Whether a legacy MCP session's machine credential, verified for the
-   * machine principal `principalId`, is proven permanently invalid. The
-   * principal is the verified one, not the budget owner: a scoped credential
-   * in token mode is checked here although it counts against the
-   * installation. `null` (the pre-mode secret, an installation token or the
-   * open mode's anonymous identity, none a machine credential) is never read
-   * and never revoked here.
-   */
-  legacyRevoked(principalId: string | null, credentialId: string): boolean;
 }
 
 /**
- * The budget's revocation callbacks. Both are synchronous and run inside the
- * caller's core admission; both read persisted state themselves and never
- * rely on a verifier's `null`, which also means unavailable or malformed.
+ * The budget's revocation callback. It is synchronous and runs inside the
+ * caller's core admission; it reads persisted state itself and never relies
+ * on a verifier's `null`, which also means unavailable or malformed.
  *
- * They answer `true` only for a proven permanent end of the credential:
+ * It answers `true` only for a proven permanent end of the credential:
  *
- * - a machine credential (an agent token; for legacy sessions any machine
- *   credential) whose committed read answers no row (deleted credential or
+ * - an agent token whose committed read answers no row (deleted credential or
  *   principal), a revoked credential, a disabled principal, an expiry at or
- *   before the clock, a credential now owned by another principal, or, for
- *   an agent token whose stored facts still authorize, a recomputed
- *   generation other than the row's (a same-ID replacement);
+ *   before the clock, a credential now owned by another principal, or, when
+ *   its stored facts still authorize, a recomputed generation other than the
+ *   row's (a same-ID replacement);
  * - a provider session, read only while the provider is eligible, whose
  *   committed read answers no state (removed session or disabled account:
  *   the projection selects active humans only), another principal, or a
@@ -215,7 +204,7 @@ export function createCoordinationRevocation(options: CoordinationRevocationOpti
     return read.ok && typeof read.value === "number" && Number.isFinite(read.value) ? read.value : null;
   };
 
-  const machineRevoked = (principalId: string, credentialId: string, agentGeneration: number | null): boolean => {
+  const machineRevoked = (principalId: string, credentialId: string, agentGeneration: number): boolean => {
     if (!MACHINE_CREDENTIAL_ID.test(credentialId)) return false;
     const at = clock();
     if (at === null) return false;
@@ -240,11 +229,11 @@ export function createCoordinationRevocation(options: CoordinationRevocationOpti
     if ((status !== "active" && status !== "revoked") || (principalStatus !== "active" && principalStatus !== "revoked")) return false;
     if (revokedAt !== null && typeof revokedAt !== "string") return false;
     if (expiresAt !== null && (typeof expiresAt !== "string" || !Number.isFinite(Date.parse(expiresAt)))) return false;
-    if (agentGeneration !== null && kind !== "agent_token") return false;
+    if (kind !== "agent_token") return false;
     if (ownerId !== principalId) return true;
     if (status === "revoked" || revokedAt !== null || principalStatus === "revoked") return true;
     if (expiresAt !== null && Date.parse(expiresAt) <= at) return true;
-    if (agentGeneration !== null && agent) {
+    if (agent) {
       const current = answer(() => agent.current({ path: "agent_token", credentialId, generation: agentGeneration }));
       const generation = current.ok ? field(field(current.value, "identity"), "generation") : undefined;
       if (Number.isSafeInteger(generation) && generation !== agentGeneration) return true;
@@ -284,16 +273,6 @@ export function createCoordinationRevocation(options: CoordinationRevocationOpti
         }
         if (path === "provider_session") return providerRevoked(accountId, credentialId);
         return false;
-      } catch {
-        return false;
-      }
-    },
-    legacyRevoked(principalId: string | null, credentialId: string): boolean {
-      try {
-        // The installation's and the anonymous legacy identities hold no machine credential; policy saves end them.
-        if (principalId === null) return false;
-        if (typeof principalId !== "string" || principalId.length === 0 || typeof credentialId !== "string" || credentialId.length === 0) return false;
-        return machineRevoked(principalId, credentialId, null);
       } catch {
         return false;
       }

@@ -33,7 +33,7 @@ const pageSize = Number((await exec('getconf', ['PAGESIZE'])).stdout.trim());
 const LONG_WAIT_MS = 20000, SEED_WAIT_MS = 1000;
 /** Private values of the current run: they may reach no snapshot and no report. */
 const secrets = new Set();
-const report = { schemaVersion: 4, probes: { reconnect: 'tools/list on /mcp', waitSession: 'separate SDK session on /mcp/operations, closed by DELETE', waitCursor: 'project_wait seed with an unissued cursor', longWait: `project_wait ${LONG_WAIT_MS} ms timeout on the seed cursor, same session`, runtimeAfterCallerLoss: 'capacity_detail_read holder phase', diagnostics: 'POST /api/operations/diagnostics.mcp' }, startedAt: new Date().toISOString(), sourceCommit: (await exec('git', ['rev-parse', 'HEAD'], { cwd: root })).stdout.trim(),
+const report = { schemaVersion: 5, probes: { sessions: 'SDK sessions on /mcp/operations, counted by mcp.coordination.live', reconnect: 'tools/list of the same session on a new transport', waitSession: 'separate SDK session, closed by DELETE', waitCursor: 'project_wait seed with an unissued cursor', longWait: `project_wait ${LONG_WAIT_MS} ms timeout on the seed cursor, same session`, runtimeAfterCallerLoss: 'capacity_detail_read holder phase', diagnostics: 'POST /api/operations/diagnostics.mcp' }, startedAt: new Date().toISOString(), sourceCommit: (await exec('git', ['rev-parse', 'HEAD'], { cwd: root })).stdout.trim(),
   node: process.version, kernel: release(), cpuModel: cpus()[0]?.model, cpuCount: cpus().length, proxyVersion: proxyPackage.version, proxyEntrySha256, buildFingerprint: (await readFile(join(root, 'dist/build-source.sha256'), 'utf8')).trim(), cliSha256: createHash('sha256').update(await readFile(cli)).digest('hex'), benchmarkSha256: createHash('sha256').update(await readFile(import.meta.filename)).digest('hex'), hz, pageSize, runs: [], cleanup: 'pending' };
 async function port() { const s = createServer(); await new Promise(r => s.listen(0, '127.0.0.1', r)); const p = s.address().port; await new Promise(r => s.close(r)); return p; }
 async function wait(read, label, ms = 15000) { const until = Date.now() + ms; while (Date.now() < until) { const r = await read(); if (r) return r; await delay(50); } throw new Error(`Timed out: ${label}`); }
@@ -64,7 +64,7 @@ async function run(number) {
   const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C.UTF-8', HOME: home, TMPDIR: scratch,
     XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: join(home, '.local', 'share'), XDG_STATE_HOME: join(home, '.local', 'state'), XDG_CACHE_HOME: join(home, '.cache'),
     npm_config_update_notifier: 'false', WORKTREE_CONTROL_DATA_DIR: data, WORKTREE_CONTROL_STATE_DIR: state };
-  let token, p, m, app, endpoint, operationsEndpoint;
+  let token, p, m, app, endpoint;
   const result = { number, scenarios: [], cleanup: 'pending' }; report.runs.push(result);
   let controller, ownedClient, proxy, proxyClient; const directClients = [];
   async function diag() {
@@ -74,13 +74,13 @@ async function run(number) {
     return response.json();
   }
 
-  async function direct(url = endpoint, name = 'measurement') { const t = new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: `Bearer ${token}` } } }); const c = new Client({ name, version: '1' }); await c.connect(t); directClients.push({ c, t }); return { c, t }; }
-  /** The shared logical MCP budget (legacy leases and /mcp/operations rows), as the diagnostic read reports it. */
-  async function budget() { const reported = (await diag()).mcp?.coordination; assert(reported && typeof reported.live === 'number', 'The diagnostic read does not report the shared MCP budget.'); return reported; }
+  async function direct(name = 'measurement') { const t = new StreamableHTTPClientTransport(endpoint, { requestInit: { headers: { Authorization: `Bearer ${token}` } } }); const c = new Client({ name, version: '1' }); await c.connect(t); directClients.push({ c, t }); return { c, t }; }
+  /** The MCP session budget, as the diagnostic read reports it. */
+  async function budget() { const reported = (await diag()).mcp?.coordination; assert(reported && typeof reported.live === 'number', 'The diagnostic read does not report the MCP session budget.'); return reported; }
   async function point(name, extra = {}) { const snapshot = await diag(), text = JSON.stringify(snapshot); assert(![...secrets].some(secret => text.includes(secret)), 'A snapshot carries a private value.'); result.scenarios.push({ name, snapshot, controller: { ...await measure(controller.pid), eventLoop: await loopSample(controller) }, ...extra }); console.log(`Run ${number}: ${name}`); return snapshot; }
   try {
     await mkdir(repo); for (const directory of [data, state, home, scratch]) await mkdir(directory, { mode: 0o700 });
-    p = await port(); m = await port(); app = await port(); endpoint = new URL(`http://127.0.0.1:${m}/mcp`); operationsEndpoint = new URL(`http://127.0.0.1:${m}/mcp/operations`);
+    p = await port(); m = await port(); app = await port(); endpoint = new URL(`http://127.0.0.1:${m}/mcp/operations`);
     token = keep(JSON.parse((await exec(process.execPath, [cli, 'auth', 'token', 'generate'], { env })).stdout).token);
     await writeFile(join(repo, 'package.json'), JSON.stringify({ scripts: { dev: 'node server.mjs', test: 'node -e "setTimeout(()=>{},5000)"' } }));
     await writeFile(join(repo, 'server.mjs'), 'import {createServer} from "node:http"; createServer((q,s)=>s.end("ok")).listen(Number(process.env.PORT),"127.0.0.1");');
@@ -94,26 +94,26 @@ async function run(number) {
     const projectId = created.project.projectId, registrationId = created.registration.registrationId;
     await delay(3000); await point('baseline');
     for (let i = 0; i < 3; i++) {
-      const { c, t } = await direct(); await c.listTools(); await point(`connect-${i + 1}`);
+      const { c, t } = await direct(); keep(t.sessionId); await c.listTools(); await point(`connect-${i + 1}`);
       const start = performance.now(); await t.terminateSession(); await c.close();
-      await wait(async () => (await diag()).mcp.logicalSessions === 0, 'DELETE cleanup');
+      await wait(async () => (await budget()).slots === 0, 'DELETE cleanup');
       await point(`delete-${i + 1}`, { cleanupMs: performance.now() - start });
     }
     ownedClient = launch([join(root, 'scripts/mcp-fixture-client.mjs')], { ...env, MCP_FIXTURE_ENDPOINT: endpoint.href, MCP_FIXTURE_TOKEN: token });
     const sessionId = keep(await new Promise((accept, reject) => { const timer = setTimeout(() => reject(new Error('Fixture initialize timeout')), 15000); ownedClient.on('message', msg => { if (msg.ready) { clearTimeout(timer); accept(msg.sessionId); } }); }));
     const clientResource = await measure(ownedClient.pid);
     await point('owned-client-connected', { client: clientResource });
-    await ipc(ownedClient, 'disconnect'); await wait(async () => (await diag()).mcp.openResponses === 0, 'transport disconnect');
+    await ipc(ownedClient, 'disconnect'); assert.equal((await budget()).live, 1, 'Closing the transport must not close the session.');
     await point('transport-disconnected'); await delay(1000); await ipc(ownedClient, 'reconnect'); await point('transport-reconnected');
-    // Without remote verification /mcp offers no tool, so the reconnected session is probed with its empty tool list.
+    // The reconnected client presents its stored handle: the tool list answers and no second session is opened.
     const reconnected = await ipc(ownedClient, 'list');
-    assert.deepEqual(reconnected.tools, [], 'The reconnected session answers its tool list.');
-    // The original /mcp has no wait (D3-3c, D3-7), so project sampling uses project_wait on /mcp/operations,
-    // in a separate SDK session of the same installation credential. A cursor binds to its session, so the seed and the
-    // long wait share one. A cursor never issued answers at once as a change with a fresh cursor and the first compact
+    assert(reconnected.tools.some(tool => tool.name === 'project_wait'), 'The reconnected session answers its tool list.');
+    assert.equal((await budget()).live, 1, 'The reconnect opened another session.');
+    // Project sampling uses project_wait in a separate SDK session of the same installation credential. A cursor
+    // binds to its session, so the seed and the long wait share one. A cursor never issued answers at once as a change with a fresh cursor and the first compact
     // status page; nothing changes the fixture project afterwards, so the long wait ends by timeout with that cursor.
     const budgetBefore = await budget();
-    const operations = await direct(operationsEndpoint, 'measurement-operations'); keep(operations.t.sessionId);
+    const operations = await direct('measurement-operations'); keep(operations.t.sessionId);
     await wait(async () => (await budget()).live === budgetBefore.live + 1, 'operations session admission');
     const seeded = structured(await operations.c.callTool({ name: 'project_wait', arguments: { projectId, cursor: 'measurement-seed', timeoutMs: SEED_WAIT_MS } }));
     assert(seeded.changed === true && seeded.projectId === projectId && typeof seeded.cursor === 'string' && seeded.cursor !== 'measurement-seed'
@@ -153,7 +153,7 @@ async function run(number) {
     await point('claim-before-crash'); const crashedAt = performance.now(); await stop(ownedClient, 'SIGKILL'); ownedClient = undefined;
     await delay(12000); await point('crash-after-renewal', { sinceCrashMs: performance.now() - crashedAt, client: { exited: true, rssBytes: 0 } });
     await delay(20000); await point('crash-after-original-ttl', { sinceCrashMs: performance.now() - crashedAt });
-    const observer = await direct(operationsEndpoint, 'measurement-observer'); keep(observer.t.sessionId);
+    const observer = await direct('measurement-observer'); keep(observer.t.sessionId);
     const relation = async () => {
       const status = structured(await observer.c.callTool({ name: 'project_status', arguments: { projectId, compact: true } }));
       return status.registrations.find(row => row.registrationId === registrationId).claim;
@@ -161,8 +161,8 @@ async function run(number) {
     assert(Date.now() > Date.parse(claim.expiresAt) && await relation() === 'other', 'The claim did not renew after caller loss.');
     // DELETE ends renewal. The slot stays held until the last recorded expiry.
     const deletedAt = performance.now();
-    for (const [url, handle] of [[operationsEndpoint, claimSession], [endpoint, sessionId]]) {
-      const deleted = await fetch(url, { method: 'DELETE', headers: { Authorization: `Bearer ${token}`, 'Mcp-Session-Id': handle } });
+    for (const handle of [claimSession, sessionId]) {
+      const deleted = await fetch(endpoint, { method: 'DELETE', headers: { Authorization: `Bearer ${token}`, 'Mcp-Session-Id': handle } });
       assert.equal(deleted.status, 200);
     }
     assert.equal(await relation(), 'other', 'Closing a session must not release its claim.');
@@ -171,7 +171,7 @@ async function run(number) {
     // The job outlived the session that enqueued it, so another session of the same installation reads its result.
     const test = structured(await observer.c.callTool({ name: 'test_run_read', arguments: { runId: run.runId } }));
     await observer.t.terminateSession(); await observer.c.close();
-    const stateRead = await direct(operationsEndpoint, 'measurement-capacity'); keep(stateRead.t.sessionId);
+    const stateRead = await direct('measurement-capacity'); keep(stateRead.t.sessionId);
     // The server's survival is read from its capacity slot (capacity_detail_read), which its caller's loss leaves alone.
     const capacity = structured(await stateRead.c.callTool({ name: 'capacity_detail_read', arguments: {} }));
     const holder = capacity.holders.find(entry => entry.registrationId === registrationId);
@@ -204,13 +204,13 @@ async function run(number) {
 try {
   for (let i = 1; i <= runs; i++) await run(i);
   // Bounded microbenchmark isolates added observation/read cost, not SDK/network cost.
-  const d = new McpDiagnostics(), entries = Array.from({ length: 32 }, () => d.create()); entries.forEach(s => d.initialize(s));
+  const d = new McpDiagnostics();
   const start = performance.now(), cpu = process.cpuUsage();
-  for (let i = 0; i < 10000; i++) { const s = entries[i % 32]; d.clientMessage(s, true); d.change(s, 'operations', 1); d.change(s, 'operations', -1); }
+  for (let i = 0; i < 10000; i++) { d.connection(1); d.removedAddressRequested(); d.connection(-1); }
   const eventsMs = performance.now() - start, eventsCpu = process.cpuUsage(cpu);
   const readStart = performance.now(); let bytes = 0;
   for (let i = 0; i < 1000; i++) bytes = Buffer.byteLength(JSON.stringify(d.snapshot()));
-  report.overhead = { events: 10000, eventsMs, eventsCpuMicros: eventsCpu.user + eventsCpu.system, reads: 1000, readAndSerializeMs: performance.now() - readStart, sampled32SessionResponseBytes: bytes };
+  report.overhead = { events: 10000, eventsMs, eventsCpuMicros: eventsCpu.user + eventsCpu.system, reads: 1000, readAndSerializeMs: performance.now() - readStart, responseBytes: bytes };
   report.cleanup = 'passed'; report.result = 'passed';
 } catch (error) { report.result = 'failed'; report.error = error.message; process.exitCode = 1; }
 // The last guard: a report that would carry a token or session handle is withheld.

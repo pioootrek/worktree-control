@@ -15,9 +15,7 @@ import { TASK_STATE_MAX_BYTES } from "@/shared/contracts/knowledge-task-state";
  *
  * Each input schema is generated from the shared contract's strict schema by
  * zod's own JSON Schema generator (input side, draft 2020-12, everything
- * inline), the generator the SDK applies, for draft 7, to the legacy `/mcp`
- * Knowledge tools. Only the dialect URI is dropped, as on every other
- * descriptor; without it MCP reads draft 2020-12. A write adds the
+ * inline). Only the dialect URI is dropped, as on every other descriptor; without it MCP reads draft 2020-12. A write adds the
  * transport's optional `idempotencyKey`, advertised exactly as on
  * `knowledge_create_thread`; the adapter removes it before the parse, and no
  * read advertises it.

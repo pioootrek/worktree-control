@@ -1,10 +1,10 @@
 import { realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
-import { authenticateOfflineActor } from "../../src/cli/offline-actor";
 import { acquireControllerLock } from "../../src/server/controller-lock";
 import { legacyKnowledgeAccess } from "../../src/server/infrastructure/sqlite/fixtures/token-mode-identity";
-import { IdentityError, type AuthenticatedPrincipal, type IdentityService, type KnowledgePermission } from "../../src/server/modules/identity";
+import { AuthenticationService } from "../../src/server/modules/authentication";
+import { IdentityService, type AuthenticatedPrincipal, type KnowledgePermission } from "../../src/server/modules/identity";
 import { resolveAppPaths } from "../../src/server/paths";
 import { SqliteStateStore } from "../../src/server/sqlite-store";
 
@@ -31,8 +31,8 @@ export interface FixtureDirectories { data: string; state: string }
  * transactions, audit events and the removed writers' checks), never raw SQL.
  *
  * - The author is the current installation actor, authenticated from the
- *   fixture's installation token by the offline CLI's own resolver
- *   (`authenticateOfflineActor`, persisted mode); a stale token (for example
+ *   fixture's installation token by the authentication service under the
+ *   persisted mode; a stale token (for example
  *   the one from before a restore), an agent token or open mode is refused
  *   before any write.
  * - It opens only a fixture's own temporary directories and holds the
@@ -65,7 +65,7 @@ export function readLegacyKnowledgeGrants(directories: FixtureDirectories, princ
  * Runs `operate` as the current installation actor of a stopped synthetic
  * fixture: the directories are checked, the controller lock is held for the
  * whole call, and the actor is authenticated from `installationToken` by the
- * offline CLI's own resolver under the persisted mode. Anything but the current
+ * authentication service under the persisted mode. Anything but the current
  * installation token of a token-mode store is refused before `operate` runs;
  * the error starts with "Only the current installation token".
  */
@@ -77,13 +77,10 @@ export function withFixtureInstallation<T>(
   operate: (store: SqliteStateStore, identity: IdentityService, actor: AuthenticatedPrincipal) => T,
 ): T {
   return withFixtureStore(directories, kind, store => {
-    let authenticated: ReturnType<typeof authenticateOfflineActor> | undefined;
-    try { authenticated = authenticateOfflineActor(store, installationToken); }
-    catch (error) { if (!(error instanceof IdentityError && error.code === "invalid_credential")) throw error; }
-    if (authenticated?.actor.principalKind !== "installation" || authenticated.actor.authenticationMethod !== "installation_token") {
-      throw new Error(`Only the current installation token of a token-mode fixture ${purpose}.`);
-    }
-    return operate(store, authenticated.identity, authenticated.actor);
+    const authentication = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
+    const actor = authentication.authenticateInstallation(installationToken);
+    if (!actor) throw new Error(`Only the current installation token of a token-mode fixture ${purpose}.`);
+    return operate(store, new IdentityService(store, undefined, undefined, undefined, authentication, store), actor);
   });
 }
 

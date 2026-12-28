@@ -177,7 +177,7 @@ test("a real controller exports through the queue and the browser live-reloads c
     const first = await settled((value) => value.state === "ready" && value.current !== null, "The first export was not published.");
 
     // Every export is a finite job in the shared queue; MCP sees the same state.
-    const operations = await fixture.mcp(undefined, "/mcp/operations");
+    const operations = await fixture.mcp();
     try {
       const run = await operations.call<TestRunFullStatus>("test_run_read", { runId: first.lastRunId });
       expect(run).toMatchObject({ presetId: "godot:web-export", phase: "passed", source: { attribution: "observed_match" } });
@@ -337,7 +337,7 @@ test("the standard preset exporter runs a real Godot export through the queue an
 
     await fixture.runtime("start", registrationId, repository);
     const first = await settled((current) => current.state === "ready", "The first Godot export was not published.");
-    const mcp = await fixture.mcp(undefined, "/mcp/operations");
+    const mcp = await fixture.mcp();
     try {
       const run = await mcp.call<TestRunFullStatus>("test_run_read", { runId: first.lastRunId });
       await testInfo.attach("first-export-run.json", { body: JSON.stringify(run, null, 2), contentType: "application/json" });

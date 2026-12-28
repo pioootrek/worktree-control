@@ -4,8 +4,6 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -13,52 +11,18 @@ import { SqliteStateStore } from "./sqlite-store";
 import { AuthenticationService } from "./modules/authentication";
 import { IdentityService } from "./modules/identity";
 import { AgentTokenVerifier } from "./modules/operations";
-import { ControlService } from "./control-service";
-import { ProcessManager } from "./process-manager";
 import { createControllerServer } from "./http-server";
-import { createMcpControllerServer } from "./mcp-http-server";
 import { authenticationAdminHandler } from "./authentication-admin";
 import type { AppPaths } from "./paths";
 import { runKnowledgeCommand } from "../cli/knowledge-management";
 import { IDENTITY_REMOVED, removedCommandRefusal } from "../cli/help";
 import { writeServiceAccess } from "../cli/service-access";
 import { scopedAgent } from "./infrastructure/sqlite/fixtures/token-mode-identity";
-import { legacyAgentTokens } from "./legacy-agent-token-fixture";
 import { knowledgeContentNames } from "@/shared/contracts/knowledge-content";
 
 const cleanups: Array<() => void | Promise<void>> = [];
-/** The identity and project reads that left every legacy /mcp mode with the project family (D3-1e), with no alias. */
-const RETIRED_TOOLS = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees"] as const;
-/** The legacy claim and runtime tools, retired with the joint claim and runtime cutover (D3-4/D3-5): the `claim_*` and `runtime_*` tools of `/mcp/operations` replace them. */
-const RETIRED_CLAIM_RUNTIME_TOOLS = ["claim_project", "renew_project_claim", "release_project_claim", "start_project", "restart_project", "stop_project"] as const;
-/** Their HTTP routes: `/api/operations/claim.*`, `runtime.*` and `runtime.metrics` replace them. */
+/** The legacy claim and runtime routes, retired with the joint cutover (D3-4/D3-5): `/api/operations/claim.*`, `runtime.*` and `runtime.metrics` replace them. */
 const RETIRED_CLAIM_RUNTIME_PATHS = ["/api/runtime/mutate", "/api/metrics", "/api/projects/registration/operation", "/api/projects/registration/reservation"] as const;
-const RETIRED_URIS = (projectId: string) => ["worktree-switcher://projects", `worktree-switcher://projects/${projectId}/status`, `worktree-switcher://projects/${projectId}/worktrees`];
-const notFoundTool = (name: string) => ({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
-/** Each retired read is an unknown tool for this client. */
-async function expectRetiredTools(client: Client, projectId: string) {
-  const names = (await client.listTools()).tools.map(({ name }) => name);
-  for (const name of [...RETIRED_TOOLS, ...RETIRED_CLAIM_RUNTIME_TOOLS,
-    "list_test_presets", "get_project_configuration", "set_project_environment", "list_environment_profiles", "save_environment_profile",
-    "select_environment_profile", "delete_environment_profile", "list_test_environment_profiles", "save_test_environment_profile",
-    "delete_test_environment_profile", "assign_test_preset_profile", "set_test_preset_timeout",
-    // The test tools and the shared wait left with the test-run operations (D3-7).
-    "run_test", "get_test_run", "get_test_run_status", "get_test_run_summary", "cancel_test_run", "list_test_runs", "get_test_metrics",
-    "compare_test_runs", "get_test_queue", "wait_for_status_change",
-    // The last ordinary tools left with the system operations (D3-8a).
-    "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export"]) {
-    expect(names).not.toContain(name);
-    expect(await client.callTool({ name, arguments: { projectId } })).toMatchObject(notFoundTool(name));
-  }
-}
-/** Installation authority keeps no resource and no template: the lists are empty and every former URI is unknown. */
-async function expectInstallationResources(client: Client, projectId: string) {
-  expect((await client.listResources()).resources).toEqual([]);
-  expect((await client.listResourceTemplates()).resourceTemplates).toEqual([]);
-  for (const uri of ["worktree-switcher://capacity", "worktree-switcher://tests/queue", ...RETIRED_URIS(projectId)]) {
-    await expect(client.readResource({ uri })).rejects.toMatchObject({ code: -32602, message: expect.stringContaining(`Resource ${uri} not found`) });
-  }
-}
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 /** An unknown endpoint behind the listener's runtime authentication: 404 once authenticated, 401 otherwise. */
@@ -85,20 +49,13 @@ async function setup(mode: "token" | "open" = "token") {
   const authentication = new AuthenticationService(store);
   const identity = new IdentityService(store, undefined, undefined, undefined, authentication);
 
-  // D3-3b: no Knowledge application; the legacy routes and tools serve no Knowledge operation.
-  const git = { list: vi.fn(async () => []) };
-  const service = new ControlService(store, git as never, new ProcessManager());
   const web = createControllerServer({
     identity, authentication, webRoot: directory,
     host: "127.0.0.1", port: 0, accessToken: "pairing",
   });
-  const mcp = createMcpControllerServer({ service, identity, authentication, port: 0, accessToken: "legacy-mcp" });
-  for (const controller of [web, mcp]) {
-    await new Promise<void>((resolve) => controller.server.listen(0, "127.0.0.1", resolve));
-    cleanups.push(() => controller.close());
-  }
+  await new Promise<void>((resolve) => web.server.listen(0, "127.0.0.1", resolve));
+  cleanups.push(() => web.close());
   const base = `http://127.0.0.1:${(web.server.address() as AddressInfo).port}`;
-  const endpoint = new URL(`http://127.0.0.1:${(mcp.server.address() as AddressInfo).port}/mcp`);
   /** The retired envelope (D3-3b) with a body its old handler accepted, so only the route decides the answer. */
   const knowledgeCall = (token: string | null, operation: string, input: unknown) => fetch(`${base}/api/knowledge`, {
     method: "POST",
@@ -110,15 +67,9 @@ async function setup(mode: "token" | "open" = "token") {
     method: "POST", headers: { ...(token === null ? {} : { Authorization: `Bearer ${token}` }), "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  const mcpClient = async (token: string) => {
-    const client = new Client({ name: "installation-test", version: "1" });
-    await client.connect(new StreamableHTTPClientTransport(endpoint, { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
-    cleanups.push(() => client.close());
-    return client;
-  };
   // A running controller the CLI could discover; the database path must never be opened offline.
   const cliPaths = { serviceAccessPath: join(directory, "access.json"), databasePath: join(directory, "never-open.sqlite3"), controllerLockPath: join(directory, "never-lock") } as AppPaths;
-  writeServiceAccess(cliPaths.serviceAccessPath, { pid: process.pid, startedAt: new Date().toISOString(), version: "test", dashboardEndpoint: base, mcpEndpoint: endpoint.href, accessUrl: base, logDirectory: directory });
+  writeServiceAccess(cliPaths.serviceAccessPath, { pid: process.pid, startedAt: new Date().toISOString(), version: "test", dashboardEndpoint: base, mcpEndpoint: null, accessUrl: base, logDirectory: directory });
   /** `knowledge <args>` of the operator CLI: the local import command, which reads no credential. */
   const cli = async (args: string[]) => {
     const output: string[] = [];
@@ -136,7 +87,7 @@ async function setup(mode: "token" | "open" = "token") {
     } finally { database.close(); }
   };
   const knowledgeProjects = () => store.listKnowledgeProjects(null, 100, 0).items;
-  return { store, service, web, databasePath, directory, authentication, identity, project, agent, agentToken, agentCredential, installationToken, base, endpoint, knowledgeCall, admin, mcpClient, mcp, cli, cliPaths, lifecycle, lifecycleHistory, knowledgeProjects };
+  return { store, web, databasePath, directory, authentication, identity, project, agent, agentToken, agentCredential, installationToken, base, knowledgeCall, admin, cli, cliPaths, lifecycle, lifecycleHistory, knowledgeProjects };
 }
 
 /**
@@ -237,49 +188,7 @@ describe("installation token mode across transports", () => {
     expect(await runtimeStatus(f.base, { Authorization: `Bearer ${f.installationToken}` })).toBe(404);
   });
 
-  it("opens an MCP session without tools for the installation token, lists no tool for any session and rejects the legacy MCP token", async () => {
-    const f = await setup();
-    const client = await f.mcpClient(f.installationToken);
-    const describeIdentity = vi.spyOn(f.identity, "describeIdentity");
-    // D3-8a and D3-9: without remote verification the installation session has no tool; its list is empty, not unknown.
-    expect((await client.listTools()).tools).toEqual([]);
-    // Every Knowledge tool left this listener, the lifecycle writes last (D3-2b, D3-2c, D3-3b): an unknown tool, never a dispatch.
-    const lifecycle = { ...f.lifecycle(), runtimeProjectId: null };
-    for (const name of RETIRED_KNOWLEDGE.map(operation => `knowledge_${operation}`)) {
-      expect(await client.callTool({ name, arguments: lifecycle }), name).toMatchObject(notFoundTool(name));
-    }
-    await expectRetiredTools(client, randomUUID());
-    await expectInstallationResources(client, randomUUID());
-
-    const legacy = await fetch(f.endpoint, {
-      method: "POST",
-      headers: { Authorization: "Bearer legacy-mcp", "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "legacy", version: "1" } } }),
-    });
-    expect(legacy.status).toBe(401);
-    // The read-only Knowledge agent still opens a session, but this listener registers nothing for it: every tool and
-    // resource method is unknown, the retired Knowledge tools, project reads and URIs included.
-    const scoped = await f.mcpClient(f.agentToken);
-    await expect(scoped.listTools()).rejects.toMatchObject({ code: -32601 });
-    for (const name of [...RETIRED_KNOWLEDGE.map(operation => `knowledge_${operation}`), ...RETIRED_TOOLS, ...RETIRED_CLAIM_RUNTIME_TOOLS,
-    "list_test_presets", "get_project_configuration", "set_project_environment", "list_environment_profiles", "save_environment_profile",
-    "select_environment_profile", "delete_environment_profile", "list_test_environment_profiles", "save_test_environment_profile",
-    "delete_test_environment_profile", "assign_test_preset_profile", "set_test_preset_timeout",
-    // The test tools and the shared wait left with the test-run operations (D3-7).
-    "run_test", "get_test_run", "get_test_run_status", "get_test_run_summary", "cancel_test_run", "list_test_runs", "get_test_metrics",
-    "compare_test_runs", "get_test_queue", "wait_for_status_change",
-    // The last ordinary tools left with the system operations (D3-8a).
-    "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export"]) {
-      await expect(scoped.callTool({ name, arguments: lifecycle }), name).rejects.toMatchObject({ code: -32601 });
-    }
-    await expect(scoped.listResources()).rejects.toMatchObject({ code: -32601 });
-    await expect(scoped.listResourceTemplates()).rejects.toMatchObject({ code: -32601 });
-    for (const uri of RETIRED_URIS(randomUUID())) await expect(scoped.readResource({ uri })).rejects.toMatchObject({ code: -32601 });
-    expect(describeIdentity).not.toHaveBeenCalled();
-    expect(f.lifecycleHistory()).toEqual([]);
-  });
-
-  it("refuses an unexpired account token over HTTP and MCP in token mode before any use, while the better-auth verifier still accepts it (OPEN-19)", async () => {
+  it("refuses an unexpired account token over HTTP in token mode before any use, while the better-auth verifier still accepts it (OPEN-19)", async () => {
     const f = await setup();
     // An agent holding a token exactly as account.token_issue stores it: the `wts_` wire format, the plain SHA-256
     // of the whole token, the same store writer, active and unexpired, with a read grant on the project.
@@ -296,18 +205,9 @@ describe("installation token mode across transports", () => {
     expect(retired.status).toBe(404);
     expect(await retired.json()).toEqual({ code: "not_found" });
     expect((await f.admin(accountToken, { action: "create-knowledge-project", name: "Account" })).status).toBe(404);
-    const initialize = await fetch(f.endpoint, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${accountToken}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "account", version: "1" } } }),
-    });
-    expect(initialize.status).toBe(401);
     // Refused before usage: the credential is untouched, still active and never marked used.
     expect(f.store.getCredentialForAuthentication(tokenId)).toMatchObject({ status: "active", revokedAt: null, lastUsedAt: null });
-    // Positive controls in the same token-mode controller: the synthetic agent opens an MCP session (an authenticated
-    // session with nothing registered for it), and the installation reaches the runtime API.
-    const agentSession = await f.mcpClient(f.agentToken);
-    await expect(agentSession.listTools()).rejects.toMatchObject({ code: -32601 });
+    // Positive control in the same token-mode controller: the installation reaches the runtime API.
     expect(await runtimeStatus(f.base, { Authorization: `Bearer ${f.installationToken}` })).toBe(404);
     // The same rows under the shared better-auth agent verifier: the account token is valid, the synthetic one is not.
     const betterAuth = new AgentTokenVerifier({ reader: f.store.machineCredentialReader(), now: () => Date.now() });
@@ -326,7 +226,7 @@ describe("installation token mode across transports", () => {
     expect(() => f.identity.authorizeKnowledge(actor, f.project.id, "knowledge:read")).toThrow("Nieprawidłowe lub nieaktywne poświadczenie.");
   });
 
-  it("requires no credentials in open mode, serves the anonymous installation authority on the runtime surfaces and keeps the retired routes and tools closed", async () => {
+  it("requires no credentials in open mode, serves the anonymous installation authority on the runtime API and keeps the retired routes closed", async () => {
     const f = await setup("open");
     expect(await runtimeStatus(f.base)).toBe(404);
     expect(await (await fetch(`${f.base}/api/auth/status`)).json()).toMatchObject({ mode: "open" });
@@ -363,22 +263,12 @@ describe("installation token mode across transports", () => {
     expect(describeIdentity).not.toHaveBeenCalled();
     describeIdentity.mockRestore();
 
-    const client = new Client({ name: "anonymous", version: "1" });
-    await client.connect(new StreamableHTTPClientTransport(f.endpoint));
-    cleanups.push(() => client.close());
-    expect((await client.listTools()).tools).toEqual([]);
-    for (const name of RETIRED_LIFECYCLE.map(operation => `knowledge_${operation}`)) {
-      expect(await client.callTool({ name, arguments: { ...f.lifecycle(), runtimeProjectId: null } }), name).toMatchObject(notFoundTool(name));
-    }
-    await expectRetiredTools(client, randomUUID());
-    await expectInstallationResources(client, randomUUID());
-
     expect(f.lifecycleHistory()).toEqual([]);
 
     const anonymous = f.authentication.anonymousInstallation()!;
     f.authentication.setMode("token", "test");
     expect(await runtimeStatus(f.base)).toBe(404);
-    await f.mcp.close(); await f.web.close(); await f.service.shutdown();
+    await f.web.close(); f.store.close();
     const nextStore = new SqliteStateStore(f.databasePath);
     cleanups.push(() => nextStore.close());
     const nextAuth = new AuthenticationService(nextStore);
@@ -429,46 +319,23 @@ describe("installation token mode across transports", () => {
     expect(f.lifecycleHistory()).toEqual([]);
   });
 
-  it("refuses a historical agent token at once on MCP after the test-only writer revokes it", async () => {
+  it("ends the MCP sessions and disconnects the event streams once when the admin channel changes the policy", async () => {
     const f = await setup();
-    const reader = await f.mcpClient(f.agentToken);
-    await expect(reader.listTools()).rejects.toMatchObject({ code: -32601 });
-    // Historical token mode (deferred): the agent token is revoked by the test-only writer as the current
-    // installation actor, as the removed revoke-token command did.
-    legacyAgentTokens(f.store, f.identity, f.authentication.authenticateInstallation(f.installationToken)!).revoke(f.agentCredential.id);
-    const initialize = await fetch(f.endpoint, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${f.agentToken}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "revoked", version: "1" } } }),
-    });
-    expect(initialize.status).toBe(401);
-    // The open session is reauthenticated on its next request: a transport 401, not the unknown method above.
-    await expect(reader.listTools()).rejects.toMatchObject({ code: 401 });
-    expect(f.store.getKnowledgeProject(f.project.id)).toMatchObject({ status: "active" });
-    // The installation token is unaffected: its session still answers, with the empty list of a composition that has no legacy tool left.
-    await expect((await f.mcpClient(f.installationToken)).listTools()).resolves.toMatchObject({ tools: [] });
-  });
-
-  it("ends live MCP sessions and disconnects the event streams when the admin channel changes the policy", async () => {
-    const f = await setup();
-    const client = await f.mcpClient(f.installationToken);
-    await expect(client.listTools()).resolves.toMatchObject({ tools: [] });
-    // The mounted streams' own end at a policy change is in transports/events-subscribe-route.test.ts.
-    const disconnectEvents = vi.fn();
+    // What a policy change does to them is proved with the real owners: http-boundary-conformance.test.ts for the MCP
+    // sessions, transports/events-subscribe-route.test.ts for the mounted streams.
+    const closeMcpSessions = vi.fn(async () => undefined), disconnectEvents = vi.fn();
     const admin = authenticationAdminHandler({
       authentication: f.authentication,
-      closeMcpSessions: () => f.mcp.closeSessions(),
+      closeMcpSessions,
       disconnectEvents,
     });
     expect(await admin({ command: "status" })).toMatchObject({ mode: "token" });
-    await expect(client.listTools()).resolves.toMatchObject({ tools: [] });
-
+    expect(closeMcpSessions).not.toHaveBeenCalled();
     expect(disconnectEvents).not.toHaveBeenCalled();
     const rotated = await admin({ command: "token rotate" }) as { token: string };
+    expect(closeMcpSessions).toHaveBeenCalledOnce();
     expect(disconnectEvents).toHaveBeenCalledOnce();
-    await expect(client.listTools()).rejects.toThrow();
-    const fresh = await f.mcpClient(rotated.token);
-    await expect(fresh.listTools()).resolves.toMatchObject({ tools: [] });
+    expect(await runtimeStatus(f.base, { Authorization: `Bearer ${rotated.token}` })).toBe(404);
     await expect(admin({ command: "mode set", value: "legacy" })).rejects.toThrow("Dostępne tryby");
     await expect(admin({ command: "drop tables" })).rejects.toThrow("Available auth commands");
   });

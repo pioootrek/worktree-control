@@ -522,14 +522,17 @@ async function main() {
       const properties = await systemdProperties(serviceEnvironment);
       check(properties.LoadState === "not-found" && !existsSync(definitionPath), "service remains loaded or installed after uninstall");
       check(existsSync(join(options.dataDirectory, "state.sqlite3")), "uninstall removed application data");
-      check(existsSync(join(options.dataDirectory, "mcp-token")), "uninstall removed MCP credentials");
-      check(((await stat(join(options.dataDirectory, "mcp-token"))).mode & 0o777) === 0o600, "preserved MCP credential is not owner-only");
+      // The installation token opens the API and MCP. Its verifier is in the database; no separate MCP credential file exists.
+      const authentication = JSON.parse((await run(cli, ["auth", "status", "--data-dir", options.dataDirectory, "--state-dir", options.stateDirectory], { env: serviceEnvironment })).stdout);
+      check(authentication.configuredMode === "token" && Boolean(authentication.token?.prefix) && installationToken.startsWith(`${authentication.token.prefix}_`), "uninstall removed the installation token");
+      check(((await stat(join(options.dataDirectory, "state.sqlite3"))).mode & 0o777) === 0o600, "the preserved credential store is not owner-only");
+      check(!existsSync(join(options.dataDirectory, "mcp-token")), "the installation wrote an MCP credential file");
       // The preserved fresh installation is current at schema 63 with a complete marker and no plan hash.
       const upgrade = JSON.parse((await run(cli, ["upgrade", "inspect", "--data-dir", options.dataDirectory, "--state-dir", options.stateDirectory], { env: serviceEnvironment })).stdout);
       check(upgrade.state === "current" && upgrade.schemaVersion === 63 && upgrade.marker === "complete" && upgrade.appliedPlan === null && upgrade.planHash === undefined,
         "the preserved installation is not current at schema 63 with a complete marker");
       serviceMayExist = false;
-      report.retainedState = { database: true, mcpCredential: true, logs: existsSync(join(options.stateDirectory, "logs")) };
+      report.retainedState = { database: true, installationToken: true, logs: existsSync(join(options.stateDirectory, "logs")) };
       report.cleanup = { graceful: true, serviceAbsent: true, dataPreserved: true };
       return { repeatedUninstallSafe: true, definitionAbsent: true, dataPreserved: true };
     });

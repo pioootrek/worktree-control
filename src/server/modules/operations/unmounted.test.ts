@@ -1208,7 +1208,7 @@ describe("authorization contract stays unmounted", () => {
 
   it("allows only the separate MCP listener to mount the request adapter, including indirect production importers", () => {
     const target = "src/server/transports/operations-mcp.ts";
-    const approved = { "src/server/mcp-http-server.ts": "mounts request-scoped MCP beside the legacy endpoint with shared Origin and shutdown ownership",
+    const approved = { "src/server/mcp-http-server.ts": "mounts request-scoped MCP as the only MCP endpoint and owns its Origin rule and shutdown",
       [TEST_RUN_TRANSPORTS_FIXTURE]: "D3-7 transport fixture serves the adapter on a loopback listener; test support, not a production importer" };
     const guard = createGuard(repository, false, target);
     expect(guard.violations(ALLOWLIST, approved)).toEqual([]);

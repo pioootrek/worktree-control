@@ -269,13 +269,10 @@ The bounded acceptance checklist is:
   while automatic renewal waits. The test compares normal renewal with token
   rotation, inactivity and expiry. It also queues a token rotation before
   the server reports readiness and checks that retry cannot start it twice.
-- **Regression coverage:** `mcp-http-admission.test.ts`'s `preserves
-  Retry-After` case invokes the actual installed `/mcp` listener. It authenticates,
-  waits for body bytes without admission, then times out re-admission behind
-  the provider. `mcp-http-server.ts` preserves the retryable classification
-  both at initial admission and after the body read: 503 with
-  `Retry-After: 1`. The same
-  file checks initial admission and current post-body credential revocation.
+- **Regression coverage:** `mcp-http-admission.test.ts` checks that the
+  removed `/mcp` address answers 410 while a provider transaction holds the
+  connection. `http-boundary-conformance.test.ts` and `mcp-admission.test.ts`
+  cover what `/mcp/operations` answers in the same state.
 - **Tested handoff:** `provider-authorization.test.ts` now has 25 cases using
   actual Better Auth and the public `ProviderKnowledgeApplication`, with no
   outer admission for normal calls. The exact frozen actor belongs to one

@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-12-25"
+last_reviewed: "2026-12-27"
 source_of_truth: "accepted disposition of every current operation under the unreleased authorization contract; Knowledge task 040062b4, discussion 8a2683b8, replies e06943b7, 42019833, ce8aa214 and 29cf8fa5"
 status: "active"
 ---
@@ -1221,11 +1221,11 @@ full authority.
 | 13.3 | events.subscribe: HTTP SSE | REPLACED BY `events.subscribe` | Every event authorized and projected per subscriber; controller-wide events as aggregates under `any_project(project:read)` (OPEN-9). `GET /api/events` is retired with D3-8b and answers 404. |
 | 13.4 | directories.browse: HTTP | REPLACED BY `directory.browse` | A query; needs `projects:create` (OPEN-8). |
 | 13.5 | auth.status_http: `GET /api/auth/status` | SPECIALIZED: public status route | Public, before any authentication. One body in every mode. |
-| 13.6 | mcp.session_endpoint: `/mcp` | SPECIALIZED: MCP transport route | The catalogue registered at session creation is the stable catalogue for the actor kind and listener, with call-time authorization. |
+| 13.6 | mcp.session_endpoint: `/mcp` | SPECIALIZED: MCP transport route | The catalogue registered at session creation is the stable catalogue for the actor kind and listener, with call-time authorization. Built at `/mcp/operations`; slice E removed `/mcp`, which answers 410. |
 | 13.7 | static.dashboard_assets | SPECIALIZED: static assets | Public. |
 | 13.8 | controller.start: CLI `start` | LOCAL: `start` | |
 | 13.9 | service.manage: CLI `service ...` | LOCAL: `service install` and siblings | |
-| 13.10 | sandbox.run: CLI `sandbox` | LOCAL: `sandbox` | |
+| 13.10 | sandbox.run: CLI `sandbox` | LOCAL: `sandbox` | Slice E: it creates its project through `project.create` and no agent, and prints descriptor `worktree-control-sandbox/2`. |
 | 13.11 | config.mcp: CLI `config mcp` | LOCAL: `config mcp` | Not named in the rule list; classified with `config path`. It no longer reads the legacy `mcp-token` file or a hard-coded `wsi_` prefix; the extra token environment variables go (accepted target point 2). |
 | 13.12 | config.path: CLI | LOCAL: `config path` | |
 | 13.13 | cli.help / version | LOCAL: `help`, `--version` | |
