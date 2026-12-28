@@ -206,5 +206,9 @@ describe("the maintenance commands through the CLI entry", () => {
     expect(CLI_HELP).toContain("upgrade            Offline database upgrade (stop the controller first): inspect [--decisions FILE]; apply --expect PLAN_HASH --backup-dir DIR");
     expect(CLI_HELP).toContain("fence            Protected offline security fence: inspect; establish --expect HASH --backup-dir DIR; resume --expect HASH --mode open|token|better-auth");
     for (const key of ["links", "bindings", "isolate"]) expect(CLI_HELP).toContain(key);
+    expect(CLI_HELP).not.toContain("all keys optional");
+    expect(CLI_HELP).toContain('convertLegacyTo "token": confirms the conversion, required when the stored mode is legacy and refused otherwise');
+    expect(CLI_HELP).toContain("apply takes no --decisions: use the PLAN_HASH from the inspect that read the file");
+    expect(CLI_HELP).toContain("After converting legacy, run auth token generate offline and save the new token before the first start");
   });
 });
