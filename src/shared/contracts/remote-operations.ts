@@ -21,6 +21,8 @@ export const PROJECT_MAX_WORKERS = 16;
 export const INSTALLATION_MAX_WORKERS = 64;
 /** A worker polls every second. One silent for longer is shown as disconnected. */
 export const WORKER_CONTACT_MS = 30_000;
+/** One page of `remote_verification.list`. */
+export const REMOTE_LIST_LIMIT = 20;
 
 const unique = (values: readonly string[]) => new Set(values).size === values.length;
 const label = z.string().min(1).max(120).refine(value => value.trim() === value && !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(value));
@@ -30,6 +32,18 @@ export const remoteSchemas = Object.freeze({
   "remote_verification.submit": z.strictObject({ projectId: remoteProjectId, workerId: remoteIdentifier, commitSha: remoteCommitSha, presetId: remoteIdentifier }),
   "remote_verification.get": z.strictObject({ requestId: remoteIdentifier }),
   "remote_verification.get_logs": z.strictObject({ requestId: remoteIdentifier }),
+  /**
+   * The project's requests, newest first. `mine` keeps those of the calling
+   * principal, which is the shared installation in open and token mode.
+   * `succeeded` keeps completed requests whose latest attempt succeeded under
+   * the worker's current generation; it says nothing about the worker's
+   * present presets or connection. False is the same as absent for both.
+   * `cursor` is the `nextCursor` of the previous page of the same search; any
+   * other ID is refused as `invalid_cursor`.
+   */
+  "remote_verification.list": z.strictObject({
+    projectId: remoteProjectId, mine: z.boolean().optional(), workerId: remoteIdentifier.optional(), succeeded: z.boolean().optional(), cursor: remoteIdentifier.optional(),
+  }),
   "remote_verification.cancel": z.strictObject({ requestId: remoteIdentifier }),
   "worker.poll": remotePollSchema,
   "worker.report": remoteReportEnvelopeSchema,

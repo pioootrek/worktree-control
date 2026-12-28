@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { copyConfigurationData } from "./configuration-fields";
-import { isRemoteOperationId, WORKER_MAX_PRESETS, type RemoteOperationId } from "./remote-operations";
+import { isRemoteOperationId, REMOTE_LIST_LIMIT, WORKER_MAX_PRESETS, type RemoteOperationId } from "./remote-operations";
 import { remoteCommitSha, remoteIdentifier, remotePollResultSchema, remoteProjectId, remoteReportResultSchema, remoteReportSchema } from "./remote-verification";
 
 /**
@@ -25,17 +25,23 @@ const attempt = z.strictObject({
   executedCommitSha: remoteCommitSha.nullable(), failureKind: z.enum(["setup", "execution"]).nullable(), errorCode: remoteIdentifier.nullable(),
   acceptedAt: instant, lastReportedAt: instant, finishedAt: instant.nullable(),
 });
+/** What `get` and `list` release of a request alike. */
+const requestState = request.extend({
+  updatedAt: instant, own: z.boolean(), cancellationRequested: z.boolean(),
+  /** The attempt has no confirmed end and the worker is silent or lost track of it. Never repeated automatically. */
+  executionUncertain: z.boolean(),
+  attempt: attempt.nullable(),
+}).strict();
 
 const resultSchemas = {
   "remote_verification.submit": request,
-  "remote_verification.get": request.extend({
-    updatedAt: instant, own: z.boolean(), cancellationRequested: z.boolean(),
-    /** The attempt has no confirmed end and the worker is silent or lost track of it. Never repeated automatically. */
-    executionUncertain: z.boolean(), workerLastContactAt: instant.nullable(),
-    attempt: attempt.nullable(),
+  "remote_verification.get": requestState.extend({
+    workerLastContactAt: instant.nullable(),
     /** The latest accepted report without its output, which `remote_verification.get_logs` returns. */
     report: remoteReportSchema.omit({ logs: true }).nullable(),
   }).strict(),
+  /** No total: `nextCursor` is the last item's ID when there are more, or null. */
+  "remote_verification.list": z.strictObject({ items: z.array(requestState).max(REMOTE_LIST_LIMIT), nextCursor: remoteIdentifier.nullable() }),
   "remote_verification.get_logs": z.strictObject({
     requestId: remoteIdentifier, attemptId: remoteIdentifier.nullable(), sequence: z.number().int().min(1).max(8).nullable(),
     logs: z.array(z.string().max(2000)).max(200),
@@ -78,3 +84,5 @@ export const projectWorkerSchema = z.strictObject({
   accountId: z.string().min(1).max(160).nullable().optional(),
 });
 export type ProjectWorker = z.output<typeof projectWorkerSchema>;
+/** One request of `remote_verification.list`; `remote_verification.get` adds its report. */
+export type RemoteRequestItem = RemoteResult<"remote_verification.list">["items"][number];
