@@ -19,6 +19,7 @@ import { answerSubscription, installEventStreams, isEventSubscription, quiet, ty
 import { answerSystem, createSystem, disabledDiagnostics, isSystemOperation, type FixtureSystem, type SystemStore } from "./system-fixture";
 import { answerBackups, createBackups, isBackupOperation } from "./backup-fixture";
 import { answerWorkers, createWorkers, isWorkerRegistration, workersOf, type WorkerStore } from "./worker-fixture";
+import { answerRequests, createRequests, isRequestOperation, type RequestStore } from "./remote-request-fixture";
 import type { ProjectWorker } from "../../src/shared/contracts/remote-results";
 import { answerUserBackups, createUserBackups, isUserBackupOperation } from "./user-backup-fixture";
 import { answerVault, createVault, isVaultOperation, type FixtureVault } from "./vault-fixture";
@@ -717,6 +718,11 @@ export async function mountDashboard(
     mode: openMode ? "open" : "token", manages: true, freshLogin: true, executes: () => null,
     status: projectId => { const project = registry.projects?.find(entry => entry.projectId === projectId); return project ? project.status ?? "active" : null; },
   });
+  const requestHistory = createRequests();
+  const requestStore = (): RequestStore => ({
+    principal: null, manages: true, runs: projectId => (registry.projects?.some(entry => entry.projectId === projectId) ? true : null),
+    worker: workerId => workers.stored.find(worker => worker.workerId === workerId) ?? null,
+  });
   const systemStore = (): SystemStore => ({
     capacity: data.capacity, installationPermissions: new Set(installationPermissions),
     registrations: data.projects.filter(({ project }) => !registry.unlisted?.includes(project.id)).map(snapshot => {
@@ -1047,6 +1053,13 @@ export async function mountDashboard(
           const answer = await answerWorkers(workers, call, coordination.admit(request, operation, credential), workerStore, retained, errors);
           return (answer === "abort" ? route.abort("connectionreset") : route.fulfill({ status: answer.status, json: answer.json })).catch(() => undefined);
         }
+        // The remote requests of a project and their cancellation, recorded apart as well.
+        if (isRequestOperation(operation)) {
+          const call = { ...callOf(request, operation, body), operation };
+          requestHistory.calls.push(call);
+          const answer = await answerRequests(requestHistory, call, coordination.admit(request, operation, credential), requestStore, retained, errors);
+          return (answer === "abort" ? route.abort("connectionreset") : route.fulfill({ status: answer.status, json: answer.json })).catch(() => undefined);
+        }
         // Installation backups (D3-11), recorded apart as well.
         if (isBackupOperation(operation)) {
           const call = { ...callOf(request, operation, body), operation };
@@ -1112,7 +1125,7 @@ export async function mountDashboard(
   await page.goto(options.openWithToken === false ? `${origin}/` : `${origin}/#token=${accessToken}`);
   await quiet(page);
   return {
-    requests, errors, operations, scans, metricsCalls, coordination, mutations, configuration, tests, system, vault, userBackups, backups, workers, events,
+    requests, errors, operations, scans, metricsCalls, coordination, mutations, configuration, tests, system, vault, userBackups, backups, workers, requestHistory, events,
     /** The installation runs in open mode from now on: a request with a credential is refused as such. */
     openInstallation: () => { openMode = true; },
   };
