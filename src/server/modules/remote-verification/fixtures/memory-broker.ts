@@ -5,6 +5,8 @@ import type {
 } from "../contracts";
 
 const terminal = ["succeeded", "failed", "cancelled"];
+/** The window of a search for successes, as `RemoteConnectionStore.projectRequests` states it. */
+const successWindow = 200;
 
 /**
  * The broker's records in memory, by the contract of `RemoteVerificationStore`
@@ -79,13 +81,19 @@ export class MemoryRemoteBroker implements RemoteVerificationStore, Pick<RemoteC
       || this.findRemoteVerificationAttemptForRequest(request.id)?.phase === "assigned")).map(request => request.id);
   }
   projectRequests({ projectId, requestedBy, workerId, succeeded }: RemoteRequestSearch, cursor: string | null, limit: number) {
-    const found = this.state.requests.filter(request => {
+    const history = this.state.requests.filter(request => request.projectId === projectId
+      && (requestedBy === undefined || request.requestedBy === requestedBy) && (workerId === undefined || request.workerId === workerId))
+      .sort((left, right) => left.createdAt === right.createdAt ? left.id < right.id ? 1 : -1 : left.createdAt < right.createdAt ? 1 : -1);
+    const selected = (request: RemoteVerificationRequest) => {
+      if (!succeeded) return true;
       const attempt = this.findRemoteVerificationAttemptForRequest(request.id), worker = this.state.workers[request.workerId];
-      return request.projectId === projectId && (requestedBy === undefined || request.requestedBy === requestedBy) && (workerId === undefined || request.workerId === workerId)
-        && (!succeeded || request.phase === "completed" && attempt?.phase === "succeeded" && worker?.status === "active" && attempt.workerGeneration === worker.generation);
-    }).sort((left, right) => left.createdAt === right.createdAt ? left.id < right.id ? 1 : -1 : left.createdAt < right.createdAt ? 1 : -1).map(request => request.id);
-    const start = cursor === null ? 0 : found.indexOf(cursor) + 1;
-    return cursor !== null && start === 0 ? null : found.slice(start, start + limit);
+      return request.phase === "completed" && attempt?.phase === "succeeded" && worker?.status === "active" && attempt.workerGeneration === worker.generation;
+    };
+    const anchor = history.findIndex(request => request.id === cursor);
+    if (cursor !== null && (anchor < 0 || !selected(history[anchor]!))) return null;
+    // The window counts requests before their success is told; without a cursor `anchor` is -1.
+    const next = history.slice(anchor + 1);
+    return (succeeded ? next.slice(0, successWindow).filter(selected) : next).slice(0, limit).map(request => request.id);
   }
   cancellationAttempts(workerId: string, limit = 100) {
     return this.state.attempts.filter(attempt => attempt.workerId === workerId && !terminal.includes(attempt.phase)

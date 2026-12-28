@@ -53,7 +53,11 @@ export interface RemoteConnectionStore {
    * At most `limit` request IDs of one project, by creation time and ID, newest
    * first: its own and those of the old remote identities mapped to it. Starts
    * after the request `cursor`, and answers null when that one is not in this
-   * very search.
+   * very search, `succeeded` included. Without `succeeded` the pages together
+   * are the complete history. With it, one call examines only the next 200
+   * requests that match the project, worker and submitter, and answers with the
+   * successes among them: fewer than `limit`, or none, says nothing about older
+   * successes.
    */
   projectRequests(search: RemoteRequestSearch, cursor: string | null, limit: number): string[] | null;
   /** Advances one bounded page; limit reserves poll capacity for assignment cancellation. */
