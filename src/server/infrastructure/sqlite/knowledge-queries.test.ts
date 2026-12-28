@@ -45,7 +45,8 @@ function setup(ids: string[] = []) {
   const store = new SqliteStateStore(path);
   store.savePrincipal({ id: "agent-1", kind: "agent", status: "active" }, "test");
   // A fresh installation in token mode (the default): its installation token linked runtime projects in released builds.
-  const authentication = new AuthenticationService(store), installationToken = authentication.generateToken("test").token;
+  const authentication = new AuthenticationService(store);
+  authentication.generateToken("test");
   expect(authentication.mode()).toBe("token");
   const installation = installationActor(store);
   let next = 0;

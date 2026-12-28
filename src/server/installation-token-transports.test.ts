@@ -8,7 +8,8 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AuthenticationRequestBudget } from "./bootstrap/authentication-request-budget";
-import { buildOperationsRuntime, createControllerOperationEligibility } from "./bootstrap/operations-runtime";
+import { createControllerOperationEligibility } from "./bootstrap/authentication-provider-lifetime";
+import { buildOperationsRuntime } from "./bootstrap/operations-runtime";
 import { SqliteStateStore } from "./sqlite-store";
 import { AuthenticationService } from "./modules/authentication";
 import { AgentTokenVerifier } from "./modules/operations";
@@ -137,8 +138,8 @@ describe("installation token mode across transports", () => {
     const other = `${f.installationToken.slice(0, -1)}${f.installationToken.endsWith("0") ? "1" : "0"}`;
 
     // Both header names, the pre-rename one included, and the bearer carry the same token.
-    for (const headers of [{ "X-Worktree-Control-Token": f.installationToken }, { "X-Worktree-Switcher-Token": f.installationToken }, { Authorization: `Bearer ${f.installationToken}` }]) {
-      expect(await probe(headers), Object.keys(headers)[0]).toEqual(INSTALLATION);
+    for (const [header, value] of [["X-Worktree-Control-Token", f.installationToken], ["X-Worktree-Switcher-Token", f.installationToken], ["Authorization", `Bearer ${f.installationToken}`]] as const) {
+      expect(await probe({ [header]: value }), header).toEqual(INSTALLATION);
     }
     for (const header of ["X-Worktree-Control-Token", "X-Worktree-Switcher-Token"]) {
       expect(await probe({ [header]: "pairing" }), header).toEqual(refused("legacy_credential"));

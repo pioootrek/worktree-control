@@ -209,7 +209,6 @@ describe("Knowledge logical capacity and evidence preflight", () => {
     await exportKnowledgeProject({ ...f.store, schemaVersion: () => f.store.schemaVersion(), exportKnowledgeProject: () => snapshot }, f.project.id, source, f.directory, { applicationVersion: "test" });
     const target = fixture(DEFAULT_ATTACHMENT_LIMITS);
     await importKnowledgeProject(target.store, source, target.directory, { author: target.installation });
-    target.legacy.grant(target.writer.principalId, f.project.id, ["attachments:read", "attachments:write", "knowledge:export"]);
     const service = new KnowledgeAttachmentService(target.store, target.directory);
     expect(service.policy(f.project.id, target.writer).used).toEqual({ bytes: 183705590, files: 1300 });
     service.upload(f.project.id, "task", f.task.id, { filename: "new-proof.txt", mediaType: "text/plain", data: Buffer.from("new evidence"), idempotencyKey: "new-proof" }, target.writer);

@@ -340,7 +340,7 @@ describe("the outcome of a restore", () => {
     const restored = new SqliteStateStore(f.database);
     try {
       expect(holdsInstallationToken(restored, f.oldToken)).toBe(false); expect(holdsInstallationToken(restored, f.newToken)).toBe(false);
-      expect(storedCredentials(restored).getCredentialForAuthentication(f.agent.credential.id)).toMatchObject({ status: "revoked" }); expect(restored.getPrincipal(f.agent.id)).toMatchObject({ kind: "agent" });
+      expect(storedCredentials(restored).getCredentialForAuthentication(f.agent.actor.credentialId)).toMatchObject({ status: "revoked" }); expect(restored.getPrincipal(f.agent.id)).toMatchObject({ kind: "agent" });
       addRegistration(restored, { name: "Post-restore", repositoryPath: join(f.root, "post"), port: 4402, executable: "node", args: [] });
     } finally { restored.close(); }
     // A finished restore is never carried out again.

@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AuthenticationRequestBudget } from "./bootstrap/authentication-request-budget";
-import { buildOperationsRuntime, createControllerOperationEligibility } from "./bootstrap/operations-runtime";
+import { createControllerOperationEligibility } from "./bootstrap/authentication-provider-lifetime";
+import { buildOperationsRuntime } from "./bootstrap/operations-runtime";
 import { createControllerServer, type ControllerServer } from "./http-server";
 import { directAdmission } from "./database-admission";
 import { AuthenticationService, type AuthenticationProviderRuntime } from "./modules/authentication";

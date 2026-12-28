@@ -9,6 +9,7 @@ import type { ProjectListResult } from "../../src/shared/contracts/operations";
 import type { CapacityDto } from "../../src/shared/contracts/system-results";
 import type { TestRunFullStatus } from "../../src/shared/contracts/test-run-results";
 import type { RuntimeReceipt } from "../../src/shared/contracts/runtime-results";
+import { UNKNOWN_API_PATH } from "../../src/shared/contracts/unknown-api-path";
 import { ACCOUNT_ORIGIN, accountBrowser, completedCopy, emitAuthenticationProvider, requestRestore, restoreHandoff, startControllerFixture, waitFor, type ControllerFixture } from "../support/controller-fixture";
 
 /**
@@ -422,7 +423,6 @@ describe("restores of accounts", () => {
     const held = join(provider.directory, "hold"), hook = join(provider.directory, "hold.mjs");
     await writeFile(hook, `import { existsSync } from "node:fs";
 import { ServerResponse } from "node:http";
-import { UNKNOWN_API_PATH } from "../../src/shared/contracts/unknown-api-path";
 const emit = ServerResponse.prototype.emit;
 ServerResponse.prototype.emit = function (event, ...values) {
   if ((event !== "finish" && event !== "close") || !this.req?.url?.endsWith("/backup.restore") || !existsSync(${JSON.stringify(held)})) return emit.call(this, event, ...values);

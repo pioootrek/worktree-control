@@ -17,7 +17,8 @@ import { upgradeFixture } from "../infrastructure/sqlite/fixtures/protected-secu
 import { seedLegacyAgent, seedLegacyOwner } from "../infrastructure/sqlite/fixtures/legacy-identity";
 import { ownedFixtureDatabase } from "../unmanaged-sqlite-fixture";
 import { AuthenticationRequestBudget } from "./authentication-request-budget";
-import { buildOperationsRuntime, createControllerOperationEligibility } from "./operations-runtime";
+import { createControllerOperationEligibility } from "./authentication-provider-lifetime";
+import { buildOperationsRuntime } from "./operations-runtime";
 import { maintainSecurityFence } from "./security-maintenance";
 import { applyUpgrade, inspectUpgrade } from "./upgrade-maintenance";
 import { addKnowledgeProject, addLegacyReservation, addRegistration, holdsInstallationToken, installationActor, knowledgeAuthority, runtimeAccess, storedCredentials } from "../../../tests/support/stored-state";

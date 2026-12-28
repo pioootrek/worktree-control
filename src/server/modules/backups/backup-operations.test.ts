@@ -26,7 +26,7 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) awai
 function fixture(options: Record<string, unknown> = {}) {
   const root = mkdtempSync(join(tmpdir(), "backup-operations-"));
   const store = new SqliteStateStore(join(root, "state.sqlite3"));
-  const authentication = new AuthenticationService(store); const token = authentication.generateToken("fixture").token;
+  const authentication = new AuthenticationService(store); authentication.generateToken("fixture");
   const actor = installationActor(store);
   let now = Date.parse("2026-10-01T00:00:00Z"), maintenance = false, mode = "token";
   const policy = backupPolicySchema.parse({ directory: join(root, "copies"), uiActions: ["create", "restore"], ...options });
