@@ -457,8 +457,13 @@ describe("operations MCP catalogue with the list of remote requests", () => {
     // What the list cannot say: who is meant by "mine" without accounts, that an empty page is final, and that an old success still holds.
     expect(description("list")).toMatch(/in open and token mode every caller shares one identity/);
     expect(description("list")).toMatch(/No match while the submit may still be running proves nothing: list again\./);
-    expect(description("list")).toMatch(/they do not prove that its setup works now/);
-    expect(description("cancel")).toMatch(/cancellationRequested alone does not confirm the end/);
+    expect(description("list")).toMatch(/does not prove that its setup works now/);
+    // The success filter looks at a window, so its empty answer must not read as "there never was one".
+    expect(description("list")).toMatch(/only the next 200 newest requests matching project, worker and mine after the cursor/);
+    expect(description("list")).toMatch(/under an active worker's current generation: finding none says nothing about older ones/);
+    expect(description("list")).toMatch(/Without succeeded, paging reaches the whole history\./);
+    expect(description("cancel")).toMatch(/intent is saved for delivery, not that the run stopped/);
+    expect(description("cancel")).not.toMatch(/stops when its worker/);
   });
 });
 

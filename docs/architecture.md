@@ -2057,10 +2057,12 @@ registration or assignment works. Registering a revoked worker again drops its
 other projects. The migration is in
 `remote-registration-migration.ts`.
 
-Step 63 also indexes requests newest first by project and by the remote
-identity of mapped old requests, so `remote_verification.list` reads one
-project's page without scanning other history or loading reports. The indexes
-add no column and change neither the fence nor the worker protocol. Step 63 is
+Step 63 also has five indexes for `remote_verification.list`: four order requests
+newest first by project or remote identity of mapped old requests, alone, by
+submitter, by worker and by both, and one finds a project's identities. A page
+is merged from these sources without scanning other projects' history or loading
+reports. The indexes add no column and change neither the fence nor the worker
+protocol. Step 63 is
 provisional, so rebuild any disposable database that an earlier build of it
 migrated.
 

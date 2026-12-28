@@ -35,9 +35,13 @@ export const remoteSchemas = Object.freeze({
   /**
    * The project's requests, newest first. `mine` keeps those of the calling
    * principal, which is the shared installation in open and token mode.
-   * `succeeded` keeps completed requests whose latest attempt succeeded under
-   * the worker's current generation; it says nothing about the worker's
-   * present presets or connection. False is the same as absent for both.
+   * False is the same as absent for both booleans. Without `succeeded`, paging
+   * reaches the whole history. `succeeded` searches only the 200 newest
+   * requests after the cursor that match the project, worker and principal, and
+   * keeps those completed with a successful latest attempt under the current
+   * generation of an active worker. An empty page or a null `nextCursor` then
+   * says nothing about older successes, and a success says nothing about the
+   * worker's present registration, presets or connection.
    * `cursor` is the `nextCursor` of the previous page of the same search; any
    * other ID is refused as `invalid_cursor`.
    */

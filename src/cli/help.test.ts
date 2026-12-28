@@ -326,7 +326,7 @@ describe("CLI help and version", () => {
       const lines = CLI_HELP.split("\n"), start = lines.findIndex((text) => text.startsWith(`  ${command} `));
       return lines.slice(start, lines.findIndex((text, index) => index > start && /^ {2}\S/.test(text))).join(" ").replace(/\s+/g, " ");
     };
-    for (const action of ["submit PROJECT_ID --worker ID --commit SHA --preset ID", "list PROJECT_ID [--mine] [--worker ID] [--succeeded] [--cursor ID]", "After an uncertain submit, run list PROJECT_ID --mine", "status REQUEST_ID", "logs REQUEST_ID", "cancel REQUEST_ID",
+    for (const action of ["submit PROJECT_ID --worker ID --commit SHA --preset ID", "list PROJECT_ID [--mine] [--worker ID] [--succeeded] [--cursor ID]", "After an uncertain submit, run list PROJECT_ID --mine", "--succeeded searches only the next 200 matching requests", "status REQUEST_ID", "logs REQUEST_ID", "cancel REQUEST_ID",
       "inspect [--attempt-id ID]", "reconcile --attempt-id ID --operation-id ID", "--idempotency-key KEY", "--remote-verification-config FILE"]) {
       expect(section("remote-verification"), action).toContain(action);
     }

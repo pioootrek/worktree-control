@@ -101,6 +101,7 @@ export const CLI_HELP = [
   "  remote-verification  Verification of a pushed commit on another machine, through the running controller:",
   "                     submit PROJECT_ID --worker ID --commit SHA --preset ID, status REQUEST_ID, logs REQUEST_ID, cancel REQUEST_ID,",
   "                     list PROJECT_ID [--mine] [--worker ID] [--succeeded] [--cursor ID]: the project's requests, newest first;",
+  "                     --succeeded searches only the next 200 matching requests, so an empty answer says nothing about older ones;",
   "                     SHA is a full commit ID; a worker and its presets are listed by projects status PROJECT_ID.",
   "                     submit and cancel take [--idempotency-key KEY]; without one, repeating an uncertain submit can start a second run",
   "                     After an uncertain submit, run list PROJECT_ID --mine and compare the time, SHA, preset and worker, then status;",

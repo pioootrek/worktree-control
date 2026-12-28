@@ -211,7 +211,9 @@ on or even finish. If the answer is lost, check the state in the list.
 A worker's **Setup** page shows an earlier successful test of this project, with
 its date and commit, when the worker has reported and the page ends with the
 command that sends a test. It is history, not proof that the current
-configuration works.
+configuration works. It looks only at the 200 newest requests of this project
+and worker, so showing none does not mean there never was one; see the list for
+the whole history.
 
 ## Installation backups
 

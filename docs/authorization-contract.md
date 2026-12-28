@@ -3732,9 +3732,17 @@ the page.
 
 The input is `{projectId, mine?, workerId?, succeeded?, cursor?}`, strict.
 `mine` keeps the current principal's requests; in `open` and `token` mode that
-principal is the whole installation. `succeeded: true` keeps completed requests
-whose latest attempt succeeded under the worker's current generation. It is
-dated history and says nothing about the worker's present configuration.
+principal is the whole installation. Without `succeeded`, paging reaches every
+matching request.
+
+`succeeded: true` is a bounded search for evidence. It looks only at the next 200
+requests after the cursor that match the project, `workerId` and `mine`, newest
+first across the project's own and mapped old requests, and returns up to 20 of
+those that are completed with a successful latest attempt under the current
+generation of an active worker. `nextCursor` is set only when a 21st such
+request is in the same window. An empty page or a null `nextCursor` says nothing
+about older successes. A success is dated history and says nothing about the
+worker's present configuration.
 
 The answer is `{items, nextCursor}`, newest first by creation time and ID, with
 at most 20 items and no total. Each item has the fields of `get` without

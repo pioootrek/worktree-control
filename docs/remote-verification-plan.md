@@ -482,10 +482,16 @@ submitter's requests. `--mine` keeps your own, `--worker ID` those of one
 worker. In `open` and `token` mode all
 clients share the installation's identity, so `--mine` does not separate them.
 It does not name the submitter. Pass `nextCursor` to `--cursor` for the next
-page, with the same filters. `--succeeded` keeps successes under the worker's
-current generation, with their dates. A worker withdrawn and registered again
-may keep its generation, so this is not the same as the project's current
-registration, and it does not show that the worker is set up correctly now.
+page, with the same filters. Without `--succeeded`, paging reaches the whole
+history.
+
+`--succeeded` searches only the next 200 newest requests after the cursor that
+match the project, `--worker` and `--mine`, and keeps the successes under an
+active worker's current generation, with their dates. An empty answer, or no
+next page, says nothing about older successes: for the complete history, leave
+the flag out. A worker withdrawn and registered again may keep its generation,
+so a success is not the same as the project's current registration, and it does
+not show that the worker is set up correctly now.
 
 **When you do not know whether a submission arrived**, look before you retry.
 This applies after a lost answer, 503 `finalization_unconfirmed` or 409
