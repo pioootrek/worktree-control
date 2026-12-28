@@ -1,7 +1,7 @@
 "use client";
 
 import { Ban, ChevronLeft, ChevronRight, CircleAlert, CircleCheck, CircleHelp, CircleSlash, Hourglass, LoaderCircle, RefreshCw, TriangleAlert, type LucideIcon } from "lucide-react";
-import { useCallback, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -20,11 +20,11 @@ import type { TranslationKey } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";
 import type { ProjectWorker, RemoteRequestItem } from "@/shared/contracts/remote-results";
 import { isRemoteFailureCode } from "@/shared/contracts/remote-setup-failures";
-import { actionable, awaitsConfirmation, cancellable, reasonOf, requestState, type RequestState } from "./request-model";
+import { awaitsConfirmation, cancellable, reasonOf, requestState, type RequestState } from "./request-model";
 import { useRequests } from "./use-requests";
 import { WorkersFailure, type WorkersSession } from "./use-workers-session";
 import type { WorkerMode } from "./worker-model";
-import { useKept, WRAPS_SMALL } from "./worker-parts";
+import { WRAPS_SMALL } from "./worker-parts";
 
 const RUNNING = "text-foreground [&>svg]:animate-spin motion-reduce:[&>svg]:animate-none";
 const STATES = {
@@ -45,7 +45,7 @@ const placeOf = (requestId: string) => `[data-remote-request="${CSS.escape(reque
 const SPENT_KEY = "previous_attempt_outcome_unknown";
 
 /** A cancellation without a confirmation. `open`: it, or one before it, may have arrived, so `key` is sent again. */
-interface Refused { requestId: string; key: string; open: boolean; message: string }
+interface Refused { session: WorkersSession; requestId: string; key: string; open: boolean; message: string }
 
 /**
  * The tests sent to the workers of one project, by whomever and however, newest first, also those of a worker that is
@@ -74,11 +74,18 @@ export function RequestHistory({ session, projectId, mode, manages, workers, rea
   // The request this page started after is gone, so there is no such page any more.
   if (cursor !== undefined && failure?.reason === "invalid_cursor") setTrail([]);
 
-  const [asked, setAsked] = useState<RemoteRequestItem | null>(null);
-  const question = useKept(asked);
+  /** The request the dialog asks about, by its ID alone: what it says comes from the list on screen. */
+  const [asked, setAsked] = useState<string | null>(null);
   const [pending, setPending] = useState<string | null>(null);
   const [refused, setRefused] = useState<Refused | null>(null);
   const opener = useRef<HTMLElement | null>(null);
+  const section = useRef<HTMLElement>(null);
+  /** The session on screen, null once this history is gone: an answer for another one says nothing here. */
+  const shown = useRef<WorkersSession | null>(null);
+  useEffect(() => {
+    shown.current = session;
+    return () => { shown.current = null; };
+  }, [session]);
 
   const cancel = useCallback(async (requestId: string, earlier: Refused | null) => {
     const key = earlier?.key ?? randomKey();
@@ -88,28 +95,32 @@ export function RequestHistory({ session, projectId, mode, manages, workers, rea
     keep(`${placeOf(requestId)} [data-remote-cancel]`, `${placeOf(requestId)} h3`, HEADING);
     try {
       const { phase, cancellationRequested } = await session.cancel(requestId, key);
-      notify(t(phase === "cancelled" ? "workers.requests.cancelled" : phase === "assigned" && cancellationRequested ? "workers.requests.cancelSent" : "workers.requests.cancelLate", { id: requestId }));
+      if (shown.current === session) notify(t(phase === "cancelled" ? "workers.requests.cancelled" : phase === "assigned" && cancellationRequested ? "workers.requests.cancelSent" : "workers.requests.cancelLate", { id: requestId }));
     } catch (cause) {
       if (!(cause instanceof WorkersFailure)) throw cause;
+      if (shown.current !== session) return;
       const open = cause.open || earlier !== null;
-      setRefused({ requestId, open, message: open ? t("workers.requests.cancelOpen") : cause.message, key: cause.reason === SPENT_KEY ? randomKey() : key });
+      setRefused({ session, requestId, open, message: open ? t("workers.requests.cancelOpen") : cause.message, key: cause.reason === SPENT_KEY ? randomKey() : key });
     } finally {
       setPending(null);
       // Only the list tells what became of it, whatever the answer was.
-      reload();
+      if (shown.current === session) reload();
     }
   }, [keep, notify, reload, session, t]);
 
   const items = page?.items ?? [];
-  const live = question === null ? null : items.find(({ requestId }) => requestId === question.requestId) ?? question;
+  const live = items.find(({ requestId }) => requestId === asked) ?? null;
+  // A row that left the page, or that the session may no longer see, takes its question with it.
+  if (asked !== null && live === null) setAsked(null);
+  const kept = refused?.session === session ? refused : null;
   // Once the list shows that nothing is left to cancel, a refusal or a lost answer no longer matters.
-  const refusal = refused !== null && items.some(item => item.requestId === refused.requestId && cancellable(item, manages)) ? refused : null;
+  const refusal = kept !== null && items.some(item => item.requestId === kept.requestId && cancellable(item, manages)) ? kept : null;
   const names = new Map(workers.map(({ workerId, name }) => [workerId, name]));
   const turn = (next: readonly string[]) => { setTrail(next); move(HEADING); };
   const older = page?.nextCursor ?? null;
 
   return (
-    <section aria-labelledby={`${id}-heading`} className="grid min-w-0 grid-cols-1 gap-3 wrap-break-word" data-remote-requests={projectId}>
+    <section ref={section} aria-labelledby={`${id}-heading`} className="grid min-w-0 grid-cols-1 gap-3 wrap-break-word" data-remote-requests={projectId}>
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2">
         <h2 id={`${id}-heading`} tabIndex={-1} className="font-semibold outline-none" data-remote-heading>{t("workers.requests.title")}</h2>
         <div className="flex min-w-0 items-center gap-2">
@@ -131,7 +142,7 @@ export function RequestHistory({ session, projectId, mode, manages, workers, rea
               {items.map(item => (
                 <RequestRow key={item.requestId} item={item} worker={names.get(item.workerId) ?? null} now={now} marksOwn={mode === "better-auth" && !mine}
                   offersCancel={cancellable(item, manages)} busy={pending !== null} sending={pending === item.requestId}
-                  onCancel={button => { opener.current = button; setAsked(item); }} />
+                  onCancel={button => { opener.current = button; setAsked(item.requestId); }} />
               ))}
             </ul>
           )}
@@ -141,18 +152,23 @@ export function RequestHistory({ session, projectId, mode, manages, workers, rea
           <Button type="button" variant="outline" size="sm" className={WRAPS_SMALL} disabled={older === null} onClick={() => { if (older !== null) turn([...trail, older]); }} data-remote-next>{t("workers.requests.older")}<ChevronRight aria-hidden /></Button>
         </nav>
       )}
-      <ConfirmDialog open={asked !== null} onOpenChange={open => { if (!open) setAsked(null); }} title={t("workers.requests.cancelTitle", { id: question?.requestId ?? "" })} description={t("workers.requests.cancelExplain")}
-        confirmLabel={t("workers.requests.cancelConfirm")} instead={t("workers.requests.cancelKeep")} mark="data-remote-confirm" disabled={live === null || !actionable(live)}
-        onConfirm={() => { if (asked) void cancel(asked.requestId, refused?.requestId === asked.requestId && refused.open ? refused : null); }}
-        onCloseAutoFocus={event => { event.preventDefault(); if (opener.current?.isConnected) opener.current.focus(); }}>
-        {live && (
+      {live && (
+        <ConfirmDialog open onOpenChange={open => { if (!open) setAsked(null); }} title={t("workers.requests.cancelTitle", { id: live.requestId })} description={t("workers.requests.cancelExplain")}
+          confirmLabel={t("workers.requests.cancelConfirm")} instead={t("workers.requests.cancelKeep")} mark="data-remote-confirm" disabled={!cancellable(live, manages) || pending !== null}
+          onConfirm={() => { if (cancellable(live, manages) && pending === null) void cancel(live.requestId, kept?.requestId === live.requestId && kept.open ? kept : null); }}
+          onCloseAutoFocus={event => {
+            event.preventDefault();
+            // Empty once another project or view took the place of this one, which has its own focus.
+            const here = section.current;
+            if (here) (opener.current?.isConnected ? opener.current : here.querySelector<HTMLElement>(`${placeOf(live.requestId)} h3`) ?? here.querySelector<HTMLElement>(HEADING))?.focus();
+          }}>
           <div className="grid min-w-0 gap-1.5 text-sm">
             <p className="wrap-anywhere"><span className="font-mono">{live.presetId}</span>, {names.get(live.workerId) ?? live.workerId}</p>
             {!live.own && <p className="font-medium">{t("workers.requests.cancelOther")}</p>}
-            {!actionable(live) && <p role="status">{t("workers.requests.cancelNothing")}</p>}
+            {!cancellable(live, manages) && <p role="status">{t("workers.requests.cancelNothing")}</p>}
           </div>
-        )}
-      </ConfirmDialog>
+        </ConfirmDialog>
+      )}
     </section>
   );
 }
