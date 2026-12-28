@@ -555,8 +555,9 @@ describe("authority acts: apply to the version this release supports", () => {
     let released = 0;
     vi.spyOn(Database.prototype, "exec").mockImplementation(function (this: Database.Database, source: string) {
       const result = exec.call(this, source);
-      // A claim that ends between the two computations of the plan, for another reason than step 61.
-      if (released === 0 && source.includes("CREATE TABLE account_grants")) {
+      // A claim that ends between the two computations of the plan, for another reason than step 61. Step 60 is late
+      // enough for a fenced write (step 54 replaced the historical triggers) and early enough for step 61 not to see it.
+      if (released === 0 && !this.memory && source.includes("CREATE TABLE registration_claim_slots")) {
         released = this.prepare("UPDATE reservations SET released_at=?,released_by='fixture' WHERE project_id=? AND released_at IS NULL").run(PAST, ids.registrationA).changes;
       }
       return result;
