@@ -6,7 +6,8 @@ import { SqliteStateStore } from "../server/sqlite-store";
 import { systemLocale, translate, type Locale } from "../i18n/messages";
 import { acquireCommandLock } from "./command-lock";
 
-export const INSTALLATION_TOKEN_PLACEHOLDER = "<installation token: worktree-control auth token rotate>";
+// Names no command: none fits every token state, and issuing a new token would invalidate the one already in use.
+export const INSTALLATION_TOKEN_PLACEHOLDER = "<installation token>";
 export const AGENT_TOKEN_PLACEHOLDER = "<the agent's own account token: worktree-control account token-issue AGENT_ACCOUNT_ID>";
 
 export interface McpConfigDependencies {

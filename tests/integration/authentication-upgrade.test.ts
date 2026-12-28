@@ -175,6 +175,11 @@ describe("the explicit upgrade of a schema-49 installation and its authenticatio
     // Choosing another mode is no way around the missing token.
     expect((await observed(["auth", "mode", "set", "open"])).code).toBe(1);
     expect(storedPolicy(f)).toEqual(converted);
+    // With no token issued yet, the client configuration names no command that the installation would refuse.
+    const configured = await observed(["config", "mcp"]);
+    expect(configured.code, configured.stderr).toBe(0);
+    expect(JSON.parse(configured.stdout)).toMatchObject({ headers: { Authorization: "Bearer <installation token>" } });
+    expect(storedPolicy(f)).toEqual(converted);
 
     const generated = await run(f, ["auth", "token", "generate"]);
     expect(generated.code, generated.stderr).toBe(0);

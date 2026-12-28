@@ -28,6 +28,7 @@ describe("MCP client configuration", () => {
   it("prints the operations endpoint with a placeholder in token mode, whatever token is in the environment, and no header in open mode", async () => {
     const appPaths = paths();
     expect(await mcpClientConfiguration(appPaths, 47999)).toEqual(bearer(INSTALLATION_TOKEN_PLACEHOLDER));
+    expect(INSTALLATION_TOKEN_PLACEHOLDER).toBe("<installation token>");
 
     const output: string[] = [];
     await runAuthCommand(["token", "generate"], appPaths, { write: (line) => output.push(line) });
