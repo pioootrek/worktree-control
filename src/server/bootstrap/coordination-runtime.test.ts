@@ -17,6 +17,7 @@ import { hash, iso, none, presentedBearer, token, NOW } from "@/server/modules/o
 import { resolveAppPaths } from "@/server/paths";
 import type { McpCoordinationDiagnostics } from "@/shared/contracts/mcp-diagnostics";
 import type { PublicOperationError } from "@/shared/contracts/operations";
+import { storedCredentials } from "../../../tests/support/stored-state";
 
 /**
  * D1c-2 runtime coordination (`buildOperationsRuntime`): the presented mint,
@@ -98,7 +99,7 @@ async function fixture() {
     const credentialId = randomUUID(), secret = token("wts", credentialId);
     await store.admission.run(() => {
       store.savePrincipal({ id, kind: "agent", status: "active" }, "fixture");
-      store.saveCredential({ id: credentialId, principalId: id, kind: "agent_token", label: "fixture", tokenPrefix: `wts_${credentialId}`,
+      storedCredentials(store).saveCredential({ id: credentialId, principalId: id, kind: "agent_token", label: "fixture", tokenPrefix: `wts_${credentialId}`,
         verifierHash: hash(secret), status: "active", expiresAt: null, createdAt: iso(clock.now), revokedAt: null, lastUsedAt: null }, "fixture");
     });
     return { accountId: id, credentialId, secret, presented: presentedBearer(secret) };
@@ -347,7 +348,7 @@ describe("presented mint and its lease under real admission", () => {
     f.state.controller = false;
     await expect(lease.activity()).rejects.toMatchObject({ category: "unauthenticated", reason: "listener_closed" });
     f.state.controller = true;
-    await f.store.admission.run(() => f.store.revokeCredential(a.credentialId, iso(f.clock.now), "fixture"));
+    await f.store.admission.run(() => storedCredentials(f.store).revokeCredential(a.credentialId, iso(f.clock.now), "fixture"));
     await expect(lease.activity()).rejects.toMatchObject({ category: "unauthenticated", reason: "credential_no_longer_valid" });
     expect(await f.row(opened!.sessionId)).toMatchObject({ firstUsedAt: null, lastActivityAt: null });
     lease.release();
@@ -563,7 +564,7 @@ describe("revocation in the shared budget", () => {
     // Accepted work on one of the old sessions is still running: its lease pins the row.
     const working = await f.built.mint("api", a.presented, null, {}, { kind: "active", secret: old[0]!.secret });
     expect(working).toMatchObject({ ok: true });
-    await f.store.admission.run(() => f.store.revokeCredential(a.credentialId, iso(f.clock.now), "fixture"));
+    await f.store.admission.run(() => storedCredentials(f.store).revokeCredential(a.credentialId, iso(f.clock.now), "fixture"));
     // The revoked token itself no longer authenticates, so it cannot renew or use its sessions.
     expect(await f.built.mint("api", a.presented, null, {}, { kind: "active", secret: old[1]!.secret })).toMatchObject(refusal("invalid_credential"));
     const replacement = await f.agent("agent-a");
@@ -597,7 +598,7 @@ describe("revocation in the shared budget", () => {
       f.clock.now = NOW + index;
       expect((await f.open(a.presented)).opened).not.toBeNull();
     }
-    await f.store.admission.run(() => f.store.revokeCredential(a.credentialId, iso(f.clock.now), "fixture"));
+    await f.store.admission.run(() => storedCredentials(f.store).revokeCredential(a.credentialId, iso(f.clock.now), "fixture"));
     const replacement = await f.agent("agent-a");
     failing.on = true;
     expect((await f.open(replacement.presented)).refusal).toMatchObject({ category: "busy", reason: "coordination_capacity" });
@@ -674,7 +675,7 @@ describe("coordination diagnostics (D1c-3)", () => {
     expect(await f.built.coordinationDiagnostics()).toEqual(first);
 
     // A revoked credential's row stays stored and counted: only an admission may invalidate it.
-    await f.store.admission.run(() => f.store.revokeCredential(a.credentialId, iso(f.clock.now), "fixture"));
+    await f.store.admission.run(() => storedCredentials(f.store).revokeCredential(a.credentialId, iso(f.clock.now), "fixture"));
     const asked = reads.length;
     expect(await f.built.coordinationDiagnostics()).toMatchObject({ slots: 2, live: 1, unused: 1 });
     expect(reads.length).toBe(asked);

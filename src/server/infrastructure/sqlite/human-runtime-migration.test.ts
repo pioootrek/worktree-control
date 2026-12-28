@@ -16,8 +16,9 @@ import { applyRuntimeMembershipMigration } from "./runtime-membership-migration"
 import { humanRuntimeChecksum, humanRuntimeMigration } from "./human-runtime-migration";
 import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
-import { HumanRuntimeQueries } from "./human-runtime-queries";
+import { HumanRuntimeQueries } from "./fixtures/human-runtime-queries";
 import { SqliteStateStore } from "./sqlite-state-store";
+import { providerLeases, runtimeMemberships, storedCredentials } from "../../../../tests/support/stored-state";
 
 /** Genuine45 independent of current initialization/rewind, with all original 1..45 checksums. */
 function genuine45(db:Database.Database) {
@@ -54,22 +55,22 @@ describe("human runtime schema46 and durable intents",()=>{
     let store:SqliteStateStore|undefined;
     try {
       const db=unmanagedFixtureDatabase(path);genuine45(db);db.close();establishFixtureSecurity(path);store=openStoreAt49(path);
-      const a=authority(),q=store.humanRuntime();
+      const a=authority(),q=providerLeases(store);
       expect(q.begin(a,"p","interrupted","c".repeat(64))).toBeNull();
       const lease=q.claim(a,{projectId:"p",worktreePath:"/code/runtime",reason:"finite",key:"interrupted",fingerprint:"c".repeat(64),ttlSeconds:60});
       expect(q.begin(a,"p","complete","d".repeat(64))).toBeNull();q.attach(a,"complete",lease.id);q.finish(a,"complete",{operation:"stop",safe:true});
       const expected=q.lease(lease.id);store.close();store=openStoreAt49(path);
-      expect(store.humanRuntime().lease(lease.id)).toEqual(expected);
-      expect(store.humanRuntime().begin(a,"p","interrupted","c".repeat(64))).toMatchObject({state:"pending",result:null,reservationId:lease.id});
-      expect(store.humanRuntime().begin(a,"p","complete","d".repeat(64))).toMatchObject({state:"complete",result:{safe:true}});
-      expect(()=>store!.humanRuntime().begin(a,"p","complete","e".repeat(64))).toThrowError(expect.objectContaining({code:"idempotency_conflict"}));
+      expect(providerLeases(store).lease(lease.id)).toEqual(expected);
+      expect(providerLeases(store).begin(a,"p","interrupted","c".repeat(64))).toMatchObject({state:"pending",result:null,reservationId:lease.id});
+      expect(providerLeases(store).begin(a,"p","complete","d".repeat(64))).toMatchObject({state:"complete",result:{safe:true}});
+      expect(()=>providerLeases(store!).begin(a,"p","complete","e".repeat(64))).toThrowError(expect.objectContaining({code:"idempotency_conflict"}));
       await createControllerBackup(store,join(root,"backup"),{applicationVersion:"test",attachmentDirectory:join(root,"attachments")});
       const restoredPath=join(root,"restored.sqlite3");restoreControllerBackup(join(root,"backup"),restoredPath);
       await resumeFixtureSecurity(restoredPath); const restored=new SqliteStateStore(restoredPath);try{
-        expect(restored.humanRuntime().lease(lease.id)).toMatchObject({...expected,released:true});
-        expect(restored.runtimeMemberships().getRuntimeMembership("human","p")!.revokedAt).not.toBeNull();
-        expect(restored.listPrincipalCredentials("human")).toEqual([]);
-        expect(restored.runtimeMemberships().getRuntimeMembership("human","p")!.permissions).toEqual(["projects:read"]);
+        expect(providerLeases(restored).lease(lease.id)).toMatchObject({...expected,released:true});
+        expect(runtimeMemberships(restored).getRuntimeMembership("human","p")!.revokedAt).not.toBeNull();
+        expect(storedCredentials(restored).listPrincipalCredentials("human")).toEqual([]);
+        expect(runtimeMemberships(restored).getRuntimeMembership("human","p")!.permissions).toEqual(["projects:read"]);
         expect(restored.hasAuthenticationProviderData()).toBe(false);
         await expect(restored.recoverIssuedSessions({sessionRows:4096,sessionReconcileBatch:32})).resolves.toBeUndefined();
       }finally{restored.close();}

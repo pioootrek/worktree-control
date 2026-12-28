@@ -5,7 +5,7 @@ import * as contract from "@/shared/contracts/knowledge";
 import { knowledgeAttachmentNames } from "@/shared/contracts/knowledge-attachment-operations";
 import { knowledgeContentNames } from "@/shared/contracts/knowledge-content";
 import { ControlService } from "@/server/control-service";
-import { IdentityError, type AuthenticatedPrincipal } from "@/server/modules/identity";
+import type { AuthenticatedPrincipal } from "@/server/modules/identity";
 import * as identityModule from "@/server/modules/identity";
 import type { KnowledgeStore } from "./contracts";
 import * as knowledgeModule from "./index";
@@ -24,8 +24,7 @@ import { LegacyKnowledgeContentService } from "./legacy-content-fixture";
  * imports. Transport refusal probes of the retired routes and tools belong to
  * the transport suites. The identity administration dispatcher, whose last
  * action `create-knowledge-project` is `project.create`, is gone with its
- * route; `IdentityService.createKnowledgeProject` stays for synthetic
- * sandboxes and fixtures.
+ * route.
  */
 
 const RETIRED = ["archive_project", "restore_project", "link_runtime"];
@@ -91,8 +90,8 @@ describe("legacy Knowledge retirement (D3-3b)", () => {
       return /\bidentityAdministration\b/.test(source) || specifiers(source).some(specifier => /(?:^|\/)identity-administration(?:\.ts)?$/.test(specifier));
     });
     expect(offenders).toEqual([]);
-    // The project writer the synthetic sandbox and fixtures use is not part of the retirement.
-    expect(typeof identityModule.IdentityService.prototype.createKnowledgeProject).toBe("function");
+    // Nor does a second authority remain: the operation runner decides who a caller is and what they may do.
+    for (const name of ["IdentityService", "IdentityError"]) expect(name in identityModule, name).toBe(false);
   });
 
   it("keeps the legacy seeding fixtures out of every production source", () => {
@@ -102,30 +101,21 @@ describe("legacy Knowledge retirement (D3-3b)", () => {
     expect(offenders).toEqual([]);
   });
 
-  it("gives the seeding fixture no envelope and keeps the released link authorization before any store access", () => {
+  it("gives the seeding fixture no envelope and refuses a malformed revision before any store access", () => {
     for (const name of ["execute", "dispatch"]) expect(name in LegacyKnowledgeContentService.prototype, name).toBe(false);
-    const denied = new IdentityError("knowledge_forbidden", "denied");
-    const identity = { authorizeKnowledge: vi.fn(), describeIdentity: vi.fn(), authorizeKnowledgeRuntimeLink: vi.fn((): void => { throw denied; }) };
     const changed = vi.fn();
-    const seed = new LegacyKnowledgeContentService(untouchable<KnowledgeStore>("store"), identity as never,
+    const seed = new LegacyKnowledgeContentService(untouchable<KnowledgeStore>("store"),
       () => { throw new Error("clock touched"); }, () => { throw new Error("id touched"); }, changed);
-    expect(() => seed.setRuntimeLink("project-a", null, 1, { idempotencyKey: "key" }, actor)).toThrow(denied);
-    expect(identity.authorizeKnowledge).toHaveBeenCalledWith(actor, "project-a", "knowledge:write", { allowArchived: true });
-    expect(identity.authorizeKnowledgeRuntimeLink).toHaveBeenCalledWith(actor);
-    // A non-integer revision is refused after authorization and before the store.
-    identity.authorizeKnowledgeRuntimeLink.mockImplementation(() => undefined);
     expect(() => seed.archiveProject("project-a", "1" as never, { idempotencyKey: "key" }, actor)).toThrowError(expect.objectContaining({ code: "invalid_request" }));
     expect(changed).not.toHaveBeenCalled();
   });
 
-  it("maps the remaining Knowledge failures without leaking identity details", () => {
+  it("maps the remaining Knowledge failures without leaking an internal error", () => {
     expect(knowledgeFailure(new KnowledgeError("not_found", "Missing."))).toEqual({ status: 404, body: { code: "not_found", error: "Missing." } });
     expect(knowledgeFailure(new KnowledgeError("revision_conflict", "Stale.", 3))).toEqual({ status: 409, body: { code: "revision_conflict", error: "Stale.", currentRevision: 3 } });
     expect(knowledgeFailure(new KnowledgeError("idempotency_conflict", "Reused."))).toMatchObject({ status: 409 });
     expect(knowledgeFailure(new KnowledgeError("limit_exceeded", "Large."))).toMatchObject({ status: 413 });
     expect(knowledgeFailure(new KnowledgeError("invalid_request", "Bad."))).toMatchObject({ status: 400 });
-    expect(knowledgeFailure(new IdentityError("knowledge_forbidden", "secret detail"))).toEqual({ status: 403, body: { code: "knowledge_forbidden", error: "Knowledge access denied." } });
-    expect(knowledgeFailure(new IdentityError("invalid_credential", "secret detail"))).toMatchObject({ status: 401, body: { error: "Knowledge access denied." } });
     expect(knowledgeFailure(new Error("internal detail"))).toEqual({ status: 500, body: { code: "internal_error", error: "Knowledge operation failed." } });
   });
 });

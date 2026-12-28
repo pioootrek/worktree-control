@@ -5,18 +5,16 @@ import { createHash } from "node:crypto";
 import { OwnedSqliteDatabase, SqliteStateStore } from "../index";
 import { acquireControllerLock } from "../../../controller-lock";
 import { AuthenticationService } from "../../../modules/authentication";
-import { IdentityService } from "../../../modules/identity";
 import { calculateHubImportPlanHash, executeLocalHubImport, exportKnowledgeProject, importKnowledgeProject, type HubImportPlan, type KnowledgeTask } from "../../../modules/knowledge";
 import { createAttachment } from "./attachment-content-fixture";
 import { knowledgeContent, type ContentAuthor } from "./knowledge-content-fixture";
+import { addKnowledgeProject, installationActor } from "../../../../../tests/support/stored-state";
 
 const [root, operation, point] = process.argv.slice(2), database = join(root, "state.sqlite3"), attachments = join(root, "attachments");
 const owned = new OwnedSqliteDatabase(database, true, undefined, { ordinary: true }), store = new SqliteStateStore(database, owned);
-// A fresh installation in token mode: the installation token is the only
-// authority that creates projects and imports, as on a real first run.
+// A fresh installation in token mode, as on a real first run.
 const authentication = new AuthenticationService(store), token = authentication.generateToken("fixture").token;
-const identity = new IdentityService(store, undefined, undefined, undefined, authentication), installation = authentication.authenticateInstallation(token)!;
-const project = identity.createKnowledgeProject({ name: "Original" }, installation);
+const installation = installationActor(store), project = addKnowledgeProject(store, "Original", installation);
 // The task and the upload are written through the Knowledge content and
 // attachment operations, as the operations runner would after authorizing the
 // installation.

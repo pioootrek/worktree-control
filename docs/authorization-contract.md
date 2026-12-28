@@ -104,8 +104,10 @@ What a caller without a valid credential can learn on the new namespace:
 
 Unix still requires access to the private socket; offline requires the exclusive
 lock and ordinary store admission. Unsupported `legacy` answers `unknown_mode`
-on operations, while the legacy paths retain their existing policy. These are
-new-namespace observations, not statements about legacy public/status routes.
+on operations. Besides the browser's sign-in routes no other API path accepts a
+credential: `/api/auth/status` answers everybody, and an unknown path is
+`not_found`, except where a fixed refusal comes first
+("Retired callers" under [project reads](#project-reads-d2a)).
 
 Recorded release blockers, with owners:
 
@@ -524,8 +526,7 @@ The agent verifier compares SHA-256 of the entire presented token with the
 stored verifier hash in constant time, using an equal-length dummy for a
 missing or malformed hash. It does this before copying and validating the
 remaining row facts. Credential-ID existence may still be observable through
-lookup timing, as with `authenticateBearer`; the verifier does not defend
-against that. Only an active `agent_token` credential belonging to an active
+lookup timing; the verifier does not defend against that. Only an active `agent_token` credential belonging to an active
 `agent` principal can authorize. A revoked credential, a revocation timestamp
 or an expiry at or before the verifier's clock refuses.
 
@@ -630,9 +631,8 @@ revalidates one (`isCurrentProviderSession`), the adapter makes these:
 disagrees with committed state, as the runtime's own resolution does.
 
 The adapter also refuses a session ID longer than 512 characters before any
-read. Actor issue and `isCurrentProviderSession` have no such limit; the cap
-is the one the runtime applies to a retained session
-(`validateRetainedRuntimeSession`). The adapter is stricter here.
+read. Actor issue and `isCurrentProviderSession` have no such limit. The
+adapter is stricter here.
 
 One runtime check differs. The runtime refuses an actor once the session
 expiry it captured at issue has passed. The adapter keeps no expiry. It reads
@@ -699,8 +699,7 @@ revocation and the changes listed above.
 
 ### Mounted API cookie boundary
 
-The raw operations parser claims the namespace before legacy authentication or
-browser dispatch. The API adapter then checks the operation and POST method,
+The raw operations parser claims the namespace before browser dispatch. The API adapter then checks the operation and POST method,
 controller eligibility, and the browser's shared canonical Host, singleton
 headers, Fetch Metadata and cookie-size checks. It parses managed cookies with
 the same alias and duplicate checks and requires the canonical Origin. It
@@ -1135,14 +1134,14 @@ policy or shared owner. Test names identify executable assertions in
 | Legacy check, limit or owner (source:line) | Operations treatment | Named assertion or deferral |
 | --- | --- | --- |
 | Exact route, terminal methods (`mcp-http-server.ts:146`, `:164`) | Raw shared parser claims first, API namespace refused, POST and DELETE only, batches refused | `raw aliases, reserved HTTP namespace, methods and batches are terminal` |
-| Legacy mode/secret, token and identity resolver (`mcp-http-server.ts:38`, `:148`) | Acceptance table only; no old authenticator or usage writer | `stored matrix in %s on every method; unchanged legacy authentication`; `MCP %s legacy secret headers never promote stored tokens on any method` |
+| Legacy mode/secret, token and identity resolver (`mcp-http-server.ts:38`, `:148`) | Acceptance table only; no other authenticator and no usage writer | `stored matrix in %s on every method`; `MCP %s legacy secret headers never promote stored tokens on any method` |
 | Provider cookie (`mcp-http-server.ts:152`) | Fixed refusal before work; no provider/budget/reserve needed | `%s mixed and duplicate raw credentials, cookie preflight and no provider/budget work`; API reserve proof remains `cookie capacity until settlement` scenarios |
 | Origin (`mcp-http-server.ts:58`, `:163`) | Shared function before adapter; additional canonical rule; differences above | `shared Origin guard and independent canonical rule; Host grants no authority`; `negative control: omitted shared Origin guard fails exactly 404 versus 403` |
 | Host/DNS/peer (no legacy guard; bootstrap `../cli/index.ts:465`) | Same listener bound to loopback; no added Host authority | `shared Origin guard and independent canonical rule; Host grants no authority` |
 | Admission, retry-safe failures (`mcp-http-server.ts:154`, `:171`, `:178`) | Same store gate, mint and final release; no duplicate gate | `real admission contention and aborted admission preserve exact reasons` |
 | Body (`mcp-http-server.ts:80`, `:169`) | Legacy 1 MiB/Knowledge exceptions unchanged; operations 64 KiB strict object, depth 8/128 fields | `MCP body/DTO ceilings and Node completion retain the production owner`; adapter `rejects batches, methods, aliases, bad Origin and strict-body/header violations` |
 | Maintenance/configuration (CLI auth closure `../cli/index.ts:405`) | Shared runtime eligibility; provider-only config does not disable bearers | `maintenance and pinned configuration reuse shared refusal and bearer eligibility`; `post-SDK-buffer release rechecks %s` |
-| No-store/JSON/nosniff (`mcp-http-server.ts:73`, `:136`) | Shared operations serializer adds CSP and finite errors | `stored matrix in %s on every method; unchanged legacy authentication`; `MCP security headers, raw singleton refusals and Node protocol ownership` |
+| No-store/JSON/nosniff (`mcp-http-server.ts:73`, `:136`) | Shared operations serializer adds CSP and finite errors | `stored matrix in %s on every method`; `MCP security headers, raw singleton refusals and Node protocol ownership` |
 | Reauthentication/session binding (`transports/mcp/mcp-runtime.ts:179`, `:192`) | Fresh mint for each request and fresh authority at final Node write | Verify the credential and the presented handle together, including after a credential change |
 | Connections/request timers (`mcp-http-server.ts:134`, `:187`) | One Node owner with unchanged defaults; no legacy request counter to share | `legacy session capacity is independent; Node connection/request defaults cover both surfaces`; `%s production timeouts remain documented; real slow headers and request expiry refuse before mint` (D1a-10 timing obligation closed) |
 | Logical sessions (`transports/mcp/mcp-runtime.ts:141`, `modules/mcp-sessions/session-limits.ts:28`) | The legacy governor and the operations adapter share a logical session budget | Count a pending initialize and a draining session each once across both routes |
@@ -2145,11 +2144,23 @@ schemas of these DTOs.
 **Retired callers (D3-1e, part 2).** The CLI rejects the singular
 `project list` before opening the store or contacting the controller.
 `/api/identity` and `/api/runtime/read` have no handlers or aliases.
-Existing credential and browser boundary refusals take precedence. A
-provider session reaching an unknown route gets 401 `invalid_credential`.
-Otherwise the API rejects either retired pathname with 404 `not_found`
-before legacy bearer authentication or database admission. D3-3b also
-retires `/api/identity/admin` in favour of `project.create`.
+Fixed refusals take precedence on an unknown path. They look at the
+request's shape and check no credential:
+
+- A provider cookie gets 401 `invalid_credential` in every mode. In
+  `better-auth`, so does a credential of another mode.
+- A path that begins with `/api/auth` and is no sign-in route, such as
+  `/api/authx`, gets 401 `invalid_credential` in every mode.
+- While browser sign-in is mounted, it answers every target that contains
+  `auth`, such as `/api/unauthorized`. That is 401 `invalid_credential`, or
+  before it a refusal of its own boundary: 400, 403 or 421 for the shape,
+  origin or host of the request, and 503 while the database is not available.
+
+Otherwise the API answers 404 `not_found`: the same body whatever the method
+or caller, without checking a credential or reading the request body or the
+database. An answer on an unknown path therefore says nothing about a
+credential. Ask `session.describe` for that.
+D3-3b also retires `/api/identity/admin` in favour of `project.create`.
 
 The browser sends every operation through one
 [operation client](../src/features/operations/operation-client.ts), which uses

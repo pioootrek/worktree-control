@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants, lstatSync, openSync, closeSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { KnowledgeAttachment, KnowledgeAttachmentDownload, KnowledgeAttachmentRecordKind, KnowledgeAttachmentLimits, KnowledgeAttachmentPolicy, KnowledgeAttachmentManifestEntry, KnowledgeAttachmentPreflight, KnowledgeEvidence } from "@/shared/contracts/knowledge-attachments";
-import type { AuthenticatedPrincipal, IdentityService } from "@/server/modules/identity";
+import type { AuthenticatedPrincipal } from "@/server/modules/identity";
 import type { KnowledgeStore } from "./contracts";
 import { KnowledgeError } from "./knowledge-error";
 import { publishKnowledgeAttachment } from "./durable-attachments";
@@ -15,11 +15,12 @@ export interface AttachmentLimits { fileBytes: number; projectBytes: number; pro
  * Test-only: the attachment service the released builds ran behind the legacy
  * `/api/knowledge` routes and `/mcp` tools before D3-2c, for suites that seed
  * or compare historical attachment records the way those builds wrote them.
- * Uploads keep the legacy semantics unchanged: the caller's
- * `attachments:write` through `authorizeKnowledge`, a `knowledge_idempotency`
+ * Uploads keep the legacy records unchanged: a `knowledge_idempotency`
  * record under `attachment.create` with the legacy request hash, the
  * metadata transaction's admission callback, and the content-addressed
- * object. Reads check `attachments:read` and return the legacy DTOs.
+ * object. Reads return the legacy DTOs. Nothing here decides what the actor
+ * may do; the reads keep their reader argument only for the released call
+ * shape.
  *
  * Production runs the five operations through `runKnowledgeAttachment`
  * (`./attachment-content`) on the operations path; no production code
@@ -28,13 +29,12 @@ export interface AttachmentLimits { fileBytes: number; projectBytes: number; pro
  */
 export class KnowledgeAttachmentService {
   private readonly limits: KnowledgeAttachmentLimits;
-  constructor(private readonly store: KnowledgeStore, private readonly identity: Pick<IdentityService, "authorizeKnowledge">,
+  constructor(private readonly store: KnowledgeStore,
     private readonly objectDirectory: string, limits: AttachmentLimits = DEFAULT_ATTACHMENT_LIMITS,
     private readonly clock: () => string = () => new Date().toISOString(), private readonly id: () => string = randomUUID) { this.limits = attachmentLimits(limits); }
 
   upload(projectId: string, recordKind: KnowledgeAttachmentRecordKind, recordId: string,
     input: { filename: string; mediaType: string; data: Uint8Array; sha256?: string; idempotencyKey: string }, actor: AuthenticatedPrincipal) {
-    this.identity.authorizeKnowledge(actor, projectId, "attachments:write");
     validateAttachmentFilename(input.filename);
     if (!input.data.byteLength) throw new KnowledgeError("invalid_request", "Attachment payload must not be empty.");
     if (!input.idempotencyKey.trim() || input.idempotencyKey.length > 200) throw new KnowledgeError("invalid_request", "A stable idempotencyKey is required.");
@@ -48,7 +48,6 @@ export class KnowledgeAttachmentService {
     const attachment: KnowledgeAttachment = { id: this.id(), projectId, recordKind, recordId, filename: input.filename,
       mediaType: input.mediaType || "application/octet-stream", size: input.data.byteLength, sha256, createdBy: actor.principalId, createdAt: this.clock() };
     return this.store.saveAttachment(attachment, context, () => {
-      this.identity.authorizeKnowledge(actor, projectId, "attachments:write");
       assertAttachmentCapacity(this.limits, this.usage(projectId), { bytes: attachment.size, files: 1 }, [attachment]);
     });
   }
@@ -57,8 +56,7 @@ export class KnowledgeAttachmentService {
     return { bytes: this.store.attachmentBytesForProject(projectId), files: this.store.attachmentCountForProject(projectId) };
   }
 
-  policy(projectId: string, actor: AuthenticatedPrincipal): KnowledgeAttachmentPolicy {
-    this.identity.authorizeKnowledge(actor, projectId, "attachments:read", { allowArchived: true });
+  policy(projectId: string, _reader: AuthenticatedPrincipal): KnowledgeAttachmentPolicy {
     const used = this.usage(projectId), largestFileBytes = this.store.attachmentLargestFileForProject(projectId);
     return { projectId, limits: { ...this.limits }, used, largestFileBytes,
       remaining: { bytes: Math.max(0, this.limits.projectBytes - used.bytes), files: Math.max(0, this.limits.projectFiles - used.files) },
@@ -68,8 +66,6 @@ export class KnowledgeAttachmentService {
 
   checkBatch(projectId: string, recordKind: KnowledgeAttachmentRecordKind, recordId: string,
     files: KnowledgeAttachmentManifestEntry[], actor: AuthenticatedPrincipal, evidence?: KnowledgeEvidence): KnowledgeAttachmentPreflight {
-    this.identity.authorizeKnowledge(actor, projectId, "attachments:write");
-    this.identity.authorizeKnowledge(actor, projectId, "attachments:read");
     if (!this.store.attachmentTargetExists(projectId, recordKind, recordId)) throw new KnowledgeError("not_found", "Attachment target not found.");
     if (!files.length || files.length > 10000) throw new KnowledgeError("invalid_request", "Manifest must contain 1–10000 files.");
     if (evidence && (recordKind !== "task" || evidence.taskId !== recordId)) throw new KnowledgeError("invalid_request", "Evidence must target its declared task.");
@@ -99,13 +95,11 @@ export class KnowledgeAttachmentService {
     return { policy, incoming, violations, accepted: violations.length === 0, replayedFiles, reservesCapacity: false, atomicUpload: false, ...(evidence ? { evidence } : {}) };
   }
 
-  list(projectId: string, recordKind: KnowledgeAttachmentRecordKind, recordId: string, actor: AuthenticatedPrincipal, limit=25, offset=0) {
-    this.identity.authorizeKnowledge(actor, projectId, "attachments:read", { allowArchived: true });
+  list(projectId: string, recordKind: KnowledgeAttachmentRecordKind, recordId: string, _reader: AuthenticatedPrincipal, limit=25, offset=0) {
     return this.store.listAttachments(projectId, recordKind, recordId,Math.min(Math.max(limit,1),100),Math.max(offset,0));
   }
 
-  download(projectId: string, attachmentId: string, actor: AuthenticatedPrincipal): KnowledgeAttachmentDownload {
-    this.identity.authorizeKnowledge(actor, projectId, "attachments:read", { allowArchived: true });
+  download(projectId: string, attachmentId: string, _reader: AuthenticatedPrincipal): KnowledgeAttachmentDownload {
     const attachment = this.store.getAttachment(projectId, attachmentId);
     if (!attachment) throw new KnowledgeError("not_found", "Attachment not found.");
     const shard=join(this.objectDirectory,attachment.sha256.slice(0,2)), path=join(shard,attachment.sha256);

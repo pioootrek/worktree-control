@@ -1,17 +1,14 @@
 import { authenticationJson, hasProviderCookie, type AuthenticationHttp } from "./transports/authentication-http";
 import { createHttpServerCloser } from "./http-server-lifecycle";
+import { UNKNOWN_API_PATH } from "@/shared/contracts/unknown-api-path";
 import { CONTROLLER_TOKEN_HEADER, LEGACY_CONTROLLER_TOKEN_HEADER } from "@/shared/controller-token";
 import { createOperationsHttp, type OperationsHttpRuntime } from "./transports/operations-http";
-import { timingSafeEqual } from "node:crypto";
 import { createReadStream, existsSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { extname, join, normalize, resolve, sep } from "node:path";
 
 import { localeFrom } from "../i18n/messages";
 import { localizeServerMessage } from "../i18n/server-errors";
-import { resolveControllerAuthentication, type ControllerAuthenticationDependencies } from "./modules/authentication";
-import { databaseFailure, directAdmission, type DatabaseAdmission } from "./database-admission";
-import { IdentityError, type ControllerAuthentication, type IdentityService } from "./modules/identity";
 
 const MIME_TYPES: Record<string, string> = {
   ".css": "text/css; charset=utf-8",
@@ -34,64 +31,9 @@ function json(response: ServerResponse, status: number, body: unknown): void {
   response.end(JSON.stringify(body));
 }
 
-/**
- * Retired with no alias or fallback, for every method and credential:
- *
- * - D3-1e: `GET /api/identity` (row 11.1, replaced by `session.describe`) and the cookie route
- *   `POST /api/runtime/read` (rows 1.1, 1.2 and 1.4, replaced by the project family).
- * - D3-3b: `POST /api/projects` (replaced by `project.create` with a registration),
- *   `/api/identity/admin`, whose last action `create-knowledge-project` is `project.create`
- *   without one, and the legacy Knowledge envelope `/api/knowledge`, whose last cases
- *   `archive_project`, `restore_project` and `link_runtime` are `project.archive`,
- *   `project.restore`, `registration.attach` and `registration.move`.
- * - D3-4/5: claim and runtime handlers, including both project subpaths and runtime metrics.
- * - D3-6: TLS, environments, profiles and preset settings, including the account envelope.
- *
- * - D3-7: the run, history, account tests and queue settings routes.
- * - D3-8a: MCP diagnostics, directory browsing, the server limit and the Godot Web and storage subpaths.
- * - D3-8b: the dashboard snapshot, its live part, the event stream (replaced by `events.subscribe`) and the metadata refresh.
- * - D3-9 and D3-10: the DEV Vault and the export schedules.
- *
- * The pathname is derived exactly as the legacy router derives it, so every spelling that once
- * reached a handler is refused.
- */
-const RETIRED_API_PATHS: ReadonlySet<string> = new Set(["/api/runtime/tests", "/api/settings/test-queue", "/api/identity", "/api/runtime/read", "/api/runtime/mutate", "/api/runtime/configuration", "/api/metrics", "/api/projects", "/api/identity/admin", "/api/knowledge",
-  "/api/mcp/diagnostics", "/api/directories", "/api/settings/capacity", "/api/dashboard", "/api/dashboard/live", "/api/events", "/api/dev-vault", "/api/user-backups", "/api/backups"]);
-/** Registration removal (D3-3b), the claim, runtime and configuration subpaths (D3-4 through D3-6), Godot Web and storage (D3-8a) and the metadata refresh (D3-8b). */
-const RETIRED_PROJECT_PATH = /^\/api\/projects\/[^/]+(?:\/(?:operation|reservation|tls|environment|environment-profiles|environment-profile-selection|test-environment-profiles|test-preset-timeouts|test-preset-profiles|godot-web(?:\/rebuild)?|storage\/(?:refresh|cache)|metadata\/refresh))?$/;
-
-const RETIRED_TEST_PATH = /^\/api\/(?:test-runs\/[^/]+(?:\/cancel)?|projects\/[^/]+\/(?:tests|(?:test-runs|test-metrics|test-run-comparison)(?:\/[^/]+)?))$/;
-
-function retiredApiPath(request: IncomingMessage): boolean {
-  let pathname: string;
-  try { pathname = new URL(request.url ?? "/", "http://retired.invalid").pathname; }
-  catch { return false; }
-  return RETIRED_API_PATHS.has(pathname) || RETIRED_PROJECT_PATH.test(pathname) || RETIRED_TEST_PATH.test(pathname);
-}
-
 export interface ControllerServer {
   server: Server;
   close(): Promise<void>;
-}
-
-/**
- * Dashboard token header. The pre-rename `x-worktree-switcher-token` is still accepted during the
- * transition; the current name wins when a client sends both.
- */
-function controllerTokenHeader(request: IncomingMessage): string | null {
-  for (const name of [CONTROLLER_TOKEN_HEADER, LEGACY_CONTROLLER_TOKEN_HEADER]) {
-    const header = request.headers[name.toLowerCase()];
-    if (typeof header === "string") return header;
-  }
-  return null;
-}
-
-function hasValidToken(request: IncomingMessage, expected: string): boolean {
-  const supplied = controllerTokenHeader(request);
-  if (!supplied) return false;
-  const actualBuffer = Buffer.from(supplied);
-  const expectedBuffer = Buffer.from(expected);
-  return actualBuffer.length === expectedBuffer.length && timingSafeEqual(actualBuffer, expectedBuffer);
 }
 
 function bearerToken(request: IncomingMessage): string | null {
@@ -113,41 +55,17 @@ function hasValidOrigin(request: IncomingMessage, publicOrigin?: string): boolea
 
 export function createControllerServer(options: {
   webRoot: string;
-  host: string;
-  port: number;
-  accessToken: string;
-  identity?: IdentityService;
-  authentication?: ControllerAuthenticationDependencies["authentication"];
+  /** The controller's start mode; without it the listener names itself `legacy`. */
+  authentication?: { mode(): string };
   publicOrigin?: string;
   /** Prepared by the controller-owned provider lifetime before account-mode listeners open. */
   browserAuthentication?: AuthenticationHttp;
-  maintenance?: () => boolean;
-  /**
-   * Each API request outside `/api/operations` runs as one admitted
-   * operation. Body reads and other long waits inside release admission (`idle`).
-   */
-  admission?: DatabaseAdmission;
   operations?: OperationsHttpRuntime;
   operationsCookieBoundary?: { origin: string; cookieBytes: number };
 }): ControllerServer {
   const operations = options.operations && createOperationsHttp({ runtime: options.operations, listener: "api",
     originAllowed: request => hasValidOrigin(request, options.publicOrigin),
     cookieBoundary: options.operationsCookieBoundary });
-  const admission = options.admission ?? directAdmission;
-  const fallbackOrigin = `http://${options.host}:${options.port}`;
-  const dependencies = { authentication: options.authentication, identity: options.identity };
-  /** The unknown endpoints: the pairing token in legacy mode, the installation token in token mode. */
-  const authenticateRuntime = (request: IncomingMessage): ControllerAuthentication | null => {
-    const header = controllerTokenHeader(request);
-    const bearer = bearerToken(request);
-    const candidate = header?.startsWith("wsi_") ? header
-      : bearer?.startsWith("wsi_") ? bearer : null;
-    const result = resolveControllerAuthentication(dependencies, {
-      bearer: candidate,
-      legacySecretValid: () => hasValidToken(request, options.accessToken),
-    });
-    return result?.kind === "legacy" || result?.kind === "installation" ? result : null;
-  };
   const server = createServer((request, response) => {
     void (async () => {
       if (operations?.claims(request)) { await operations.handle(request, response); return; }
@@ -155,9 +73,6 @@ export function createControllerServer(options: {
         authenticationJson(response, 400, { code: "invalid_request" }); return;
       }
       const api = (request.url ?? "").startsWith("/api/");
-      if ((request.url ?? "").startsWith("/mcp") && hasProviderCookie(request)) {
-        authenticationJson(response, 401, { code: "invalid_credential" }); return;
-      }
       if (api && options.authentication?.mode() === "better-auth"
         && (request.headers[CONTROLLER_TOKEN_HEADER.toLowerCase()] !== undefined || request.headers[LEGACY_CONTROLLER_TOKEN_HEADER.toLowerCase()] !== undefined
           || bearerToken(request)?.startsWith("wsi_") || (hasProviderCookie(request) && request.headers.authorization !== undefined))) {
@@ -170,62 +85,33 @@ export function createControllerServer(options: {
       if ((api && hasProviderCookie(request)) || (request.url ?? "").startsWith("/api/auth")) {
         authenticationJson(response, 401, { code: "invalid_credential" }); return;
       }
-      // After the fixed cookie, credential and boundary refusals above, and before legacy
-      // authentication, admission and any handler: the same answer for every method and credential.
-      if (retiredApiPath(request)) { authenticationJson(response, 404, { code: "not_found" }); return; }
-      const url = new URL(request.url ?? "/", request.headers.host ? `http://${request.headers.host}` : fallbackOrigin);
-      // The dashboard's files come from the package alone. They need no database, so they are served without
-      // admission: the page opens, and says what is wrong, also while the installation cannot use its data.
-      if (!url.pathname.startsWith("/api/")) { answerFile(request, response, url); return; }
-      await admission.run(() => answerApi(request, response));
-    })().catch((error: unknown) => {
-      // Admission refused before the handler ran, or a fault after it already answered.
-      const failure = databaseFailure(error);
+      // The parsed path alone decides, whatever the Host header says, so another spelling of an API path is one too.
+      const { pathname } = new URL(request.url ?? "/", "http://controller.invalid");
+      // Every API path is answered above or does not exist. Some requests for a path that does not exist are refused above
+      // by their shape: a provider cookie, in better-auth mode a credential of another mode, a target that begins with
+      // `/api/auth` and, while browser sign-in is mounted, any target with `auth` in it, which sign-in answers as its own.
+      // Everything else gets this one answer, whatever the method: it checks no credential and reads no body and no
+      // database, so it says nothing about any of them.
+      if (pathname.startsWith("/api/")) { authenticationJson(response, 404, UNKNOWN_API_PATH); return; }
+      // The dashboard's files come from the package alone. They need no database, so
+      // the page opens, and says what is wrong, also while the installation cannot use its data.
+      answerFile(request, response, pathname);
+    })().catch(() => {
+      // A fault before an answer, such as a target no URL can hold, or after one began.
       if (response.headersSent) { response.destroy(); return; }
-      if (failure?.retryable) response.setHeader("Retry-After", "1");
-      json(response, failure?.status ?? 500, { code: failure?.code ?? "request_failed", error: failure?.code ?? "request_failed" });
+      json(response, 500, { code: "request_failed", error: "request_failed" });
     });
   });
-  const answerFile = (request: IncomingMessage, response: ServerResponse, url: URL): void => {
+  const answerFile = (request: IncomingMessage, response: ServerResponse, pathname: string): void => {
     if (request.method !== "GET" && request.method !== "HEAD") {
       response.writeHead(405).end();
       return;
     }
-    try { serveStatic(options.webRoot, url.pathname, response, request.method === "HEAD"); }
+    try { serveStatic(options.webRoot, pathname, response, request.method === "HEAD"); }
     catch (error) {
       json(response, 400, { error: localizeServerMessage(error instanceof Error ? error.message : String(error), localeFrom(request.headers["accept-language"])) });
     }
   };
-  const answerApi = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
-    const locale = localeFrom(request.headers["accept-language"]);
-    try {
-      response.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
-      if (options.maintenance?.()) { json(response, 503, { code: "backup_busy", error: "backup_busy" }); return; }
-      // `/api/knowledge` and `/api/identity/admin` were retired (D3-3b) and
-      // `/api/identity/bootstrap` with owner sessions (D3-1a); the first two
-      // never reach this router, the last is an unknown endpoint behind
-      // runtime authentication below.
-      if (!authenticateRuntime(request)) {
-        json(response, 401, { error: localizeServerMessage("Brak prawidłowego klucza dostępu.", locale) });
-        return;
-      }
-      if (request.headers.origin && !hasValidOrigin(request, options.publicOrigin)) {
-        json(response, 403, { error: localizeServerMessage("Odrzucono żądanie z obcego originu.", locale) });
-        return;
-      }
-      json(response, 404, { error: localizeServerMessage("Nie znaleziono endpointu.", locale) });
-    } catch (error) {
-      if (error instanceof IdentityError && error.code === "invalid_credential") { json(response, 401, { code: error.code, error: error.code }); return; }
-      const admissionFailure = databaseFailure(error);
-      if (admissionFailure) {
-        if (admissionFailure.retryable) response.setHeader("Retry-After", "1");
-        json(response, admissionFailure.status, { code: admissionFailure.code, error: admissionFailure.code });
-        return;
-      }
-      json(response, 400, { error: localizeServerMessage(error instanceof Error ? error.message : String(error), locale) });
-    }
-  };
-
   const closeServer = createHttpServerCloser(server);
   return {
     server,

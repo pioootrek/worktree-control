@@ -64,8 +64,6 @@ export class ControlService {
     _retiredKnowledge?: undefined,
     /** The retired remote verification slot (D3-12), ignored: its operations run on the operations runtime. */
     _retiredRemoteVerification?: unknown,
-    /** The retired runtime authorizer slot (D3-8a), ignored: the operations runtime decides every diagnostic read. */
-    _retiredRuntimeAuthorizer?: unknown,
     private readonly godotWeb?: GodotWebService,
   ) {
     this.lifecycle = lifecycle ?? new ProjectLifecycle(store, processes);

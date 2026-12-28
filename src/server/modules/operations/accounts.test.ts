@@ -15,6 +15,7 @@ import { ACCOUNT_DISABLE_SESSION_LIMIT, ACCOUNT_GET_GRANTS_LIMIT, createAccountO
 import type { AuthenticationContext } from "./authentication-context";
 import { knowledgeFixture, type GrantRows, type KnowledgeFixture, type Mode } from "./knowledge-writes-fixture";
 import { OperationRegistry, type Operation } from "./operation";
+import { storedCredentials } from "../../../../tests/support/stored-state";
 
 /**
  * D3-1a: `account.list`, `account.get`, `account.create` and
@@ -78,7 +79,7 @@ async function world(mode: Mode = "better-auth", setup: { retention?: boolean } 
       for (let index = 0; index < count; index++) {
         const credentialId = randomUUID(), secret = token("wts", credentialId);
         const revoked = index % 2 === 1;
-        f.store.saveCredential({ id: credentialId, principalId: id, kind: "agent_token", label: `token ${index}`, tokenPrefix: `wts_${credentialId}`,
+        storedCredentials(f.store).saveCredential({ id: credentialId, principalId: id, kind: "agent_token", label: `token ${index}`, tokenPrefix: `wts_${credentialId}`,
           verifierHash: hash(secret), status: revoked ? "revoked" : "active", expiresAt: null, createdAt: iso(at + index * 1000),
           revokedAt: revoked ? iso(at + index * 1000 + 1) : null, lastUsedAt: index === 0 ? iso(at - 5000) : null }, "fixture");
         ids.push(credentialId);
@@ -257,7 +258,7 @@ describe("account.list and account.get", () => {
     const { f, mint, run, sql, person } = await world();
     await person("ada", { admin: true });
     for (let index = 0; index < 24; index++) await sql("INSERT INTO remote_principals(id,kind,status) VALUES(?,?,?)", `acct-${String(index).padStart(2, "0")}`, index % 2 ? "agent" : "human", index % 5 ? "active" : "revoked");
-    await f.admitted(() => { f.store.saveRemotePrincipal({ id: "worker-1", kind: "worker", status: "active" }, "fixture"); });
+    await f.admitted(() => { f.store.savePrincipal({ id: "worker-1", kind: "worker", status: "active" }, "fixture"); });
     const unix = await mint("unix");
     const first = await run("account.list", unix, {});
     if (!first.ok) throw new Error(JSON.stringify(first.error));
@@ -301,7 +302,7 @@ describe("account.list and account.get", () => {
   it("get releases every stored role, also of a disabled account, and an unknown or non-account ID is not_found", async () => {
     const { f, mint, run, sql, person } = await world();
     await person("ada", { admin: true, roles: [["reader", "project-b"], ["operator", "project-a"], ["maintainer", "project-a"]] });
-    await f.admitted(() => { f.store.saveRemotePrincipal({ id: "worker-1", kind: "worker", status: "active" }, "fixture"); });
+    await f.admitted(() => { f.store.savePrincipal({ id: "worker-1", kind: "worker", status: "active" }, "fixture"); });
     const unix = await mint("unix");
     const expected = { installation: ["admin"], projects: [{ projectId: "project-a", roles: ["operator", "maintainer"] }, { projectId: "project-b", roles: ["reader"] }] };
     expect(await run("account.get", unix, { accountId: "ada" })).toMatchObject({ ok: true, value: { account: { accountId: "ada", kind: "human", status: "active", roles: expected } } });
@@ -396,7 +397,7 @@ describe("account.create", () => {
     const real = f.store.accountAdministration();
     const colliding = createAccountOperations({ store: real, id: () => "operator" }).create;
     expect(await c.runner.run(colliding, unix, { kind: "agent" }, { idempotencyKey: "collide" })).toEqual(before("internal", 500, "account_id_failed"));
-    await f.admitted(() => { f.store.saveRemotePrincipal({ id: "worker-1", kind: "worker", status: "active" }, "fixture"); });
+    await f.admitted(() => { f.store.savePrincipal({ id: "worker-1", kind: "worker", status: "active" }, "fixture"); });
     const taken = createAccountOperations({ store: real, id: () => "worker-1" }).create;
     expect(await c.runner.run(taken, unix, { kind: "agent" }, { idempotencyKey: "taken" })).toEqual(before("internal", 500, "account_id_collision"));
     expect(await f.records()).toEqual([]);
@@ -552,7 +553,7 @@ describe("account.disable", () => {
 
   it("refuses an unknown or non-account ID as not_found before the commit point", async () => {
     const { f, mint, run } = await world();
-    await f.admitted(() => { f.store.saveRemotePrincipal({ id: "worker-1", kind: "worker", status: "active" }, "fixture"); });
+    await f.admitted(() => { f.store.savePrincipal({ id: "worker-1", kind: "worker", status: "active" }, "fixture"); });
     const unix = await mint("unix");
     for (const accountId of ["nobody", "worker-1", "installation", "operator"]) {
       expect(await run("account.disable", unix, { accountId }, `k-${accountId}`), accountId).toEqual(before("not_found", 404, "account_not_found"));

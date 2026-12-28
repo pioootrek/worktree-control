@@ -7,13 +7,14 @@ import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { createControllerServer } from "@/server/http-server";
-import type { IdentityService } from "@/server/modules/identity";
 import { emptyRunResources, emptyTelemetry, VerificationHistoryService } from "@/server/modules/verification";
 import { legacySourceEvidence } from "@/server/test-source-attribution";
 import type { TestRun } from "@/shared/contracts";
 import { OwnedSqliteDatabase, SqliteStateStore } from "./index";
 import { TestSummaryQueries } from "./test-summary-queries";
 import { historyScanSql } from "./test-history-queries";
+import { addRegistration } from "../../../../tests/support/stored-state";
+import { UNKNOWN_API_PATH } from "@/shared/contracts/unknown-api-path";
 
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -22,8 +23,8 @@ function fixture() {
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const path = join(root, "state.sqlite3"), owned = new OwnedSqliteDatabase(path, true, undefined, { ordinary: true }), store = new SqliteStateStore(path, owned);
   cleanup.push(() => store.close());
-  const project = store.addProject({ name: "App", repositoryPath: root, port: 3210, executable: "node", args: [] });
-  const other = store.addProject({ name: "Other", repositoryPath: join(root, "other"), port: 3211, executable: "node", args: [] });
+  const project = addRegistration(store, { name: "App", repositoryPath: root, port: 3210, executable: "node", args: [] });
+  const other = addRegistration(store, { name: "Other", repositoryPath: join(root, "other"), port: 3211, executable: "node", args: [] });
   const now = Date.now(), at = (delta = 0) => new Date(now + delta).toISOString();
   const filter = { projectId: project.id, from: at(-60_000), to: at(60_000) };
   const history = new VerificationHistoryService(store);
@@ -294,7 +295,7 @@ describe("verification history on the existing SQLite owner", () => {
 
   it("bounds read work at representative 5000/project, 50000/global volume using the existing index", () => {
     const f = fixture();
-    const projects = [f.project, f.other, ...Array.from({ length: 8 }, (_, i) => f.store.addProject({ name: `P${i}`, repositoryPath: join(f.root, `p${i}`), port: 3300 + i, executable: "node", args: [] }))];
+    const projects = [f.project, f.other, ...Array.from({ length: 8 }, (_, i) => addRegistration(f.store, { name: `P${i}`, repositoryPath: join(f.root, `p${i}`), port: 3300 + i, executable: "node", args: [] }))];
     // Construct volume offline; the measured query path below uses the real
     // protected store. No runtime permission or authority table is seeded.
     f.store.close();
@@ -320,12 +321,7 @@ describe("verification history on the existing SQLite owner", () => {
 
 async function transports() {
   const f = fixture();
-  const actor = { principalId: "scoped-agent", principalKind: "agent" as const, credentialId: "credential", authenticationMethod: "agent_token" as const };
-  const identity = { authenticateBearer: (token: string) => { if (token !== "scoped") throw Error("invalid credential"); return actor; } } as IdentityService;
-  const http = createControllerServer({
-    webRoot: f.root,
-    host: "127.0.0.1", port: 0, accessToken: "runtime-token", identity,
-  });
+  const http = createControllerServer({ webRoot: f.root });
   cleanup.push(() => http.close());
   await new Promise<void>(resolve => http.server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${(http.server.address() as AddressInfo).port}`;
@@ -360,7 +356,7 @@ describe("verification history after registry cutover", () => {
       for (const headers of variants) {
         const response = await f.get(operation, query, headers);
         expect(response.status).toBe(404);
-        expect(await response.json()).toEqual({ code: "not_found" });
+        expect(await response.json()).toEqual(UNKNOWN_API_PATH);
       }
     }
   });

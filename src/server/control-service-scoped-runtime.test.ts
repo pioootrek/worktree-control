@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ControlService } from "./control-service";
 import type { GitWorktreeReader } from "./git-worktrees";
-import { IdentityService } from "./modules/identity";
 import type { ProcessManager } from "./process-manager";
 import { SqliteStateStore } from "./sqlite-store";
 
@@ -24,9 +23,7 @@ describe("scoped agent runtime and verification retirement", () => {
     cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
     const store = new SqliteStateStore(join(directory, "state.sqlite3"));
     cleanups.push(() => store.close());
-    const identity = new IdentityService(store, undefined, undefined, undefined, undefined, store);
-    const service = new ControlService(store, {} as GitWorktreeReader, {} as ProcessManager, undefined, undefined, undefined, undefined, undefined,
-      undefined, undefined, undefined, undefined, identity);
+    const service = new ControlService(store, {} as GitWorktreeReader, {} as ProcessManager);
     for (const name of [
       "scopedProjects", "scopedProjectStatus", "scopedWorktrees", "claimScopedProject", "renewScopedClaim", "releaseScopedClaim",
       "operateScopedRuntime", "authorizeScopedRuntimeReplay", "mutateHumanRuntime", "operate", "operateClaimedRuntime", "claimProject",

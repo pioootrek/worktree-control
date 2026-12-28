@@ -425,7 +425,6 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   const providerAdministration = createControllerAuthentication({ store, authentication, dataDirectory: paths.dataDirectory,
     actor: "local-admin", maintenance: () => maintenance,
     configurationEvent: () => logs.controller("authentication.provider_configuration_written", {}) });
-  const identity = providerAdministration.identity;
   const devVault = createDevVault(store.devVault, paths);
   const recovery = new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(paths.databasePath));
   tests.configurePathAdmission(paths => recovery.assertPathsAvailable(paths));
@@ -468,7 +467,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   const commands = godotWebRuntime.commands;
   const godotWeb = godotWebRuntime.godotWeb;
   preview.service = godotWeb;
-  const service = new ControlService(store, git, processes, logs, commands, storage, undefined, undefined, tests, lifecycle, undefined, undefined, identity, godotWeb);
+  const service = new ControlService(store, git, processes, logs, commands, storage, undefined, undefined, tests, lifecycle, undefined, undefined, godotWeb);
   let browserAuthentication;
   let retention: OperationRetention | null = null;
   try {
@@ -567,15 +566,9 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   mcp?.mountOperations(operations);
   const controller = createControllerServer({
     webRoot,
-    host,
-    port,
-    accessToken,
-    identity,
     authentication,
     browserAuthentication,
     publicOrigin,
-    maintenance: () => maintenance,
-    admission: store.admission,
     operations,
     operationsCookieBoundary: publicOrigin ? { origin: publicOrigin, cookieBytes: CONTROLLER_AUTHENTICATION_POLICY.limits.cookieBytes } : undefined,
   });

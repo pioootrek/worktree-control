@@ -13,6 +13,7 @@ import { createProviderWorld } from "./adapters/provider-session-fixture";
 import { hash, iso, none, NOW, presentedBearer, token } from "./adapters/credential-verifier-fixture";
 import { createControllerAuthentication } from "@/server/bootstrap/authentication-provider-lifetime";
 import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
+import { humanAccounts, storedCredentials } from "../../../../tests/support/stored-state";
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); vi.restoreAllMocks(); });
@@ -59,9 +60,9 @@ async function fixture(failLoad = false, admission: { admissionTimeoutMs?: numbe
   const agentToken = token("wts"), id = agentToken.slice(4, 40);
   await store.admission.run(() => {
     store.savePrincipal({ id: "agent", kind: "agent", status: "active" }, "fixture");
-    store.saveCredential({ id, principalId: "agent", kind: "agent_token", label: "fixture", tokenPrefix: agentToken.slice(0, 40),
+    storedCredentials(store).saveCredential({ id, principalId: "agent", kind: "agent_token", label: "fixture", tokenPrefix: agentToken.slice(0, 40),
       verifierHash: hash(agentToken), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
-    store.humanAccounts().createHumanPrincipal({ id: "human", kind: "human", status: "active" }, "fixture");
+    humanAccounts(store).createHumanPrincipal({ id: "human", kind: "human", status: "active" }, "fixture");
   });
   const configuration = new FileProviderConfiguration(join(paths.dataDirectory, "authentication-provider.json"));
   const entry = join(root, "provider.mjs"); writeFileSync(entry, "export {};\n", { mode: 0o600 });

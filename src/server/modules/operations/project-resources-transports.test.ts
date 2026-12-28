@@ -21,6 +21,7 @@ import { OPERATIONS_MCP_RESOURCE_TEMPLATES, PROJECT_RESOURCE_LIST_LIMIT, PROJECT
 import { MAX_PROJECT_WORKTREES, PROJECT_LIST_DEFAULT_LIMIT } from "./project-reads";
 import type { Reply } from "./http-boundary-driver";
 import { hash, iso, NOW, token } from "./adapters/credential-verifier-fixture";
+import { addRegistration, storedCredentials } from "../../../../tests/support/stored-state";
 
 /**
  * D3-1e (dispositions row 1.R): the three project resources on the real
@@ -84,7 +85,7 @@ async function fixture(mode: "open" | "better-auth", setup: Setup = {}) {
     const policy = store.getAuthenticationPolicy();
     store.saveAuthenticationPolicy({ ...policy, mode, token: { id: installation.slice(4, 40), prefix: installation.slice(0, 40), verifierHash: hash(installation), createdAt: iso(NOW) } }, "fixture", "fixture");
     store.savePrincipal({ id: "agent", kind: "agent", status: "active" }, "fixture");
-    store.saveCredential({ id: agent.slice(4, 40), principalId: "agent", kind: "agent_token", label: "fixture", tokenPrefix: agent.slice(0, 40), verifierHash: hash(agent), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
+    storedCredentials(store).saveCredential({ id: agent.slice(4, 40), principalId: "agent", kind: "agent_token", label: "fixture", tokenPrefix: agent.slice(0, 40), verifierHash: hash(agent), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
     for (const id of ["project-a", "project-b"]) {
       store.saveKnowledgeProject({ id, name: id, status: setup.archived && id === "project-b" ? "archived" : "active", revision: 1, createdAt: iso(NOW), updatedAt: iso(NOW) }, "fixture");
     }
@@ -93,7 +94,7 @@ async function fixture(mode: "open" | "better-auth", setup: Setup = {}) {
       store.saveKnowledgeProject({ id, name: id, status: "active", revision: 1, createdAt: iso(NOW), updatedAt: iso(NOW) }, "fixture");
     }
     const register = (name: string, parent: string | null) => {
-      const id = store.addProject({ name, repositoryPath: `/repo/${name}`, port: 7600 + ports++, executable: "node", args: ["server.js"] }).id;
+      const id = addRegistration(store, { name, repositoryPath: `/repo/${name}`, port: 7600 + ports++, executable: "node", args: ["server.js"] }).id;
       db.prepare("UPDATE project_mapping_clock SET value=value+1 WHERE singleton=1").run();
       db.prepare("UPDATE projects SET parent_project_id=?,mapping_version=(SELECT value FROM project_mapping_clock WHERE singleton=1) WHERE id=?").run(parent, id);
       return id;

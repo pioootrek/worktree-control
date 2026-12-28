@@ -15,6 +15,7 @@ import { AuthenticationService } from "@/server/modules/authentication";
 import { OPERATOR_PRINCIPAL_ID } from "@/server/modules/identity";
 import { executeLocalHubImport, exportKnowledgeProject, importKnowledgeProject, prepareProjectImport, type HubImportPlan } from "@/server/modules/knowledge";
 import { SqliteStateStore } from "./index";
+import { holdsInstallationToken, installationActor } from "../../../../tests/support/stored-state";
 
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })));
@@ -55,11 +56,10 @@ describe("attachment publication process interruption", () => {
       if(!status.trusted)await resumeFixtureSecurity(databasePath);
       const store = new SqliteStateStore(databasePath);
       try {
-        const authentication = new AuthenticationService(store);
         // The quarantine removed the restored installation token; only the
         // explicit protected issuance of a fresh one restores authority.
-        if(!status.trusted)expect(authentication.authenticateInstallation(metadata.token)).toBeNull();
-        const installation=authentication.authenticateInstallation(status.trusted?metadata.token:authentication.generateToken("fixture").token)!;
+        if(!status.trusted){expect(holdsInstallationToken(store, metadata.token)).toBe(false);new AuthenticationService(store).generateToken("fixture");}
+        const installation=installationActor(store);
         expect(installation).toMatchObject({ principalKind: "installation", authenticationMethod: "installation_token" });
         const target = operation === "hub" ? "imported" : metadata.projectId;
         expect(store.exportKnowledgeProject(target)?.attachments ?? []).toHaveLength(0);

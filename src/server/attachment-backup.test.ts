@@ -13,6 +13,7 @@ import { KnowledgeAttachmentService } from "./modules/knowledge/legacy-attachmen
 import { executeHubImport } from "./modules/knowledge/hub-import-history-fixture";
 import { LegacyKnowledgeContentService } from "./modules/knowledge/legacy-content-fixture";
 import { createControllerBackup } from "./controller-backup";
+import { addKnowledgeProject } from "../../tests/support/stored-state";
 
 vi.mock("node:fs", async importOriginal => ({ ...await importOriginal<typeof import("node:fs")>() }));
 const cleanups: Array<() => void> = [];
@@ -24,13 +25,13 @@ function fixture(executeOnlyAncestor = false) {
   const owned = new OwnedSqliteDatabase(join(root, "state.sqlite3"), true, undefined, { ordinary: true }), store = new SqliteStateStore(join(root, "state.sqlite3"), owned); cleanups.push(() => store.close());
   // Each fixture is a fresh token-mode installation; its installation token acts on Knowledge,
   // and the export and import between two fixtures name the same installation principal.
-  const { identity, installation } = tokenModeIdentity(store), project = identity.createKnowledgeProject({ name: "Original" }, installation);
-  const task = new LegacyKnowledgeContentService(store, identity).createTask(project.id, { title: "Target", description: "Test" }, { idempotencyKey: "task" }, installation).value;
-  const attachments = join(root, "attachments"), service = new KnowledgeAttachmentService(store, identity, attachments);
+  const { installation } = tokenModeIdentity(store), project = addKnowledgeProject(store, "Original", installation);
+  const task = new LegacyKnowledgeContentService(store).createTask(project.id, { title: "Target", description: "Test" }, { idempotencyKey: "task" }, installation).value;
+  const attachments = join(root, "attachments"), service = new KnowledgeAttachmentService(store, attachments);
   const upload = (data: Buffer, key: string) => service.upload(project.id, "task", task.id, { filename: "proof.txt", mediaType: "text/plain", data, idempotencyKey: key }, installation);
   upload(Buffer.from("original"), "original");
   if (executeOnlyAncestor) fs.chmodSync(outer, 0o111);
-  return { root, owned, store, identity, installation, project, attachments, upload, service };
+  return { root, owned, store, installation, project, attachments, upload, service };
 }
 function hub(f: ReturnType<typeof fixture>, bytes: Buffer) {
   const sha256 = createHash("sha256").update(bytes).digest("hex");
@@ -45,7 +46,7 @@ function hub(f: ReturnType<typeof fixture>, bytes: Buffer) {
     ], missing: [], conflicts: [], unresolvedRelations: [], guarantees: { dataWritten: false, sourceReadFromCommit: true, importedRepositoryScriptsExecuted: false },
   };
   plan.planHash = calculateHubImportPlanHash(plan); plan.planId = `hub:fixture:${plan.source.commit}:${plan.planHash.slice(0, 16)}`;
-  return executeHubImport(f.store, f.identity, f.installation, { plan, targetProjectId: "hub", targetProjectName: "Hub", attachmentDirectory: f.attachments, batchId: "hub-batch" }, undefined, plan => plan, () => bytes);
+  return executeHubImport(f.store, f.installation, { plan, targetProjectId: "hub", targetProjectName: "Hub", attachmentDirectory: f.attachments, batchId: "hub-batch" }, undefined, plan => plan, () => bytes);
 }
 
 describe("immutable attachments during backup", () => {
@@ -88,7 +89,7 @@ describe("immutable attachments during backup", () => {
         if (boundary === "after") await mutate();
         // Remove metadata after the snapshot, then roll back a shared-hash upload.
         const original = f.store.exportKnowledgeProject(f.project.id)!.attachments[0];
-        const failing = new KnowledgeAttachmentService(f.store, f.identity, f.attachments, undefined, undefined, () => String(original.id));
+        const failing = new KnowledgeAttachmentService(f.store, f.attachments, undefined, undefined, () => String(original.id));
         expect(() => failing.upload(f.project.id, "task", String(original.record_id), { filename: "other", mediaType: "text/plain", data: Buffer.from("original"), idempotencyKey: "failed" }, f.installation)).toThrow();
         f.owned.database.prepare("DELETE FROM knowledge_attachments WHERE id=?").run(original.id);
       } };

@@ -42,6 +42,7 @@ import { loadAttachmentLimits } from "../server/modules/knowledge";
 import { knowledgeAttachmentNames } from "../shared/contracts/knowledge-attachment-operations";
 import { PassThrough, Readable } from "node:stream";
 import { initializeOperationRetention } from "../server/bootstrap/operation-retention";
+import { addRegistration, humanAccounts, storedCredentials, watchCredentialUse } from "../../tests/support/stored-state";
 
 vi.mock("node:fs", async importOriginal => ({ ...await importOriginal<typeof import("node:fs")>() }));
 
@@ -87,7 +88,6 @@ const options = (store: stores.SqliteStateStore, mode: string) => ({ store, acti
 describe("session describe CLI mount", () => {
   it.each(["open", "token", "better-auth"])("offline %s writes the released DTO admitted, then closes before release", async mode => {
     const f = fixture(mode), seen = observe(), events: string[] = [];
-    const legacy = vi.spyOn(AuthenticationService.prototype, "authenticateInstallation"), usage = vi.spyOn(RealStore.prototype, "recordCredentialUsed");
     const close = RealStore.prototype.close;
     vi.spyOn(RealStore.prototype, "close").mockImplementation(function (this: stores.SqliteStateStore) {
       expect(existsSync(f.paths.controllerLockPath)).toBe(true); events.push("closed"); close.call(this);
@@ -103,7 +103,6 @@ describe("session describe CLI mount", () => {
     expect(f.lines).toHaveLength(1); expect(seen.opened).toHaveLength(1);
     expect(seen.acquire.mock.calls.filter(([path]) => path === f.paths.controllerLockPath)).toHaveLength(1);
     expect(seen.acquire.mock.calls.filter(([path]) => path === `${f.paths.databasePath}.owner.lock`)).toHaveLength(1);
-    expect(legacy).not.toHaveBeenCalled(); expect(usage).not.toHaveBeenCalled();
   });
 
   it("destroyed stdout is a failed admitted commit, then drains/closes before release", async () => {
@@ -209,7 +208,7 @@ describe("session describe CLI mount", () => {
     } }, "fixture", "fixture");
     if (mode === "better-auth") {
       seeded.savePrincipal({ id: "fixture-agent", kind: "agent", status: "active" }, "fixture");
-      seeded.saveCredential({ id: credentialId, principalId: "fixture-agent", kind: "agent_token", label: "fixture", tokenPrefix: secret.slice(0, 40),
+      storedCredentials(seeded).saveCredential({ id: credentialId, principalId: "fixture-agent", kind: "agent_token", label: "fixture", tokenPrefix: secret.slice(0, 40),
         verifierHash: hash(secret), status: "active", expiresAt: null, createdAt: new Date().toISOString(), revokedAt: null, lastUsedAt: null }, "fixture");
       ownedFixtureDatabase(seeded).prepare("INSERT INTO account_grants(account_id,role,scope_kind,project_id,granted_at) VALUES(?,?,?,?,?)")
         .run("fixture-agent", "admin", "installation", null, new Date().toISOString());
@@ -222,7 +221,7 @@ describe("session describe CLI mount", () => {
     const legacy = vi.fn(); const server = await listenAdminSocket(f.paths.adminSocketPath, legacy, runtime);
     cleanup.push(() => server.close());
     const seen = observe(), record = readFileSync(f.paths.controllerLockPath, "utf8");
-    const usage = vi.spyOn(store, "recordCredentialUsed");
+    const used = watchCredentialUse(store);
     await f.run(); const unixDto = JSON.parse(f.lines[0]);
     expect(unixDto).toEqual({ ...offlineDto, listener: "unix" });
     if (runtime.supported) {
@@ -257,7 +256,7 @@ describe("session describe CLI mount", () => {
     }
     expect(seen.opened).toEqual([]); expect(seen.acquire).toHaveBeenCalledTimes(1);
     expect(readFileSync(f.paths.controllerLockPath, "utf8")).toBe(record); expect(lock.held()).toBe(true);
-    expect(legacy).not.toHaveBeenCalled(); expect(usage).not.toHaveBeenCalled();
+    expect(legacy).not.toHaveBeenCalled(); expect(used()).toEqual([]);
     expect(JSON.stringify([f.lines, policy.logs.controller.mock.calls])).not.toContain(credentialId);
     expect(JSON.stringify([f.lines, policy.logs.controller.mock.calls])).not.toMatch(/sessionId|credentialId|verifierHash|last_used_at/);
   });
@@ -266,7 +265,7 @@ describe("session describe CLI mount", () => {
     const f = fixture("better-auth"), now = Date.now(), world = createProviderWorld({ now });
     const session = world.passwordLogin(world.account("fixture-human"));
     const store = new RealStore(f.paths.databasePath);
-    store.humanAccounts().createHumanPrincipal({ id: "fixture-human", kind: "human", status: "active" }, "fixture");
+    humanAccounts(store).createHumanPrincipal({ id: "fixture-human", kind: "human", status: "active" }, "fixture");
     ownedFixtureDatabase(store).prepare("INSERT INTO account_grants(account_id,role,scope_kind,project_id,granted_at) VALUES(?,?,?,?,?)")
       .run("fixture-human", "admin", "installation", null, new Date(now).toISOString());
     store.close(); await f.run(); const offlineDto = JSON.parse(f.lines[0]);
@@ -672,7 +671,7 @@ describe("projects CLI mount (D2a)", () => {
   it.each(["open", "token", "better-auth"])("%s: offline and through the private socket release the same operator DTOs", async mode => {
     const f = fixture(mode), seeded = new stores.SqliteStateStore(f.paths.databasePath);
     seeded.saveKnowledgeProject({ id: "project-a", name: "Alpha", status: "active", revision: 1, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }, "fixture");
-    const registration = seeded.addProject({ name: "alpha", repositoryPath: join(f.root, "missing-repository"), port: 7411, executable: "node", args: ["server.js"] }).id;
+    const registration = addRegistration(seeded, { name: "alpha", repositoryPath: join(f.root, "missing-repository"), port: 7411, executable: "node", args: ["server.js"] }).id;
     const db = ownedFixtureDatabase(seeded);
     db.prepare("UPDATE project_mapping_clock SET value=value+1 WHERE singleton=1").run();
     db.prepare("UPDATE projects SET parent_project_id='project-a',mapping_version=(SELECT value FROM project_mapping_clock WHERE singleton=1) WHERE id=?").run(registration);
@@ -1204,7 +1203,6 @@ describe("account CLI mount (D3-1a)", () => {
     const f = fixture("better-auth");
     const before = (await rows(f)).principals;
     const seen = observe();
-    const usage = vi.spyOn(RealStore.prototype, "recordCredentialUsed");
     const human = (await run(f, ["create", "human"])).account;
     expect(human).toMatchObject({ kind: "human", status: "active", tokens: [], tokensTruncated: false });
     expect(["absent", null]).toContain(human.enrollment);
@@ -1230,7 +1228,6 @@ describe("account CLI mount (D3-1a)", () => {
     expect(after).toHaveLength(before.length + 2);
     expect(after).toEqual(expect.arrayContaining([`${human.accountId} human active`, `${agent.accountId} agent revoked`]));
     expect(seen.open.mock.calls.length).toBeGreaterThan(0);
-    expect(usage).not.toHaveBeenCalled();
     expect(existsSync(f.paths.controllerLockPath)).toBe(false);
   });
 
@@ -1471,7 +1468,6 @@ describe("role and admin-role CLI mount (D3-1b)", () => {
     const human = (await account(f, ["create", "human"])).account.accountId;
     const agent = (await account(f, ["create", "agent"])).account.accountId;
     const seen = observe();
-    const usage = vi.spyOn(RealStore.prototype, "recordCredentialUsed");
     const empty = await run(f, "role", ["list", "project-a"]);
     expect(empty).toEqual({ projectId: "project-a", revision: expect.stringMatching(REVISION), items: [], nextCursor: null });
     const granted = await run(f, "role", ["grant", "project-a", agent, "operator", "--expected-revision", empty.revision]);
@@ -1512,7 +1508,6 @@ describe("role and admin-role CLI mount (D3-1b)", () => {
     expect(after.records).toEqual([]);
     expect(after.grants).toEqual([]);
     expect(seen.open.mock.calls.length).toBeGreaterThan(0);
-    expect(usage).not.toHaveBeenCalled();
     expect(existsSync(f.paths.controllerLockPath)).toBe(false);
   });
 
@@ -1841,7 +1836,6 @@ describe("account token-issue and token-revoke CLI mount (D3-1c)", () => {
 
   it("offline better-auth: the operator issues a token once on standard output and revokes it under the held lock; a key is refused before any effect", async () => {
     const f = fixture("better-auth");
-    const usage = vi.spyOn(RealStore.prototype, "recordCredentialUsed");
     const agent = (await run(f, ["create", "agent"])).account!.accountId;
     const human = (await run(f, ["create", "human"])).account!.accountId;
     const issued = await run(f, ["token-issue", agent, "--label", "  Build bot  "]);
@@ -1871,7 +1865,6 @@ describe("account token-issue and token-revoke CLI mount (D3-1c)", () => {
     // Neither secret is at rest.
     const bytes = databaseBytes(f);
     for (const token of [issued.token!, second.token!]) expect(bytes.includes(token.slice(41))).toBe(false);
-    expect(usage).not.toHaveBeenCalled();
     expect(existsSync(f.paths.controllerLockPath)).toBe(false);
   });
 

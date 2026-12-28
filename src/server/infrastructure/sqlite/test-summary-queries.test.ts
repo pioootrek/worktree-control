@@ -16,6 +16,7 @@ import { TEST_SUMMARY_POLICY, TestSummaryQueries } from "./test-summary-queries"
 import { initializeSchema } from "./migrations";
 import { telemetryChecksum, telemetryMigration } from "./test-summary-migration";
 import { WITHOUT_AUTHENTICATION_PROVIDER_STORAGE, rewindProviderSessionHistory } from "./fixtures/schema-rewind";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 const roots: string[] = [];
 const stores: SqliteStateStore[] = [];
@@ -25,8 +26,8 @@ function fixture() {
   const path = join(root, "state.sqlite3");
   const owned = new OwnedSqliteDatabase(path, true, undefined, { ordinary: true });
   const store = new SqliteStateStore(path, owned); stores.push(store);
-  const project = store.addProject({ name: "App", repositoryPath: root, port: 3210, executable: "node", args: [] });
-  const other = store.addProject({ name: "Other", repositoryPath: join(root, "other"), port: 3211, executable: "node", args: [] });
+  const project = addRegistration(store, { name: "App", repositoryPath: root, port: 3210, executable: "node", args: [] });
+  const other = addRegistration(store, { name: "Other", repositoryPath: join(root, "other"), port: 3211, executable: "node", args: [] });
   const run = (overrides: Partial<TestRun> = {}): TestRun => ({
     id: randomUUID(), projectId: project.id, worktreePath: root, worktreeHead: "aaa", worktreeBranch: "main", worktreeDirty: false,
     presetId: "node:test", presetName: "test", adapter: "node", actor: "local-user", phase: "passed", queuePosition: null,

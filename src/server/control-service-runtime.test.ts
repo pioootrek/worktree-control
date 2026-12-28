@@ -16,6 +16,7 @@ import type { ProcessManager } from "./process-manager";
 import { SqliteStateStore } from "./sqlite-store";
 import type { TestCommand } from "./test-command";
 import { TestJobManager } from "./test-job-manager";
+import { addRegistration } from "../../tests/support/stored-state";
 
 /**
  * D3-5: the facade's runtime effects (`ControlService.runtimeEffects`) and
@@ -77,7 +78,7 @@ function effectsOf(service: ControlService, processes: ProcessManager, trees: re
 describe("ControlService runtime effects", () => {
   it("starts, restarts, switches and stops over the store, records the launch history and never fails a start on a failed history write", async () => {
     const store = storeIn("worktree-control-runtime-effects-");
-    const project = store.addProject({ name: "Web", repositoryPath: "/code/web", port: 3216, executable: "pnpm", args: ["run", "dev"] });
+    const project = addRegistration(store, { name: "Web", repositoryPath: "/code/web", port: 3216, executable: "pnpm", args: ["run", "dev"] });
     const main = worktree("/code/web"), feature = worktree("/code/web-feature", "feature");
     const runtime = stopped();
     const { start, stop, processes } = processesOver(runtime);
@@ -111,7 +112,7 @@ describe("ControlService runtime effects", () => {
 
   it("keeps a session claim and reports a failed start with its safe code, and moves the claim with a switch", async () => {
     const store = storeIn("worktree-control-runtime-failure-");
-    const project = store.addProject({ name: "Broken", repositoryPath: "/code/broken", port: 3217, executable: "pnpm", args: ["run", "dev"] });
+    const project = addRegistration(store, { name: "Broken", repositoryPath: "/code/broken", port: 3217, executable: "pnpm", args: ["run", "dev"] });
     const main = worktree("/code/broken"), other = worktree("/code/broken-other", "other");
     const runtime = stopped();
     // Only the main worktree misses its dependencies: the switch then starts the other one.
@@ -139,7 +140,7 @@ describe("ControlService runtime effects", () => {
 
   it("refuses a start on a worktree other than the session claim's", async () => {
     const store = storeIn("worktree-control-runtime-claimed-");
-    const project = store.addProject({ name: "Web", repositoryPath: "/code/web", port: 3219, executable: "pnpm", args: ["run", "dev"] });
+    const project = addRegistration(store, { name: "Web", repositoryPath: "/code/web", port: 3219, executable: "pnpm", args: ["run", "dev"] });
     const main = worktree("/code/web"), feature = worktree("/code/web-feature", "feature");
     const runtime = stopped();
     const { start, processes } = processesOver(runtime);
@@ -154,7 +155,7 @@ describe("ControlService runtime effects", () => {
 
   it("resolves the launch command for the target worktree before every start", async () => {
     const store = storeIn("worktree-control-launch-resolution-");
-    const project = store.addProject({
+    const project = addRegistration(store, {
       name: "Django", repositoryPath: "/code/api", port: 8000, launchPreset: "django", executable: "python3", args: ["manage.py", "runserver", "127.0.0.1:8000"],
     });
     const worktrees = [worktree("/code/api-main"), worktree("/code/api-feature", "feature")];
@@ -184,7 +185,7 @@ describe("ControlService runtime effects", () => {
 
   it("refuses a legacy test run without a requester at dispatch while a session claim is live, but not Godot Web's own export", async () => {
     const store = storeIn("worktree-control-runtime-fence-");
-    const project = store.addProject({ name: "Web", repositoryPath: "/code/web", port: 3218, executable: "pnpm", args: ["run", "dev"] });
+    const project = addRegistration(store, { name: "Web", repositoryPath: "/code/web", port: 3218, executable: "pnpm", args: ["run", "dev"] });
     const tests = new TestJobManager(store, { ...nullLogWriter });
     const { processes } = processesOver(stopped());
     new ControlService(store, { list: vi.fn(async () => [worktree("/code/web")]) } as unknown as GitWorktreeReader, processes,

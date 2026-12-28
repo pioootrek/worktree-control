@@ -15,6 +15,7 @@ import { parseKnowledgeContent, type KnowledgeContentName } from "@/shared/contr
 import { OPERATOR_PROVENANCE_METHODS, type KnowledgeProvenanceMethod } from "@/shared/contracts/operator-provenance";
 import { KNOWLEDGE_EXPORT_FORMAT_MINIMUM_SCHEMA } from "@/server/modules/knowledge/project-transfer-schema";
 import { OPERATOR_PRINCIPAL_VERSION } from "./operator-principal-migration";
+import { addKnowledgeProject, humanAccounts, knowledgeAuthority, storedCredentials } from "../../../../tests/support/stored-state";
 
 const roots:string[]=[]; afterEach(()=>roots.splice(0).forEach(root=>rmSync(root,{recursive:true,force:true})));
 type MutableSnapshot={memories:Array<Record<string,unknown>>;attachments:Array<Record<string,unknown>>;requiredPrincipals:string[]};
@@ -26,14 +27,14 @@ const FORMER_OWNER="former-owner";
 function fixture(root:string){
   // The project takes the first ID and the writer's token credential (a UUID) the second.
   const ids=["project-1","00000000-0000-4000-8000-000000000002","thread-1","reply-1","task-1","relation-1","memory-1","attachment-1","temporary-1"];
-  let next=0; const id=()=>ids[next++]!; const store=new SqliteStateStore(join(root,"state.sqlite3")); const accounts=tokenModeIdentity(store,()=>"2026-09-14T10:00:00.000Z",id,()=>"a".repeat(64)),{identity,installation}=accounts;
-  const project=identity.createKnowledgeProject({name:"Portable"},installation);
+  let next=0; const id=()=>ids[next++]!; const store=new SqliteStateStore(join(root,"state.sqlite3")); const accounts=tokenModeIdentity(store,()=>"2026-09-14T10:00:00.000Z",id,()=>"a".repeat(64)),{installation}=accounts;
+  const project=addKnowledgeProject(store, "Portable", installation, "2026-09-14T10:00:00.000Z", id());
   const writer=scopedAgent(store,accounts,{id:WRITER,projectId:project.id,permissions:["knowledge:read","knowledge:write","knowledge:export","knowledge:import","attachments:read","attachments:write"]}).actor;
   // The records as the operations path writes them (D3-2b), with the writer as the author the runner hands the domain.
   const knowledge=knowledgeContent(store,{author:{principalId:WRITER,authenticationMethod:"agent_token"},clock:()=>"2026-09-14T10:00:00.000Z",id}); const thread=knowledge.thread({projectId:project.id,title:"Decision",body:"Keep knowledge separate."});
   knowledge.run("create_reply",{projectId:project.id,threadId:thread.id,body:"Agreed."}); const task=knowledge.run<{value:{task:KnowledgeTask}}>("task_from_thread",{projectId:project.id,threadId:thread.id,title:"Implement",description:"Round trip",priority:"now"}).value.task;
   knowledge.run("create_memory",{projectId:project.id,title:"Boundary",body:"No runtime state",category:"decision",tags:["k5"],legacyId:null,sources:[{kind:"task",id:task.id,revision:task.revision}]});
-  const attachmentDirectory=join(root,"knowledge-attachments"); new KnowledgeAttachmentService(store,identity,attachmentDirectory,undefined,()=>"2026-09-14T10:00:00.000Z",id).upload(project.id,"task",task.id,{filename:"proof.txt",mediaType:"text/plain",data:Buffer.from("evidence"),idempotencyKey:"attachment"},writer);
+  const attachmentDirectory=join(root,"knowledge-attachments"); new KnowledgeAttachmentService(store,attachmentDirectory,undefined,()=>"2026-09-14T10:00:00.000Z",id).upload(project.id,"task",task.id,{filename:"proof.txt",mediaType:"text/plain",data:Buffer.from("evidence"),idempotencyKey:"attachment"},writer);
   return {store,installation,writer,project,attachmentDirectory};
 }
 
@@ -68,7 +69,7 @@ describe("logical knowledge project transfer",()=>{
     targetStore.createThread({id:"existing-thread",projectId:"existing-project",title:"Keep",body:"Untouched",revision:1,createdBy:targetInstallation.principalId,createdAt:"2026-09-14T09:00:00.000Z",updatedAt:"2026-09-14T09:00:00.000Z"},{actor:targetInstallation,projectId:"existing-project",idempotencyKey:"existing",requestHash:"0".repeat(64)});
     const existing=targetStore.exportKnowledgeProject("existing-project"); await importKnowledgeProject(targetStore, destination, join(targetRoot,"knowledge-attachments"), { author: targetInstallation });
     expect(imported(targetStore,source.project.id)).toEqual(sourceSnapshot); expect(targetStore.exportKnowledgeProject("existing-project")).toEqual(existing);
-    expect(targetStore.listProjects()).toEqual([]); expect(targetStore.listKnowledgeProjectGrants(WRITER)).toEqual([]); expect(targetStore.listPrincipalCredentials(WRITER)).toEqual([]);
+    expect(targetStore.listProjects()).toEqual([]); expect(knowledgeAuthority(targetStore).listKnowledgeProjectGrants(WRITER)).toEqual([]); expect(storedCredentials(targetStore).listPrincipalCredentials(WRITER)).toEqual([]);
     const importedObject=join(targetRoot,"knowledge-attachments",createHash("sha256").update("evidence").digest("hex").slice(0,2),createHash("sha256").update("evidence").digest("hex"));
     expect(readFileSync(importedObject,"utf8")).toBe("evidence"); expect(statSync(importedObject).mode&0o777).toBe(0o600);
     targetStore.close();
@@ -170,7 +171,7 @@ describe("operator provenance in project transfer",()=>{
   /** A target that knows the source writer; `refused` asserts a refusal with no project, attachment or principal change. */
   const world=(root:string)=>{
     const t=target(root), attachments=join(root,"knowledge-attachments");
-    const principals=()=>({accounts:t.store.listPrincipals(),operator:t.store.knowledgeThreadWriter().principal(OPERATOR),credentials:t.store.listPrincipalCredentials(OPERATOR),grants:t.store.listKnowledgeProjectGrants(OPERATOR)});
+    const principals=()=>({accounts:t.store.listPrincipals(),operator:t.store.knowledgeThreadWriter().principal(OPERATOR),credentials:storedCredentials(t.store).listPrincipalCredentials(OPERATOR),grants:knowledgeAuthority(t.store).listKnowledgeProjectGrants(OPERATOR)});
     const before=principals();
     const run=(destination:string,options?:{clock?:()=>string})=>importKnowledgeProject(t.store, destination, attachments, { author: t.installation, ...options });
     const refused=async(destination:string,message:string,options?:{clock?:()=>string})=>{
@@ -289,7 +290,7 @@ describe("operator provenance in project transfer",()=>{
     }
     // Positive control: the exact writer of the same format 1 export imports, and its stored state reads as that writer. The
     // writer is a historical owner session whose principal the target knows as the converted human account: nothing is relabelled.
-    w.store.humanAccounts().createHumanPrincipal({id:FORMER_OWNER,kind:"human",status:"active"},"fixture");
+    humanAccounts(w.store).createHumanPrincipal({id:FORMER_OWNER,kind:"human",status:"active"},"fixture");
     rewrite(v1.destination,snapshot=>{snapshot.tasks[0]!.current_state_json=state({principalId:FORMER_OWNER,authenticationMethod:"owner_session"});});
     expect((await w.run(v1.destination)).formatVersion).toBe(1);
     expect(taskCurrentStateSchema.parse(JSON.parse(w.store.getTaskStateJson("project-1","task-1")!)).writtenBy).toEqual({principalId:FORMER_OWNER,authenticationMethod:"owner_session"});
@@ -321,7 +322,7 @@ describe("operator provenance in project transfer",()=>{
       await w.refused(destination,"Required historical principal is missing: agent-writer");
     }
     // Positive control: once the writer exists the same format 1 export imports unchanged, its required principals still without the writer.
-    w.store.saveRemotePrincipal({id:"agent-writer",kind:"agent",status:"active"},"fixture");
+    w.store.savePrincipal({id:"agent-writer",kind:"agent",status:"active"},"fixture");
     expect((await w.run(v1.destination)).formatVersion).toBe(1);
     expect(taskCurrentStateSchema.parse(JSON.parse(w.store.getTaskStateJson("project-1","task-1")!)).writtenBy).toEqual(writer);
     expect(w.store.exportKnowledgeProject("project-1")!.requiredPrincipals).not.toContain("agent-writer");

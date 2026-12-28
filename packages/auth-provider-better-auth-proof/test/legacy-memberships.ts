@@ -1,8 +1,9 @@
 import type { DatabaseAdmission } from "@/server/database-admission";
 import type { SqliteStateStore } from "@/server/infrastructure/sqlite";
-import { HumanAccountError } from "@/server/modules/identity";
-import { humanKnowledgeRevokeSchema, humanKnowledgeSetSchema, humanMembershipPageSchema } from "@/shared/contracts/human-accounts";
+import { HumanAccountError } from "@/server/infrastructure/sqlite/fixtures/human-account-queries";
+import { humanKnowledgeRevokeSchema, humanKnowledgeSetSchema, humanMembershipPageSchema } from "@/server/infrastructure/sqlite/fixtures/human-memberships";
 import { runtimeMembershipPageSchema, runtimeMembershipRevokeSchema, runtimeMembershipSetSchema } from "@/shared/contracts/runtime-memberships";
+import { humanAccounts, runtimeMemberships } from "../../../tests/support/stored-state";
 
 /**
  * Test-only access to the legacy human Knowledge memberships and human
@@ -16,7 +17,7 @@ import { runtimeMembershipPageSchema, runtimeMembershipRevokeSchema, runtimeMemb
  * Each call does what the retired action did, minus the provider command
  * surface: the same strict contract schema (a refusal is
  * `HumanAccountError("invalid_input")`, as the facade answered), then the
- * store's own compare-and-set writer or page reader inside one admitted
+ * fixture class's compare-and-set writer or page reader inside one admitted
  * phase of `admission`, which is the store owner's admission (the retired
  * action ran in the same `admission.run` phase). Nothing here inserts a row
  * directly or grants anything implicitly, and every authority recheck of the
@@ -33,14 +34,14 @@ export function legacyMemberships(store: SqliteStateStore, options: { admission?
   };
   return {
     knowledge: {
-      list: (input: unknown) => admission.run(() => store.humanAccounts().listHumanMemberships(parse(humanMembershipPageSchema, input))),
-      set: (input: unknown) => admission.run(() => store.humanAccounts().saveHumanMembership(parse(humanKnowledgeSetSchema, input), actor, now())),
-      revoke: (input: unknown) => admission.run(() => store.humanAccounts().saveHumanMembership(parse(humanKnowledgeRevokeSchema, input), actor, now())),
+      list: (input: unknown) => admission.run(() => humanAccounts(store).listHumanMemberships(parse(humanMembershipPageSchema, input))),
+      set: (input: unknown) => admission.run(() => humanAccounts(store).saveHumanMembership(parse(humanKnowledgeSetSchema, input), actor, now())),
+      revoke: (input: unknown) => admission.run(() => humanAccounts(store).saveHumanMembership(parse(humanKnowledgeRevokeSchema, input), actor, now())),
     },
     runtime: {
-      list: (input: unknown) => admission.run(() => store.runtimeMemberships().listRuntimeMemberships(parse(runtimeMembershipPageSchema, input))),
-      set: (input: unknown) => admission.run(() => store.runtimeMemberships().saveRuntimeMembership(parse(runtimeMembershipSetSchema, input), actor, now())),
-      revoke: (input: unknown) => admission.run(() => store.runtimeMemberships().saveRuntimeMembership(parse(runtimeMembershipRevokeSchema, input), actor, now())),
+      list: (input: unknown) => admission.run(() => runtimeMemberships(store).listRuntimeMemberships(parse(runtimeMembershipPageSchema, input))),
+      set: (input: unknown) => admission.run(() => runtimeMemberships(store).saveRuntimeMembership(parse(runtimeMembershipSetSchema, input), actor, now())),
+      revoke: (input: unknown) => admission.run(() => runtimeMemberships(store).saveRuntimeMembership(parse(runtimeMembershipRevokeSchema, input), actor, now())),
     },
   };
 }

@@ -9,6 +9,7 @@ import { SqliteStateStore } from "@/server/sqlite-store";
 import { ProjectTestCommandResolver } from "@/server/test-command";
 import type { RemoteAssignment } from "@/shared/contracts/remote-verification";
 import { WorkerRecoveryService, type RemoteVerificationWorkspacePreparer, type WorkerReceipt } from "./index";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 vi.mock("node:fs/promises", async importOriginal => ({
   ...await importOriginal<typeof import("node:fs/promises")>(),
@@ -25,7 +26,7 @@ function fixture() {
   mkdirSync(join(cache, ".git"), { recursive: true });
   const store = new SqliteStateStore(join(root, "worker.sqlite3"));
   cleanup.push(() => store.close());
-  const local = store.addProject({ name: "A selected", repositoryPath: human, port: 3199, executable: "", args: [], launchPreset: "none" });
+  const local = addRegistration(store, { name: "A selected", repositoryPath: human, port: 3199, executable: "", args: [], launchPreset: "none" });
   const lifecycle = new ProjectLifecycle(store, { snapshot: vi.fn() });
   const preparer = { prepare: vi.fn<RemoteVerificationWorkspacePreparer["prepare"]>().mockRejectedValue(new Error("preparer_reached")), cleanup: vi.fn() };
   const failed = vi.fn<(failure: WorkerSetupFailure) => void>();
@@ -41,7 +42,7 @@ function fixture() {
     try { await input.preparation!.prepare(); }
     finally { await input.preparation!.dispose(); }
   };
-  const register = (path: string) => store.addProject({ name: "Z unrelated", repositoryPath: path,
+  const register = (path: string) => addRegistration(store, { name: "Z unrelated", repositoryPath: path,
     port: 3198, executable: "", args: [], launchPreset: "none" });
   return { root, human, cache, workspaces, local, store, lifecycle, preparer, mapping, execution, failed, receipt, assignment, prepare, register };
 }
@@ -86,7 +87,7 @@ it.each(["real-checkout", "symlink-cache", "symlink-registration"] as const)("re
   } else {
     const alias = join(f.root, "registered-alias"); symlinkSync(f.cache, alias, "dir"); f.register(alias);
   }
-  f.store.addProject({ name: "B absent", repositoryPath: join(f.root, "absent"), port: 3197,
+  addRegistration(f.store, { name: "B absent", repositoryPath: join(f.root, "absent"), port: 3197,
     executable: "", args: [], launchPreset: "none" });
   await expect(f.prepare()).rejects.toThrow("independent_source_cache_required");
   expect(f.preparer.prepare).not.toHaveBeenCalled();

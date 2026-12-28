@@ -15,6 +15,7 @@ import { SqliteStateStore } from "./sqlite-store";
 import { ownedFixtureDatabase } from "./unmanaged-sqlite-fixture";
 import type { TestCommand } from "./test-command";
 import { TestJobManager } from "./test-job-manager";
+import { addRegistration } from "../../tests/support/stored-state";
 
 const SECRET = "wtc-secret-value-never-audited";
 const ADMINISTRATOR = { kind: "account", accountId: "administrator-1" } as const;
@@ -35,7 +36,7 @@ function fixture() {
   const directory = mkdtempSync(join(tmpdir(), "wtc-run-admin-"));
   directories.push(directory);
   const store = new SqliteStateStore(join(directory, "state.sqlite3"));
-  const project = store.addProject({ name: "App", repositoryPath: directory, port: 3290, executable: "node", args: [] });
+  const project = addRegistration(store, { name: "App", repositoryPath: directory, port: 3290, executable: "node", args: [] });
   const manager = new TestJobManager(store, { ...nullLogWriter });
   manager.setLimit(4);
   let closed = false;

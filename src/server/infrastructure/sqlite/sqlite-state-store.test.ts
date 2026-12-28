@@ -17,6 +17,7 @@ import { emptyTelemetry } from "@/server/modules/verification";
 import { legacySourceEvidence } from "@/server/test-source-attribution";
 import { ProjectLaunchCommandResolver } from "@/server/launch-command";
 import { SqliteStateStore } from "./index";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 const directories: string[] = [];
 
@@ -37,8 +38,8 @@ afterEach(() => {
 describe("SqliteStateStore", () => {
   it("retains launch evidence across reopen and isolates projects and failed operations", () => {
     const store = createStore();
-    const project = store.addProject(projectInput("Launches", "/code/launches", 3301));
-    const other = store.addProject(projectInput("Other", "/code/other", 3302));
+    const project = addRegistration(store, projectInput("Launches", "/code/launches", 3301));
+    const other = addRegistration(store, projectInput("Other", "/code/other", 3302));
     store.recordProjectEvent(project.id, "worktree.launched", "controller", { worktreePath: "/code/branch" });
     store.recordProjectEvent(project.id, "agent.runtime_failed", "controller", { worktreePath: "/code/failed" });
     store.recordProjectEvent(other.id, "worktree.launched", "controller", { worktreePath: "/code/other" });
@@ -59,7 +60,7 @@ describe("SqliteStateStore", () => {
     directories.push(directory);
     const path = join(directory, "state.sqlite3");
     const initial = new SqliteStateStore(path);
-    const project = initial.addProject(projectInput("Legacy", "/code/legacy", 3218));
+    const project = addRegistration(initial, projectInput("Legacy", "/code/legacy", 3218));
     initial.close();
     const legacy = unmanagedFixtureDatabase(path);
     stripMigrationProvenance(legacy);
@@ -73,7 +74,7 @@ describe("SqliteStateStore", () => {
     const resolver = new ProjectLaunchCommandResolver();
     expect(resolver.resolve(directory, 3218, repaired.getProject(project.id)?.launchPreset))
       .toEqual(resolver.resolve(directory, 3218, undefined));
-    const django = repaired.addProject({ ...projectInput("Django", "/code/django", 3217), launchPreset: "django" });
+    const django = addRegistration(repaired, { ...projectInput("Django", "/code/django", 3217), launchPreset: "django" });
     repaired.close();
     const reopened = openStoreAt49(path);
     expect(reopened.getProject(django.id)?.launchPreset).toBe("django");
@@ -85,8 +86,8 @@ describe("SqliteStateStore", () => {
     directories.push(directory);
     const path = join(directory, "state.sqlite3");
     const initial = new SqliteStateStore(path);
-    const auto = initial.addProject({ ...projectInput("Auto", "/code/auto", 3216), launchPreset: "auto" });
-    const django = initial.addProject({ ...projectInput("Django", "/code/django", 3217), launchPreset: "django" });
+    const auto = addRegistration(initial, { ...projectInput("Auto", "/code/auto", 3216), launchPreset: "auto" });
+    const django = addRegistration(initial, { ...projectInput("Django", "/code/django", 3217), launchPreset: "django" });
     initial.close();
     const legacy = unmanagedFixtureDatabase(path);
     stripMigrationProvenance(legacy);
@@ -101,7 +102,7 @@ describe("SqliteStateStore", () => {
 
   it("persists test queue settings, run output, and interruption recovery", () => {
     const store = createStore();
-    const project = store.addProject(projectInput("Tests", "/code/tests", 3219));
+    const project = addRegistration(store, projectInput("Tests", "/code/tests", 3219));
     const run: TestRun = {
       id: "run-1", projectId: project.id, worktreePath: "/code/tests", worktreeHead: "abc123",
       worktreeBranch: "main", worktreeDirty: true, presetId: "node:test", presetName: "test",
@@ -147,7 +148,7 @@ describe("SqliteStateStore", () => {
     directories.push(directory);
     const databasePath = join(directory, "state.sqlite3");
     const store = new SqliteStateStore(databasePath);
-    const project = store.addProject(projectInput("Legacy", "/code/legacy", 3220));
+    const project = addRegistration(store, projectInput("Legacy", "/code/legacy", 3220));
     const run: TestRun = {
       id: "legacy-run", projectId: project.id, worktreePath: "/code/legacy", worktreeHead: "abc123",
       worktreeBranch: "main", worktreeDirty: false, presetId: "node:test", presetName: "test",
@@ -180,12 +181,12 @@ describe("SqliteStateStore", () => {
     directories.push(directory);
     const databasePath = join(directory, "state.sqlite3");
     const store = new SqliteStateStore(databasePath);
-    const project = store.addProject(projectInput("Old App", "/code/old-app", 3210));
+    const project = addRegistration(store, projectInput("Old App", "/code/old-app", 3210));
 
     store.removeProject(project.id, "local-user");
     expect(store.getProject(project.id)).toBeNull();
     expect(() => store.removeProject(project.id, "local-user")).toThrow("Nie znaleziono projektu");
-    expect(store.addProject(projectInput("New App", "/code/new-app", 3210)).port).toBe(3210);
+    expect(addRegistration(store, projectInput("New App", "/code/new-app", 3210)).port).toBe(3210);
 
     const database = unmanagedFixtureDatabase(databasePath);
     const event = database.prepare("SELECT actor, details_json FROM controller_audit_events WHERE event_type = 'project.removed'").get() as { actor: string; details_json: string };
@@ -195,25 +196,21 @@ describe("SqliteStateStore", () => {
     store.close();
   });
 
-  it("refuses legacy issuers and owner or force proofs while projecting an anonymous blocker", () => {
+  it("refuses a runtime proof and a removal while an anonymous blocker holds the registration", () => {
     const store = createStore();
     try {
-      const projectId = store.addProject(projectInput("App", "/code/app", 3210)).id;
-      const request = { projectId, worktreePath: "/code/app", owner: "alice" };
-      for (const kind of ["human", "agent"] as const) {
-        expect(() => store.acquireReservation({ ...request, kind })).toThrow("retired");
-      }
+      const projectId = addRegistration(store, projectInput("App", "/code/app", 3210)).id;
+      const worktreePath = "/code/app";
       const claimId = randomUUID(), sessionId = randomUUID();
       const holder = { id: sessionId, generation: 1, binding: { kind: "credential", path: "provider_session", credentialId: "private-token", generation: 2 } } as const;
       const now = Date.now();
-      expect(store.claimSlots().acquire({ registrationId: projectId, claimId, holder, now, worktreePath: request.worktreePath,
+      expect(store.claimSlots().acquire({ registrationId: projectId, claimId, holder, now, worktreePath,
         ttlMs: 60_000, reason: "private-reason" }).outcome).toBe("acquired");
       for (const blocking of [store.getEffectiveReservation(projectId, new Date(now).toISOString()), store.getActiveReservation(projectId)]) {
-        expect(blocking).toMatchObject({ projectId, worktreePath: request.worktreePath, reason: null });
+        expect(blocking).toMatchObject({ projectId, worktreePath, reason: null });
         expect(JSON.stringify(blocking)).not.toMatch(new RegExp(`${claimId}|${sessionId}|private-`));
       }
       expect(() => store.authorizeReservation(projectId, "claimed")).toThrow();
-      expect(() => store.releaseReservation(projectId, "claimed", true)).toThrow();
       expect(() => store.removeProject(projectId, "agent")).toThrow("claimed");
       expect(store.getActiveReservation(projectId)).not.toBeNull();
     } finally { store.close(); }
@@ -224,7 +221,7 @@ describe("SqliteStateStore", () => {
     directories.push(directory);
     const databasePath = join(directory, "state.sqlite3");
     const store = new SqliteStateStore(databasePath);
-    const project = store.addProject(projectInput("Web", "/code/web", 3212));
+    const project = addRegistration(store, projectInput("Web", "/code/web", 3212));
     store.close();
 
     const database = unmanagedFixtureDatabase(databasePath);
@@ -242,7 +239,7 @@ describe("SqliteStateStore", () => {
 
   it("persists generated Next.js TLS settings with the launch command", () => {
     const store = createStore();
-    const project = store.addProject(projectInput("Secure", "/code/secure", 3213));
+    const project = addRegistration(store, projectInput("Secure", "/code/secure", 3213));
     store.updateProjectLaunch(project.id, {
       tlsMode: "generated",
       tlsKeyPath: null,
@@ -263,7 +260,7 @@ describe("SqliteStateStore", () => {
     directories.push(directory);
     const databasePath = join(directory, "state.sqlite3");
     const store = new SqliteStateStore(databasePath);
-    const project = store.addProject(projectInput("E2E", "/code/e2e", 3216));
+    const project = addRegistration(store, projectInput("E2E", "/code/e2e", 3216));
     const registrationId = project.id;
     store.writeConfiguration({ operation: "profile.structure_save", input: { registrationId, name: "e2e", variableNames: ["PLAYWRIGHT_E2E"] } }, "agent:mcp:test", () => {});
     store.writeConfiguration({ operation: "profile.values_set", input: { registrationId, name: "e2e", values: { PLAYWRIGHT_E2E: "1" } } }, "agent:mcp:test", () => {});
@@ -288,7 +285,7 @@ describe("SqliteStateStore", () => {
     directories.push(directory);
     const databasePath = join(directory, "state.sqlite3");
     const store = new SqliteStateStore(databasePath);
-    const project = store.addProject(projectInput("Replay", "/code/replay", 3218));
+    const project = addRegistration(store, projectInput("Replay", "/code/replay", 3218));
     configurationFixture(store, project.id).profile("staging", { FEATURE_MODE: "staging" });
     store.close();
 
@@ -318,7 +315,7 @@ describe("SqliteStateStore", () => {
 
   it("persists bounded worktree storage history and the latest breakdown", () => {
     const store = createStore();
-    const project = store.addProject(projectInput("Storage", "/code/storage", 3220));
+    const project = addRegistration(store, projectInput("Storage", "/code/storage", 3220));
     for (let index = 0; index < 181; index += 1) {
       store.saveWorktreeStorage({
         projectId: project.id,

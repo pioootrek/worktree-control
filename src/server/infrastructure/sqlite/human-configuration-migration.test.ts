@@ -19,6 +19,7 @@ import { humanConfigurationChecksum, humanConfigurationMigration } from "./human
 import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
 import { SqliteStateStore } from "./sqlite-state-store";
+import { addRegistration, humanAccounts, runtimeMemberships } from "../../../../tests/support/stored-state";
 
 function genuine47(db: Database.Database) {
   db.exec(readFileSync(new URL("./fixtures/schema-v41.sql", import.meta.url), "utf8"));
@@ -35,9 +36,9 @@ function genuine47(db: Database.Database) {
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "human-configuration-")), path = join(root, "state.sqlite3");
   const store = new SqliteStateStore(path);
-  store.humanAccounts().createHumanPrincipal({ id: "human", kind: "human", status: "active" }, "local-cli");
-  const project = store.addProject({ name: "P", repositoryPath: root, port: 3700, executable: "node", args: [] });
-  store.runtimeMemberships().saveRuntimeMembership({ principalId: "human", scope: { kind: "runtime-project", id: project.id }, role: "operator", permissions: ["config:write"], expectedRevision: 0 }, "local-cli", new Date().toISOString());
+  humanAccounts(store).createHumanPrincipal({ id: "human", kind: "human", status: "active" }, "local-cli");
+  const project = addRegistration(store, { name: "P", repositoryPath: root, port: 3700, executable: "node", args: [] });
+  runtimeMemberships(store).saveRuntimeMembership({ principalId: "human", scope: { kind: "runtime-project", id: project.id }, role: "operator", permissions: ["config:write"], expectedRevision: 0 }, "local-cli", new Date().toISOString());
   const authority = { principalId: "human", sessionKey: "a".repeat(64), evidenceKey: "b".repeat(64), generation: 1,
     deadline: new Date(Date.now() + 3600000).toISOString(), membershipRevision: 1, permissions: ["config:write" as const] };
   const request = { projectId: project.id, worktreePath: root, presetId: "node:test", timeoutMs: 1234, expectedRevision: 0,

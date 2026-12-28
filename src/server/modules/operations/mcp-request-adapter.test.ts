@@ -20,7 +20,6 @@ import { AuthenticationRequestBudget } from "@/server/bootstrap/authentication-r
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import { resolveAppPaths } from "@/server/paths";
-import { IdentityService } from "@/server/modules/identity";
 import { createOperationsMcp, isFullAuthorityTool, isOperationsMcpOrigin, OPERATIONS_MCP_TOOLS, OPERATIONS_MCP_ENVELOPE_OVERHEAD } from "@/server/transports/operations-mcp";
 import { createOperationsHttp, OPERATIONS_HTTP_LIMITS, operationsFailure, type OperationsHttpRuntime } from "@/server/transports/operations-http";
 import { SESSION_COOKIE } from "@/server/transports/authentication-http-boundary";
@@ -37,6 +36,7 @@ import {
 } from "./knowledge-expectations-fixture";
 import { BACKUP_TOOLS } from "@/server/transports/backup-expectations-fixture";
 import { CAPACITY_TOOLS, DIAGNOSTIC_TOOLS, RUNTIME_LOGS_TOOLS, STORAGE_TOOLS } from "@/server/transports/system-expectations-fixture";
+import { storedCredentials, watchCredentialUse } from "../../../../tests/support/stored-state";
 
 const cleanups: (() => unknown | Promise<unknown>)[] = [];
 afterEach(async () => { for (const clean of cleanups.splice(0).reverse()) await clean(); vi.restoreAllMocks(); });
@@ -78,12 +78,11 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
     store.saveAuthenticationPolicy({ ...policy, mode: mode as "open", token: { id: installation.slice(4, 40), prefix: installation.slice(0, 40), verifierHash: hash(installation), createdAt: iso(NOW) } }, "fixture", "fixture");
     for (const [id, kind, secret, credentialKind] of [["agent", "agent", agent, "agent_token"], ["other", "agent", other, "agent_token"], ["worker", "worker", worker, "worker_token"]] as const) {
       store.savePrincipal({ id, kind, status: "active" }, "fixture");
-      store.saveCredential({ id: secret.slice(4, 40), principalId: id, kind: credentialKind, label: "fixture", tokenPrefix: secret.slice(0, 40), verifierHash: hash(secret), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
+      storedCredentials(store).saveCredential({ id: secret.slice(4, 40), principalId: id, kind: credentialKind, label: "fixture", tokenPrefix: secret.slice(0, 40), verifierHash: hash(secret), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
     }
     for (const id of projectIds) store.saveKnowledgeProject({ id, name: "fixture", status: "active", revision: 1, createdAt: iso(NOW), updatedAt: iso(NOW) }, "fixture");
   });
-  const used = vi.spyOn(store, "recordCredentialUsed");
-  const legacy = vi.spyOn(IdentityService.prototype, "authenticateBearer");
+  const used = watchCredentialUse(store);
   const state = { maintenance: false, stopping: false, configChanged: false, offset: 0 };
   const eligibility = createControllerOperationEligibility({ maintenance: () => state.maintenance, stopping: () => state.stopping, configurationRestartRequired: () => state.configChanged, runtime: () => undefined });
   const built = buildOperationsRuntime({ store, activeMode: mode, now: () => Date.now() + state.offset, logs: { controller() {} }, provider: null,
@@ -135,7 +134,7 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
   };
   const credential = mode === "token" ? installation : mode === "better-auth" ? agent : undefined;
   const grant = () => admission.run(() => db.prepare("INSERT INTO account_grants(account_id,role,scope_kind,project_id,granted_at) VALUES('agent','reader','project','project-a',?)").run(iso(NOW)));
-  return { root, store, db, admission, state, built, runtime, minted, hooks, handles, adapter, server, driver, send, client, installation, agent, other, worker, credential, used, legacy, grant };
+  return { root, store, db, admission, state, built, runtime, minted, hooks, handles, adapter, server, driver, send, client, installation, agent, other, worker, credential, used, grant };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 const operationError = (reply: Awaited<ReturnType<Fixture["send"]>["reply"]>) => reply.body.error?.data ?? reply.body.error;
@@ -164,7 +163,7 @@ describe("request-scoped MCP adapter", () => {
     expect(presentations.map(presentation => presentation?.kind ?? null)).toEqual(["open", "active", "active", "active"]);
     const handles = presentations.slice(1).map(presentation => presentation && "secret" in presentation ? presentation.secret : null);
     expect(new Set(handles).size).toBe(1); expect(handles[0]).toMatch(/^wcs_/);
-    expect(f.legacy).not.toHaveBeenCalled(); expect(f.used).not.toHaveBeenCalled();
+    expect(f.used()).toEqual([]);
     expect(await f.admission.run(() => f.db.prepare("SELECT last_used_at FROM principal_credentials").all())).toEqual(Array(3).fill({ last_used_at: null }));
     // The catalogue is the MCP registry minus exactly the three protocol operations, which the registry does carry and no tool names.
     const protocol = ["coordination.close", "coordination.open", "coordination.renew"];
@@ -200,7 +199,7 @@ describe("request-scoped MCP adapter", () => {
       const read = await named("knowledge_memories", { projectId: "project-a" });
       expect(read.body.result.isError ?? false).toBe(false);
       expect(read.body.result.structuredContent).toMatchObject({ items: [] });
-      expect(f.used).not.toHaveBeenCalled(); expect(f.legacy).not.toHaveBeenCalled();
+      expect(f.used()).toEqual([]);
     }
   });
 

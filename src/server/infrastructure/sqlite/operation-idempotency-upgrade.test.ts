@@ -16,6 +16,7 @@ import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup } from "./
 import { upgradePlanPath } from "./upgrade-plan";
 import type { UpgradeError } from "./upgrade-contract";
 import { createFencedAt49, createFencedDatabase } from "./fixtures/released-schema";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 /**
  * D1b decision 1: the upgrade source matrix, at the supported target 63 since
@@ -102,7 +103,7 @@ describe("the upgrade to 63", () => {
     expect(version(paths)).toBe(63);
     // The ordinary store opens the result, and a fenced write commits under one transaction epoch.
     const store = new SqliteStateStore(paths.databasePath);
-    try { store.addProject({ name: "After", repositoryPath: join(paths.dataDirectory, "..", "repo"), port: 3456, executable: "pnpm", args: ["dev"] }); } finally { store.close(); }
+    try { addRegistration(store, { name: "After", repositoryPath: join(paths.dataDirectory, "..", "repo"), port: 3456, executable: "pnpm", args: ["dev"] }); } finally { store.close(); }
     new SqliteStateStore(paths.databasePath).close();
   }, CYCLE);
 

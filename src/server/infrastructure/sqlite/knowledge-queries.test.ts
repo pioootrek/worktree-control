@@ -1,6 +1,6 @@
 // test-tier: heavy (durable SQLite stores)
 import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,11 +10,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { knowledgeContent, legacyIdempotencyRows, type ContentAuthor } from "./fixtures/knowledge-content-fixture";
 import { AuthenticationService } from "@/server/modules/authentication";
-import { IdentityService, type AuthenticatedPrincipal, type CredentialAuthenticationRecord } from "@/server/modules/identity";
+import type { CredentialAuthenticationRecord } from "@/server/modules/identity";
 import type { KnowledgeError } from "@/server/modules/knowledge";
 import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import type { KnowledgeHistoryEntry, KnowledgePage, KnowledgeRelation, KnowledgeRelationView, KnowledgeReply, KnowledgeReplyPage, KnowledgeTask, KnowledgeThread } from "@/shared/contracts/knowledge";
 import { parseKnowledgeContent, type KnowledgeContentName } from "@/shared/contracts/knowledge-content";
+import { addRegistration, agentActor, installationActor, knowledgeAuthority, storedCredentials } from "../../../../tests/support/stored-state";
 
 /**
  * Knowledge records over the real SQLite store. Content runs on the active
@@ -44,44 +45,34 @@ function setup(ids: string[] = []) {
   const store = new SqliteStateStore(path);
   store.savePrincipal({ id: "agent-1", kind: "agent", status: "active" }, "test");
   // A fresh installation in token mode (the default): its installation token linked runtime projects in released builds.
-  const authentication = new AuthenticationService(store), installationToken = authentication.generateToken("test").token;
+  const authentication = new AuthenticationService(store);
+  authentication.generateToken("test");
   expect(authentication.mode()).toBe("token");
-  const installation = authentication.authenticateInstallation(installationToken)!;
+  const installation = installationActor(store);
   let next = 0;
   const id = () => ids[next++] ?? `id-${next}`;
-  const providerSessions = { isCurrentProviderSession: () => true };
-  const identityUnder = (authority: AuthenticationService) => new IdentityService(store, () => NOW, undefined, undefined, authority, undefined, providerSessions);
-  const knowledge = (identity: IdentityService) => new LegacyKnowledgeContentService(store, identity, () => NOW, id);
-  const identity = identityUnder(authentication);
-  // The agent holds a real wire token whose stored verifier is the one this token-mode identity service expects
-  // (the synthetic agent verifier, OPEN-19); the test never picks it. The actor is what that same service returns
-  // for the token, so every check below runs against a credential it actually verified.
+  // The agent's credential row holds the verifier of a wire token, as an issued one does.
   const agentToken = `wts_${AGENT_CREDENTIAL_ID}_${randomBytes(32).toString("hex")}`;
   const credential: CredentialAuthenticationRecord = {
     id: AGENT_CREDENTIAL_ID, principalId: "agent-1", kind: "agent_token", label: "test",
-    tokenPrefix: `wts_${AGENT_CREDENTIAL_ID}`, verifierHash: identity.syntheticAgentTokenVerifier(agentToken), status: "active",
+    tokenPrefix: `wts_${AGENT_CREDENTIAL_ID}`, verifierHash: createHash("sha256").update(agentToken).digest("hex"), status: "active",
     expiresAt: null, createdAt: NOW, revokedAt: null, lastUsedAt: null,
   };
-  store.saveCredential(credential, "test");
+  storedCredentials(store).saveCredential(credential, "test");
   store.saveKnowledgeProject({ id: "project-1", name: "Knowledge", status: "active", revision: 1, createdAt: NOW, updatedAt: NOW }, "test");
-  store.saveKnowledgeProjectGrant({ principalId: "agent-1", projectId: "project-1", permissions: ["knowledge:read", "knowledge:write"], revokedAt: null }, "test");
-  const actor: AuthenticatedPrincipal = identity.authenticateBearer(agentToken);
-  expect(actor).toEqual({ principalId: "agent-1", principalKind: "agent", credentialId: AGENT_CREDENTIAL_ID, authenticationMethod: "agent_token" });
+  knowledgeAuthority(store).saveKnowledgeProjectGrant({ principalId: "agent-1", projectId: "project-1", permissions: ["knowledge:read", "knowledge:write"], revokedAt: null }, "test");
+  const actor = agentActor("agent-1", AGENT_CREDENTIAL_ID);
   /** Test-only historical seeding of the released project archive, restore and runtime link. */
-  const seed = knowledge(identity);
+  const seed = new LegacyKnowledgeContentService(store, () => NOW, id);
   const content = knowledgeContent(store, { author: AGENT, clock: () => NOW, id });
   const call = <T>(operation: KnowledgeContentName, input: Record<string, unknown>, projectId = "project-1"): T => content.run<T>(operation, { projectId, ...input });
   const thread = (title: string, body: string, projectId = "project-1") => content.thread({ projectId, title, body });
   const createTask = (input: Record<string, unknown>, projectId = "project-1") => call<Written<KnowledgeTask>>("create_task", input, projectId).value;
   const fromThread = (threadId: string, input: Record<string, unknown>) => call<Written<{ task: KnowledgeTask; relation: KnowledgeRelation }>>("task_from_thread", { threadId, ...input }).value;
   const updateTask = (taskId: string, input: Record<string, unknown>) => call<Written<KnowledgeTask>>("update_task", { taskId, ...input }).value;
-  /** The same installation restarted in open mode, where every caller is the anonymous installation. */
-  const openMode = () => {
-    authentication.setMode("open", "test");
-    const open = new AuthenticationService(store);
-    return { anonymous: open.anonymousInstallation()!, seed: knowledge(identityUnder(open)) };
-  };
-  return { directory, path, store, identity, seed, content, call, thread, createTask, fromThread, updateTask, actor, agentToken, installation, openMode };
+  /** The author of the same installation in open mode, where every caller is the anonymous installation. */
+  const openMode = () => { authentication.setMode("open", "test"); return installationActor(store); };
+  return { directory, path, store, seed, content, call, thread, createTask, fromThread, updateTask, actor, installation, openMode };
 }
 
 afterEach(() => {
@@ -135,10 +126,10 @@ describe("knowledge service SQLite flow", () => {
   it("keeps released builds' idempotency records while an operations write of the same input is a fresh record", () => {
     // Replay by key, a conflicting key and key order are the runner's on the operations surface (knowledge-content-boundaries.test.ts);
     // the store never reads a legacy record for an operations context.
-    const { store, identity, actor, call, thread, createTask, updateTask } = setup(["thread-1", "task-1"]);
+    const { store, actor, call, thread, createTask, updateTask } = setup(["thread-1", "task-1"]);
     // Seeded the way a released build wrote them: the legacy service with its idempotency names and keys.
     const queue = ["legacy-thread", "legacy-task"];
-    const legacy = new LegacyKnowledgeContentService(store, identity, () => NOW, () => queue.shift()!);
+    const legacy = new LegacyKnowledgeContentService(store, () => NOW, () => queue.shift()!);
     legacy.createThread("project-1", { title: "Finding", body: "Evidence" }, { idempotencyKey: "same" }, actor);
     legacy.createTask("project-1", { title: "Task", description: "Before" }, { idempotencyKey: "task" }, actor);
     const rows = legacyIdempotencyRows(store);
@@ -190,13 +181,13 @@ describe("knowledge service SQLite flow", () => {
 
   it("preserves knowledge when its historically linked runtime project is removed", () => {
     const { store, seed, thread, installation } = setup(["thread-1"]);
-    const runtime = store.addProject({ name: "Runtime", repositoryPath: "/tmp/knowledge-runtime", port: 4321, executable: "pnpm", args: ["run", "dev"] });
+    const runtime = addRegistration(store, { name: "Runtime", repositoryPath: "/tmp/knowledge-runtime", port: 4321, executable: "pnpm", args: ["run", "dev"] });
     seed.setRuntimeLink("project-1", runtime.id, 1, { idempotencyKey: "link" }, installation);
     thread("Durable", "Keep me");
 
     store.removeProject(runtime.id, "test");
 
-    expect(store.getKnowledgeProjectRuntimeLink("project-1")).toMatchObject({ runtimeProjectId: null, unlinkedAt: expect.any(String) });
+    expect(knowledgeAuthority(store).getKnowledgeProjectRuntimeLink("project-1")).toMatchObject({ runtimeProjectId: null, unlinkedAt: expect.any(String) });
     expect(store.listThreads("project-1", 25, 0).items).toHaveLength(1);
     store.close();
   });
@@ -221,18 +212,18 @@ describe("knowledge service SQLite flow", () => {
 
   it("keeps the history of released runtime links, with their authors and methods, across a restart", () => {
     const { path, store, seed, installation, openMode } = setup();
-    const first = store.addProject({ name: "First", repositoryPath: "/tmp/knowledge-allowed-first", port: 4329, executable: "pnpm", args: ["run", "dev"] });
-    const second = store.addProject({ name: "Second", repositoryPath: "/tmp/knowledge-allowed-second", port: 4330, executable: "pnpm", args: ["run", "dev"] });
+    const first = addRegistration(store, { name: "First", repositoryPath: "/tmp/knowledge-allowed-first", port: 4329, executable: "pnpm", args: ["run", "dev"] });
+    const second = addRegistration(store, { name: "Second", repositoryPath: "/tmp/knowledge-allowed-second", port: 4330, executable: "pnpm", args: ["run", "dev"] });
     // Seeded the way released builds wrote them: the installation token, then the anonymous installation of open mode.
     seed.setRuntimeLink("project-1", first.id, 1, { idempotencyKey: "token-link" }, installation);
     seed.setRuntimeLink("project-1", second.id, 2, { idempotencyKey: "token-re-point" }, installation);
-    const open = openMode();
-    open.seed.setRuntimeLink("project-1", null, 3, { idempotencyKey: "open-unlink" }, open.anonymous);
-    open.seed.setRuntimeLink("project-1", first.id, 4, { idempotencyKey: "open-relink" }, open.anonymous);
+    const anonymous = openMode();
+    seed.setRuntimeLink("project-1", null, 3, { idempotencyKey: "open-unlink" }, anonymous);
+    seed.setRuntimeLink("project-1", first.id, 4, { idempotencyKey: "open-relink" }, anonymous);
     store.close();
 
     const reopened = new SqliteStateStore(path);
-    expect(reopened.getKnowledgeProjectRuntimeLink("project-1")).toMatchObject({ runtimeProjectId: first.id, unlinkedAt: null });
+    expect(knowledgeAuthority(reopened).getKnowledgeProjectRuntimeLink("project-1")).toMatchObject({ runtimeProjectId: first.id, unlinkedAt: null });
     expect(reopened.getKnowledgeProject("project-1")).toMatchObject({ status: "active", revision: 5 });
     const history = reopened.listHistory("project-1", "project", "project-1", 25, 0).items;
     expect(history.map(({ operation, revision, principalId, authenticationMethod }) => ({ operation, revision, principalId, authenticationMethod }))
@@ -287,7 +278,7 @@ describe("knowledge service SQLite flow", () => {
   });
 
   it("describes both relation directions, every stored endpoint kind, and unavailable destinations without rewriting records", () => {
-    const {path,store,call,thread:createThread,fromThread,createTask,actor,agentToken}=setup(["thread-a","reply-a","task-a","base-edge","task-b"]);
+    const {path,store,call,thread:createThread,fromThread,createTask}=setup(["thread-a","reply-a","task-a","base-edge","task-b"]);
     const thread=createThread("Discussion","Context");
     const reply=call<Written<KnowledgeReply>>("create_reply",{threadId:thread.id,body:"Answer"}).value;
     const task=fromThread(thread.id,{title:"Task",description:"Do work"}).task;
@@ -309,11 +300,6 @@ describe("knowledge service SQLite flow", () => {
     ]) insert.run(id,"project-1",type,sourceKind,sourceId,targetKind,targetId,1,"agent-1",NOW);
     db.close();
     const reopened=new SqliteStateStore(path);
-    // The restarted controller keeps the persisted token mode; the agent presents its token again to the restarted
-    // identity service, which refuses the actor retained from the previous process until then.
-    const restartedIdentity=new IdentityService(reopened,()=>NOW,undefined,undefined,new AuthenticationService(reopened));
-    expect(()=>restartedIdentity.authorizeKnowledge(actor,"project-1","knowledge:read")).toThrowError(expect.objectContaining({code:"invalid_credential"}));
-    expect(restartedIdentity.authenticateBearer(agentToken)).toEqual(actor);
     const reader=knowledgeContent(reopened,{author:AGENT,clock:()=>NOW});
     const relations=(recordKind:string,recordId:string,page:Record<string,unknown>={})=>reader.run<KnowledgePage<KnowledgeRelationView>>("relations",{projectId:"project-1",recordKind,recordId,...page});
     const before=reopened.exportKnowledgeProject("project-1");

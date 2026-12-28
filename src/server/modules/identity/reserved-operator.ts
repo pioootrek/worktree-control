@@ -29,13 +29,3 @@ export function isReservedOperator(principal: { readonly id: string; readonly ki
 export function assertNotReservedOperator(principal: { readonly id: string; readonly kind: string }): void {
   if (isReservedOperator(principal)) throw new ReservedOperatorPrincipalError();
 }
-
-/**
- * Refuses binding the reserved operator author's principal ID (a credential's,
- * grant's, role's, worker's or requester's principal) before a store writer
- * touches anything. Only the principal ID is compared: a credential, worker
- * or other object whose own ID equals the reserved ID is not refused here.
- */
-export function assertNotReservedOperatorId(principalId: string): void {
-  if (principalId === OPERATOR_PRINCIPAL_ID) throw new ReservedOperatorPrincipalError();
-}

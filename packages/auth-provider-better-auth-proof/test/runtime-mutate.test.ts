@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { REGISTRATION, runtimeFixture, SECRET, WORKTREE, type Reply } from "./runtime-operations-fixture";
 import { gate } from "./strict-fixture";
+import { UNKNOWN_API_PATH } from "../../../src/shared/contracts/unknown-api-path";
 
 /** The retired legacy mutation routes (D3-4/D3-5), in the order a dashboard used them. */
 const RETIRED_ROUTES = ["/api/runtime/mutate", `/api/projects/${REGISTRATION}/reservation`, `/api/projects/${REGISTRATION}/operation`, "/api/metrics"];
@@ -22,8 +23,8 @@ describe("D3-4/D3-5: provider session claims and runtime on the mounted operatio
       // With the session cookie: the fixed cookie refusal of a path the browser boundary does not own.
       expect(await operator!.call(route, { operation: "claim", projectId: REGISTRATION, worktreePath: WORKTREE, idempotencyKey: "legacy" }), route)
         .toMatchObject({ status: 401, body: { code: "invalid_credential" } });
-      // Without any credential: the terminal not-found of a retired path, before legacy authentication.
-      expect(await operator!.call(route, {}, {}, false), route).toMatchObject({ status: 404, body: { code: "not_found" } });
+      // Without any credential: the terminal not-found of an unknown path.
+      expect(await operator!.call(route, {}, {}, false), route).toMatchObject({ status: 404, body: UNKNOWN_API_PATH });
     }
     expect(await f.slot()).toBeNull();
     expect(f.start).not.toHaveBeenCalled(); expect(f.stop).not.toHaveBeenCalled();

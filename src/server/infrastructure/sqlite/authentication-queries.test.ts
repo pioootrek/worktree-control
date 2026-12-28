@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { AuthenticationService } from "@/server/modules/authentication";
 import { SqliteStateStore } from "./index";
 import { AUTHENTICATION_COORDINATION_STEP, AuthenticationQueries } from "./authentication-queries";
+import { holdsInstallationToken } from "../../../../tests/support/stored-state";
 
 const directories: string[] = [];
 const NOW = "2026-09-26T12:00:00.000Z";
@@ -101,7 +102,7 @@ describe("authentication policy SQLite persistence", () => {
 
     const reopened = new SqliteStateStore(path);
     const auth = new AuthenticationService(reopened);
-    expect(auth.verifyInstallationToken(issued.token)).toBe(true);
+    expect(holdsInstallationToken(reopened, issued.token)).toBe(true);
     expect(auth.status().token?.prefix).toBe(issued.status.token?.prefix);
     reopened.close();
 

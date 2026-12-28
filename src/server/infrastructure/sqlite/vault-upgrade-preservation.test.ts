@@ -7,7 +7,6 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { resolveAppPaths, type AppPaths } from "../../paths";
 import { createControllerBackup } from "../../controller-backup";
-import { IdentityService } from "../../modules/identity";
 import { LegacyKnowledgeContentService } from "../../modules/knowledge/legacy-content-fixture";
 import { canonicalJson, DevVaultCipher, DevVaultService } from "../../modules/dev-vault";
 import { ExternalFileDevVaultKeyProvider } from "../dev-vault";
@@ -15,7 +14,8 @@ import { SqliteStateStore } from "./sqlite-state-store";
 import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup } from "./upgrade-maintenance";
 import { exact } from "./fixtures/exact-rows";
 import { openStoreAt49 } from "./fixtures/released-schema";
-import { legacyOwnerActor, legacyOwnerAuthority, seedLegacyOwner, seedLegacyOwnerKnowledge, TRUSTED_INSTALLATION } from "./fixtures/legacy-identity";
+import { legacyOwnerActor, seedLegacyOwner, seedLegacyOwnerKnowledge } from "./fixtures/legacy-identity";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 /**
  * Gate rows 10 and 11 of slice 3, on real Vault ciphertext.
@@ -147,12 +147,11 @@ function installation(): Installation {
   const store = openStoreAt49(paths.databasePath);
   try {
     // The owner and its session are the test-only legacy seed (no product writer creates them since D3-1a); the Knowledge
-    // service acts as that owner session through the seed's stand-in for the retired owner-session check.
+    // fixture records that owner session as its author.
     const seeded = seedLegacyOwner(ownedFixtureDatabase(store), { at: PAST });
     const owner = legacyOwnerActor(seeded);
-    const identity = legacyOwnerAuthority(new IdentityService(store, () => PAST, undefined, undefined, TRUSTED_INSTALLATION), seeded);
-    const knowledgeService = new LegacyKnowledgeContentService(store, identity, () => PAST);
-    const register = (name: string) => store.addProject({ name, repositoryPath: `/code/${name}`, port: ports++, executable: "node", args: [] }).id;
+    const knowledgeService = new LegacyKnowledgeContentService(store, () => PAST);
+    const register = (name: string) => addRegistration(store, { name, repositoryPath: `/code/${name}`, port: ports++, executable: "node", args: [] }).id;
     const alpha = register("alpha"), beta = register("beta");
     const project = seedLegacyOwnerKnowledge(store, owner.principalId, { name: "Alpha knowledge", permissions: ["knowledge:read", "knowledge:write"], at: PAST });
     knowledgeService.setRuntimeLink(project.id, alpha, store.getKnowledgeProject(project.id)!.revision, { idempotencyKey: randomUUID() }, owner);

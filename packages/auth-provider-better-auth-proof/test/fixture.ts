@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { loadAuthenticationProvider, type AuthenticationProviderRuntime, type ProviderFactorOptions, type ProviderInvalidation } from "@/server/modules/authentication";
-import { IdentityService } from "@/server/modules/identity";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import type { ProofFaultInjection } from "../src/index";
 import { seedHuman } from "./account-seeds";
@@ -25,10 +24,9 @@ export function storeFixture() {
   const root = mkdtempSync(join(tmpdir(), "auth-provider-proof-")); roots.push(root);
   const path = join(root, "state.sqlite3");
   const store = new SqliteStateStore(path);
-  const identity = new IdentityService(store);
   // A synthetic human account (account.create writer): no owner, credential, grant or enrollment.
   const human = { principalId: seedHuman(store) };
-  return { root, path, store, identity, human };
+  return { root, path, store, human };
 }
 
 export interface ProviderEvidence { events: ProviderInvalidation[]; logs: string[]; resets: Array<{ subject: string; token: string }>; failInvalidation: boolean }

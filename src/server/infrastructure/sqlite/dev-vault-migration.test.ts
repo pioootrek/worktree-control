@@ -14,6 +14,7 @@ import { inspectSchema } from "./schema-inspection";
 import { devVaultChecksum, devVaultMigration } from "./dev-vault-migration";
 import { taskCurrentStateChecksum, taskCurrentStateMigration } from "./task-current-state-migration";
 import { WITHOUT_AUTHENTICATION_PROVIDER_STORAGE, rewindProviderSessionHistory } from "./fixtures/schema-rewind";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -22,7 +23,7 @@ function fixture() {
   const root = mkdtempSync(join(tmpdir(), "vault-migration-")); roots.push(root);
   const path = join(root, "state.sqlite3");
   const store = new SqliteStateStore(path);
-  const project = store.addProject({ name: "Kept", repositoryPath: root, port: 3987, executable: "node", args: ["dev"] });
+  const project = addRegistration(store, { name: "Kept", repositoryPath: root, port: 3987, executable: "node", args: ["dev"] });
   const policy = store.getAuthenticationPolicy();
   store.close();
   return { path, project, policy };

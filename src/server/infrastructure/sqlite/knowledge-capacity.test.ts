@@ -12,6 +12,7 @@ import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import { KNOWLEDGE_ATTACHMENT_INVALID_INPUT, parseKnowledgeAttachment, type KnowledgeAttachmentName, type KnowledgeAttachmentRequest } from "@/shared/contracts/knowledge-attachment-operations";
 import type { KnowledgeAttachmentLimits } from "@/shared/contracts/knowledge-attachments";
+import { addKnowledgeProject } from "../../../../tests/support/stored-state";
 
 /**
  * Logical attachment capacity over the real SQLite store. Most cases seed and
@@ -34,12 +35,12 @@ function fixture(limits: KnowledgeAttachmentLimits = { fileBytes: 10, projectByt
   // The installation token creates, archives and imports projects. The writer is a scoped
   // agent holding the explicit grant under test; it has the same ID in every fixture, so
   // records it wrote import into another fixture under the same existing principal.
-  const accounts = tokenModeIdentity(store), { identity, installation } = accounts;
-  const project = identity.createKnowledgeProject({ name: "Evidence" }, installation);
+  const accounts = tokenModeIdentity(store), { installation } = accounts;
+  const project = addKnowledgeProject(store, "Evidence", installation);
   const writer = scopedAgent(store, accounts, { id: "capacity-writer", projectId: project.id, permissions: ["knowledge:read", "knowledge:write", "attachments:read", "attachments:write", "knowledge:export"] }).actor;
-  const directory = join(root, "attachments"), attachments = new KnowledgeAttachmentService(store, identity, directory, limits);
+  const directory = join(root, "attachments"), attachments = new KnowledgeAttachmentService(store, directory, limits);
   // Test-only historical seeding: the released task write and project archive (D3-3b retired the production one).
-  const seed = new LegacyKnowledgeContentService(store, identity);
+  const seed = new LegacyKnowledgeContentService(store);
   const task = seed.createTask(project.id, { title: "Proof", description: "Proof" }, { idempotencyKey: "task" }, writer).value;
   const upload = (key: string, size: number) => attachments.upload(project.id, "task", task.id, { filename: `${key}.bin`, mediaType: "application/octet-stream", data: Buffer.alloc(size, 1), idempotencyKey: key }, writer);
   const entry = (key: string, size: number) => ({ filename: `${key}.bin`, size, sha256: sha(Buffer.alloc(size, 1)), mediaType: "application/octet-stream", idempotencyKey: key });
@@ -50,7 +51,7 @@ function fixture(limits: KnowledgeAttachmentLimits = { fileBytes: 10, projectByt
   const domain = (request: KnowledgeAttachmentRequest) => runKnowledgeAttachment(store, directory, limits, request, scope);
   const operation = (name: KnowledgeAttachmentName, input: Record<string, unknown>) => domain(parseKnowledgeAttachment(name, input));
   const legacyIdempotency = () => { const database = ownedFixtureDatabase(store); try { return (database.prepare("SELECT count(*) total FROM knowledge_idempotency").get() as { total: number }).total; } finally { database.close(); } };
-  return { root, store, identity, installation, legacy: accounts.legacy, writer, project, task, directory, attachments, seed, upload, entry, commits, domain, operation, legacyIdempotency };
+  return { root, store, installation, writer, project, task, directory, attachments, seed, upload, entry, commits, domain, operation, legacyIdempotency };
 }
 
 describe("Knowledge logical capacity and evidence preflight", () => {
@@ -126,7 +127,7 @@ describe("Knowledge logical capacity and evidence preflight", () => {
     [{ fileBytes: 5, projectBytes: 12, projectFiles: 1 }, ["projectBytes", "projectFiles", "fileBytes"], ["fileBytes", "projectBytes", "projectFiles"]],
   ] as const)("accepts only verified replays after lowering policy to %j", (limits, exceeded, incomingViolations) => {
     const f = fixture(), first = f.upload("a", 10).value, second = f.upload("b", 10).value;
-    const lower = new KnowledgeAttachmentService(f.store, f.identity, f.directory, limits);
+    const lower = new KnowledgeAttachmentService(f.store, f.directory, limits);
     const check = (files: ReturnType<typeof f.entry>[]) => lower.checkBatch(f.project.id, "task", f.task.id, files, f.writer);
     const replay = check([f.entry("a", 10), f.entry("b", 10)]);
     expect(replay).toMatchObject({ accepted: true, incoming: { bytes: 0, files: 0 }, violations: [], replayedFiles: ["a.bin", "b.bin"], reservesCapacity: false });
@@ -139,14 +140,11 @@ describe("Knowledge logical capacity and evidence preflight", () => {
     expect(() => check([f.entry("a", 9)])).toThrowError(expect.objectContaining({ code: "idempotency_conflict" }));
     expect(f.store.listAttachments(f.project.id, "task", f.task.id, 25, 0).items).toEqual(expect.arrayContaining([first, second]));
     expect(lower.policy(f.project.id, f.writer).used).toEqual({ bytes: 20, files: 2 });
-    f.legacy.revokeGrant(f.writer.principalId, f.project.id);
-    expect(() => check([f.entry("a", 10)])).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
-    expect(() => lower.upload(f.project.id, "task", f.task.id, { filename: "a.bin", mediaType: "application/octet-stream", data: Buffer.alloc(10, 1), idempotencyKey: "a" }, f.writer)).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
   });
 
   it("serializes competing services and retries, and checks admission inside the metadata transaction", async () => {
     const f = fixture({ fileBytes: 10, projectBytes: 10, projectFiles: 1 });
-    const other = new KnowledgeAttachmentService(f.store, f.identity, f.directory, { fileBytes: 10, projectBytes: 10, projectFiles: 1 });
+    const other = new KnowledgeAttachmentService(f.store, f.directory, { fileBytes: 10, projectBytes: 10, projectFiles: 1 });
     const second = () => other.upload(f.project.id, "task", f.task.id, { filename: "b.bin", mediaType: "application/octet-stream", data: Buffer.alloc(10), idempotencyKey: "b" }, f.writer);
     const outcomes = await Promise.allSettled([Promise.resolve().then(() => f.upload("a", 10)), Promise.resolve().then(second), Promise.resolve().then(() => f.upload("a", 10))]);
     expect(outcomes.map(result => result.status)).toEqual(["fulfilled", "rejected", "fulfilled"]);
@@ -163,18 +161,14 @@ describe("Knowledge logical capacity and evidence preflight", () => {
     expect(g.store.attachmentCountForProject(g.project.id)).toBe(1);
   });
 
-  it("isolates projects, requires read/write permissions and keeps archived usage", () => {
-    const f = fixture(), g = f.identity.createKnowledgeProject({ name: "Other" }, f.installation);
-    const { id: agentId, actor } = scopedAgent(f.store, f, { id: "capacity-reader", projectId: f.project.id, permissions: ["attachments:read"], label: "read" });
+  it("counts usage per project and keeps the usage of an archived one", () => {
+    const f = fixture(), g = addKnowledgeProject(f.store, "Other", f.installation);
+    const { actor } = scopedAgent(f.store, f, { id: "capacity-reader", projectId: f.project.id, permissions: ["attachments:read"], label: "read" });
     f.upload("proof", 10);
     expect(f.attachments.policy(f.project.id, actor).used.files).toBe(1);
-    expect(() => f.attachments.policy(g.id, actor)).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
-    expect(() => f.attachments.checkBatch(f.project.id, "task", f.task.id, [f.entry("a", 1)], actor)).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
+    expect(f.attachments.policy(g.id, actor).used).toEqual({ bytes: 0, files: 0 });
     f.seed.archiveProject(f.project.id, 1, { idempotencyKey: "archive" }, f.installation);
     expect(f.attachments.policy(f.project.id, actor).used).toEqual({ bytes: 10, files: 1 });
-    expect(() => f.attachments.checkBatch(f.project.id, "task", f.task.id, [f.entry("a", 1)], f.writer)).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
-    f.legacy.revokeGrant(agentId, f.project.id);
-    expect(() => f.attachments.policy(f.project.id, actor)).toThrow();
   });
 
   it("validates declared evidence fields and binds the bundle to its task", () => {
@@ -192,7 +186,7 @@ describe("Knowledge logical capacity and evidence preflight", () => {
     const f = fixture(); expect(loadAttachmentLimits(f.root)).toEqual(DEFAULT_ATTACHMENT_LIMITS);
     writeFileSync(join(f.root, "knowledge-policy.json"), JSON.stringify({ projectBytes: 12, projectFiles: 1, fileBytes: 5 }));
     const limits = loadAttachmentLimits(f.root); f.upload("first", 10); f.upload("second", 10);
-    const lower = new KnowledgeAttachmentService(f.store, f.identity, f.directory, limits);
+    const lower = new KnowledgeAttachmentService(f.store, f.directory, limits);
     expect(lower.policy(f.project.id, f.writer).exceeded.map(item => item.constraint)).toEqual(["projectBytes", "projectFiles", "fileBytes"]);
     const saved = f.upload("first", 10).value;
     expect(lower.download(f.project.id, saved.id, f.writer).data.byteLength).toBe(10);
@@ -215,8 +209,7 @@ describe("Knowledge logical capacity and evidence preflight", () => {
     await exportKnowledgeProject({ ...f.store, schemaVersion: () => f.store.schemaVersion(), exportKnowledgeProject: () => snapshot }, f.project.id, source, f.directory, { applicationVersion: "test" });
     const target = fixture(DEFAULT_ATTACHMENT_LIMITS);
     await importKnowledgeProject(target.store, source, target.directory, { author: target.installation });
-    target.legacy.grant(target.writer.principalId, f.project.id, ["attachments:read", "attachments:write", "knowledge:export"]);
-    const service = new KnowledgeAttachmentService(target.store, target.identity, target.directory);
+    const service = new KnowledgeAttachmentService(target.store, target.directory);
     expect(service.policy(f.project.id, target.writer).used).toEqual({ bytes: 183705590, files: 1300 });
     service.upload(f.project.id, "task", f.task.id, { filename: "new-proof.txt", mediaType: "text/plain", data: Buffer.from("new evidence"), idempotencyKey: "new-proof" }, target.writer);
     const destination = join(target.root, "export");

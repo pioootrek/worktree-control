@@ -1,60 +1,136 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { get } from "node:http";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { AuthenticationRequestBudget } from "./bootstrap/authentication-request-budget";
+import { createControllerOperationEligibility } from "./bootstrap/authentication-provider-lifetime";
+import { buildOperationsRuntime } from "./bootstrap/operations-runtime";
 import { createControllerServer, type ControllerServer } from "./http-server";
-import { IdentityError, type IdentityService } from "./modules/identity";
-import { directAdmission, type DatabaseAdmission } from "./database-admission";
+import { directAdmission } from "./database-admission";
+import { AuthenticationService, type AuthenticationProviderRuntime } from "./modules/authentication";
+import { SqliteStateStore } from "./sqlite-store";
+import { AuthenticationHttp } from "./transports/authentication-http";
+import { ownedFixtureDatabase } from "./unmanaged-sqlite-fixture";
+import { storedCredentials } from "../../tests/support/stored-state";
 
 const controllers: ControllerServer[] = [];
+const stores: SqliteStateStore[] = [];
 const directories: string[] = [];
 
-/** No route answers here: 401 without runtime authentication, 403 from a foreign origin, 404 once authenticated. */
-const UNKNOWN = "/api/unknown";
-
-async function fixture(options: {
-  publicOrigin?: string;
-  identity?: IdentityService;
-  admission?: DatabaseAdmission;
-  authentication?: Parameters<typeof createControllerServer>[0]["authentication"];
-} = {}) {
+async function fixture(options: Omit<Parameters<typeof createControllerServer>[0], "webRoot"> = {}) {
   const directory = mkdtempSync(join(tmpdir(), "worktree-control-http-"));
   directories.push(directory);
-  mkdirSync(directory, { recursive: true });
   writeFileSync(join(directory, "index.html"), "<!doctype html><title>Switcher</title>");
-  const controller = createControllerServer({
-    webRoot: directory,
-    host: "0.0.0.0",
-    port: 0,
-    accessToken: "test-access-token",
-    publicOrigin: options.publicOrigin,
-    identity: options.identity,
-    admission: options.admission,
-    authentication: options.authentication,
-  });
+  writeFileSync(join(directory, "app.js"), "void 0;");
+  const controller = createControllerServer({ ...options, webRoot: directory });
   controllers.push(controller);
   await new Promise<void>((resolve, reject) => {
     controller.server.once("error", reject);
     controller.server.listen(0, "127.0.0.1", resolve);
   });
-  const address = controller.server.address() as AddressInfo;
-  return { base: `http://127.0.0.1:${address.port}` };
+  return { base: `http://127.0.0.1:${(controller.server.address() as AddressInfo).port}` };
+}
+
+/** The listener with the real operations over a store that holds an installation token and an agent's account token; `session` answers who it takes the caller for. */
+async function sessionFixture(mode: "legacy" | "open" | "token" | "better-auth", publicOrigin?: string, browserAuthentication?: AuthenticationHttp) {
+  const directory = mkdtempSync(join(tmpdir(), "worktree-control-http-store-"));
+  directories.push(directory);
+  const store = new SqliteStateStore(join(directory, "state.sqlite3"));
+  stores.push(store);
+  const installationToken = new AuthenticationService(store).generateToken("test").token;
+  const agentId = randomUUID(), tokenId = randomUUID(), agentToken = `wts_${tokenId}_${randomBytes(32).toString("hex")}`;
+  store.savePrincipal({ id: agentId, kind: "agent", status: "active" }, "fixture");
+  store.accountAdministration().issueToken({ accountId: agentId, tokenId, label: "agent", verifierHash: createHash("sha256").update(agentToken, "utf8").digest("hex"),
+    expiresAt: "2999-01-01T00:00:00.000Z", at: new Date().toISOString(), author: { principalId: "installation", authenticationMethod: "installation_token" } });
+  const operations = buildOperationsRuntime({
+    store, activeMode: mode, now: Date.now, logs: { controller() {} }, provider: null, requestBudget: new AuthenticationRequestBudget(16, 4),
+    eligibility: createControllerOperationEligibility({ maintenance: () => false, stopping: () => false, configurationRestartRequired: () => false, runtime: () => undefined }),
+    projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
+    listeners: { api: () => true },
+  });
+  const { base } = await fixture({ publicOrigin, operations, browserAuthentication, authentication: { mode: () => mode } });
+  const session = async (headers: Record<string, string> = {}) => {
+    const response = await fetch(`${base}/api/operations/session.describe`, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: "{}" });
+    const body = await response.json() as { actor?: { kind: string }; error?: { reason: string } };
+    return [response.status, body.actor?.kind ?? body.error?.reason];
+  };
+  /** Every row this connection wrote since it opened, and the agent token's recorded use. */
+  const written = () => ({ rows: ownedFixtureDatabase(store).prepare("SELECT total_changes()").pluck().get(), used: storedCredentials(store).getCredentialForAuthentication(tokenId)?.lastUsedAt });
+  return { base, installationToken, agentToken, session, written };
 }
 
 afterEach(async () => {
   await Promise.all(controllers.splice(0).map((controller) => controller.close()));
+  for (const store of stores.splice(0)) store.close();
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
 
+/** One request whose target is sent as written: fetch would resolve its dot segments first. An announced body is never sent. */
+function raw(base: string, path: string, options: { method?: string; headers?: Record<string, string> } = {}) {
+  return new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const call = request(base, { path, method: options.method ?? "GET", headers: options.headers, agent: false }, response => {
+      const chunks: Buffer[] = [];
+      response.on("data", chunk => chunks.push(chunk));
+      response.on("end", () => { resolve({ status: response.statusCode!, body: Buffer.concat(chunks).toString("utf8") }); call.destroy(); });
+    });
+    call.once("error", reject);
+    if (options.headers?.["Content-Length"]) call.flushHeaders(); else call.end();
+  });
+}
+
+/** The browser's sign-in as an account-mode controller mounts it, over a provider that must never be asked. */
+function browserSignIn(unavailable: () => boolean = () => false) {
+  const authenticateRequest = vi.fn<AuthenticationProviderRuntime["authenticateRequest"]>(), browser = vi.fn<AuthenticationProviderRuntime["browser"]>();
+  const adapter = new AuthenticationHttp({ origin: "https://controller.test", admission: directAdmission, maintenance: unavailable,
+    limits: { passwordBodyBytes: 4096, webAuthnBodyBytes: 32_768, cookieBytes: 8192, bodyTimeoutMs: 10_000, json: { maxDepth: 8, maxFields: 64 }, reservedCompletionSlots: 0 },
+    runtime: { authenticateRequest, browser } as unknown as AuthenticationProviderRuntime, status: () => ({ mode: "better-auth", loginAvailable: true }) });
+  return { adapter, untouched: () => { expect(authenticateRequest).not.toHaveBeenCalled(); expect(browser).not.toHaveBeenCalled(); } };
+}
+
+/** Written out here once, so that a change of the text is a change of this test. */
+const NOT_FOUND = '{"code":"not_found","error":"This API path does not exist. Operations are at /api/operations/{id}."}';
+/**
+ * Paths an earlier release served, each with a body its handler accepted, so that only the missing route can
+ * refuse it. None has an alias.
+ */
+const registration = { name: "App", repositoryPath: "/tmp/app", port: 3000, launchPreset: "godot-web", godotWeb: { exporter: { kind: "preset", preset: "Web" } } };
+const REMOVED: ReadonlyArray<readonly [string, object]> = [
+  ["/api/identity", {}], ["/api/identity?principal=agent-1", {}], ["/api/identity/bootstrap", { label: "First owner", sessionLifetimeSeconds: 300 }],
+  ["/api/identity/admin", { action: "create-knowledge-project", name: "Shared" }],
+  ["/api/runtime/read", { operation: "list-projects" }], ["/api/runtime/mutate", { operation: "claim" }], ["/api/runtime/tests", { operation: "enqueue" }],
+  ["/api/runtime/configuration", {}], ["/api/runtime/configuration?operation=profiles", {}], ["/api/metrics", {}],
+  ["/api/projects", registration], ["/api/projects?name=App", registration], ["/api/projects/project-1", {}], ["/api/projects/project%2F1", {}],
+  ...["reservation", "operation", "tls", "environment", "environment-profiles", "environment-profile-selection", "test-environment-profiles", "test-preset-profiles",
+    "test-preset-timeouts", "tests", "test-runs?limit=1", "test-runs/run-1", "test-metrics", "test-run-comparison", "godot-web/rebuild", "metadata/refresh"]
+    .map(path => [`/api/projects/project-1/${path}`, {}] as const),
+  ["/api/projects/project-1/godot-web", { config: null }],
+  ["/api/projects/project-1/storage/refresh", { worktreePath: "/code/web-feature" }],
+  ["/api/projects/project-1/storage/cache", { worktreePath: "/code/web-feature", cache: "next" }],
+  ["/api/test-runs/run-1", {}], ["/api/test-runs/run-1/cancel", {}], ["/api/settings/test-queue", {}], ["/api/settings/capacity", { enabled: true, limit: 2 }],
+  ["/api/knowledge", { operation: "archive_project", input: { projectId: "knowledge-1", expectedRevision: 1 } }],
+  ["/api/knowledge?operation=link_runtime", { operation: "link_runtime", input: { projectId: "knowledge-1", runtimeProjectId: "project-1" } }],
+  ["/api/mcp/diagnostics", {}], ["/api/directories?path=/home/test&files=certificates", {}],
+  ["/api/dashboard", {}], ["/api/dashboard/live?project=project-1&section=runtime", {}], ["/api/events", {}],
+  ["/api/dev-vault", { command: { projectId: "project-1", operation: "list" } }],
+  ["/api/user-backups", { action: "status", idempotencyKey: "export-status" }],
+  ["/api/backups", { action: "restore", backupId: "backup-11111111-1111-4111-8111-111111111111", idempotencyKey: "backup-restore", confirmation: "replace-entire-installation" }],
+];
+/** Paths no release served, among them the neighbours of removed ones and of the operations. */
+const UNKNOWN = ["/api/", "/api/unknown", "/api/identity/", "/api/identityx", "/api/projects/", "/api/projects/project-1/metadata", "/api/knowledge/", "/api/runtime/reads",
+  "/api/operations-old/session.describe"];
+/** Targets whose parsed path is an API path, whatever the raw one looks like. */
+const SPELLINGS = ["/./api/unknown", "/x/../api/unknown", "/x/%2e%2e/api/projects", "//other.invalid/api/unknown"];
+const COOKIE = "__Secure-wtc.session_token=fixture";
+const NO_HEADERS: Record<string, string> = {};
+
 describe("controller access boundary", () => {
-  it("serves the dashboard's files without admission, and nothing of the API", async () => {
-    const run = vi.fn(() => Promise.reject(Object.assign(new Error("fixture fence"), { code: "security_fence_pending" })));
-    const f = await fixture({ admission: { ...directAdmission, run: run as DatabaseAdmission["run"] } });
-    writeFileSync(join(directories.at(-1)!, "app.js"), "void 0;");
+  it("serves the dashboard's files beside the API", async () => {
+    const f = await fixture();
     const page = await fetch(f.base);
     expect([page.status, page.headers.get("cache-control"), page.headers.get("x-content-type-options")]).toEqual([200, "no-cache", "nosniff"]);
     expect(page.headers.get("content-security-policy")).toContain("default-src 'self'");
@@ -63,15 +139,16 @@ describe("controller access boundary", () => {
     expect((await fetch(`${f.base}/missing.js`)).status).toBe(404);
     expect((await fetch(`${f.base}/%`)).status).toBe(400);
     expect((await fetch(f.base, { method: "POST" })).status).toBe(405);
-    expect(run).not.toHaveBeenCalled();
-    // The parsed path decides, so another spelling of an API path is still an API request behind admission.
-    for (const path of [UNKNOWN, "/./api/unknown", "/x/../api/unknown"]) {
-      const answer = await new Promise<unknown[]>((resolve, reject) => {
-        get(f.base, { path }, response => { response.resume(); resolve([response.statusCode, response.headers["retry-after"]]); }).once("error", reject);
-      });
-      expect(answer, path).toEqual([503, "1"]);
+    expect(await (await fetch(`${f.base}/api/auth/status`)).json()).toEqual({ mode: "legacy", loginAvailable: false });
+  });
+
+  it("has no MCP address: with a provider cookie or without one it is a file nobody has", async () => {
+    const f = await fixture();
+    for (const path of ["/mcp", "/mcp/operations"]) for (const headers of [NO_HEADERS, { Cookie: COOKIE }]) {
+      const missing = await fetch(`${f.base}${path}`, { headers });
+      expect([missing.status, await missing.text()], path).toEqual([404, "Not found"]);
+      expect((await fetch(`${f.base}${path}`, { method: "POST", headers, body: "{}" })).status, path).toBe(405);
     }
-    expect(run).toHaveBeenCalledTimes(3);
   });
 
   it("allows the inline bootstrap scripts required by a static Next.js export", async () => {
@@ -81,326 +158,137 @@ describe("controller access boundary", () => {
     expect(response.headers.get("content-security-policy")).toContain("script-src 'self' 'unsafe-inline'");
   });
 
-  it("asks for the pairing token before it names an unknown endpoint", async () => {
-    const { base } = await fixture();
-    expect((await fetch(`${base}${UNKNOWN}`)).status).toBe(401);
-    expect((await fetch(`${base}${UNKNOWN}?token=test-access-token`)).status).toBe(401);
-    expect((await fetch(`${base}${UNKNOWN}`, { headers: { "X-Worktree-Control-Token": "test-access-token" } })).status).toBe(404);
+  it.each(["legacy", "open", "token"] as const)("takes the pairing token for no caller in %s mode, in either product header or both", async mode => {
+    const { session } = await sessionFixture(mode);
+    const expected = mode === "legacy" ? "unknown_mode" : "legacy_credential";
+    for (const value of ["test-access-token", "wrong-token"]) for (const header of ["X-Worktree-Control-Token", "X-Worktree-Switcher-Token"]) {
+      expect(await session({ [header]: value }), `${header}: ${value}`).toEqual([401, expected]);
+    }
+    expect(await session({ "X-Worktree-Control-Token": "wrong-token", "X-Worktree-Switcher-Token": "test-access-token" }))
+      .toEqual([401, mode === "legacy" ? "unknown_mode" : "mixed_credentials"]);
+    expect(await session()).toEqual(mode === "open" ? [200, "installation"] : [401, mode === "legacy" ? "unknown_mode" : "credential_required"]);
   });
 
-  it("accepts the pre-rename token header during the transition and prefers the current one", async () => {
-    const { base } = await fixture();
-    expect((await fetch(`${base}${UNKNOWN}`, { headers: { "X-Worktree-Switcher-Token": "test-access-token" } })).status).toBe(404);
-    expect((await fetch(`${base}${UNKNOWN}`, { headers: { "X-Worktree-Switcher-Token": "wrong-token" } })).status).toBe(401);
-    expect((await fetch(`${base}${UNKNOWN}`, {
-      headers: { "X-Worktree-Control-Token": "wrong-token", "X-Worktree-Switcher-Token": "test-access-token" },
-    })).status).toBe(401);
-  });
-
-  it("answers retired identity, claim, runtime and configuration routes with a terminal 404 before authentication, admission or any service", async () => {
-    const actor = {
-      principalId: "agent-1", principalKind: "agent" as const,
-      credentialId: "credential-1", authenticationMethod: "agent_token" as const,
+  it.each(["legacy", "open", "token", "better-auth"] as const)("answers every unknown API path in %s mode with one 404 that depends on no method, credential or body and writes nothing", async mode => {
+    const f = await sessionFixture(mode);
+    const wrong = `${f.installationToken.slice(0, -1)}${f.installationToken.endsWith("0") ? "1" : "0"}`;
+    const credentials: Record<string, Record<string, string>> = {
+      none: {},
+      "agent token": { Authorization: `Bearer ${f.agentToken}` },
+      "wrong agent token": { Authorization: `Bearer ${f.agentToken.slice(0, 41)}${"a".repeat(64)}` },
+      "unrecognized bearer": { Authorization: "Bearer scoped-token" },
+      "foreign origin": { Authorization: `Bearer ${f.agentToken}`, Origin: "https://attacker.invalid" },
+      // Better-auth refuses these with its fixed 401 on every API path (the next test).
+      ...(mode === "better-auth" ? {} : {
+        "installation token": { Authorization: `Bearer ${f.installationToken}` },
+        "installation token in the header": { "X-Worktree-Control-Token": f.installationToken },
+        "wrong installation token": { Authorization: `Bearer ${wrong}` },
+        "legacy secret": { "X-Worktree-Control-Token": "test-access-token" },
+        "legacy secret in the pre-rename header": { "X-Worktree-Switcher-Token": "test-access-token" },
+        "two credentials": { "X-Worktree-Control-Token": "test-access-token", Authorization: `Bearer ${f.installationToken}` },
+      }),
     };
-    const project = { id: "knowledge-1", name: "Shared", status: "active", revision: 1, createdAt: "2026-12-18T00:00:00.000Z", updatedAt: "2026-12-18T00:00:00.000Z" };
-    const authenticateBearer = vi.fn((token: string) => {
-      if (token !== "scoped-token") throw new IdentityError("invalid_credential", "Nieprawidłowe lub nieaktywne poświadczenie.");
-      return actor;
-    });
-    // Every reader the old handler, or a broader fallback, could reach.
-    const readers = { describeIdentity: vi.fn(), requireOwnerSession: vi.fn(), authorizeRuntime: vi.fn(), authorizeKnowledge: vi.fn() };
-    const createKnowledgeProject = vi.fn(() => project);
-    const identity = { authenticateBearer, createKnowledgeProject, ...readers } as unknown as IdentityService;
-    let busy = false;
-    const run = vi.fn(<T,>(operation: () => T | Promise<T>) => busy
-      ? Promise.reject(Object.assign(new Error("fixture contention"), { name: "ExclusiveConnectionError", code: "busy" }))
-      : directAdmission.run(operation));
-    const { base } = await fixture({ identity, admission: { ...directAdmission, run: run as DatabaseAdmission["run"] } });
-
-    const credentials: Array<[string, Record<string, string>]> = [
-      ["none", {}],
-      ["scoped bearer", { Authorization: "Bearer scoped-token" }],
-      ["pairing token", { "X-Worktree-Control-Token": "test-access-token" }],
-      ["pre-rename pairing header", { "X-Worktree-Switcher-Token": "test-access-token" }],
-      ["installation-shaped bearer", { Authorization: `Bearer wsi_${"a".repeat(64)}` }],
-      ["refused account token", { Authorization: `Bearer wts_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}` }],
-      ["pairing token and scoped bearer", { "X-Worktree-Control-Token": "test-access-token", Authorization: "Bearer scoped-token" }],
-      ["foreign origin", { Authorization: "Bearer scoped-token", Origin: "https://attacker.invalid" }],
-    ];
-    const retired = [
-      "/api/runtime/configuration", "/api/runtime/configuration?operation=profiles",
-      ...["tls", "environment", "environment-profiles", "environment-profile-selection", "test-environment-profiles",
-        "test-preset-profiles", "test-preset-timeouts"].map(path => `/api/projects/id/${path}`),
-      "/api/runtime/mutate", "/api/metrics", "/api/projects/id/reservation", "/api/projects/id/operation", "/api/identity", "/api/identity?principal=agent-1", "/api/runtime/read", "/api/runtime/read?operation=list-projects"];
-    for (const path of retired) for (const method of ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH"]) for (const [name, headers] of credentials) {
-      const label = `${method} ${path} with ${name}`;
-      const body = method === "GET" || method === "HEAD" ? undefined : JSON.stringify({ operation: "list-projects" });
-      const response = await fetch(`${base}${path}`, { method, headers: { ...headers, ...(body ? { "Content-Type": "application/json" } : {}) }, body });
+    const before = f.written();
+    expect(before.used).toBeNull();
+    let expected: Record<string, string> | undefined;
+    const check = async (path: string, method: string, name: string, payload: object) => {
+      const label = `${method} ${path} with ${name}`, bodyless = method === "GET" || method === "HEAD";
+      const response = await fetch(`${f.base}${path}`, { method, headers: { ...credentials[name], ...(bodyless ? {} : { "Content-Type": "application/json" }) }, body: bodyless ? undefined : JSON.stringify(payload) });
       expect(response.status, label).toBe(404);
-      expect(response.headers.get("cache-control"), label).toBe("no-store");
-      expect(response.headers.get("allow"), label).toBeNull();
-      if (method === "HEAD") expect(await response.text(), label).toBe("");
-      else expect(await response.json(), label).toEqual({ code: "not_found" });
+      expect(await response.text(), label).toBe(method === "HEAD" ? "" : NOT_FOUND);
+      const headers = Object.fromEntries([...response.headers].filter(([header]) => !["date", "connection", "keep-alive", "content-length", "transfer-encoding"].includes(header)));
+      expected ??= headers;
+      expect(headers, label).toEqual(expected);
+      expect(headers, label).toMatchObject({ "cache-control": "no-store" });
+    };
+    for (const [path, payload] of [...REMOVED, ...UNKNOWN.map(path => [path, {}] as const)]) {
+      for (const name of Object.keys(credentials)) await check(path, "POST", name, payload);
+      for (const method of ["GET", "HEAD", "PUT", "PATCH", "DELETE"]) await check(path, method, "agent token", payload);
     }
-    // Contention cannot reach them either: the answer needs no admission.
-    busy = true;
-    for (const path of retired) {
-      expect((await fetch(`${base}${path}`, { headers: { Authorization: "Bearer scoped-token" } })).status, path).toBe(404);
+    for (const path of SPELLINGS) for (const name of Object.keys(credentials)) {
+      expect(await raw(f.base, path, { headers: credentials[name] }), `${path} with ${name}`).toEqual({ status: 404, body: NOT_FOUND });
     }
-    expect(run).not.toHaveBeenCalled();
-    expect(authenticateBearer).not.toHaveBeenCalled();
-    for (const [name, spy] of Object.entries(readers)) expect(spy, name).not.toHaveBeenCalled();
-    expect(createKnowledgeProject).not.toHaveBeenCalled();
+    // Answered from the target alone: the announced body never arrives.
+    expect(await raw(f.base, "/api/projects", { method: "POST", headers: { ...credentials["agent token"], "Content-Type": "application/json", "Content-Length": "1048576" } })).toEqual({ status: 404, body: NOT_FOUND });
+    expect(f.written()).toEqual(before);
+    // The same listener does take the mode's own credential for a caller; legacy mode has none on the operations.
+    expect(await f.session(mode === "open" ? {} : { Authorization: `Bearer ${mode === "better-auth" ? f.agentToken : f.installationToken}` }))
+      .toEqual(mode === "legacy" ? [401, "unknown_mode"] : [200, mode === "better-auth" ? "agent" : "installation"]);
+    expect((await fetch(`${f.base}/`)).status).toBe(200);
+  }, 60_000);
 
-    // A provider cookie keeps its fixed terminal refusal on the retired paths, before the 404.
-    for (const path of retired) for (const method of ["GET", "POST"]) {
-      const refused = await fetch(`${base}${path}`, { method, headers: { Cookie: "__Secure-wtc.session_token=fixture", Authorization: "Bearer scoped-token" } });
-      expect(refused.status, `${method} ${path}`).toBe(401);
-      expect(await refused.json(), `${method} ${path}`).toEqual({ code: "invalid_credential" });
-    }
-    expect(run).not.toHaveBeenCalled();
-    // Contention behind the retired paths is still reported as such, never as an invalid credential.
-    const contended = await fetch(`${base}${UNKNOWN}`, { headers: { "X-Worktree-Control-Token": "test-access-token" } });
-    expect(contended.status).toBe(503);
-    expect(await contended.json()).toMatchObject({ code: "database_busy" });
-    expect(run).toHaveBeenCalledOnce();
-    busy = false;
-    // The match is exact: neighbouring paths stay behind legacy authentication and its own 404.
-    for (const path of ["/api/identity/", "/api/identityx", "/api/identity/describe", "/api/runtime/read/", "/api/runtime/reads"]) {
-      expect((await fetch(`${base}${path}`)).status, path).toBe(401);
-    }
-    for (const path of ["/api/identity/", "/api/identityx"]) {
-      const unknown = await fetch(`${base}${path}`, { headers: { "X-Worktree-Control-Token": "test-access-token" } });
-      expect(unknown.status, path).toBe(404);
-      expect(await unknown.json(), path).not.toEqual({ code: "not_found" });
-    }
-    run.mockClear();
-
-    // Equivalent evidence through supported surfaces: the scoped credential still opens no runtime
-    // API, the pairing token still does. Identity administration itself was retired (D3-3b).
-    expect((await fetch(`${base}${UNKNOWN}`, { headers: { Authorization: "Bearer scoped-token" } })).status).toBe(401);
-    expect((await fetch(`${base}${UNKNOWN}`, { headers: { "X-Worktree-Control-Token": "test-access-token" } })).status).toBe(404);
-    expect(run).toHaveBeenCalled();
-    expect(createKnowledgeProject).not.toHaveBeenCalled();
-    for (const [name, spy] of Object.entries(readers)) expect(spy, name).not.toHaveBeenCalled();
-  });
-
-  it("keeps the fixed account-mode credential refusals ahead of the retired routes' 404, with no fallback (D3-1e, D3-3b)", async () => {
-    const authenticateBearer = vi.fn(() => { throw new IdentityError("invalid_credential", "Nieprawidłowe lub nieaktywne poświadczenie."); });
-    const describeIdentity = vi.fn(), authenticateInstallation = vi.fn(() => null), anonymousInstallation = vi.fn(() => null);
-    const identity = { authenticateBearer, describeIdentity } as unknown as IdentityService;
-    const run = vi.fn(directAdmission.run);
-    const { base } = await fixture({ identity, admission: { ...directAdmission, run: run as DatabaseAdmission["run"] },
-      authentication: { mode: () => "better-auth", authenticateInstallation, anonymousInstallation } });
-    // Product tokens and a cookie beside an Authorization header are refused first, as on every API path.
+  it("keeps the fixed credential refusals ahead of the 404", async () => {
+    const f = await sessionFixture("better-auth"), before = f.written();
     const refusedHeaders: Record<string, string>[] = [
       { "X-Worktree-Control-Token": "test-access-token" }, { "X-Worktree-Switcher-Token": "test-access-token" },
-      { Authorization: `Bearer wsi_${"a".repeat(64)}` }, { Cookie: "__Secure-wtc.session_token=fixture", Authorization: "Bearer agent" },
-      { Cookie: "__Secure-wtc.session_token=fixture" },
+      { Authorization: `Bearer ${f.installationToken}` }, { Cookie: COOKIE, Authorization: `Bearer ${f.agentToken}` }, { Cookie: COOKIE },
     ];
-    // An agent token or no credential at all reaches the terminal 404, never authentication.
-    const retiredHeaders: Record<string, string>[] = [{}, { Authorization: `Bearer wts_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}` }];
-    const paths = ["/api/runtime/configuration", "/api/projects/id/tls", "/api/identity", "/api/runtime/read", "/api/projects", "/api/projects/project-1", "/api/knowledge", "/api/identity/admin"];
-    for (const path of paths) for (const method of ["GET", "POST", "DELETE"]) {
-      const send = (headers: Record<string, string>) => fetch(`${base}${path}`, { method, headers });
-      for (const headers of refusedHeaders) {
-        const refused = await send(headers);
-        expect(refused.status, `${method} ${path} ${Object.keys(headers).join("+")}`).toBe(401);
-        expect(await refused.json()).toEqual({ code: "invalid_credential" });
-      }
-      for (const headers of retiredHeaders) {
-        const retired = await send(headers);
-        expect(retired.status, `${method} ${path}`).toBe(404);
-        expect(await retired.json()).toEqual({ code: "not_found" });
-      }
+    for (const path of ["/api/unknown", "/api/identity", "/api/projects", "/api/projects/project-1/tls", "/api/knowledge"]) for (const method of ["GET", "POST", "DELETE"]) for (const headers of refusedHeaders) {
+      const refused = await fetch(`${f.base}${path}`, { method, headers });
+      expect([refused.status, await refused.json()], `${method} ${path} ${Object.keys(headers).join("+")}`).toEqual([401, { code: "invalid_credential" }]);
     }
-    expect(run).not.toHaveBeenCalled();
-    for (const spy of [authenticateBearer, describeIdentity, authenticateInstallation, anonymousInstallation]) expect(spy).not.toHaveBeenCalled();
-    // Negative controls: a neighbouring unknown path and an unknown project subpath still enter legacy
-    // routing and its runtime authentication.
-    expect((await fetch(`${base}/api/identity/describe`, { headers: { Authorization: "Bearer agent" } })).status).toBe(401);
-    expect((await fetch(`${base}/api/projects/project-1/metadata`, { method: "POST", headers: { Authorization: "Bearer agent" }, body: "{}" })).status).toBe(401);
-    expect(run).toHaveBeenCalledTimes(2);
-    expect(describeIdentity).not.toHaveBeenCalled();
+    // A provider cookie is refused on them in every mode.
+    const token = await sessionFixture("token");
+    for (const [path] of REMOVED) {
+      const refused = await fetch(`${token.base}${path}`, { method: "POST", headers: { Cookie: COOKIE, Authorization: `Bearer ${token.installationToken}` }, body: "{}" });
+      expect([refused.status, await refused.json()], path).toEqual([401, { code: "invalid_credential" }]);
+    }
+    expect(f.written()).toEqual(before);
   });
 
-  it("answers the retired project, Knowledge and identity administration routes with a terminal 404 for every method and credential, before authentication, admission or any service (D3-3b)", async () => {
-    // The authority that once administered them, so a refusal cannot be a missing permission.
-    const actor = {
-      principalId: "installation", principalKind: "installation" as const,
-      credentialId: "installation-token", authenticationMethod: "installation_token" as const,
+  it("lets the mounted browser sign-in answer an unknown path with `auth` in it, and still answers 404 for the others", async () => {
+    let unavailable = false;
+    const signIn = browserSignIn(() => unavailable), f = await sessionFixture("better-auth", "https://controller.test", signIn.adapter), before = f.written();
+    const Host = "controller.test", agent = { Authorization: `Bearer ${f.agentToken}` };
+    const claimed = ["/api/unauthorized", "/api/projects/x/author", "/api/authx", "/api/auth/unknown", "/api/unknown/auth"];
+    const answer = async (path: string, headers: Record<string, string>, method = "GET") => {
+      const response = await raw(f.base, path, { method, headers });
+      return [response.status, response.body];
     };
-    const authenticateBearer = vi.fn((token: string) => {
-      if (token !== "installation-bearer") throw new IdentityError("invalid_credential", "Nieprawidłowe lub nieaktywne poświadczenie.");
-      return actor;
-    });
-    // Every writer and reader an old handler, or a broader fallback, could reach.
-    const writers = {
-      createKnowledgeProject: vi.fn(), issueAgentToken: vi.fn(), revokeCredential: vi.fn(), issueRuntimeCredential: vi.fn(),
-      setKnowledgeGrant: vi.fn(), setKnowledgeRole: vi.fn(), setRuntimeDelegation: vi.fn(), bootstrapOwnerSession: vi.fn(),
-      describeIdentity: vi.fn(), requireOwnerSession: vi.fn(), authorizeRuntime: vi.fn(), authorizeKnowledge: vi.fn(),
-    };
-    const identity = { authenticateBearer, ...writers } as unknown as IdentityService;
-    let busy = false;
-    const run = vi.fn(<T,>(operation: () => T | Promise<T>) => busy
-      ? Promise.reject(Object.assign(new Error("fixture contention"), { name: "ExclusiveConnectionError", code: "busy" }))
-      : directAdmission.run(operation));
-    const { base } = await fixture({ identity, admission: { ...directAdmission, run: run as DatabaseAdmission["run"] } });
-
-    const credentials: Array<[string, Record<string, string>]> = [
-      ["none", {}],
-      ["installation bearer", { Authorization: "Bearer installation-bearer" }],
-      ["pairing token", { "X-Worktree-Control-Token": "test-access-token" }],
-      ["pre-rename pairing header", { "X-Worktree-Switcher-Token": "test-access-token" }],
-      ["installation-shaped bearer", { Authorization: `Bearer wsi_${"a".repeat(64)}` }],
-      ["refused account token", { Authorization: `Bearer wts_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}` }],
-      ["pairing token and bearer", { "X-Worktree-Control-Token": "test-access-token", Authorization: "Bearer installation-bearer" }],
-      ["foreign origin", { "X-Worktree-Control-Token": "test-access-token", Origin: "https://attacker.invalid" }],
-    ];
-    // Each path with a body its old handler once accepted, so only the route decides the refusal.
-    // Dot segments are not listed: fetch removes them before sending, and the server derives the
-    // same pathname from them as the legacy router did.
-    const addition = { name: "App", repositoryPath: "/tmp/app", port: 3000, launchPreset: "godot-web", godotWeb: { exporter: { kind: "preset", preset: "Web" } } };
-    const retired: Array<[string, object]> = [
-      ["/api/projects", addition],
-      ["/api/projects?name=App", addition],
-      ["/api/projects/project-1", {}],
-      ["/api/projects/project%2F1", {}],
-      ["/api/knowledge", { operation: "archive_project", input: { projectId: "knowledge-1", expectedRevision: 1 } }],
-      ["/api/knowledge?operation=link_runtime", { operation: "link_runtime", input: { projectId: "knowledge-1", runtimeProjectId: "project-1" } }],
-      ["/api/identity/admin", { action: "create-knowledge-project", name: "Shared" }],
-    ];
-    for (const [path, payload] of retired) for (const method of ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH"]) for (const [name, headers] of credentials) {
-      const label = `${method} ${path} with ${name}`;
-      const body = method === "GET" || method === "HEAD" ? undefined : JSON.stringify(payload);
-      const response = await fetch(`${base}${path}`, { method, headers: { ...headers, ...(body ? { "Content-Type": "application/json" } : {}) }, body });
-      expect(response.status, label).toBe(404);
-      expect(response.headers.get("cache-control"), label).toBe("no-store");
-      expect(response.headers.get("allow"), label).toBeNull();
-      if (method === "HEAD") expect(await response.text(), label).toBe("");
-      else expect(await response.json(), label).toEqual({ code: "not_found" });
+    const refused = (code: string) => JSON.stringify({ code });
+    for (const path of claimed) for (const credential of [NO_HEADERS, agent]) {
+      for (const method of ["GET", "POST"]) expect(await answer(path, { Host, ...credential }, method), `${method} ${path}`).toEqual([401, refused("invalid_credential")]);
+      // Sign-in's own boundary comes before that.
+      expect(await answer(path, { Host: "other.test", ...credential }), path).toEqual([421, refused("invalid_authority")]);
+      expect(await answer(path, { Host, Origin: "https://attacker.invalid", ...credential }), path).toEqual([403, refused("origin_forbidden")]);
+      expect(await answer(`${path}?a=1`, { Host, ...credential }), path).toEqual([400, refused("invalid_request")]);
     }
-    // Contention cannot reach them either: the answer needs no admission.
-    busy = true;
-    for (const [path, payload] of retired) {
-      const response = await fetch(`${base}${path}`, { method: "POST", headers: { Authorization: "Bearer installation-bearer", "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-      expect(response.status, path).toBe(404);
+    unavailable = true;
+    for (const path of claimed) expect(await answer(path, { Host }), path).toEqual([503, refused("database_unavailable")]);
+    // Without the word sign-in never looks at the request: not at its host and not at the database.
+    for (const path of [...UNKNOWN, "/api/projects", "/api/knowledge"]) for (const credential of [NO_HEADERS, agent]) for (const host of [Host, "other.test"]) {
+      expect(await answer(path, { Host: host, ...credential }), path).toEqual([404, NOT_FOUND]);
     }
-    busy = false;
-    expect(run).not.toHaveBeenCalled();
-    expect(authenticateBearer).not.toHaveBeenCalled();
-    for (const [name, spy] of Object.entries(writers)) expect(spy, name).not.toHaveBeenCalled();
-
-    // A provider cookie keeps its fixed terminal refusal on the retired paths, before the 404.
-    for (const path of ["/api/projects", "/api/projects/project-1", "/api/knowledge", "/api/identity/admin"]) for (const method of ["POST", "DELETE"]) {
-      const refused = await fetch(`${base}${path}`, { method, headers: { Cookie: "__Secure-wtc.session_token=fixture", "Content-Type": "application/json" }, body: "{}" });
-      expect(refused.status, `${method} ${path}`).toBe(401);
-      expect(await refused.json(), `${method} ${path}`).toEqual({ code: "invalid_credential" });
-    }
-    expect(run).not.toHaveBeenCalled();
-
-    // The match is exact: neighbouring paths stay behind legacy authentication and its own 404.
-    const neighbours = ["/api/projects/", "/api/projectsx", "/api/projects/project-1/", "/api/knowledge/", "/api/knowledgex", "/api/identity/admin/", "/api/identity/adminx"];
-    for (const path of neighbours) expect((await fetch(`${base}${path}`, { method: "POST", body: "{}" })).status, path).toBe(401);
-    for (const path of neighbours) {
-      const unknown = await fetch(`${base}${path}`, { method: "POST", headers: { "X-Worktree-Control-Token": "test-access-token", "Content-Type": "application/json" }, body: "{}" });
-      expect(unknown.status, path).toBe(404);
-      expect(await unknown.json(), path).not.toEqual({ code: "not_found" });
-    }
-    expect(run).toHaveBeenCalledTimes(neighbours.length * 2);
-    for (const [name, spy] of Object.entries(writers)) expect(spy, name).not.toHaveBeenCalled();
+    signIn.untouched();
+    expect(f.written()).toEqual(before);
   });
 
-  it("has no owner bootstrap endpoint", async () => {
-    const bootstrapOwnerSession = vi.fn();
-    const identity = { authenticateBearer: vi.fn(), bootstrapOwnerSession } as unknown as IdentityService;
-    const { base } = await fixture({ identity });
-
-    // Without runtime authentication: refused as before.
-    expect((await fetch(`${base}/api/identity/bootstrap`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
-    })).status).toBe(401);
-    // With the legacy pairing token, which once bootstrapped an owner: an unknown endpoint.
-    const bootstrap = await fetch(`${base}/api/identity/bootstrap`, {
-      method: "POST",
-      headers: { "X-Worktree-Control-Token": "test-access-token", "Content-Type": "application/json" },
-      body: JSON.stringify({ label: "First owner", sessionLifetimeSeconds: 300 }),
-    });
-    expect(bootstrap.status).toBe(404);
-    expect(JSON.stringify(await bootstrap.json())).not.toContain("token");
-    expect(bootstrapOwnerSession).not.toHaveBeenCalled();
+  it.each(["legacy", "open", "token", "better-auth"] as const)("refuses every unknown path that begins with /api/auth in %s mode", async mode => {
+    const f = await sessionFixture(mode), before = f.written();
+    for (const path of ["/api/authx", "/api/auth", "/api/auth/", "/api/auth/unknown"]) for (const method of ["GET", "POST"]) for (const headers of [NO_HEADERS, { Authorization: `Bearer ${f.agentToken}` }]) {
+      expect(await raw(f.base, path, { method, headers }), `${method} ${path}`).toEqual({ status: 401, body: JSON.stringify({ code: "invalid_credential" }) });
+    }
+    // Sign-in is not mounted here, so the word further on in a path means nothing.
+    expect(await raw(f.base, "/api/unauthorized")).toEqual({ status: 404, body: NOT_FOUND });
+    expect(f.written()).toEqual(before);
   });
 
   it("authorizes the configured HTTPS origin without trusting Host or forwarding headers", async () => {
-    const { base } = await fixture({ publicOrigin: "https://switcher.example.test" });
-    const send = (headers: Record<string, string>) => fetch(`${base}${UNKNOWN}`, { headers: { "X-Worktree-Control-Token": "test-access-token", ...headers } });
-    const accepted = await send({
+    const { session, installationToken } = await sessionFixture("token", "https://switcher.example.test");
+    const send = (headers: Record<string, string>) => session({ "X-Worktree-Control-Token": installationToken, ...headers });
+    expect(await send({
       Origin: "https://switcher.example.test",
       Host: "forged.example.test",
       "Forwarded": "host=forged.example.test;proto=https",
       "X-Forwarded-Host": "forged.example.test",
       "X-Forwarded-Proto": "https",
-    });
-    expect(accepted.status).toBe(404);
-
-    const rejected = await send({
+    })).toEqual([200, "installation"]);
+    expect(await send({
       Origin: "https://attacker.invalid",
       Host: "switcher.example.test",
       "X-Forwarded-Host": "switcher.example.test",
       "X-Forwarded-Proto": "https",
-    });
-    expect(rejected.status).toBe(403);
-    expect((await send({ Origin: "null" })).status).toBe(403);
-  });
-
-  it("localizes API errors from Accept-Language", async () => {
-    const { base } = await fixture();
-    const response = await fetch(`${base}${UNKNOWN}`, { headers: { "Accept-Language": "en-US" } });
-    expect(response.status).toBe(401);
-    expect(await response.json()).toEqual({ error: "A valid access token is required." });
-  });
-
-  it("refuses retired test routes before legacy authentication or dispatch, even with a token", async () => {
-    const { base } = await fixture();
-    for (const path of ["/api/settings/test-queue", "/api/runtime/tests", "/api/projects/project-1/tests", "/api/test-runs/run-1",
-      "/api/test-runs/run-1/cancel", "/api/projects/project-1/test-runs?limit=1", "/api/projects/project-1/test-runs/run-1",
-      "/api/projects/project-1/test-metrics", "/api/projects/project-1/test-run-comparison"]) {
-      for (const method of ["GET", "POST"]) {
-        const response = await fetch(base + path, { method, headers: method === "GET" ? {} : { "X-Worktree-Control-Token": "test-access-token" } });
-        expect(response.status, path).toBe(404);
-        expect(await response.json()).toEqual({ code: "not_found" });
-      }
-    }
-  });
-
-  it("refuses the retired system, dashboard, event, Vault, export schedule and backup routes with a terminal 404 for every method and credential, before authentication or admission (D3-8 to D3-11)", async () => {
-    const run = vi.fn(directAdmission.run);
-    const f = await fixture({ admission: { ...directAdmission, run: run as DatabaseAdmission["run"] } });
-    const credentials: Record<string, string>[] = [{}, { "X-Worktree-Control-Token": "test-access-token" }, { Authorization: `Bearer wsi_${"a".repeat(64)}` },
-      { "X-Worktree-Control-Token": "test-access-token", Origin: "https://attacker.invalid" }];
-    // Each path with a body its old handler once accepted, so only the route decides the refusal.
-    const retired: Array<[string, object]> = [
-      ["/api/mcp/diagnostics", {}], ["/api/directories?path=/home/test&files=certificates", {}],
-      ["/api/settings/capacity", { enabled: true, limit: 2 }],
-      ["/api/projects/project-1/storage/refresh", { worktreePath: "/code/web-feature" }],
-      ["/api/projects/project-1/storage/cache", { worktreePath: "/code/web-feature", cache: "next" }],
-      ["/api/projects/project-1/godot-web", { config: null }], ["/api/projects/project-1/godot-web/rebuild", {}],
-      ["/api/dashboard", {}], ["/api/dashboard/live?project=project-1&section=runtime", {}], ["/api/events", {}],
-      ["/api/projects/project-1/metadata/refresh", {}], ["/api/dev-vault", { command: { projectId: "project-1", operation: "list" } }],
-      ["/api/user-backups", { action: "status", idempotencyKey: "export-status" }],
-      ["/api/backups", { action: "create", idempotencyKey: "backup-create" }],
-      ["/api/backups", { action: "restore", backupId: "backup-11111111-1111-4111-8111-111111111111", idempotencyKey: "backup-restore", confirmation: "replace-entire-installation" }],
-    ];
-    for (const [path, payload] of retired) for (const method of ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]) for (const headers of credentials) {
-      const label = `${method} ${path} with ${Object.keys(headers).join("+")}`;
-      const body = method === "GET" || method === "HEAD" ? undefined : JSON.stringify(payload);
-      const response = await fetch(`${f.base}${path}`, { method, headers: { ...headers, ...(body ? { "Content-Type": "application/json" } : {}) }, body });
-      expect(response.status, label).toBe(404);
-      if (method !== "HEAD") expect(await response.json(), label).toEqual({ code: "not_found" });
-    }
-    expect(run).not.toHaveBeenCalled();
-    // The public status and the static dashboard stay.
-    expect(await (await fetch(`${f.base}/api/auth/status`)).json()).toEqual({ mode: "legacy", loginAvailable: false });
-    expect((await fetch(`${f.base}/`)).status).toBe(200);
+    })).toEqual([403, "origin_forbidden"]);
+    expect(await send({ Origin: "null" })).toEqual([403, "origin_forbidden"]);
   });
 });

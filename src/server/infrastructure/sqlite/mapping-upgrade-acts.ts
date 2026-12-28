@@ -44,7 +44,7 @@ const storedIdSchema = z.string().min(1);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /**
  * The name rule of a Knowledge project, the stricter of the application's
- * creation path (`IdentityService.createKnowledgeProject`: trimmed, 1 to 120)
+ * creation path (`project.create`: trimmed, 1 to 120)
  * and the export/import snapshot schema (`project-transfer-schema.ts`: 1 to
  * 120). Both count JavaScript string length (UTF-16 code units).
  */

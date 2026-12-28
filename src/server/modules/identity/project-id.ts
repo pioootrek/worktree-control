@@ -3,7 +3,7 @@
  * `src/shared/contracts/operations.ts`), which the owner decided on
  * 2026-11-17 Knowledge project IDs must follow. Every path that creates a
  * Knowledge project checks the exact ID it would store against it: the
- * generated ID of `IdentityService.createKnowledgeProject`, the explicit
+ * generated ID of `project.create`, the explicit
  * target ID of the Hub import, which is tested raw, before any trimming,
  * hashing or lookup, and the project ID in a transfer bundle. A
  * non-conforming ID is refused, never renamed.

@@ -2,7 +2,7 @@
 // Finite and fixture-owned: every request goes to the fixture's own controller, socket or CLI, and nothing is retried.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { removedMcpRequest } from "./package-install.mjs";
+import { removedMcpRequest, UNKNOWN_API_PATH } from "./package-install.mjs";
 
 /** This module's own URL: package-rbac.mjs reads only the line numbers of its stack frames that name exactly this URL. */
 export const KNOWLEDGE_MODULE_URL = import.meta.url;
@@ -72,7 +72,7 @@ export function withKnowledgeOperationTools(local, fullAuthority) {
 }
 
 /** /api/knowledge is a retired route: the fixed 404 after the cookie, credential and boundary refusals. */
-const RETIRED_HTTP = Object.freeze({ status: 404, body: Object.freeze({ code: "not_found" }) });
+const RETIRED_HTTP = Object.freeze({ status: 404, body: UNKNOWN_API_PATH });
 
 /**
  * The Knowledge part of the installed acceptance. `ctx` supplies the fixture's own primitives:

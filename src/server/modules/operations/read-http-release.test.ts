@@ -13,6 +13,7 @@ import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import { resolveAppPaths } from "@/server/paths";
 import { createOperationsHttp } from "@/server/transports/operations-http";
 import { hash, iso, NOW, token } from "./adapters/credential-verifier-fixture";
+import { addRegistration, storedCredentials } from "../../../../tests/support/stored-state";
 
 /**
  * D3-1e: the direct HTTP adapter (API and unix) delivers a read's or query's
@@ -53,10 +54,10 @@ async function fixture(mode: "open" | "better-auth", setup: { limits?: { respons
     const policy = store.getAuthenticationPolicy();
     store.saveAuthenticationPolicy({ ...policy, mode, token: { id: installation.slice(4, 40), prefix: installation.slice(0, 40), verifierHash: hash(installation), createdAt: iso(NOW) } }, "fixture", "fixture");
     store.savePrincipal({ id: "agent", kind: "agent", status: "active" }, "fixture");
-    store.saveCredential({ id: agent.slice(4, 40), principalId: "agent", kind: "agent_token", label: "fixture", tokenPrefix: agent.slice(0, 40), verifierHash: hash(agent), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
+    storedCredentials(store).saveCredential({ id: agent.slice(4, 40), principalId: "agent", kind: "agent_token", label: "fixture", tokenPrefix: agent.slice(0, 40), verifierHash: hash(agent), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
     for (const id of ["project-a", "project-b"]) store.saveKnowledgeProject({ id, name: id, status: "active", revision: 1, createdAt: iso(NOW), updatedAt: iso(NOW) }, "fixture");
     const register = (name: string, parent: string) => {
-      const id = store.addProject({ name, repositoryPath: `/repo/${name}`, port: 7600 + ports++, executable: "node", args: ["server.js"] }).id;
+      const id = addRegistration(store, { name, repositoryPath: `/repo/${name}`, port: 7600 + ports++, executable: "node", args: ["server.js"] }).id;
       db.prepare("UPDATE project_mapping_clock SET value=value+1 WHERE singleton=1").run();
       db.prepare("UPDATE projects SET parent_project_id=?,mapping_version=(SELECT value FROM project_mapping_clock WHERE singleton=1) WHERE id=?").run(parent, id);
       return id;

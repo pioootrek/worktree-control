@@ -9,7 +9,6 @@ import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import { LinuxWorkerRecoveryHost, SystemRemoteWorkerExecution } from "@/server/infrastructure/git";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { nullLogWriter } from "@/server/log-writer";
-import { IdentityService } from "@/server/modules/identity";
 import { ProjectLifecycle } from "@/server/modules/lifecycle";
 import { RemoteVerificationAttemptService, RemoteVerificationWorker, WorkerRecoveryService } from "@/server/modules/remote-verification";
 import { PreparationError, type EnqueueTestInput } from "@/server/modules/verification";
@@ -24,6 +23,7 @@ import { seedAgentWithToken, seedKnowledgeProject, seedProjectRole, SEED_AUTHOR 
 import { loadProof, readCommitted } from "./fixture";
 import { exchange, request } from "./server-request";
 import { cleanupStrictRoots, closeStrictProof, gate, pauseProvisioning, sleep, strictProof, type StrictProof } from "./strict-fixture";
+import { addRegistration } from "../../../tests/support/stored-state";
 
 afterEach(cleanupStrictRoots);
 const COMMIT = "a".repeat(40);
@@ -245,7 +245,7 @@ describe("strict remote protocol and worker persistence", () => {
 
   it("commits receipt before preparation, delays spawn, and merges a queued ACK with a real running report appended during upload", async () => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults);
-    const project = await f.run(() => f.store.addProject({ name: "worker", repositoryPath: f.root, port: 3898, executable: "", args: [], launchPreset: "none" }));
+    const project = await f.run(() => addRegistration(f.store, { name: "worker", repositoryPath: f.root, port: 3898, executable: "", args: [], launchPreset: "none" }));
     const jobs = await f.run(() => new TestJobManager(f.store, nullLogWriter));
     const prepared = gate(), finish = gate(), uploaded = gate(), acknowledge = gate();
     const assignment: RemoteAssignment = { requestId: "request", attemptId: "attempt", projectId: "project", workerId: "worker", presetId: "node:test", commitSha: "a".repeat(40) };
@@ -295,10 +295,10 @@ describe("strict remote protocol and worker persistence", () => {
     const [assignment] = await r.assigned();
     await f.run(() => f.store.remoteConnection.accept({ assignment: assignment!, localRunId: "interrupted-run", cancellationRequested: true, reports: [], acknowledgedSequence: 0 }));
     await r.operations.close(); await closeStrictProof(f);
-    const store = new SqliteStateStore(f.path, undefined, { admission: "strict" }), identity = new IdentityService(store);
+    const store = new SqliteStateStore(f.path, undefined, { admission: "strict" });
     const jobs = { enqueue: vi.fn(), cancel: vi.fn(), blockAdmission: vi.fn() }, resolve = vi.fn();
     const { runtime } = await loadProof(store, faults);
-    const reopened = { ...f, store, identity, runtime, run: <T>(operation: () => T | Promise<T>) => store.admission.run(operation) };
+    const reopened = { ...f, store, runtime, run: <T>(operation: () => T | Promise<T>) => store.admission.run(operation) };
     const operations = await mounted(reopened);
     const answered = async (operation: "worker.poll" | "worker.report", input: object) => {
       const answer = await operations.protocol(operation, r.executor.token, input).completed;
@@ -334,7 +334,7 @@ describe("strict remote protocol and worker persistence", () => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults, { maxQueued: failure === "mapping" ? 32 : 1, admissionTimeoutMs: failure === "admission_timeout" ? 200 : 10_000 });
     const human = join(f.root, "human"), cache = join(f.root, "cache"), workspaces = join(f.root, "attempts");
     mkdirSync(join(human, ".git"), { recursive: true }); mkdirSync(join(cache, ".git"), { recursive: true });
-    const local = await f.run(() => f.store.addProject({ name: "real preparation", repositoryPath: human, port: 3900, executable: "", args: [], launchPreset: "none" }));
+    const local = await f.run(() => addRegistration(f.store, { name: "real preparation", repositoryPath: human, port: 3900, executable: "", args: [], launchPreset: "none" }));
     // The configuration of the worker's machine: it alone says what may run there.
     const mapping = { projectId: "project", localProjectId: local.id, sourceCachePath: cache, sourceRemote: "origin", presetIds: ["node:test"] };
     const assignment: RemoteAssignment = { requestId: "request", attemptId: "attempt", projectId: "project", workerId: "worker", presetId: "node:test", commitSha: "a".repeat(40) };

@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { FileLogWriter } from "./log-writer";
 import { SqliteStateStore } from "./sqlite-store";
 import { TestJobManager } from "./test-job-manager";
+import { addRegistration } from "../../tests/support/stored-state";
 
 /** For a wait that needs a real child process to start or finish: a slow runner takes longer than the default second. */
 const PROCESS_WAIT = { timeout: 10_000 };
@@ -21,7 +22,7 @@ afterEach(async () => {
 function fixture() {
   const directory = mkdtempSync(join(tmpdir(), "switcher-log-lifecycle-"));
   const store = new SqliteStateStore(join(directory, "state.sqlite3"));
-  const project = store.addProject({ name: "Logs", repositoryPath: directory, port: 3210, executable: "node", args: [] });
+  const project = addRegistration(store, { name: "Logs", repositoryPath: directory, port: 3210, executable: "node", args: [] });
   const logs = new FileLogWriter(directory);
   const manager = new TestJobManager(store, logs);
   let expectedDurabilityFailure = false;

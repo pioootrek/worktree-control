@@ -11,6 +11,7 @@ import { cleanupStrictRoots, closeStrictProof, pauseProvisioning, sleep, strictP
 import { request } from "./server-request";
 import { seedAgentKnowledgeGrant, seedAgentWithToken, seedKnowledgeProject } from "./account-seeds";
 import { legacyStatusWrite, RETIRED_KNOWLEDGE_ROUTE, retiredContentWrite } from "./legacy-knowledge-probes";
+import { UNKNOWN_API_PATH } from "../../../src/shared/contracts/unknown-api-path";
 
 afterEach(cleanupStrictRoots);
 
@@ -18,7 +19,7 @@ afterEach(cleanupStrictRoots);
  * The bearer route these proofs hold in admission is the operation `backup.create`, whose effect is synchronous
  * inside core admission. The legacy routes they held before were retired: `/api/knowledge` in D3-3b, whose own
  * proof below shows it answers before admission and never reaches a handler, `/api/user-backups` in D3-10 and
- * `/api/backups` in D3-11. The legacy router reads no body any more.
+ * `/api/backups` in D3-11. The API router reads no body itself.
  */
 const CREATE = "/api/operations/backup.create";
 const JOB = { operationId: "11111111-1111-4111-8111-111111111111", backupId: "backup-22222222-2222-4222-8222-222222222222", state: "queued", createdAt: "2026-12-26T10:00:00.000Z", finishedAt: null, error: null } as const;
@@ -36,8 +37,8 @@ async function web(f: StrictProof) {
     eligibility: createControllerOperationEligibility({ maintenance: () => false, stopping: () => false, configurationRestartRequired: () => false, runtime: () => undefined }),
     projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
     listeners: { api: () => true }, backups: { ports, launchRestore: unused } });
-  const controller = createControllerServer({ identity: f.identity, authentication, admission: f.store.admission, operations,
-    webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture-pairing" });
+  const controller = createControllerServer({ authentication, operations,
+    webRoot: f.root });
   return { ...controller, authentication, token, created };
 }
 
@@ -73,10 +74,10 @@ describe("strict HTTP admission with a real paused provider", () => {
       await hold.paused;
       for (const token of [machine.token, http.token, "invalid-fixture"]) {
         for (const body of [JSON.stringify(legacyStatusWrite(project.id, "http-once", 1)), JSON.stringify(retiredContentWrite(project.id)), "{", "{}"]) {
-          expect(await request(http.server, RETIRED_KNOWLEDGE_ROUTE, token, body).completed).toMatchObject({ status: 404, body: { code: "not_found" } });
+          expect(await request(http.server, RETIRED_KNOWLEDGE_ROUTE, token, body).completed).toMatchObject({ status: 404, body: UNKNOWN_API_PATH });
         }
         for (const body of [JSON.stringify({ action: "create", idempotencyKey: "http-once" }), "{", "{}"]) {
-          expect(await request(http.server, "/api/backups", token, body).completed).toMatchObject({ status: 404, body: { code: "not_found" } });
+          expect(await request(http.server, "/api/backups", token, body).completed).toMatchObject({ status: 404, body: UNKNOWN_API_PATH });
         }
       }
     } finally { hold.resume(); await hold.pending; }

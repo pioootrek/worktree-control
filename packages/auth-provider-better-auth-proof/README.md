@@ -125,9 +125,8 @@ A3-I24 adds a distinct stored human kind, protected create/list/terminal-disable
 separate native enrollment, and atomic typed Knowledge reader/operator membership.
 `human-account-administration.test.ts` exercises the same protected operations as
 CLI/private IPC and actual isolated cookie HTTP for two humans/projects. It checks
-mandatory grant/binding intersection, read/write ceilings, supplementary denial,
-queued revocation/narrowing/disable, replay, bounded session-capacity reclamation,
-interrupted cleanup/retry, exact actor kind/mapping, native
+the membership rows, the retired cookie route, a queued disable, bounded
+session-capacity reclamation, interrupted cleanup/retry, exact actor kind/mapping, native
 notification failure, enrollment races and selected optional protection.
 `node:test:auth-provider-humans` runs this file alone; `node:test:human-accounts`
 runs focused core migration/membership/parser tests. `node:test:pr117-followup` combines
@@ -226,7 +225,7 @@ fixtures and mocks; finite-job cases run a real short Node process.
 | Schedules/restore | Actual automatic tick and current export grants; installed HTTP finish/close/already-disconnected handoff, one deferred launch, current revocation, refused shutdown blocks execution and retains owner | Physical replacement/restart is mocked; host recovery remains separate |
 | Storage/logs | One save per completed scan, duplicate coalescing, close while save waits, retention lookup waiting/refusal preserves files | Global scan backlog bounds and all retention/drain failures |
 | Lifecycle/shutdown | Same-project serialization and idle admission; owning service drains real process completion/backup; actual CLI sequence closes HTTP/MCP/admin/remote Unix listeners, refuses queued HTTP dispatch in maintenance and drains accepted admin completion; service failure retains database owner | Failed listener/process/provider cleanup retains ownership; concurrent same-mode callers join completion; failures stay failures |
-| Provider Knowledge handoff | 25 real-provider cases: exact opaque actor, current session/mapping/principal/grant/role, queue/idle/lock/replay, failed notification, rollback, substitutions, original-expiry cap, drain/disposal and denied privilege elevation | No production transport mounting or account-mode activation; isolated browser evidence below |
+| Provider actor handoff | Real-provider cases: exact opaque actor, current session/mapping/principal, queue/idle/lock, failed notification, rollback, substitutions, original-expiry cap and drain/disposal | No production transport mounting or account-mode activation; isolated browser evidence below |
 | Local readiness | Installed HTTP reservation/force-release queue behind readiness; current authority is rechecked before effects and replies after admin rotation | Other installation workflows need separate review; injected direct-store takeover is not transport evidence |
 | Shared branches | Joined SQL is refused while a sibling idles; detached participants remain independent | Dashboard fan-out retains admission during Git; this is no blanket safety claim for concurrent joined branches |
 
@@ -273,14 +272,12 @@ The bounded acceptance checklist is:
   removed `/mcp` address answers 410 while a provider transaction holds the
   connection. `http-boundary-conformance.test.ts` and `mcp-admission.test.ts`
   cover what `/mcp/operations` answers in the same state.
-- **Tested handoff:** `provider-authorization.test.ts` now has 25 cases using
-  actual Better Auth and the public `ProviderKnowledgeApplication`, with no
-  outer admission for normal calls. The exact frozen actor belongs to one
-  runtime. Each call checks current stored authority and ordinary Knowledge
-  grants/role ceilings; mapping alone grants nothing. Safe identity metadata
-  uses `credential: null`. Owner administration, token mint/renew, runtime,
-  privileged approval and vault access remain denied. See the
-  [implemented API](../../docs/authentication-reference.md#provider-authorization-handoff).
+- **Tested handoff:** `provider-authorization.test.ts` uses actual Better Auth
+  and asks the issuing runtime whether an actor is still current, in one
+  admitted phase, as the browser routes do. The exact frozen actor belongs to
+  one runtime and carries no permission. Roles decide on the operations
+  surface, and their proofs are there. See the
+  [handoff](../../docs/authentication-reference.md#provider-authorization-handoff).
 - **Migration evidence:** seven existing
   `src/server/infrastructure/sqlite/provider-session-history-migration.test.ts`
   cases cover genuine 38-to-39 upgrade/late rollback, old registry rows and
@@ -739,7 +736,7 @@ is the integrated provider.
 plugins, a closed route list, and ceremonies in `src/factor-ceremonies.ts` over the
 controller's `host.protection` port. It runs on recognized migration 40 storage,
 closes and reopens through `SqliteStateStore`, and issues real provider actors through
-`runtime.authenticate` into `ProviderKnowledgeApplication`.
+`runtime.authenticate`.
 `test/integrated-factor-authority.test.ts` is its acceptance suite. See the
 [contract and limits](../../docs/authentication-reference.md#integrated-factor-authority).
 
@@ -949,15 +946,12 @@ covers neither a browser, hardware, TLS, a proxy nor the installed service.
 ## Human runtime reader slice (P2a)
 
 `runtime-reader.test.ts` exercises the actual `createControllerAuthentication`
-composition, real provider cookies for the existing owner
-`69849424-2aba-4fdd-b4fa-a394a77a193c` and an ordinary human, the existing
-ControlService scoped read projections, and private offline/IPC administration.
+composition, real provider cookies for two humans, and private offline/IPC
+administration.
 Migration 45 stores a separate typed runtime reader aggregate with explicit
 `projects:read`, CAS/tombstones and atomic audit. Knowledge membership and runtime
-membership do not imply each other. A human has no agent lease owner or synthetic
-credential. Current authority is checked after Git discovery/readmission and in
-the admitted HTTP delivery phase. Corrupted role/permissions, missing authority,
-copied/foreign actors, revocation and session invalidation fail closed.
+membership do not imply each other, and no request reads either row. Copied actors
+and actors of another runtime are not current.
 
 Run `pnpm test:runtime-readers` through the managed verification queue for the
 focused core plus real-provider matrix. Full proof retains its historical native/

@@ -5,7 +5,6 @@ import type { createControllerAuthentication } from "@/server/bootstrap/authenti
 import { buildOperationsRuntime, type OperationsRuntimeOptions } from "@/server/bootstrap/operations-runtime";
 import type { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { AuthenticationProviderError, type AuthenticationProviderRuntime, type AuthenticationService } from "@/server/modules/authentication";
-import { IdentityService } from "@/server/modules/identity";
 import { AuthenticationHttp, type AuthenticationTransportLimits } from "@/server/transports/authentication-http";
 
 /**
@@ -18,8 +17,7 @@ import { AuthenticationHttp, type AuthenticationTransportLimits } from "@/server
  * guard the lifetime applies first: a disposed runtime, or one without the
  * loader's explicit unreleased-session bound, is `provider_unavailable`.
  *
- * The identity is the production `IdentityService` with this runtime as its
- * provider-session authority. Nothing here authenticates or authorizes.
+ * Nothing here authenticates or authorizes.
  *
  * The cookie Knowledge envelope this composition once bound is retired
  * (D3-3b); see legacy-knowledge-probes.ts.
@@ -36,11 +34,10 @@ export function composeIsolatedBrowser(input: {
   limits: AuthenticationTransportLimits;
 }) {
   if (input.runtime.disposed || !input.runtime.issuanceBounded) throw new AuthenticationProviderError("provider_unavailable", "Authentication provider is unavailable.");
-  const identity = new IdentityService(input.store, undefined, undefined, undefined, input.authentication, input.store, input.runtime, input.store.runtimeMemberships());
   const browserAuthentication = new AuthenticationHttp({ origin: input.origin, runtime: input.runtime, admission: input.store.admission,
     maintenance: input.maintenance, trustedFixturePeer: input.trustedFixturePeer, maxInFlight: input.maxInFlight, limits: input.limits,
     status: () => ({ mode: input.authentication.mode(), loginAvailable: !input.runtime.disposed }) });
-  return { identity, browserAuthentication };
+  return { browserAuthentication };
 }
 
 /** What a project mutation told its change port: once per fresh effect, never on a replay or a refusal. */

@@ -14,6 +14,7 @@ import { nullLogWriter } from "./log-writer";
 import { SqliteStateStore } from "./sqlite-store";
 import type { TestCommand } from "./test-command";
 import { TestJobManager } from "./test-job-manager";
+import { addRegistration } from "../../tests/support/stored-state";
 
 const scratch: string[] = [];
 const managers: TestJobManager[] = [];
@@ -58,7 +59,7 @@ async function fixture(options: { directories?: (root: RunDirectoryRoot) => RunD
   for (const directory of [state, temporary, outside]) mkdirSync(directory, { mode: 0o700 });
   writeFileSync(join(outside, "keep.txt"), "keep");
   const store = new SqliteStateStore(join(base, "state.sqlite3"));
-  const project = store.addProject({ name: "App", repositoryPath: base, port: 3211, executable: "node", args: [] });
+  const project = addRegistration(store, { name: "App", repositoryPath: base, port: 3211, executable: "node", args: [] });
   const logs = { ...nullLogWriter, controller: vi.fn() };
   const root = await openRunDirectoryRoot({ stateDirectory: state, temporaryDirectory: temporary, logs, ...options.root });
   const manager = new TestJobManager(store, logs);

@@ -17,6 +17,7 @@ import { SqliteStateStore } from "./sqlite-store";
 import type { ProjectTestCommandResolver } from "./test-command";
 import type { TestJobManager } from "./test-job-manager";
 import { AllowlistedWorktreeCacheCleaner, WorktreeStorageManager } from "./worktree-storage";
+import { addRegistration } from "../../tests/support/stored-state";
 
 const directories: string[] = [];
 
@@ -32,7 +33,7 @@ function fixture() {
   mkdirSync(cache, { recursive: true });
   writeFileSync(join(path, "package.json"), JSON.stringify({ dependencies: { next: "16.0.0" } }));
   const store = new SqliteStateStore(join(directory, "state.sqlite3"));
-  const project = store.addProject({ name: "Web", repositoryPath: path, port: 3301, executable: "pnpm", args: ["run", "dev"] });
+  const project = addRegistration(store, { name: "Web", repositoryPath: path, port: 3301, executable: "pnpm", args: ["run", "dev"] });
   const worktree: Worktree = { path, head: "abc", shortHead: "abc", branch: "main", detached: false, locked: false, prunable: false, dirty: false };
   const git = { list: vi.fn(async () => [worktree]), listTrees: vi.fn(async () => [worktree]), close: vi.fn() } as unknown as GitWorktreeReader;
   const order: string[] = [];

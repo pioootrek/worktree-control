@@ -7,9 +7,11 @@ import type { AddressInfo } from "node:net";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { AuthenticationRequestBudget } from "./bootstrap/authentication-request-budget";
+import { createControllerOperationEligibility } from "./bootstrap/authentication-provider-lifetime";
+import { buildOperationsRuntime } from "./bootstrap/operations-runtime";
 import { SqliteStateStore } from "./sqlite-store";
 import { AuthenticationService } from "./modules/authentication";
-import { IdentityService } from "./modules/identity";
 import { AgentTokenVerifier } from "./modules/operations";
 import { createControllerServer } from "./http-server";
 import { authenticationAdminHandler } from "./authentication-admin";
@@ -19,14 +21,29 @@ import { IDENTITY_REMOVED, removedCommandRefusal } from "../cli/help";
 import { writeServiceAccess } from "../cli/service-access";
 import { scopedAgent } from "./infrastructure/sqlite/fixtures/token-mode-identity";
 import { knowledgeContentNames } from "@/shared/contracts/knowledge-content";
+import { addKnowledgeProject, installationActor, knowledgeAuthority, runtimeAccess, storedCredentials, storedKnowledgeProjects, watchCredentialUse } from "../../tests/support/stored-state";
+import { UNKNOWN_API_PATH } from "@/shared/contracts/unknown-api-path";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 /** The legacy claim and runtime routes, retired with the joint cutover (D3-4/D3-5): `/api/operations/claim.*`, `runtime.*` and `runtime.metrics` replace them. */
 const RETIRED_CLAIM_RUNTIME_PATHS = ["/api/runtime/mutate", "/api/metrics", "/api/projects/registration/operation", "/api/projects/registration/reservation"] as const;
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-/** An unknown endpoint behind the listener's runtime authentication: 404 once authenticated, 401 otherwise. */
-const runtimeStatus = async (base: string, headers: Record<string, string> = {}) => (await fetch(`${base}/api/unknown`, { headers })).status;
+/** Who the listener takes the caller for, from the operation that decides nothing else: the actor's kind, or the refusal's exact reason. */
+const describeSession = async (base: string, headers: Record<string, string> = {}) => {
+  const response = await fetch(`${base}/api/operations/session.describe`, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: "{}" });
+  const body = await response.json() as { actor?: { kind: string }; error?: { reason: string } };
+  return [response.status, body.actor?.kind ?? body.error?.reason];
+};
+const INSTALLATION = [200, "installation"];
+const refused = (reason: string) => [401, reason];
+/** The operations of a controller on this store in its start mode, with no provider, Git or managed server. */
+const operationsOf = (store: SqliteStateStore, authentication: AuthenticationService) => buildOperationsRuntime({
+  store, activeMode: authentication.mode(), now: Date.now, logs: { controller() {} }, provider: null, requestBudget: new AuthenticationRequestBudget(16, 4),
+  eligibility: createControllerOperationEligibility({ maintenance: () => false, stopping: () => false, configurationRestartRequired: () => false, runtime: () => undefined }),
+  projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
+  listeners: { api: () => true },
+});
 
 async function setup(mode: "token" | "open" = "token") {
   const directory = mkdtempSync(join(tmpdir(), "installation-token-"));
@@ -40,18 +57,14 @@ async function setup(mode: "token" | "open" = "token") {
   // The Knowledge project and a read-only scoped agent are seeded in token mode (the default of a fresh
   // installation) by its installation token, before the mode under test is selected. No transport under
   // test creates them: the project's write path is `project.create` on the operations surface.
-  const setupActor = configuration.authenticateInstallation(installationToken)!;
-  const setupIdentity = new IdentityService(store, undefined, undefined, undefined, configuration);
-  const project = setupIdentity.createKnowledgeProject({ name: "Shared" }, setupActor);
-  const agent = scopedAgent(store, { identity: setupIdentity, installation: setupActor }, { id: "reader-agent", projectId: project.id, permissions: ["knowledge:read", "attachments:read"], label: "reader" });
+  const setupActor = installationActor(store);
+  const project = addKnowledgeProject(store, "Shared", setupActor);
+  const agent = scopedAgent(store, { installation: setupActor }, { id: "reader-agent", projectId: project.id, permissions: ["knowledge:read", "attachments:read"], label: "reader" });
   const { token: agentToken, credential: agentCredential } = agent;
   configuration.setMode(mode, "test");
   const authentication = new AuthenticationService(store);
-  const identity = new IdentityService(store, undefined, undefined, undefined, authentication);
 
-  const web = createControllerServer({
-    identity, authentication, webRoot: directory,
-    host: "127.0.0.1", port: 0, accessToken: "pairing",
+  const web = createControllerServer({ authentication, operations: operationsOf(store, authentication), webRoot: directory,
   });
   await new Promise<void>((resolve) => web.server.listen(0, "127.0.0.1", resolve));
   cleanups.push(() => web.close());
@@ -86,8 +99,8 @@ async function setup(mode: "token" | "open" = "token") {
       return database.prepare("SELECT operation, principal_id, authentication_method FROM knowledge_history WHERE record_kind = 'project' AND operation IN ('archived', 'updated', 'linked', 'unlinked') ORDER BY id").all();
     } finally { database.close(); }
   };
-  const knowledgeProjects = () => store.listKnowledgeProjects(null, 100, 0).items;
-  return { store, web, databasePath, directory, authentication, identity, project, agent, agentToken, agentCredential, installationToken, base, knowledgeCall, admin, cli, cliPaths, lifecycle, lifecycleHistory, knowledgeProjects };
+  const knowledgeProjects = () => storedKnowledgeProjects(store);
+  return { store, web, databasePath, directory, authentication, project, agent, agentToken, agentCredential, installationToken, base, knowledgeCall, admin, cli, cliPaths, lifecycle, lifecycleHistory, knowledgeProjects };
 }
 
 /**
@@ -116,22 +129,30 @@ const retiredAdministration = (f: Awaited<ReturnType<typeof setup>>) => [
 ];
 
 describe("installation token mode across transports", () => {
-  it("accepts only the installation token for the runtime API and rejects legacy secrets", async () => {
+  it("accepts only the installation token on the API and rejects legacy secrets with the exact reason", async () => {
     const f = await setup();
-    const probe = (headers: Record<string, string>) => runtimeStatus(f.base, headers);
+    // The path that once bootstrapped an owner from the pairing token.
+    const bootstrap = await fetch(`${f.base}/api/identity/bootstrap`, { method: "POST", headers: { "X-Worktree-Control-Token": "pairing", "Content-Type": "application/json" }, body: "{}" });
+    expect([bootstrap.status, await bootstrap.json()]).toEqual([404, UNKNOWN_API_PATH]);
+    const probe = (headers: Record<string, string>) => describeSession(f.base, headers);
+    const other = `${f.installationToken.slice(0, -1)}${f.installationToken.endsWith("0") ? "1" : "0"}`;
 
-    expect(await probe({ "X-Worktree-Control-Token": f.installationToken })).toBe(404);
-    // Pre-rename header name, accepted during the transition.
-    expect(await probe({ "X-Worktree-Switcher-Token": f.installationToken })).toBe(404);
-    expect(await probe({ "X-Worktree-Switcher-Token": "pairing" })).toBe(401);
-    expect(await probe({ Authorization: `Bearer ${f.installationToken}` })).toBe(404);
-    expect(await probe({ "X-Worktree-Control-Token": "pairing" })).toBe(401);
-    expect(await probe({ Authorization: `Bearer ${f.agentToken}` })).toBe(401);
-    expect(await probe({ "X-Worktree-Control-Token": `${f.installationToken.slice(0, -1)}${f.installationToken.endsWith("0") ? "1" : "0"}` })).toBe(401);
-    const bootstrap = await fetch(`${f.base}/api/identity/bootstrap`, {
-      method: "POST", headers: { "X-Worktree-Control-Token": "pairing", "Content-Type": "application/json" }, body: "{}",
-    });
-    expect(bootstrap.status).toBe(401);
+    // Both header names, the pre-rename one included, and the bearer carry the same token.
+    for (const [header, value] of [["X-Worktree-Control-Token", f.installationToken], ["X-Worktree-Switcher-Token", f.installationToken], ["Authorization", `Bearer ${f.installationToken}`]] as const) {
+      expect(await probe({ [header]: value }), header).toEqual(INSTALLATION);
+    }
+    for (const header of ["X-Worktree-Control-Token", "X-Worktree-Switcher-Token"]) {
+      expect(await probe({ [header]: "pairing" }), header).toEqual(refused("legacy_credential"));
+      expect(await probe({ [header]: other }), header).toEqual(refused("invalid_credential"));
+      expect(await probe({ [header]: f.agentToken }), header).toEqual(refused("credential_not_accepted_here"));
+    }
+    expect(await probe({ Authorization: `Bearer ${other}` })).toEqual(refused("invalid_credential"));
+    expect(await probe({ Authorization: `Bearer ${f.agentToken}` })).toEqual(refused("credential_not_accepted_here"));
+    expect(await probe({ Authorization: "Bearer pairing" })).toEqual(refused("unrecognized_credential"));
+    expect(await probe({})).toEqual(refused("credential_required"));
+    // Two product headers are two credentials: neither wins, whichever is right.
+    expect(await probe({ "X-Worktree-Control-Token": "pairing", "X-Worktree-Switcher-Token": f.installationToken })).toEqual(refused("mixed_credentials"));
+    expect(await probe({ "X-Worktree-Control-Token": f.installationToken, "X-Worktree-Switcher-Token": "pairing" })).toEqual(refused("mixed_credentials"));
   });
 
   it("answers the retired Knowledge envelope and identity administration with a terminal 404 for the installation authority too, before authentication and with no effect (D3-3b)", async () => {
@@ -140,21 +161,18 @@ describe("installation token mode across transports", () => {
     expect(new Set(RETIRED_KNOWLEDGE).size).toBe(37);
     const before = f.store.getKnowledgeProject(f.project.id);
     const projects = f.knowledgeProjects();
-    const grants = f.store.listKnowledgeProjectGrants(f.agent.id);
+    const grants = knowledgeAuthority(f.store).listKnowledgeProjectGrants(f.agent.id);
     expect(grants).toEqual([expect.objectContaining({ projectId: f.project.id })]);
     expect([...grants[0]!.permissions].sort()).toEqual(["attachments:read", "knowledge:read"]);
-    const credentials = f.store.listPrincipalCredentials(f.agent.id);
+    const credentials = storedCredentials(f.store).listPrincipalCredentials(f.agent.id);
     expect(credentials).toEqual([expect.objectContaining({ id: f.agentCredential.id, kind: "agent_token", status: "active" })]);
-    // Observe the bearer check and the only usage writer without replacing them.
-    const authenticateBearer = vi.spyOn(f.identity, "authenticateBearer");
-    const usage = vi.spyOn(f.store, "recordCredentialUsed");
-    const describeIdentity = vi.spyOn(f.identity, "describeIdentity");
+    const used = watchCredentialUse(f.store);
     // Every Knowledge name, the lifecycle writes with the current revision: one answer for the installation, the reader and no credential.
     for (const operation of RETIRED_KNOWLEDGE) for (const token of [f.installationToken, f.agentToken, null]) {
       const input = (RETIRED_LIFECYCLE as readonly string[]).includes(operation) ? { ...f.lifecycle(), runtimeProjectId: null } : { projectId: f.project.id };
       const retired = await f.knowledgeCall(token, operation, input);
       expect(retired.status, operation).toBe(404);
-      expect(await retired.json(), operation).toEqual({ code: "not_found" });
+      expect(await retired.json(), operation).toEqual(UNKNOWN_API_PATH);
     }
     // The legacy grant and role administration (D3-1b), the agent token and runtime credential administration
     // (D3-1c, rows 11.8, 11.10, 11.21 and 11.22) and the last action, create-knowledge-project (D3-3b, replaced by
@@ -163,29 +181,26 @@ describe("installation token mode across transports", () => {
       const response = await f.admin(token, body);
       expect(response.status, body.action).toBe(404);
       const text = await response.text();
-      expect(JSON.parse(text), body.action).toEqual({ code: "not_found" });
+      expect(JSON.parse(text), body.action).toEqual(UNKNOWN_API_PATH);
       expect(text).not.toContain("wts_");
     }
     // `GET /api/identity` and `POST /api/runtime/read` were retired earlier (D3-1e, rows 11.1 and 1.1), the legacy
-    // claim and runtime routes with the joint cutover (D3-4/D3-5): the same terminal 404 for this authority, with no describe call.
+    // claim and runtime routes with the joint cutover (D3-4/D3-5): the same terminal 404 for this authority.
     for (const path of ["/api/identity", "/api/runtime/read", ...RETIRED_CLAIM_RUNTIME_PATHS]) for (const method of ["GET", "POST"]) {
       const retired = await fetch(`${f.base}${path}`, { method, headers: { Authorization: `Bearer ${f.installationToken}`, "X-Worktree-Control-Token": f.installationToken } });
       expect(retired.status, `${method} ${path}`).toBe(404);
-      expect(await retired.json(), `${method} ${path}`).toEqual({ code: "not_found" });
+      expect(await retired.json(), `${method} ${path}`).toEqual(UNKNOWN_API_PATH);
     }
-    expect(authenticateBearer).not.toHaveBeenCalled();
-    expect(usage).not.toHaveBeenCalled();
-    expect(describeIdentity).not.toHaveBeenCalled();
-    for (const spy of [authenticateBearer, usage, describeIdentity]) spy.mockRestore();
+    expect(used()).toEqual([]);
     expect(f.store.getKnowledgeProject(f.project.id)).toEqual(before);
     expect(f.knowledgeProjects()).toEqual(projects);
-    expect(f.store.listKnowledgeProjectGrants(f.agent.id)).toEqual(grants);
-    expect(f.store.listKnowledgeRoleBindings(f.agent.id)).toEqual([]);
-    expect(f.store.listPrincipalCredentials(f.agent.id)).toEqual(credentials);
-    expect(f.store.listRuntimeCredentialScopes(f.agentCredential.id)).toEqual([]);
+    expect(knowledgeAuthority(f.store).listKnowledgeProjectGrants(f.agent.id)).toEqual(grants);
+    expect(knowledgeAuthority(f.store).listKnowledgeRoleBindings(f.agent.id)).toEqual([]);
+    expect(storedCredentials(f.store).listPrincipalCredentials(f.agent.id)).toEqual(credentials);
+    expect(runtimeAccess(f.store).listRuntimeCredentialScopes(f.agentCredential.id)).toEqual([]);
     expect(f.lifecycleHistory()).toEqual([]);
-    // Positive control: the same token still authenticates the runtime API on this listener.
-    expect(await runtimeStatus(f.base, { Authorization: `Bearer ${f.installationToken}` })).toBe(404);
+    // Positive control: the same token still signs in on this listener.
+    expect(await describeSession(f.base, { Authorization: `Bearer ${f.installationToken}` })).toEqual(INSTALLATION);
   });
 
   it("refuses an unexpired account token over HTTP in token mode before any use, while the better-auth verifier still accepts it (OPEN-19)", async () => {
@@ -194,41 +209,43 @@ describe("installation token mode across transports", () => {
     // of the whole token, the same store writer, active and unexpired, with a read grant on the project.
     const accountAgent = randomUUID(), tokenId = randomUUID(), accountToken = `wts_${tokenId}_${randomBytes(32).toString("hex")}`;
     f.store.savePrincipal({ id: accountAgent, kind: "agent", status: "active" }, "fixture");
-    f.store.saveKnowledgeProjectGrant({ principalId: accountAgent, projectId: f.project.id, permissions: ["knowledge:read"], revokedAt: null }, "fixture");
+    knowledgeAuthority(f.store).saveKnowledgeProjectGrant({ principalId: accountAgent, projectId: f.project.id, permissions: ["knowledge:read"], revokedAt: null }, "fixture");
     f.store.accountAdministration().issueToken({
       accountId: accountAgent, tokenId, label: "account", verifierHash: createHash("sha256").update(accountToken, "utf8").digest("hex"),
       expiresAt: "2999-01-01T00:00:00.000Z", at: new Date().toISOString(), author: { principalId: "installation", authenticationMethod: "installation_token" },
     });
-    // The runtime API is the installation's alone; the retired Knowledge and identity routes answer before authentication.
-    expect(await runtimeStatus(f.base, { Authorization: `Bearer ${accountToken}` })).toBe(401);
+    // In token mode the API is the installation's alone; the retired Knowledge and identity routes answer before authentication.
+    expect(await describeSession(f.base, { Authorization: `Bearer ${accountToken}` })).toEqual(refused("credential_not_accepted_here"));
     const retired = await f.knowledgeCall(accountToken, "archive_project", f.lifecycle());
     expect(retired.status).toBe(404);
-    expect(await retired.json()).toEqual({ code: "not_found" });
+    expect(await retired.json()).toEqual(UNKNOWN_API_PATH);
     expect((await f.admin(accountToken, { action: "create-knowledge-project", name: "Account" })).status).toBe(404);
     // Refused before usage: the credential is untouched, still active and never marked used.
-    expect(f.store.getCredentialForAuthentication(tokenId)).toMatchObject({ status: "active", revokedAt: null, lastUsedAt: null });
-    // Positive control in the same token-mode controller: the installation reaches the runtime API.
-    expect(await runtimeStatus(f.base, { Authorization: `Bearer ${f.installationToken}` })).toBe(404);
-    // The same rows under the shared better-auth agent verifier: the account token is valid, the synthetic one is not.
+    expect(storedCredentials(f.store).getCredentialForAuthentication(tokenId)).toMatchObject({ status: "active", revokedAt: null, lastUsedAt: null });
+    // Positive control in the same token-mode controller: the installation signs in.
+    expect(await describeSession(f.base, { Authorization: `Bearer ${f.installationToken}` })).toEqual(INSTALLATION);
+    // The same rows under the shared better-auth agent verifier: the account token is valid.
     const betterAuth = new AgentTokenVerifier({ reader: f.store.machineCredentialReader(), now: () => Date.now() });
     expect(betterAuth.verify("agent_token", accountToken)).toMatchObject({ identity: { path: "agent_token", credentialId: tokenId } });
-    expect(betterAuth.verify("agent_token", f.agentToken)).toBeNull();
   });
 
   it("invalidates the previous installation token immediately after rotation", async () => {
     const f = await setup();
-    const actor = f.authentication.authenticateInstallation(f.installationToken)!;
     const rotated = f.authentication.rotateToken("test").token;
 
-    expect(await runtimeStatus(f.base, { "X-Worktree-Control-Token": f.installationToken })).toBe(401);
-    expect(await runtimeStatus(f.base, { "X-Worktree-Control-Token": rotated })).toBe(404);
-    // A holder of the earlier actor is rechecked and loses knowledge access at once.
-    expect(() => f.identity.authorizeKnowledge(actor, f.project.id, "knowledge:read")).toThrow("Nieprawidłowe lub nieaktywne poświadczenie.");
+    expect(await describeSession(f.base, { "X-Worktree-Control-Token": f.installationToken })).toEqual(refused("invalid_credential"));
+    expect(await describeSession(f.base, { "X-Worktree-Control-Token": rotated })).toEqual(INSTALLATION);
   });
 
-  it("requires no credentials in open mode, serves the anonymous installation authority on the runtime API and keeps the retired routes closed", async () => {
+  it("requires no credentials in open mode, serves the anonymous installation authority on the API and keeps the retired routes closed", async () => {
     const f = await setup("open");
-    expect(await runtimeStatus(f.base)).toBe(404);
+    expect(await describeSession(f.base)).toEqual(INSTALLATION);
+    // Open mode takes no credential, a valid one included: a client that sends one is misconfigured.
+    for (const secret of [f.installationToken, f.agentToken]) expect(await describeSession(f.base, { Authorization: `Bearer ${secret}` })).toEqual(refused("credential_in_open_mode"));
+    for (const header of ["X-Worktree-Control-Token", "X-Worktree-Switcher-Token"]) {
+      expect(await describeSession(f.base, { [header]: f.installationToken }), header).toEqual(refused("credential_in_open_mode"));
+      expect(await describeSession(f.base, { [header]: "pairing" }), header).toEqual(refused("legacy_credential"));
+    }
     expect(await (await fetch(`${f.base}/api/auth/status`)).json()).toMatchObject({ mode: "open" });
     // Grants were never a boundary for anonymous callers, and the retired Knowledge envelope and identity
     // administration are no fallback for them either: the same terminal 404, with or without an ignored credential.
@@ -238,7 +255,7 @@ describe("installation token mode across transports", () => {
       for (const operation of RETIRED_LIFECYCLE) {
         const retired = await f.knowledgeCall(token, operation, { ...f.lifecycle(), runtimeProjectId: null });
         expect(retired.status, operation).toBe(404);
-        expect(await retired.json(), operation).toEqual({ code: "not_found" });
+        expect(await retired.json(), operation).toEqual(UNKNOWN_API_PATH);
       }
       expect((await f.knowledgeCall(token, "create_task", {
         projectId: f.project.id, title: "Anonymous task", description: "Open mode", idempotencyKey: "open-task",
@@ -249,37 +266,29 @@ describe("installation token mode across transports", () => {
     expect(f.knowledgeProjects()).toEqual(projects);
     // Owner bootstrap was removed (D3-1a): open mode serves no such endpoint, and never issues an owner session.
     const bootstrap = await fetch(`${f.base}/api/identity/bootstrap`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-    expect(bootstrap.status).toBe(404);
-    expect(JSON.stringify(await bootstrap.json())).not.toContain("token");
+    expect([bootstrap.status, await bootstrap.json()]).toEqual([404, UNKNOWN_API_PATH]);
     // Open mode once described the anonymous installation on `GET /api/identity`. Both retired routes
     // are now the same terminal 404 for an anonymous caller and for any ignored credential.
-    const describeIdentity = vi.spyOn(f.identity, "describeIdentity");
     const retiredHeaders: Record<string, string>[] = [{}, { Authorization: `Bearer ${f.agentToken}` }];
     for (const path of ["/api/identity", "/api/runtime/read", ...RETIRED_CLAIM_RUNTIME_PATHS]) for (const headers of retiredHeaders) {
       const retired = await fetch(`${f.base}${path}`, { headers });
       expect(retired.status, path).toBe(404);
-      expect(await retired.json(), path).toEqual({ code: "not_found" });
+      expect(await retired.json(), path).toEqual(UNKNOWN_API_PATH);
     }
-    expect(describeIdentity).not.toHaveBeenCalled();
-    describeIdentity.mockRestore();
-
     expect(f.lifecycleHistory()).toEqual([]);
 
-    const anonymous = f.authentication.anonymousInstallation()!;
     f.authentication.setMode("token", "test");
-    expect(await runtimeStatus(f.base)).toBe(404);
+    // The running controller keeps its start mode until it restarts.
+    expect(await describeSession(f.base)).toEqual(INSTALLATION);
     await f.web.close(); f.store.close();
     const nextStore = new SqliteStateStore(f.databasePath);
     cleanups.push(() => nextStore.close());
     const nextAuth = new AuthenticationService(nextStore);
-    const nextIdentity = new IdentityService(nextStore, undefined, undefined, undefined, nextAuth);
-    expect(nextAuth.anonymousInstallation()).toBeNull();
-    expect(() => nextIdentity.authorizeKnowledge(anonymous, f.project.id, "knowledge:read")).toThrow("Nieprawidłowe lub nieaktywne poświadczenie.");
-    const nextWeb = createControllerServer({ authentication: nextAuth, identity: nextIdentity,
-      webRoot: ".", host: "127.0.0.1", port: 0, accessToken: "pairing" });
+    const nextWeb = createControllerServer({ authentication: nextAuth, operations: operationsOf(nextStore, nextAuth),
+      webRoot: "." });
     await new Promise<void>(resolve => nextWeb.server.listen(0, "127.0.0.1", resolve));
     cleanups.push(() => nextWeb.close());
-    expect(await runtimeStatus(`http://127.0.0.1:${(nextWeb.server.address() as AddressInfo).port}`)).toBe(401);
+    expect(await describeSession(`http://127.0.0.1:${(nextWeb.server.address() as AddressInfo).port}`)).toEqual(refused("credential_required"));
   });
 
   it.each(["open", "token"] as const)("refuses the retired Knowledge lifecycle and identity CLI commands against a %s-mode controller before any credential, request or store (D3-3b)", async mode => {
@@ -314,8 +323,8 @@ describe("installation token mode across transports", () => {
     expect(existsSync(f.cliPaths.databasePath)).toBe(false);
     expect(f.store.getKnowledgeProject(f.project.id)).toEqual(before);
     expect(f.knowledgeProjects()).toEqual(projects);
-    expect(f.store.listKnowledgeProjectGrants(f.agent.id)).toEqual([expect.objectContaining({ projectId: f.project.id })]);
-    expect(f.store.listPrincipalCredentials(f.agent.id)).toEqual([expect.objectContaining({ id: f.agentCredential.id, status: "active", revokedAt: null })]);
+    expect(knowledgeAuthority(f.store).listKnowledgeProjectGrants(f.agent.id)).toEqual([expect.objectContaining({ projectId: f.project.id })]);
+    expect(storedCredentials(f.store).listPrincipalCredentials(f.agent.id)).toEqual([expect.objectContaining({ id: f.agentCredential.id, status: "active", revokedAt: null })]);
     expect(f.lifecycleHistory()).toEqual([]);
   });
 
@@ -335,7 +344,7 @@ describe("installation token mode across transports", () => {
     const rotated = await admin({ command: "token rotate" }) as { token: string };
     expect(closeMcpSessions).toHaveBeenCalledOnce();
     expect(disconnectEvents).toHaveBeenCalledOnce();
-    expect(await runtimeStatus(f.base, { Authorization: `Bearer ${rotated.token}` })).toBe(404);
+    expect(await describeSession(f.base, { Authorization: `Bearer ${rotated.token}` })).toEqual(INSTALLATION);
     await expect(admin({ command: "mode set", value: "legacy" })).rejects.toThrow("Dostępne tryby");
     await expect(admin({ command: "drop tables" })).rejects.toThrow("Available auth commands");
   });

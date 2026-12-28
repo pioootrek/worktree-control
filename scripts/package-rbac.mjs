@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
-import { installProductionPrefix, installedSqlite, productionInstallEnvironment, proveRemovedMcpAddress, removedMcpRequest } from "./package-install.mjs";
+import { installProductionPrefix, installedSqlite, productionInstallEnvironment, proveRemovedMcpAddress, removedMcpRequest, UNKNOWN_API_PATH } from "./package-install.mjs";
 import { PUBLIC_BASELINE, verifyPublicBaseline } from "./package-artifact.mjs";
 import { assertReleasePair, PROVIDER_RELEASE_FILES, shrinkwrapClosure } from "./provider-release.mjs";
 import {
@@ -224,31 +224,27 @@ const accepting = port => new Promise((accept, reject) => { const socket = creat
   socket.once("connect", () => { socket.destroy(); accept(true); }); socket.once("error", error => error.code === "ECONNREFUSED" ? accept(false) : reject(error)); });
 /** The operation that decides on nothing but the credential. */
 const sessionURL = () => endpoint + "/api/operations/session.describe";
-/** One request to `url` with a bearer, or without a credential: a POST for {@link sessionURL}, an unbound tool list for `mcpURL`, a GET otherwise. */
-const bearerProbe = (url, token) => fetch(url, { headers: { "Content-Type": "application/json", ...(url === mcpURL ? { Accept: "application/json, text/event-stream" } : {}),
-  ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-...(url === sessionURL() ? { method: "POST", body: "{}" } : url === mcpURL ? { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) } : {}) });
+/** One POST to `url` with a bearer, or without a credential: an unbound tool list for `mcpURL`, an empty input otherwise. */
+const bearerProbe = (url, token) => fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...(url === mcpURL ? { Accept: "application/json, text/event-stream" } : {}),
+  ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: url === mcpURL ? JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) : "{}" });
 /** The origin of the MCP listener, whose removed address `/mcp` answers 410. */
 const mcpListener = () => new URL(mcpURL).origin;
 /** Why a running token-mode controller refuses a bearer: another installation token is checked and fails, any other class is not accepted at all. */
 const tokenModeRefusal = token => token.startsWith("wsi_") ? "invalid_credential" : "credential_not_accepted_here";
 /**
- * The product's authentication refusal of a bearer credential: status 401 with exactly the operations refusal
- * `reason` on the operations API and `/mcp/operations`, and the server's own JSON error elsewhere. The removed `/mcp`
- * says nothing about the same credential. A request that does not reach the product throws, and any other status or
- * body fails the step.
+ * The product's authentication refusal of a bearer credential on {@link sessionURL} or `mcpURL`: status 401 with
+ * exactly the operations refusal `reason`. The removed `/mcp` says nothing about the same credential. A request that
+ * does not reach the product throws, and any other status or body fails the step.
  */
 async function credentialRejected(url, token, reason, message = "A revoked or pre-upgrade credential must be rejected by authentication") {
   const response = await bearerProbe(url, token), text = await response.text();
   assert.equal(response.status, 401, `${message} (${url}).`);
-  const body = JSON.parse(text);
-  if (url === mcpURL || url === sessionURL()) assert.deepEqual(body, operationRefusal(reason), "The refusal is the operation's own.");
-  else assert.equal(typeof body.error, "string", "The refusal is the controller's own JSON error body.");
+  assert.deepEqual(JSON.parse(text), operationRefusal(reason), "The refusal is the operation's own.");
   if (url === mcpURL) await removedMcpRequest(mcpListener(), { credential: token });
 }
 /**
  * The retired legacy knowledge route for one bearer (D3-3b): the fixed 404 not_found for every credential, valid,
- * revoked or pre-upgrade, because the route is retired before legacy authentication. The request is the one that
+ * revoked or pre-upgrade, because an unknown path is answered before any credential is read. The request is the one that
  * archived a project before D3-3b, with the project's stored revision and a key: the project keeps its status and
  * revision and no legacy idempotency record is retained. That the credential itself is refused is shown by the
  * surfaces that still authenticate it (`credentialRejected`, the operations surfaces).
@@ -260,7 +256,7 @@ async function knowledgeRouteRetired(token, projectId) {
   assert.equal(before.project?.status, "active", "The retired route's probe names an active project.");
   const input = { projectId, idempotencyKey: "installed-retired-knowledge-route", expectedRevision: before.project.revision };
   const retired = await cookieJar().call("/api/knowledge", { operation: "archive_project", input }, { Authorization: `Bearer ${token}` });
-  assert.deepEqual([retired.status, retired.body], [404, { code: "not_found" }], "The legacy knowledge route is retired for every bearer.");
+  assert.deepEqual([retired.status, retired.body], [404, UNKNOWN_API_PATH], "The legacy knowledge route is retired for every bearer.");
   assert.deepEqual(read(), { ...before, legacy: 0 }, "The retired route archived nothing and retained no legacy record.");
 }
 /** One request to the legacy `/api/knowledge` envelope with `secret` as bearer (none in open mode): status and body only. */
@@ -436,7 +432,7 @@ const repositoryEvidence = [];
 const resourceEvidence = [], removedAddressEvidence = [];
 /**
  * D3-1e (#28), D3-3b, D3-7, D3-8a, D3-8b, D3-9 and D3-10: the removed client routes and the operations that replace them. Each route is a terminal 404,
- * answered after the fixed cookie, credential and boundary refusals and before legacy authentication, admission or any
+ * answered after the fixed cookie, credential and boundary refusals and before admission or any
  * handler, whatever else the request carries. With a provider session it is the authentication boundary's 401 for an
  * unknown route, and in better-auth an installation bearer is the fixed 401 for a credential of another mode. None
  * falls back to another route or returns its old DTO. Each body is the request that wrote before D3-3b and names
@@ -482,7 +478,7 @@ const RETIRED_CLIENT_ROUTES = Object.freeze([
   { path: "/api/backups", method: "POST", body: { action: "create", idempotencyKey: "installed-retired-copy" }, replacement: "the backup operations" },
 ]);
 /** The whole answer of a removed route: no field of the old identity or runtime-read DTO, no other route's answer. */
-const RETIRED_ROUTE_ANSWERS = Object.freeze({ 404: Object.freeze({ code: "not_found" }), 401: Object.freeze({ code: "invalid_credential" }) });
+const RETIRED_ROUTE_ANSWERS = Object.freeze({ 404: UNKNOWN_API_PATH, 401: Object.freeze({ code: "invalid_credential" }) });
 /** Every probe of a removed route: label, mode, credential class and status only, never a credential or a body. */
 const retiredRouteEvidence = [];
 /** A plain HTTP client of the removed routes with exactly one credential header, or none. */
@@ -4555,7 +4551,7 @@ async function projectMutationsInstalled({ installationToken, agentToken }) {
       for (const [path, method, body] of [[`/api/projects/${detached}`, "DELETE"],
         ["/api/projects", "POST", { name: "Retired route", repositoryPath: sourceRepository, port: await freePort(), launchPreset: "none" }]]) {
         const reply = await call(path, method, body);
-        assert.deepEqual([reply.status, JSON.parse(reply.text)], [404, { code: "not_found" }], `${method} on a retired project route is the fixed 404`);
+        assert.deepEqual([reply.status, JSON.parse(reply.text)], [404, UNKNOWN_API_PATH], `${method} on a retired project route is the fixed 404`);
       }
     });
     evidence.network.push({ surface: "mcp", mode: "token", operation: "registration.attach", keyed: true, replayed: ["mcp", "api"], unkeyedRepeat: "repository_registered",
@@ -4878,12 +4874,11 @@ try {
   /**
    * D3-1c, dispositions point 16 (OPEN-19): agent tokens belong to better-auth. With the controller running in token
    * mode, every given account token (`{ id, token, accountId }`: an active agent_token row of that account, issued by
-   * account.token_issue in better-auth) authenticates nowhere. The controller's own HTTP authentication (an endpoint
-   * that no longer exists, behind it) refuses it as it refuses a revoked credential, the retired legacy Knowledge route
-   * answers it 404 and the removed MCP address 410 like every bearer (D3-3b), and the operations API and /mcp/operations
-   * answer credential_not_accepted_here, as for any bearer that is not the installation token. No refusal records a
+   * account.token_issue in better-auth) authenticates nowhere. The retired legacy Knowledge route answers it 404 and
+   * the removed MCP address 410 like every bearer (D3-3b), and the operations API and /mcp/operations answer
+   * credential_not_accepted_here, as for any bearer that is not the installation token. No refusal records a
    * credential use (last_used_at) or changes a credential, account, account grant, account audit or account record row.
-   * The positive controls come after that comparison: the given installation token passes that authentication, reads the
+   * The positive controls come after that comparison: the given installation token signs in on the operations API, reads the
    * restored or seeded task with knowledge.task on the operations API and /mcp/operations (D3-2b), reads the
    * attachment policy with knowledge.attachment_policy on both (D3-2c), gets the terminal answers of the retired
    * Knowledge route and the removed MCP address for all 37 legacy Knowledge operations (the lifecycle names with the
@@ -4898,7 +4893,7 @@ try {
     for (const { id, token, accountId } of tokens) {
       assert.deepEqual(observe(db => db.prepare("SELECT principal_id, kind, status, revoked_at FROM principal_credentials WHERE id=?").get(id)),
         { principal_id: accountId, kind: "agent_token", status: "active", revoked_at: null }, `${label}: the refused token is an active agent token of its account`);
-      await credentialRejected(endpoint + "/api/identity/bootstrap", token, null, message); await credentialRejected(mcpURL, token, "credential_not_accepted_here", message);
+      await credentialRejected(sessionURL(), token, "credential_not_accepted_here", message); await credentialRejected(mcpURL, token, "credential_not_accepted_here", message);
       await knowledgeRouteRetired(token, knowledge.id);
       assert.deepEqual(await bearerCall(token)("session.describe", {}), { status: 401, body: operationRefusal("credential_not_accepted_here") }, `${label}: operations API`);
       assert.deepEqual(await bearerCall(token)("knowledge.task", { projectId: knowledge.id, taskId: task.value.id }), { status: 401, body: operationRefusal("credential_not_accepted_here") },
@@ -4908,17 +4903,17 @@ try {
       assert.equal(mcp.status, 401, `${label}: operations MCP`); assert.deepEqual(await mcp.json(), operationRefusal("credential_not_accepted_here"), `${label}: operations MCP`);
     }
     assert.deepEqual(written(), before, `${label}: no refusal recorded a credential use or wrote a credential, account or account audit row`);
-    const authenticated = await bearerProbe(endpoint + "/api/identity/bootstrap", installationToken); await authenticated.arrayBuffer();
-    assert.equal(authenticated.status, 404, `${label}: the installation token passes the authentication that refused the account tokens`);
+    const authenticated = await bearerProbe(sessionURL(), installationToken); await authenticated.arrayBuffer();
+    assert.equal(authenticated.status, 200, `${label}: the installation token passes the authentication that refused the account tokens`);
     await knowledgeChecks.taskRead(`${label}: installation`, installationToken, { projectId: knowledge.id, taskId: task.value.id, title: "Old history", visible: true });
     const operationsAttachmentPolicy = await knowledgeChecks.attachmentPolicyRead(`${label}: installation`, installationToken, { projectId: knowledge.id, visible: true });
     await knowledgeChecks.legacySurface(`${label}: legacy installation`, { secret: installationToken, call: legacyKnowledgeCall(installationToken),
       authority: "installation", projectId: knowledge.id });
     const described = await bearerCall(installationToken)("session.describe", {});
     assert.equal(described.status, 200); assert.deepEqual([described.body.mode, described.body.listener, described.body.actor.kind], ["token", "api", "installation"], `${label}: the installation on the operations API`);
-    return { tokens: tokens.map(entry => entry.id), controllerHttp: 401, removedMcpAddress: 410, knowledge: "retired route: 404 not_found", operationsApi: "credential_not_accepted_here",
+    return { tokens: tokens.map(entry => entry.id), removedMcpAddress: 410, knowledge: "retired route: 404 not_found", operationsApi: "credential_not_accepted_here",
       operationsMcp: "credential_not_accepted_here", operationsKnowledgeTask: "credential_not_accepted_here", credentialUseRecorded: false, rowsWritten: false,
-      installation: { controllerHttp: "authenticated", operationsTaskRead: ["api", "mcp"], operationsAttachmentPolicy, legacyKnowledge: "retired (404 route, 410 MCP address, project unchanged)",
+      installation: { operationsTaskRead: ["api", "mcp"], operationsAttachmentPolicy, legacyKnowledge: "retired (404 route, 410 MCP address, project unchanged)",
         legacyRetired: `${RETIRED_LEGACY_KNOWLEDGE.length} operations refused on both`, operationsActor: "installation" } };
   };
   /**
@@ -6293,7 +6288,7 @@ try {
       notCovered: "access changes during an open wait, waiter limits, cancellation and shutdown stay with the unit and end-to-end wait tests", ...projectWaitEvidence },
     removedMcpAddress: { address: "/mcp", replacement: "/mcp/operations", formerTools: REMOVED_LEGACY_TOOLS, callers: removedAddressEvidence },
     retiredClientRoutes: { removed: RETIRED_CLIENT_ROUTES.map(({ path, method, replacement }) => ({ path, method, replacement })),
-      withoutCookie: "404 after the fixed cookie, credential and boundary refusals, before legacy authentication", providerSession: "401, the unknown-route refusal",
+      withoutCookie: "404 after the fixed cookie, credential and boundary refusals, before any credential is read", providerSession: "401, the unknown-route refusal",
       installationBearerInBetterAuth: "401 invalid_credential, the fixed refusal of another mode's credential", answers: RETIRED_ROUTE_ANSWERS, probes: retiredRouteEvidence },
     fenceRecovery: { baselinePreFence: !fresh, ...fenceRecovery },
     operatorProvenance: { author: OPERATOR, methods: { socket: "local_socket", offline: "local_lock" }, ...operatorProvenance },

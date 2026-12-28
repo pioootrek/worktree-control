@@ -973,7 +973,7 @@ describe("account GUI against the real controller over HTTPS", () => {
     // No account has default project access; each membership is explicit and differs in scope and rights. The legacy
     // runtime memberships are kept to show that they confer no claim (D3-4) and no test run (D3-7), the Knowledge one
     // to show that after the D3-2b cutover it no longer reaches Knowledge, which only a project role does. The stopped,
-    // locked fixture installation receives them through the store's own writers, never a raw insert and never a project
+    // locked fixture installation receives them through the fixture writers, never a raw insert and never a project
     // role. The registration already has its parent from `project.create`, and project roles are granted later only by
     // role grant.
     await fixture.stop();

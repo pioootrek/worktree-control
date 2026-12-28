@@ -5,6 +5,7 @@ import { readFile, stat, unlink, writeFile } from "node:fs/promises";
 import type { UserBackupOperationId } from "../../src/shared/contracts/user-backup-operations";
 import type { UserBackupResult, UserExportResultDto } from "../../src/shared/contracts/user-backup-results";
 import { completedCopy, requestRestore, restoreHandoff, startControllerFixture, waitFor, type ControllerFixture } from "../support/controller-fixture";
+import { UNKNOWN_API_PATH } from "../../src/shared/contracts/unknown-api-path";
 
 const EXPORT_BUDGET_MS = 10_000;
 interface LedgerPayload { format: number; schedules: Array<Record<string, unknown> & { id: string; nextAt: number | null }>; executions: Array<Record<string, unknown> & { executionId: string; destination: string; configuration: Record<string, unknown> }> }
@@ -54,7 +55,7 @@ describe("export schedules in the built controller", () => {
     const f = fixture, project = await f.createProject("Unscheduled discussions");
     expect(await overviewOf(f)).toMatchObject({ policy: { enabled: false }, projects: [], targets: [], schedules: [] });
     expect(await f.operation("user_backup.save", settings(project.projectId), { key: "off" })).toMatchObject({ status: 409, body: { error: { reason: "user_backup_policy" } } });
-    for (const method of ["GET", "POST"]) expect(await f.requestResult("/api/user-backups", { method, ...(method === "POST" ? { body: "{}" } : {}) })).toMatchObject({ status: 404, body: { code: "not_found" } });
+    for (const method of ["GET", "POST"]) expect(await f.requestResult("/api/user-backups", { method, ...(method === "POST" ? { body: "{}" } : {}) })).toMatchObject({ status: 404, body: UNKNOWN_API_PATH });
   });
 
   it("exports an overdue schedule of the installation after a restart, and stops it at every restore of the database", async () => {

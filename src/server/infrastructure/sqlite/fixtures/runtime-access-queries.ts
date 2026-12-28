@@ -1,6 +1,27 @@
-import type { CredentialAuthenticationRecord, RuntimeAccessStore } from "@/server/modules/identity";
-import { isRuntimeAction, type RuntimeAction, type RuntimeCredentialScope, type RuntimeDelegation } from "@/shared/contracts/runtime-access";
+import type { CredentialAuthenticationRecord } from "@/server/modules/identity";
+import { runtimeActions, type RuntimeAction } from "@/shared/contracts/runtime-access";
 import type Database from "better-sqlite3";
+
+/** Owner-sponsored delegation of runtime actions on one registered project to one agent. */
+export interface RuntimeDelegation {
+  principalId: string;
+  projectId: string;
+  /** The owner whose session delegated it. */
+  sponsorId: string;
+  actions: RuntimeAction[];
+  revision: number;
+  expiresAt: string | null;
+  updatedAt: string;
+  revokedAt: string | null;
+}
+/** Immutable per-credential ceiling, fixed when the credential was issued. */
+export interface RuntimeCredentialScope {
+  credentialId: string;
+  projectId: string;
+  actions: RuntimeAction[];
+  createdAt: string;
+}
+const isRuntimeAction = (value: unknown): value is RuntimeAction => typeof value === "string" && (runtimeActions as readonly string[]).includes(value);
 
 type DelegationRow = {
   principal_id: string; project_id: string; sponsor_id: string; actions_json: string;
@@ -29,23 +50,17 @@ function mapScope(row: ScopeRow): RuntimeCredentialScope {
   return { credentialId: row.credential_id, projectId: row.project_id, actions: actions(row.actions_json), createdAt: row.created_at };
 }
 
-/** Borrows the controller's singleton connection and never owns database lifecycle. */
-export class RuntimeAccessQueries implements RuntimeAccessStore {
+/**
+ * Test-only: runtime delegations and scoped credentials as earlier releases
+ * stored them. The product reads these rows only in the explicit upgrade.
+ */
+export class RuntimeAccessQueries {
   constructor(private readonly database: Database.Database) {}
-
-  hasRuntimeProject(projectId: string): boolean {
-    return Boolean(this.database.prepare("SELECT 1 FROM projects WHERE id = ?").get(projectId));
-  }
 
   getRuntimeDelegation(principalId: string, projectId: string): RuntimeDelegation | null {
     const row = this.database.prepare("SELECT * FROM runtime_delegations WHERE principal_id = ? AND project_id = ?")
       .get(principalId, projectId) as DelegationRow | undefined;
     return row ? mapDelegation(row) : null;
-  }
-
-  listRuntimeDelegations(principalId: string): RuntimeDelegation[] {
-    return (this.database.prepare("SELECT * FROM runtime_delegations WHERE principal_id = ? ORDER BY project_id")
-      .all(principalId) as DelegationRow[]).map(mapDelegation);
   }
 
   saveRuntimeDelegation(delegation: RuntimeDelegation, expectedRevision: number, actor: string): boolean {
@@ -66,12 +81,6 @@ export class RuntimeAccessQueries implements RuntimeAccessStore {
     }).immediate();
   }
 
-  getRuntimeCredentialScope(credentialId: string, projectId: string): RuntimeCredentialScope | null {
-    const row = this.database.prepare("SELECT * FROM runtime_credential_scopes WHERE credential_id = ? AND project_id = ?")
-      .get(credentialId, projectId) as ScopeRow | undefined;
-    return row ? mapScope(row) : null;
-  }
-
   listRuntimeCredentialScopes(credentialId: string): RuntimeCredentialScope[] {
     return (this.database.prepare("SELECT * FROM runtime_credential_scopes WHERE credential_id = ? ORDER BY project_id")
       .all(credentialId) as ScopeRow[]).map(mapScope);
@@ -80,17 +89,6 @@ export class RuntimeAccessQueries implements RuntimeAccessStore {
   issueScopedCredential(credential: CredentialAuthenticationRecord, scopes: RuntimeCredentialScope[], actor: string): void {
     this.database.transaction(() => {
       this.insertCredential(credential, scopes, actor);
-    }).immediate();
-  }
-
-  rotateScopedCredential(replacedId: string, revokedAt: string, credential: CredentialAuthenticationRecord, scopes: RuntimeCredentialScope[], actor: string): boolean {
-    return this.database.transaction(() => {
-      const revoked = this.database.prepare(`UPDATE principal_credentials SET status = 'revoked', revoked_at = ?
-        WHERE id = ? AND status = 'active' AND kind = 'agent_token' AND principal_id = ?`).run(revokedAt, replacedId, credential.principalId);
-      if (revoked.changes !== 1) return false;
-      this.insertCredential(credential, scopes, actor);
-      this.audit("identity.credential_rotated", actor, { replacedCredentialId: replacedId, credentialId: credential.id, principalId: credential.principalId });
-      return true;
     }).immediate();
   }
 

@@ -9,6 +9,7 @@ import { startControllerFixture, type ControllerFixture, type HttpResult } from 
 import { issueLegacyAgentTokens } from "../support/legacy-agent-tokens";
 import type { KnowledgePage, KnowledgeTask, KnowledgeThread } from "../../src/shared/contracts/knowledge";
 import type { ProjectListResult } from "../../src/shared/contracts/operations";
+import { UNKNOWN_API_PATH } from "../../src/shared/contracts/unknown-api-path";
 
 /** A retained content write on the operations surface answers `{ value }`; `create_thread` alone answers `{ thread }`. */
 type Written<T> = { value: T };
@@ -43,7 +44,7 @@ function legacy<T>(f: ControllerFixture, token: string, name: string, input: unk
  * The one answer of a retired route (D3-3b: `/api/knowledge` with its last names, `/api/identity/admin` with its last
  * action): a 404 after the fixed cookie and credential refusals and before authentication, for every body and caller.
  */
-const retiredRoute = { status: 404, ok: false, body: { code: "not_found" } };
+const retiredRoute = { status: 404, ok: false, body: UNKNOWN_API_PATH };
 /** The operations surface in token mode does not accept a scoped `wts_` token, live or not, whatever its grant. */
 const notAcceptedHere = { status: 401, ok: false, body: { error: { category: "unauthenticated", reason: "credential_not_accepted_here" } } };
 

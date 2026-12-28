@@ -21,6 +21,7 @@ import { SqliteStateStore } from "./sqlite-store";
 import { TestJobManager } from "./test-job-manager";
 import { ProjectTestCommandResolver } from "./test-command";
 import { released, testRunTransports } from "./transports/test-run-transports-fixture";
+import { UNKNOWN_API_PATH } from "@/shared/contracts/unknown-api-path";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -155,7 +156,7 @@ describe("verification-only application workflow", () => {
 describe("verification-only HTTP handlers", () => {
   it("keeps the retired claim, runtime and test routes closed", async () => {
     const f = fixture();
-    const http = createControllerServer({ webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture-token" });
+    const http = createControllerServer({ webRoot: f.root });
     cleanup.push(() => http.close());
     await new Promise<void>(resolve => http.server.listen(0, "127.0.0.1", resolve));
     const base = `http://127.0.0.1:${(http.server.address() as AddressInfo).port}`;
@@ -168,11 +169,11 @@ describe("verification-only HTTP handlers", () => {
       [`/api/projects/${project.id}/tests`, { worktreePath: f.repository, presetId: "godot:check" }], ["/api/runtime/tests", { operation: "enqueue" }],
       ["/api/runtime/mutate", { operation: "claim", projectId: project.id, worktreePath: f.repository }]] as const) {
       const retired = await post(path, body);
-      expect(retired.status, path).toBe(404); expect(await retired.json(), path).toEqual({ code: "not_found" });
+      expect(retired.status, path).toBe(404); expect(await retired.json(), path).toEqual(UNKNOWN_API_PATH);
     }
     for (const path of ["godot-web", "godot-web/rebuild", "storage/refresh", "storage/cache"]) expect((await post(`/api/projects/${project.id}/${path}`, {})).status, path).toBe(404);
     const tls = await post(`/api/projects/${project.id}/tls`, { mode: "generated", keyPath: null, certPath: null, caPath: null });
-    expect(tls.status).toBe(404); expect(await tls.json()).toEqual({ code: "not_found" });
+    expect(tls.status).toBe(404); expect(await tls.json()).toEqual(UNKNOWN_API_PATH);
     expect(f.store.claimSlots().readSlot(project.id, Date.now())?.claim ?? null).toBeNull();
     expect(f.store.listTestRuns()).toEqual([]);
     expect(f.capacity().used).toBe(0);

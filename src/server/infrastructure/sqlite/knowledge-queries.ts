@@ -1,7 +1,6 @@
-import type { KnowledgePermission } from "@/shared/contracts/authorization";
 import type { KnowledgeTaskPage } from "@/shared/contracts/knowledge";
 import type { KnowledgeMemory, KnowledgeMemoryReading, KnowledgeSearchHit, KnowledgeSearchOptions } from "@/shared/contracts/knowledge-memory";
-import type { KnowledgeFilters, KnowledgeProjectSummary, KnowledgeRelationDestination, KnowledgeReplyPage } from "@/shared/contracts/knowledge";
+import type { KnowledgeFilters, KnowledgeRelationDestination, KnowledgeReplyPage } from "@/shared/contracts/knowledge";
 import Database from "better-sqlite3";
 
 import {
@@ -394,16 +393,6 @@ export class KnowledgeQueries implements KnowledgeStore {
   }
 
   /** Effective permissions from the common policy, filtered before pagination. Null means installation authority. */
-  listKnowledgeProjects(grants: Array<{ projectId: string; permissions: KnowledgePermission[] }> | null, limit: number, offset: number): KnowledgePage<KnowledgeProjectSummary> {
-    const rows = (grants === null
-      ? this.database.prepare("SELECT p.*, 1 AS writable FROM knowledge_projects p ORDER BY p.name, p.id LIMIT ? OFFSET ?").all(limit + 1, offset)
-      : this.database.prepare(`SELECT p.*, EXISTS(SELECT 1 FROM json_each(json_extract(g.value, '$.permissions')) WHERE value = 'knowledge:write') AS writable
-      FROM knowledge_projects p JOIN json_each(?) g ON json_extract(g.value, '$.projectId') = p.id
-      WHERE EXISTS(SELECT 1 FROM json_each(json_extract(g.value, '$.permissions')) WHERE value = 'knowledge:read')
-      ORDER BY p.name, p.id LIMIT ? OFFSET ?`).all(JSON.stringify(grants), limit + 1, offset)) as Array<{ id: string; name: string; status: KnowledgeProject["status"]; revision: number; created_at: string; updated_at: string; writable: number }>;
-    return this.page(rows.map(row => ({ id: row.id, name: row.name, status: row.status, revision: row.revision, createdAt: row.created_at, updatedAt: row.updated_at, writable: Boolean(row.writable) })), limit, offset);
-  }
-
   createTask(task: KnowledgeTask, context: KnowledgeMutationContext): KnowledgeMutationResult<KnowledgeTask> {
     return this.mutate("task.create", context, () => {
       this.insertTask(task);

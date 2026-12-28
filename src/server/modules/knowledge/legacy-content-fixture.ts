@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { KnowledgeFilters, KnowledgeRelationView, KnowledgeTaskPage } from "@/shared/contracts/knowledge";
 
-import type { AuthenticatedPrincipal, IdentityService, KnowledgeProject } from "@/server/modules/identity";
+import type { AuthenticatedPrincipal, KnowledgeProject } from "@/server/modules/identity";
 import type {
   KnowledgeHistoryEntry,
   KnowledgeHistoryOptions,
@@ -46,23 +46,20 @@ function canonicalHash(value: unknown): string {
  * envelope, dispatcher or transport binding, and no production code imports
  * it: the module index does not export it, and suites import it by path.
  *
- * Writes keep the legacy semantics unchanged: the caller's `knowledge:write`
- * (`allowArchived`), a `knowledge_idempotency` record under the legacy
- * operation names (`project.archive`, `project.restore`,
+ * Writes keep the legacy records unchanged: a `knowledge_idempotency` record
+ * under the legacy operation names (`project.archive`, `project.restore`,
  * `project.runtime_link`, `task.create`, `thread.create`, `reply.create`,
  * `task.create_from_thread`, `task.update`) with the legacy canonical request
  * hash, the actor's principal as author, and one change notification unless
- * replayed. A runtime link also keeps the released check that only the owner
- * or the installation links (`authorizeKnowledgeRuntimeLink`). Reads check
- * `knowledge:read` and return the store's pages and records unchanged.
+ * replayed. Reads return the store's pages and records unchanged. Nothing
+ * here decides what the actor may do: the operations do, and the reads keep
+ * their reader argument only for the released call shape.
  *
- * The constructor keeps the released positional shape; `id` names new
- * content records.
+ * `id` names new content records.
  */
 export class LegacyKnowledgeContentService {
   constructor(
     protected readonly store: KnowledgeStore,
-    protected readonly identity: Pick<IdentityService, "authorizeKnowledge" | "describeIdentity" | "authorizeKnowledgeRuntimeLink">,
     protected readonly clock: () => string = () => new Date().toISOString(),
     protected readonly id: () => string = randomUUID,
     private readonly changed: (projectId: string) => void = () => undefined,
@@ -77,9 +74,7 @@ export class LegacyKnowledgeContentService {
   }
 
   setRuntimeLink(projectId: string, runtimeProjectId: string | null, expectedRevision: number, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal): KnowledgeMutationResult<KnowledgeRuntimeLinkResult> {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:write", { allowArchived: true });
     revision(expectedRevision);
-    this.identity.authorizeKnowledgeRuntimeLink(actor);
     const context = this.context("project.runtime_link", projectId, { runtimeProjectId, expectedRevision }, options, actor);
     const replay = this.store.findIdempotentResult<KnowledgeRuntimeLinkResult>("project.runtime_link", context);
     if (replay) return replay;
@@ -95,7 +90,6 @@ export class LegacyKnowledgeContentService {
   }
 
   private setProjectStatus(projectId: string, status: KnowledgeProject["status"], expectedRevision: number, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal): KnowledgeMutationResult<KnowledgeProject> {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:write", { allowArchived: true });
     revision(expectedRevision);
     const operation = status === "active" ? "project.restore" : "project.archive";
     const context = this.context(operation, projectId, { expectedRevision }, options, actor);
@@ -124,7 +118,6 @@ export class LegacyKnowledgeContentService {
   }
 
   createTask(projectId: string, input: { title: string; description: string; priority?: KnowledgeTaskPriority }, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal): KnowledgeMutationResult<KnowledgeTask> {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:write", { allowArchived: true });
     const title = text(input.title, "Tytuł", 200);
     const description = text(input.description, "Opis", 65536);
     const priority = input.priority ?? "later";
@@ -137,41 +130,35 @@ export class LegacyKnowledgeContentService {
     return this.notify(projectId, this.store.createTask({ id: this.id(), projectId, title, description, priority, status: "open", revision: 1, createdBy: actor.principalId, createdAt: now, updatedAt: now }, context));
   }
 
-  listThreads(projectId: string, actor: AuthenticatedPrincipal, options: KnowledgePageOptions & KnowledgeFilters = {}): KnowledgePage<KnowledgeThread> {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:read");
+  listThreads(projectId: string, _reader: AuthenticatedPrincipal, options: KnowledgePageOptions & KnowledgeFilters = {}): KnowledgePage<KnowledgeThread> {
     const { limit, offset } = page(options);
     return this.store.listThreads(projectId, limit, offset, options);
   }
 
-  thread(projectId: string, threadId: string, actor: AuthenticatedPrincipal): KnowledgeThread {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:read");
+  thread(projectId: string, threadId: string, _reader: AuthenticatedPrincipal): KnowledgeThread {
     const thread = this.store.getThread(projectId, threadId);
     if (!thread) throw new KnowledgeError("not_found", "Nie znaleziono wątku.");
     return thread;
   }
 
-  listReplies(projectId: string, threadId: string, actor: AuthenticatedPrincipal, options: KnowledgePageOptions & { targetReplyId?: string } = {}) {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:read");
+  listReplies(projectId: string, threadId: string, _reader: AuthenticatedPrincipal, options: KnowledgePageOptions & { targetReplyId?: string } = {}) {
     if (!this.store.getThread(projectId, threadId)) throw new KnowledgeError("not_found", "Nie znaleziono wątku.");
     const { limit, offset } = page(options);
     return this.store.listReplies(projectId, threadId, limit, offset, options.targetReplyId);
   }
 
-  listTasks(projectId: string, actor: AuthenticatedPrincipal, options: KnowledgePageOptions & KnowledgeFilters = {}): KnowledgeTaskPage<KnowledgeTask> {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:read");
+  listTasks(projectId: string, _reader: AuthenticatedPrincipal, options: KnowledgePageOptions & KnowledgeFilters = {}): KnowledgeTaskPage<KnowledgeTask> {
     const { limit, offset } = page(options);
     return this.store.listTasks(projectId, limit, offset, options);
   }
 
-  task(projectId: string, taskId: string, actor: AuthenticatedPrincipal): KnowledgeTask {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:read");
+  task(projectId: string, taskId: string, _reader: AuthenticatedPrincipal): KnowledgeTask {
     const task = this.store.getTask(projectId, taskId);
     if (!task) throw new KnowledgeError("not_found", "Nie znaleziono zadania.");
     return task;
   }
 
-  relations(projectId: string, recordKind: KnowledgeRecordKind, recordId: string, actor: AuthenticatedPrincipal, options: KnowledgePageOptions = {}): KnowledgePage<KnowledgeRelationView> {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:read");
+  relations(projectId: string, recordKind: KnowledgeRecordKind, recordId: string, _reader: AuthenticatedPrincipal, options: KnowledgePageOptions = {}): KnowledgePage<KnowledgeRelationView> {
     const { limit, offset } = page(options);
     const relations = this.store.listRelations(projectId, recordKind, recordId, limit, offset);
     const endpoints = relations.items.map(relation => relation.sourceKind === recordKind && relation.sourceId === recordId
@@ -180,14 +167,12 @@ export class LegacyKnowledgeContentService {
     return { ...relations, items: relations.items.map((relation, index) => ({ ...relation, destination: destinations[index] ?? null })) };
   }
 
-  history(projectId: string, recordKind: KnowledgeHistoryEntry["recordKind"], recordId: string, actor: AuthenticatedPrincipal, options: KnowledgeHistoryOptions = {}): KnowledgePage<KnowledgeHistoryEntry> {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:read");
+  history(projectId: string, recordKind: KnowledgeHistoryEntry["recordKind"], recordId: string, _reader: AuthenticatedPrincipal, options: KnowledgeHistoryOptions = {}): KnowledgePage<KnowledgeHistoryEntry> {
     const { limit, offset } = page(options);
     return this.store.listHistory(projectId, recordKind, recordId, limit, offset, options.includeComparison === true);
   }
 
   createThread(projectId: string, input: { title: string; body: string }, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal): KnowledgeMutationResult<KnowledgeThread> {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:write", { allowArchived: true });
     const title = text(input.title, "Tytuł", 200);
     const body = text(input.body, "Treść", 65_536);
     const context = this.context("thread.create", projectId, { title, body }, options, actor);
@@ -200,7 +185,6 @@ export class LegacyKnowledgeContentService {
   }
 
   createReply(projectId: string, threadId: string, input: { body: string }, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal): KnowledgeMutationResult<KnowledgeReply> {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:write", { allowArchived: true });
     const body = text(input.body, "Treść", 65_536);
     const context = this.context("reply.create", projectId, { threadId, body }, options, actor);
     const replay = this.store.findIdempotentResult<KnowledgeReply>("reply.create", context);
@@ -213,7 +197,6 @@ export class LegacyKnowledgeContentService {
   }
 
   createTaskFromThread(projectId: string, threadId: string, input: { title: string; description: string; priority?: KnowledgeTaskPriority }, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal): KnowledgeMutationResult<{ task: KnowledgeTask; relation: KnowledgeRelation }> {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:write", { allowArchived: true });
     const title = text(input.title, "Tytuł", 200);
     const description = text(input.description, "Opis", 65_536);
     const priority = input.priority ?? "later";
@@ -230,7 +213,6 @@ export class LegacyKnowledgeContentService {
   }
 
   updateTask(projectId: string, taskId: string, input: { title: string; description: string; status: KnowledgeTaskStatus; priority: KnowledgeTaskPriority; expectedRevision: number }, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal): KnowledgeMutationResult<KnowledgeTask> {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:write", { allowArchived: true });
     if (!Number.isInteger(input.expectedRevision) || input.expectedRevision < 1) throw new KnowledgeError("invalid_request", "Oczekiwana rewizja musi być dodatnia.");
     const title = text(input.title, "Tytuł", 200);
     const description = text(input.description, "Opis", 65_536);

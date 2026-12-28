@@ -41,7 +41,7 @@ function scope(filter: TestHistoryFilter): string {
 }
 interface Cursor { version: 1; scope: string; before: TestHistoryPosition; ceiling: TestHistoryPosition }
 
-/** Runtime transports admit only installation/runtime authority, just as for testRun.
+/** The operation runner has decided that the caller may read the project's runs.
  * This service validates project-scoped lookups before touching any run identity.
  */
 export class VerificationHistoryService {

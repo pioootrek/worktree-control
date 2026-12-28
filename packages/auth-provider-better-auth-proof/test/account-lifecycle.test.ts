@@ -143,7 +143,7 @@ async function accountsFixture(seed: "none" | "former-owner") {
       retention.fingerprintKey.fill(0);
       operations = built;
       const http = createControllerServer({
-        webRoot: root, host: "127.0.0.1", port: 0, accessToken: "synthetic", authentication, admission: owned.admission,
+        webRoot: root, authentication,
         operations: built, publicOrigin: ORIGIN, browserAuthentication,
         operationsCookieBoundary: { origin: ORIGIN, cookieBytes: CONTROLLER_AUTHENTICATION_POLICY.limits.cookieBytes } });
       undo.push(() => http.close());

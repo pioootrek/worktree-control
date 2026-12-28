@@ -13,11 +13,12 @@ import { createControllerBackup, restoreControllerBackup } from "@/server/contro
 import { syntheticRuntimeAuthority } from "@/server/scoped-runtime-authority-fixture";
 import { legacySourceEvidence } from "@/server/test-source-attribution";
 import type { TestRun } from "@/shared/contracts";
-import { RuntimeAccessQueries } from "./runtime-access-queries";
+import { RuntimeAccessQueries } from "./fixtures/runtime-access-queries";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
 import { testRunRequesterChecksum, testRunRequesterMigration } from "./test-run-requester-migration";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -27,7 +28,7 @@ function base() {
   const path = join(root, "state.sqlite3");
   const store = new SqliteStateStore(path);
   const agent = { id: seedLegacyAgent(ownedFixtureDatabase(store), LEGACY_INSTALLATION_ACTOR.principalId) };
-  const project = store.addProject({ name: "Kept", repositoryPath: "/code/kept", port: 3700, executable: "pnpm", args: [] });
+  const project = addRegistration(store, { name: "Kept", repositoryPath: "/code/kept", port: 3700, executable: "pnpm", args: [] });
   const run: TestRun = { id: "run", projectId: project.id, worktreePath: "/code/kept", worktreeHead: "a", worktreeBranch: "main", worktreeDirty: false,
     presetId: "node:test", presetName: "test", adapter: "node", actor: "agent:mcp:original", phase: "passed", queuePosition: null,
     executable: "pnpm", args: ["test"], cwd: "/code/kept", queuedAt: new Date().toISOString(), startedAt: null, finishedAt: null,

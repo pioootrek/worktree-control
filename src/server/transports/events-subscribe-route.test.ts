@@ -12,6 +12,7 @@ import { AuthenticationService } from "../modules/authentication";
 import { hash, iso, NOW, token } from "../modules/operations/adapters/credential-verifier-fixture";
 import { knowledgeFixture, type GrantRows, type Mode } from "../modules/operations/knowledge-writes-fixture";
 import { createOperationsHttp, OPERATIONS_HTTP_LIMITS } from "./operations-http";
+import { storedCredentials } from "../../../tests/support/stored-state";
 
 /**
  * `POST /api/operations/events.subscribe` (D3-8b) as a caller sees it: the
@@ -65,7 +66,7 @@ async function world(mode: Mode, limits: ConstructorParameters<typeof EventHub>[
   const mint = vi.fn(built.mint);
   const runtime = { ...built, mint };
   const controller = createControllerServer({
-    webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "synthetic-pairing", admission: f.store.admission, operations: runtime,
+    webRoot: f.root, operations: runtime,
     operationsCookieBoundary: { origin: ORIGIN, cookieBytes: 8_192 },
   });
   await new Promise<void>(resolve => { controller.server.listen(0, "127.0.0.1", resolve); });
@@ -144,7 +145,7 @@ describe("events.subscribe: callers", () => {
 
 describe("events.subscribe: access is decided again for every frame", () => {
   it.each<[string, Mode, keyof World["credentials"], (w: World) => Promise<unknown>]>([
-    ["a revoked agent token", "better-auth", "agent", w => w.f.admitted(() => w.f.store.revokeCredential(w.f.agents.get("agent")!.slice(4, 40), iso(NOW), "fixture"))],
+    ["a revoked agent token", "better-auth", "agent", w => w.f.admitted(() => storedCredentials(w.f.store).revokeCredential(w.f.agents.get("agent")!.slice(4, 40), iso(NOW), "fixture"))],
     ["a rotated installation token", "token", "installation", w => w.f.admitted(() => new AuthenticationService(w.f.store).rotateToken("fixture"))],
     ["an ended cookie session", "better-auth", "cookie", async w => w.f.provider.store.sessions.delete(w.session.sessionId)],
     ["the agent's removed grant", "better-auth", "agent", w => w.f.revoke("agent")],
@@ -167,7 +168,7 @@ describe("events.subscribe: access is decided again for every frame", () => {
     const secret = token("wts"), id = secret.slice(4, 40), expiresAt = NOW + 60_000;
     await w.f.admitted(() => {
       w.f.store.savePrincipal({ id: "expiring", kind: "agent", status: "active" }, "fixture");
-      w.f.store.saveCredential({ id, principalId: "expiring", kind: "agent_token", label: "fixture", tokenPrefix: `wts_${id}`, verifierHash: hash(secret),
+      storedCredentials(w.f.store).saveCredential({ id, principalId: "expiring", kind: "agent_token", label: "fixture", tokenPrefix: `wts_${id}`, verifierHash: hash(secret),
         status: "active", expiresAt: iso(expiresAt), createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
     });
     await w.f.grant("expiring", "reader", "project-a");

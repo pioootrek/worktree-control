@@ -10,7 +10,7 @@ import { basename, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
-import { productionInstallEnvironment, installProductionPrefix, installedSqlite, proveRemovedMcpAddress, verifyInstalledDriver } from "./package-install.mjs";
+import { productionInstallEnvironment, installProductionPrefix, installedSqlite, proveRemovedMcpAddress, UNKNOWN_API_PATH, verifyInstalledDriver } from "./package-install.mjs";
 
 const exec = promisify(execFile);
 const STEP_TIMEOUT = 45_000;
@@ -599,7 +599,7 @@ async function main() {
       ["POST", `/api/projects/${project.id}/metadata/refresh`, {}]]) {
       const retired = await fetch(`http://127.0.0.1:${dashboardPort}${path}`, { method, headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(10_000) });
-      check(retired.status === 404 && JSON.stringify(await retired.json()) === JSON.stringify({ code: "not_found" }), `Retired route ${method} ${path} is not a terminal 404.`);
+      check(retired.status === 404 && JSON.stringify(await retired.json()) === JSON.stringify(UNKNOWN_API_PATH), `Retired route ${method} ${path} is not a terminal 404.`);
     }
     const afterRetired = await projectsList();
     check(afterRetired.items.length === 1 && afterRetired.items[0].projectId === parent.id && afterRetired.items[0].status === "active"

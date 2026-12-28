@@ -42,21 +42,21 @@ export function trustFixturePeer(server: Server, peer: string): void {
   });
 }
 export async function browserFixture(faults: ProofFaultInjection = {}, options = {}, maxInFlight = 8, factors?: ProviderFactorOptions, transport: typeof TRANSPORT_LIMITS = TRANSPORT_LIMITS, unreleasedSessions?: number, sessionPolicy?: typeof SESSION_POLICY) {
-  const f = await strictProof(faults, options, undefined, factors, unreleasedSessions, sessionPolicy);
+  const f = await strictProof(faults, options, factors, unreleasedSessions, sessionPolicy);
   const { subject } = await f.runtime.provisionLocal({ principalId: f.human.principalId, email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD, actor: "test" });
-  // Open is the stored boot mode of the legacy routers and `/api/auth/status`. No production selector, env switch
+  // Open is the stored boot mode `/api/auth/status` names. No production selector, env switch
   // or alternate product mode exists; the isolated operations runtime below carries its own better-auth snapshot.
   await f.run(() => new AuthenticationService(f.store).setMode("open", "local-cli"));
   const authentication = await f.run(() => new AuthenticationService(f.store));
   let maintenance = false;
   const peer = `198.18.0.${peerSequence++}`;
-  const { identity, browserAuthentication: adapter } = composeIsolatedBrowser({
+  const { browserAuthentication: adapter } = composeIsolatedBrowser({
     store: f.store, authentication, origin: ORIGIN, runtime: f.runtime, maxInFlight,
     // A Unix peer has no IP. Explicitly trusted ONLY for temporary isolated fixture transport.
     trustedFixturePeer: peer, maintenance: () => maintenance, limits: transport });
   const { operations, changes } = await isolatedOperations({ store: f.store, runtime: f.runtime, maintenance: () => maintenance, listening: () => http.server.listening });
-  const httpOptions = { identity, authentication, admission: f.store.admission, browserAuthentication: adapter,
-    webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture",
+  const httpOptions = { authentication, browserAuthentication: adapter,
+    webRoot: f.root,
     operations, publicOrigin: ORIGIN, operationsCookieBoundary: { origin: ORIGIN, cookieBytes: transport.cookieBytes } };
   const http = createControllerServer(httpOptions);
   // The same explicit peer for the operations cookie route on this Unix listener (see `trustFixturePeer`).
@@ -68,7 +68,7 @@ export async function browserFixture(faults: ProofFaultInjection = {}, options =
   const grant = () => f.run(() => seedProjectRole(f.store, f.human.principalId, project.id, "maintainer"));
   const revokeGrant = () => f.run(() => seedProjectRole(f.store, f.human.principalId, project.id, "maintainer", false));
   const client = () => new BrowserClient(socketPath);
-  return { ...f, storage: f.store.authenticationProviderStorage(), subject, httpOptions, peer, authentication, identity, adapter, operations, changes, http, project, grant, revokeGrant, client,
+  return { ...f, storage: f.store.authenticationProviderStorage(), subject, httpOptions, peer, authentication, adapter, operations, changes, http, project, grant, revokeGrant, client,
     setMaintenance: () => { maintenance = true; },
     close: async () => { await http.close(); await closeStrictProof(f); } };
 }

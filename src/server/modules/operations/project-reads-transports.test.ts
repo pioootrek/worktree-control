@@ -22,6 +22,7 @@ import { createOperationsMcp } from "@/server/transports/operations-mcp";
 import { createOperationsHttp } from "@/server/transports/operations-http";
 import { hash, iso, NOW, token } from "./adapters/credential-verifier-fixture";
 import { MAX_PROJECT_REGISTRATIONS } from "./project-reads";
+import { addRegistration, storedCredentials } from "../../../../tests/support/stored-state";
 
 /**
  * D2a transport parity: the three project reads through the production
@@ -53,14 +54,14 @@ async function fixture(mode: "open" | "token" | "better-auth" | "legacy",
     const policy = store.getAuthenticationPolicy();
     store.saveAuthenticationPolicy({ ...policy, mode, token: { id: installation.slice(4, 40), prefix: installation.slice(0, 40), verifierHash: hash(installation), createdAt: iso(NOW) } }, "fixture", "fixture");
     store.savePrincipal({ id: "agent", kind: "agent", status: "active" }, "fixture");
-    store.saveCredential({ id: agent.slice(4, 40), principalId: "agent", kind: "agent_token", label: "fixture", tokenPrefix: agent.slice(0, 40), verifierHash: hash(agent), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
+    storedCredentials(store).saveCredential({ id: agent.slice(4, 40), principalId: "agent", kind: "agent_token", label: "fixture", tokenPrefix: agent.slice(0, 40), verifierHash: hash(agent), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
     for (const id of ["project-a", "project-b"]) store.saveKnowledgeProject({ id, name: id, status: "active", revision: 1, createdAt: iso(NOW), updatedAt: iso(NOW) }, "fixture");
     for (let index = 0; index < (setup.extraProjects ?? 0); index++) {
       const id = `extra-${String(index).padStart(4, "0")}`;
       store.saveKnowledgeProject({ id, name: id, status: "active", revision: 1, createdAt: iso(NOW), updatedAt: iso(NOW) }, "fixture");
     }
     const register = (name: string, parent: string | null) => {
-      const id = store.addProject({ name, repositoryPath: setup.repository?.(name) ?? `/repo/${name}`, port: 7300 + ports++, executable: "node", args: ["server.js"] }).id;
+      const id = addRegistration(store, { name, repositoryPath: setup.repository?.(name) ?? `/repo/${name}`, port: 7300 + ports++, executable: "node", args: ["server.js"] }).id;
       db.prepare("UPDATE project_mapping_clock SET value=value+1 WHERE singleton=1").run();
       db.prepare("UPDATE projects SET parent_project_id=?,mapping_version=(SELECT value FROM project_mapping_clock WHERE singleton=1) WHERE id=?").run(parent, id);
       return id;

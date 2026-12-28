@@ -398,50 +398,16 @@ acceptance gates.
 
 The production authentication bootstrap owns one lazy provider composition.
 Protected administration and the internal browser preparation method share its
-runtime, configuration pin, current-session authority and IdentityService.
+runtime, configuration pin and current-session check.
 Ordinary-restart issuance recovery runs once on the existing store before load;
 P3b refuses unacknowledged restore before opening the store; its protected quarantine receipt permits subsequent recovery without erasing provenance. One disposal joins
 accepted administration/preparation and drains the provider before SQLite closes.
 A5 validates account readiness before mode selection and public browser mounting. See
 [shared provider composition](authentication-reference.md#shared-controller-provider-composition-p1)
-for explicit engineering limits. P2a adds an explicit runtime reader aggregate
-(schema 45), protected local administration and current-provider-session reads
-through the existing scoped projections and controller facade. Discovery yields
-the same connection admission and rechecks before result delivery. Humans have
-no agent lease ownership. P2b1 adds explicit operator action subsets and actual
-provider-session human leases through shared runtime operations and a closed
-mutate route. Schema 46 retains reservations on the sole connection, adds a
-permanent bound marker, finite-deadline/evidence sidecar and bounded durable
-intent ledger. The existing lifecycle locks, capacity and process verifier are
-reused; pending/interrupted intent never reruns automatically. Exact original
-membership/session authority fences mutation and delivery, including replays.
-See [human runtime leases](authentication-reference.md#human-runtime-operators-and-leases-p2b1).
-P2b2 adds human tests-only discovery/enqueue/own-run status/wait/cancel on the
-existing finite queue and shared status budgets. Schema 47 keeps a durable
-provider-bound run marker and separate immutable requester attribution. A
-provider-owned native-row reference revalidates original current session and
-membership without constructing an agent or trusting persistence as authority.
-Missing attribution fails closed. Original no-claim/exact-claim fences govern
-dispatch and replay; all human own-run access retains its original session and
-membership revision, including completed history. P2c supplies explicit literal
-profile selection and timeout-only configuration below. A5 mounts the converted public workflows and denies the remaining unsupported operations.
-
-### Human configuration operations
-
-`HumanConfigurationService` accepts only actual provider-session actors and uses
-IdentityService, the existing ProjectLifecycle lock/admission and discovered
-worktrees/presets. ControlService and the closed internal authentication HTTP
-adapter call that shared application. Profile selection and timeout-only overrides
-are independent explicit human permissions, with no implied runtime or ENV rights.
-
-Schema 48 extends the existing bounded human runtime intent ledger with a typed
-configuration context and marker. Original session/evidence/membership and
-no-claim or exact pinned-lease context fence both writes and receipt replay.
-SqliteStateStore shares the agent configuration mutation/revision/audit fragment;
-the human transaction also completes the durable receipt on the sole connection.
-No new lifecycle, queue, lock map, capacity counter or provider connection is added.
-Selection never controls processes; queued timeout snapshots remain unchanged.
-See [the bounded contract](authentication-reference.md#human-literal-profiles-and-preset-timeouts-p2c).
+for explicit engineering limits. The human runtime memberships, leases,
+intents and test requesters of schemas 45 to 48 are rows of earlier releases.
+No request writes them, and no decision grants anything from them: every
+surface asks the operation runner, which decides on project roles.
 
 ## Resource policy
 
@@ -997,14 +963,14 @@ markers and content IDs remain unchanged. Provider mappings/session projections
 allow only active owner/human kinds; opaque actors freeze and compare exact kind
 and mapping link time. Provider contract/storage/native tables are unchanged.
 
-Protected human lifecycle and Knowledge membership operations share
-`ProviderAdminApplication` and `HumanAccountService` across private IPC/offline
-CLI. They do not import the provider. A human membership uses the A1 binding's
-revision as aggregate CAS for grant, binding and audit in one immediate
-transaction. Legacy grant/role mutators refuse these targets. Ordinary humans
-need both active rows and explicit read/write grants; roles only restrict them.
-No installation/runtime role table or cookie administration authority is added.
-See [ordinary human accounts](authentication.md#ordinary-humans-and-knowledge-memberships-a3-i24).
+The `0.2.0` release candidate stored Knowledge memberships of ordinary humans as
+a grant and a role binding. Those rows remain, and no request decides access
+from them. The
+[account](authentication.md#manage-accounts-integration-branch) and
+[role](authentication.md#manage-roles-integration-branch) operations manage
+people now, and access to a project comes from their roles.
+See [ordinary human accounts](authentication.md#ordinary-humans-and-knowledge-memberships-a3-i24)
+for the commands of the release candidate.
 
 ## Database admission
 
@@ -1079,13 +1045,14 @@ restart are mocked. The answer of `backup.restore` acknowledges acceptance, not
 a completed restore.
 
 The implemented provider-to-core handoff authenticates outside admission and
-issues an exact runtime-owned frozen actor. `IdentityService` uses that runtime
-as a synchronous current-session authority inside each admitted Knowledge phase.
-Current session/mapping/principal state and original expiry are checked before
-ordinary grants/role ceilings and replay. Safe identity metadata has no A2
-credential. No provider reentry or notification-only cache authorizes work.
-Owner/runtime/vault privileges remain denied. See the
-[implemented API](authentication-reference.md#provider-authorization-handoff).
+issues an exact runtime-owned frozen actor. Before the browser routes serve a
+session they ask that runtime, inside an admitted phase, whether the actor is
+still current (`isCurrentProviderSession`): the stored session, mapping and
+principal and the original expiry. No provider reentry or notification-only
+cache answers that question, and a current actor holds no permission by itself.
+Operations do not use this actor. Their runner verifies the cookie's session on
+its own and decides on the account's roles. See the
+[handoff](authentication-reference.md#provider-authorization-handoff).
 Production browser loading/account mode and broader callback coverage remain
 separate acceptance gates. The bounded isolated browser API already exists. The [proof coverage table](../packages/auth-provider-better-auth-proof/README.md#live-admission-coverage)
 records what the strict integration tests exercise and what remains open.
@@ -2118,21 +2085,10 @@ principal cannot revive a context bound to the old one. Shared operations
 leave `last_used_at` untouched. Historical principal and credential rows
 remain available for attribution.
 
-Account credentials remain bound to `better-auth` on the older transports
-too. In token mode the agent check hashes the token in a SHA-256 input
-domain of its own, so an account token is refused there. The verifier selects
-one domain from the active mode and credential kind. It never tries the other
-domain after a failed comparison. No production path stores a verifier of the
-token-mode domain, because the sandbox creates no agent. Changing the
-configured next-start mode does not change authentication in a running
-controller.
-
-When checking a queued action in token mode, a credential ID alone
-cannot establish that the agent authenticated in that domain.
-The identity service checks the stored verifier against a bounded
-in-memory record of successful authentications. After a restart
-or eviction, the agent must present the token again. Each check still
-requires an active principal and a current credential.
+An account token is accepted in `better-auth` alone. In token mode every
+operation refuses it as `credential_not_accepted_here`, before it reads the
+credential. Changing the configured next-start mode does not change
+authentication in a running controller.
 
 ### Explicit offline upgrade (integration branch only)
 
@@ -2604,8 +2560,8 @@ names the subject.
 
 A new project's name is derived from its subject's name during the proposal,
 for display only; it decides nothing. The rule is the application's own, the
-stricter of `IdentityService.createKnowledgeProject` (trimmed, 1 to 120) and
-the export/import snapshot schema (1 to 120), both counting JavaScript string
+stricter of the name rule of project creation (trimmed, 1 to 120) and the
+export/import snapshot schema (1 to 120), both counting JavaScript string
 length (UTF-16 code units):
 
 1. Trim with `String.prototype.trim`, as the application does.

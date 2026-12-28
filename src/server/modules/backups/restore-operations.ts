@@ -11,7 +11,6 @@ import { acknowledgeVerifiedControllerRestoreRequest, executeControllerRestoreRe
 import { FINISHED_RESTORE_HANDOFF_STATES, getOwnedRestoreStatus, restoreHandoffSchema, type ControllerBackupManifest, type RestoreActor, type RestoreHandoff } from "@/server/infrastructure/sqlite";
 import { privateDirectory } from "@/server/private-storage";
 import type { AuthenticationMode, AuthenticationPolicy, AuthenticationStore } from "@/server/modules/authentication";
-import type { IdentityStore } from "@/server/modules/identity";
 import { BackupCatalog } from "./catalog";
 
 // The handoff schema is shared with the security fence's read-only observation, so both accept the same records.
@@ -97,7 +96,7 @@ function endHandoff(database: string, record: RestoreHandoff, state: "failed" | 
   finishControllerRestoreRequest(database, record.actor, record.operationId, state);
 }
 /** Replay after crash is safe; completion comes after all credential invalidation. */
-export function finishBackupHandoff(database: string, record: RestoreHandoff, store: AuthenticationStore & Pick<IdentityStore, "listPrincipals" | "listPrincipalCredentials" | "revokeCredential">): void {
+export function finishBackupHandoff(database: string, record: RestoreHandoff, store: AuthenticationStore): void {
   const fence=securityRecoveryBoundary(database);
   if(!fence || fence.restore!==record.operationId) throw new SecurityFenceError("security_fence_recovery_required");
   // Reading the policy also checks this store's exact checkpoint. The captured

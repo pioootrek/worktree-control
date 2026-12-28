@@ -42,6 +42,7 @@ import {
 } from "./test-run-fixture";
 import type { RuntimeResourceMetrics, ServerCapacityStatus } from "../../src/shared/contracts";
 import type { GodotWebConfig } from "../../src/shared/contracts/godot-web";
+import { UNKNOWN_API_PATH } from "../../src/shared/contracts/unknown-api-path";
 
 /**
  * Static-export fixture for the closed account mode. It stubs the closed
@@ -1539,7 +1540,7 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
         case "/api/knowledge":
           // Retired in D3-3b with no alias: the listener refuses the path before any authentication or dispatch.
           fixture.errors.push(`Retired Knowledge route used for ${String(body?.operation)}`);
-          return route.fulfill({ status: 404, json: { code: "not_found" } });
+          return route.fulfill({ status: 404, json: UNKNOWN_API_PATH });
         default: {
           if (operation !== null && isCoordinationOperation(operation)) {
             // The cookie alone authenticates a lifecycle call, exactly as for a project read.

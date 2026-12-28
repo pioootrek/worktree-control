@@ -3167,7 +3167,9 @@ retired. Use the [project operations](#manage-projects-and-registrations-integra
 to manage projects and registrations. The usual request and credential
 checks run first. A provider cookie on the retired route gets
 `401 invalid_credential` from the browser adapter. Requests that reach
-the API router get 404. Neither response runs a Knowledge operation.
+the API router get 404, the one answer to every caller for a path under
+`/api/` that does not exist. Neither response runs a Knowledge operation or
+tells whether a credential is valid.
 The table below describes the release candidate unless marked otherwise.
 
 | Entry point in active RBAC | Application enforcement |
@@ -3178,7 +3180,7 @@ The table below describes the release candidate unless marked otherwise.
 | Cookie `/api/runtime/mutate` | `HumanRuntimeService` requires the original current session, membership revision and exact human lease for each effect/receipt |
 | Cookie `/api/runtime/tests` (release candidate only) | The integration branch uses [test run operations](#run-tests-integration-branch). `HumanVerificationService` requires independent `tests:run`, original attribution and dispatch/delivery rechecks |
 | Cookie `/api/runtime/configuration` | `HumanConfigurationService` requires explicit profile/timeout permission, original authority and atomic revision checks |
-| Agent HTTP Knowledge and online Knowledge CLI | Individual agent credential, current principal and resource grants in `IdentityService` and `KnowledgeService` |
+| Agent HTTP Knowledge and online Knowledge CLI (release candidate only) | `IdentityService` and `KnowledgeService` check the individual agent credential, current principal and resource grants. The integration branch uses the Knowledge operations with project roles |
 | Agent MCP tools/resources | Per-request bearer resolution, session binding and shared Knowledge/runtime/configuration/verification policy; retained results reauthorize |
 | Agent remote verification (release candidate only) | Existing submitter/project and worker/project/preset checks remain independent. The integration branch uses the [remote verification operations](authorization-contract.md#remote-verification-and-the-worker-protocol-d3-12) with project roles |
 | Agent DEV vault (release candidate only) | Existing explicit vault grants and separate Ed25519 owner proof remain required. The integration branch uses the [Vault operations](dev-environment-vault.md#use-the-vault) with the `secrets` role |

@@ -15,6 +15,7 @@ import { changeRole, createHumanAccount, disableAccount, tokenModeInstallation }
 import { readRecord, writeRecord } from "./records";
 import type { ScheduleOwner } from "./user-export-artifact";
 import { z } from "zod";
+import { addKnowledgeProject } from "../../../../tests/support/stored-state";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { vi.restoreAllMocks(); syncBuiltinESMExports(); for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -25,11 +26,11 @@ const INSTALLATION: ScheduleOwner = { kind: "installation" }, OPERATOR: Schedule
 function fixture(userOptions: Record<string, unknown> = {}, serviceOptions: Record<string, unknown> = {}) {
   const root = mkdtempSync(join(tmpdir(), "user-schedules-"));
   const store = new SqliteStateStore(join(root, "state.sqlite3"));
-  const { identity, actor: installation } = tokenModeInstallation(store);
-  const project = identity.createKnowledgeProject({ name: "Allowed discussions" }, installation);
+  const { actor: installation } = tokenModeInstallation(store);
+  const project = addKnowledgeProject(store, "Allowed discussions", installation);
   const alice: ScheduleOwner = { kind: "account", accountId: createHumanAccount(store, "alice") }, bob: ScheduleOwner = { kind: "account", accountId: createHumanAccount(store, "bob") };
   for (const account of ["alice", "bob"]) changeRole(store, account, project.id, "maintainer");
-  const knowledge = new LegacyKnowledgeContentService(store, identity);
+  const knowledge = new LegacyKnowledgeContentService(store);
   knowledge.createThread(project.id, { title: "Visible topic", body: "Visible content" }, { idempotencyKey: "thread" }, installation);
   let now = Date.now(), maintenance = false, mode = "better-auth";
   const backups = new BackupOperations(backupPolicySchema.parse({ directory: join(root, "service"), ...serviceOptions }), { source: store, databasePath: join(root, "state.sqlite3"), attachmentDirectory: join(root, "attachments"), applicationVersion: "test", estimateBytes: () => store.backupEstimateBytes(), permitted: () => true, maintenance: () => maintenance, clock: () => now });
@@ -41,7 +42,7 @@ function fixture(userOptions: Record<string, unknown> = {}, serviceOptions: Reco
   const path = join(backups.recordDirectory, "user-schedules.json");
   const advance = (ms = 60_000) => { now += ms; };
   return {
-    root, store, identity, installation, project, knowledge, backups, policy, deps, alice, bob, settings, path, advance,
+    root, store, installation, project, knowledge, backups, policy, deps, alice, bob, settings, path, advance,
     get schedules() { return schedules; },
     ledger: () => readRecord(path, z.any())!,
     create: (patch: Partial<UserScheduleSettings> = {}, owner: ScheduleOwner = alice) => schedules.saveSchedule(settings(patch), { owner }, noCommit),
@@ -195,7 +196,7 @@ describe("the stored owner", () => {
     expect(f.update(id, { enabled: false }).version).toBe(3);
   });
   it("needs the owner's right on another project when a switched-off schedule moves there", () => {
-    const f = fixture(), other = f.identity.createKnowledgeProject({ name: "Second" }, f.installation), { id } = f.create();
+    const f = fixture(), other = addKnowledgeProject(f.store, "Second", f.installation), { id } = f.create();
     f.restart({}, { projects: [f.project.id, other.id] });
     expect(() => f.update(id, { enabled: false, projectId: other.id })).toThrow("owner");
     changeRole(f.store, "alice", other.id, "maintainer");
@@ -205,7 +206,7 @@ describe("the stored owner", () => {
 
 describe("runs", () => {
   it("exports only allowlisted discussion fields, excluding raw history, identities, secrets and another project", async () => {
-    const f = fixture(), other = f.identity.createKnowledgeProject({ name: "OTHER TENANT" }, f.installation);
+    const f = fixture(), other = addKnowledgeProject(f.store, "OTHER TENANT", f.installation);
     f.knowledge.createThread(other.id, { title: "OTHER SECRET", body: "OTHER CONTENT" }, { idempotencyKey: "other" }, f.installation);
     f.create();
     const artifact = f.schedules.artifact(await f.run()), serialized = JSON.stringify(artifact);

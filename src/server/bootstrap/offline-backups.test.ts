@@ -12,6 +12,7 @@ import { resolveAppPaths, type AppPaths } from "../paths";
 import { findControllerRestoreRequest, requestControllerRestore } from "../restore-requests";
 import { SqliteStateStore } from "../sqlite-store";
 import { runOfflineBackup, type OfflineBackupRequest } from "./offline-backups";
+import { addRegistration } from "../../../tests/support/stored-state";
 
 vi.mock("node:fs", async original => { const actual = await original<typeof import("node:fs")>(); return { ...actual, statfsSync: vi.fn(actual.statfsSync), renameSync: vi.fn(actual.renameSync) }; });
 const roots: string[] = [];
@@ -25,7 +26,7 @@ function fixture() {
 }
 function addProject(paths: AppPaths, name: string, port: number) {
   const store = new SqliteStateStore(paths.databasePath);
-  try { store.addProject({ name, repositoryPath: join(paths.dataDirectory, name), port, executable: "pnpm", args: ["dev"] }); } finally { store.close(); }
+  try { addRegistration(store, { name, repositoryPath: join(paths.dataDirectory, name), port, executable: "pnpm", args: ["dev"] }); } finally { store.close(); }
 }
 function projects(paths: AppPaths) {
   const store = new SqliteStateStore(paths.databasePath);

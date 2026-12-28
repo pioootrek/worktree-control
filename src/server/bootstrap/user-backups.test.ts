@@ -12,6 +12,7 @@ import { OperationError, type StoredPrincipal } from "@/server/modules/operation
 import type { UserScheduleSettings } from "@/shared/contracts/user-backup-operations";
 import { decodeUserBackupResult } from "@/shared/contracts/user-backup-results";
 import { scheduleOwnerRefusal, userBackupPorts } from "./user-backups";
+import { addKnowledgeProject } from "../../../tests/support/stored-state";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { vi.restoreAllMocks(); vi.doUnmock("@/shared/contracts/operations"); vi.resetModules(); for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -23,11 +24,11 @@ function openStore() {
   const root = mkdtempSync(join(tmpdir(), "user-backups-"));
   const store = new SqliteStateStore(join(root, "state.sqlite3"));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }), () => store.close());
-  const { identity, actor } = tokenModeInstallation(store), knowledge = new LegacyKnowledgeContentService(store, identity);
-  const project = identity.createKnowledgeProject({ name: "Fixture project" }, actor);
+  const { actor } = tokenModeInstallation(store), knowledge = new LegacyKnowledgeContentService(store);
+  const project = addKnowledgeProject(store, "Fixture project", actor);
   createHumanAccount(store, "alice"); changeRole(store, "alice", project.id, "maintainer");
   return {
-    root, store, identity, project, knowledge, actor,
+    root, store, project, knowledge, actor,
     archive: () => knowledge.archiveProject(project.id, store.getKnowledgeProject(project.id)!.revision, { idempotencyKey: "archive" }, actor),
   };
 }
@@ -44,7 +45,7 @@ describe("the owner of a schedule", () => {
 
   it("holds nothing on another project, with a smaller role or without an active account", () => {
     const f = openStore(), refusal = scheduleOwnerRefusal(f.store, () => "better-auth");
-    const other = f.identity.createKnowledgeProject({ name: "Other project" }, f.actor);
+    const other = addKnowledgeProject(f.store, "Other project", f.actor);
     expect(refusal(account("alice"), other.id)).toBe("permission_lost");
     createHumanAccount(f.store, "bob");
     for (const role of ["reader", "operator"] as const) { changeRole(f.store, "bob", f.project.id, role); expect(refusal(account("bob"), f.project.id)).toBe("permission_lost"); }

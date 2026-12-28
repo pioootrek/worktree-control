@@ -9,9 +9,9 @@ status: "active"
 
 The controller still has one process and one database owner. `ControlService`
 is the compatibility facade for runtime operations. Bootstrap in
-`src/cli/index.ts` constructs identity, authentication and knowledge services;
-the facade and extracted transport handlers share those services. Runtime
-modules still share the facade's lifecycle dependencies.
+`src/cli/index.ts` constructs the authentication service, the facade and the
+operation runner. For every operation the runner alone decides who the caller is
+and what the caller may do. Runtime modules still share the facade's lifecycle dependencies.
 
 ## Where to change a workflow
 

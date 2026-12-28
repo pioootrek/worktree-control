@@ -8,6 +8,7 @@ import { AuthenticationRequestBudget } from "./authentication-request-budget";
 import { buildOperationsRuntime, type OperationsRuntimeOptions } from "./operations-runtime";
 import { SqliteStateStore } from "../infrastructure/sqlite/sqlite-state-store";
 import { resolveAppPaths } from "../paths";
+import { storedCredentials } from "../../../tests/support/stored-state";
 
 /**
  * Local credential utilities. Bootstrap is no approved importer of the
@@ -57,7 +58,7 @@ async function fixture(mode: "token" | "better-auth" = "token",
     store.saveAuthenticationPolicy({ ...policy, mode,
       token: { id: installationSecret.slice(4, 40), prefix: installationSecret.slice(0, 40), verifierHash: hash(installationSecret), createdAt: iso(NOW) } }, "fixture", "fixture");
     store.savePrincipal({ id: "agent", kind: "agent", status: "active" }, "fixture");
-    store.saveCredential(credential, "fixture");
+    storedCredentials(store).saveCredential(credential, "fixture");
   });
   const built = buildOperationsRuntime({ store, activeMode: mode, now: () => NOW, logs: { controller: vi.fn() }, listeners,
     eligibility: { controllerEligible: () => true, providerSessionEligible: () => false }, provider: null,
@@ -65,7 +66,7 @@ async function fixture(mode: "token" | "better-auth" = "token",
     requestBudget: new AuthenticationRequestBudget(16, 4) });
   if (!built.supported) throw new Error("expected a supported mode");
   // Revoked through the store's own revocation, which must find the credential active.
-  const revoke = async () => { expect(await store.admission.run(() => store.revokeCredential(credentialId, iso(NOW), "fixture")), "revocation").toBe(true); };
+  const revoke = async () => { expect(await store.admission.run(() => storedCredentials(store).revokeCredential(credentialId, iso(NOW), "fixture")), "revocation").toBe(true); };
   return { store, runtime: built, installationSecret, agentSecret, revoke };
 }
 

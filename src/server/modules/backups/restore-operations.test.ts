@@ -12,13 +12,13 @@ import { getOwnedRestoreStatus, SecurityFenceError } from "@/server/infrastructu
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { findControllerRestoreRequest, requestControllerRestore } from "@/server/restore-requests";
 import { AuthenticationService } from "@/server/modules/authentication";
-import { IdentityService } from "@/server/modules/identity";
 import { BackupOperations } from "./backup-operations";
 import { ownerKey, type BackupOwner } from "./backup-owner";
 import { backupPolicySchema } from "./policy";
 import { RESTORE_ANSWER_MS, RestoreOperations, recoverBackupHandoff, finishBackupHandoff, assertBackupHandoffCompleted, assertNoUnfinishedBackupHandoff } from "./restore-operations";
 import { writeRecord } from "./records";
 import { changeAdmin, createAdminAccount, disableAccount, scopedAgent } from "./fixtures/backup-accounts";
+import { addRegistration, holdsInstallationToken, installationActor, storedCredentials } from "../../../../tests/support/stored-state";
 
 vi.mock("node:fs", async original => ({ ...await original<typeof import("node:fs")>() }));
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -32,12 +32,11 @@ async function fixture(options: { mode?: string; restartFailure?: string; admiss
   const root = mkdtempSync(join(tmpdir(), ".s4a-restore-")), database = join(root, "state.sqlite3"), attachments = join(root, "attachments");
   const store = new SqliteStateStore(database), authentication = new AuthenticationService(store);
   const oldToken = authentication.generateToken("fixture").token;
-  const identity = new IdentityService(store, undefined, undefined, undefined, authentication);
   // A live agent account and its token, issued by the installation actor before the copy (owner sessions are retired,
   // D3-1a): the restore must not let a credential captured in the copy authenticate again.
-  const agent = scopedAgent(store, identity, authentication.authenticateInstallation(oldToken)!, { label: "captured in the copy" });
+  const agent = scopedAgent(store, installationActor(store), { label: "captured in the copy" });
   createAdminAccount(store, "alice"); createAdminAccount(store, "bob");
-  store.addProject({ name: "Before", repositoryPath: root, port: 4400, executable: "node", args: [] });
+  addRegistration(store, { name: "Before", repositoryPath: root, port: 4400, executable: "node", args: [] });
   const policy = backupPolicySchema.parse({ directory: join(root, "copies"), uiActions: options.uiActions ?? ["create", "restore"] });
   const state = { mode: options.mode ?? "token", maintenance: false };
   const backups = new BackupOperations(policy, { databasePath: database, attachmentDirectory: attachments, applicationVersion: "fixture", source: store, estimateBytes: () => store.backupEstimateBytes(),
@@ -47,7 +46,7 @@ async function fixture(options: { mode?: string; restartFailure?: string; admiss
   const make = async (key: string) => { const copy = backups.create(OPERATOR, key); await backups.drain(); return copy.backupId; };
   const backupId = await make("copy");
   const newToken = authentication.rotateToken("fixture").token;
-  store.addProject({ name: "After", repositoryPath: join(root, "second"), port: 4401, executable: "node", args: [] });
+  addRegistration(store, { name: "After", repositoryPath: join(root, "second"), port: 4401, executable: "node", args: [] });
   const failure = vi.fn(), refused = vi.fn(), enterMaintenance = vi.fn(() => { state.maintenance = true; }), policyRead = vi.fn(() => store.getAuthenticationPolicy());
   let work: (() => void) | null = null;
   const restart = vi.fn(async (execute: () => void) => { if (options.restartFailure) throw new Error(options.restartFailure); work = execute; });
@@ -340,10 +339,9 @@ describe("the outcome of a restore", () => {
     expect(() => assertBackupHandoffCompleted(f.database)).not.toThrow();
     const restored = new SqliteStateStore(f.database);
     try {
-      const auth = new AuthenticationService(restored), identity = new IdentityService(restored, undefined, undefined, undefined, auth);
-      expect(auth.authenticateInstallation(f.oldToken)).toBeNull(); expect(auth.authenticateInstallation(f.newToken)).toBeNull();
-      expect(() => identity.authenticateBearer(f.agent.token)).toThrow(); expect(restored.getPrincipal(f.agent.id)).toMatchObject({ kind: "agent" });
-      restored.addProject({ name: "Post-restore", repositoryPath: join(f.root, "post"), port: 4402, executable: "node", args: [] });
+      expect(holdsInstallationToken(restored, f.oldToken)).toBe(false); expect(holdsInstallationToken(restored, f.newToken)).toBe(false);
+      expect(storedCredentials(restored).getCredentialForAuthentication(f.agent.actor.credentialId)).toMatchObject({ status: "revoked" }); expect(restored.getPrincipal(f.agent.id)).toMatchObject({ kind: "agent" });
+      addRegistration(restored, { name: "Post-restore", repositoryPath: join(f.root, "post"), port: 4402, executable: "node", args: [] });
     } finally { restored.close(); }
     // A finished restore is never carried out again.
     expect(await f.start()).toEqual({ recovered: null, projects: ["Before", "Post-restore"] });
@@ -377,8 +375,7 @@ describe("the outcome of a restore", () => {
     try {
       const next = new AuthenticationService(restored);
       expect(next.assertStartupPolicy()).toMatchObject({ activeMode: "open", configuredMode: "open", restartRequired: false });
-      expect(next.anonymousInstallation()).not.toBeNull();
-      for (const token of [f.newToken, f.oldToken]) { expect(next.authenticateInstallation(token)).toBeNull(); expect(next.verifyInstallationToken(token)).toBe(false); }
+      for (const token of [f.newToken, f.oldToken]) { expect(holdsInstallationToken(restored, token)).toBe(false); }
     } finally { restored.close(); }
   });
 });

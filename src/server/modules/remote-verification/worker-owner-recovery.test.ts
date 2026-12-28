@@ -13,6 +13,7 @@ import type { EnqueueTestInput } from "@/server/modules/verification";
 import { remoteReportSchema } from "@/shared/contracts/remote-verification";
 import { WorkerRecoveryService, RemoteVerificationWorker, hasUnconfirmedRemoteExecution, type WorkerReceipt } from "./index";
 import { ownerRecoveryAudit } from "./fixtures/owner-recovery-audit";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 const disposals: Array<() => void> = [];
 afterEach(() => { vi.restoreAllMocks(); for (const dispose of disposals.splice(0).reverse()) dispose(); });
@@ -28,7 +29,7 @@ function fixture() {
   writeFileSync(join(human, "keep"), "human"); writeFileSync(join(cache, "keep"), "source-cache");
   let store = new SqliteStateStore(databasePath);
   disposals.push(() => store.close());
-  const project = store.addProject({ name: "human", repositoryPath: human, port: 3199, executable: "", args: [], launchPreset: "none" });
+  const project = addRegistration(store, { name: "human", repositoryPath: human, port: 3199, executable: "", args: [], launchPreset: "none" });
   let boot = originalBoot, host = "a".repeat(64), readable = true;
   const adapter = () => new LinuxWorkerRecoveryHost(databasePath, () => { if (!readable) throw new Error("unreadable"); return { host, boot }; });
   let recovery = new WorkerRecoveryService(store.remoteConnection, adapter());

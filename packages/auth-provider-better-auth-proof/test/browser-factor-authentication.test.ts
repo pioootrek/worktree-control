@@ -349,7 +349,7 @@ describe("authority ceilings", () => {
     expect(await projectState(f)).toEqual(afterStatusWrites(0));
     // The retired cookie Knowledge envelope is the browser surface's unknown route.
     expect(await client.call("/api/knowledge", { body: {} })).toMatchObject({ status: 401, body: { code: "invalid_credential" } });
-    for (const path of ["/api/dashboard", "/api/projects/x/start", "/api/identity", "/api/identity/admin", "/api/dev-vault", "/api/backups", "/mcp"]) {
+    for (const path of ["/api/dashboard", "/api/projects/x/start", "/api/identity", "/api/identity/admin", "/api/dev-vault", "/api/backups"]) {
       expect(await client.call(path, { body: {} })).toMatchObject({ status: 401, body: { code: "invalid_credential" } });
     }
     expect(await client.call("/api/auth/status", { method: "GET" })).toMatchObject({ status: 200, body: { mode: "open", loginAvailable: true } });

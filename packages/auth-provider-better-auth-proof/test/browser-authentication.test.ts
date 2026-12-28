@@ -7,7 +7,7 @@ import * as knowledgeModule from "@/server/modules/knowledge";
 import type { ProviderSessionActor } from "@/server/modules/identity";
 import { ORIGIN, HUMAN_PASSWORD, HUMAN_EMAIL, count, readCommitted } from "./fixture";
 import { aroundBrowser, BrowserClient, browserFixture, projectState, refusedWith, statusWrite, write, type BrowserFixture } from "./browser-authentication-fixture";
-import { afterStatusWrites, legacyStatusWrite, retiredContentWrite, RETIRED_KNOWLEDGE_ROUTE, statusChanged } from "./legacy-knowledge-probes";
+import { afterStatusWrites, currentProviderActor, legacyStatusWrite, retiredContentWrite, RETIRED_KNOWLEDGE_ROUTE, statusChanged } from "./legacy-knowledge-probes";
 import { cleanupStrictRoots, gate } from "./strict-fixture";
 import type { ProofFaultInjection } from "../src/index";
 
@@ -49,7 +49,7 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
       expect(await f.client().call(RETIRED_KNOWLEDGE_ROUTE, { body: retired[0], cookie: "__Secure-wtc.session_token=forged-fixture" }))
         .toMatchObject({ status: 401, body: { code: "invalid_credential" } });
       expect(await client.call("/api/auth/status", { method: "GET" })).toMatchObject({ status: 200, body: { mode: "open", loginAvailable: true } });
-      for (const path of ["/api/dashboard", "/api/projects/x/reservation", "/api/projects/x/start", "/api/config", "/api/identity", "/api/identity/admin", "/api/dev-vault", "/api/backups", "/api/user-backups", "/api/downloads/secret", "/api/events", "/mcp"]) {
+      for (const path of ["/api/dashboard", "/api/projects/x/reservation", "/api/projects/x/start", "/api/config", "/api/identity", "/api/identity/admin", "/api/dev-vault", "/api/backups", "/api/user-backups", "/api/downloads/secret", "/api/events"]) {
         expect(await client.call(path, { body: {} })).toMatchObject({ status: 401, body: { code: "invalid_credential" } });
       }
       const native = readCommitted(f.path, db => db.prepare('SELECT token FROM authentication_ba_session LIMIT 1').get() as { token: string });
@@ -206,9 +206,9 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
     const f = await browserFixture(), client = await f.client().authenticated();
     try {
       const actor = (await f.runtime.authenticate(sessionCookie(client.cookie)))!;
-      // The copy is not the runtime-issued actor: the production identity refuses it in an admitted phase.
-      await expect(f.run(() => f.identity.describeIdentity(Object.freeze({ ...actor }) as ProviderSessionActor))).rejects.toMatchObject({ code: "invalid_credential" });
-      expect(await f.run(() => f.identity.describeIdentity(actor))).toMatchObject({ principal: { id: f.human.principalId, kind: "human" }, credential: null });
+      // The copy is not the runtime-issued actor: the runtime refuses it in an admitted phase.
+      await expect(currentProviderActor(f.store.admission, f.runtime, Object.freeze({ ...actor }) as ProviderSessionActor)).rejects.toMatchObject({ code: "invalid_credential" });
+      expect(await currentProviderActor(f.store.admission, f.runtime, actor)).toEqual({ principal: { id: f.human.principalId, kind: "human" } });
       const resolved = (await f.runtime.resolve(sessionCookie(client.cookie)))!;
       const old = new Date(Date.now() - 2 * 60 * 60_000).toISOString();
       await sql(f, 'UPDATE authentication_ba_session SET "createdAt"=?, "updatedAt"=?, "expiresAt"=? WHERE id=?', [old, old, new Date(Date.now() + 2 * 60 * 60_000).toISOString(), resolved.session.sessionId]);

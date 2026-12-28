@@ -18,6 +18,7 @@ import {
   parseSandboxArgs, prepareSandboxInstallation, runSandbox, runSandboxCommand, SANDBOX_FORMAT, sandboxEnvironment, watchSandboxStop,
   type SandboxDescriptor,
 } from "./sandbox";
+import { holdsInstallationToken } from "../../tests/support/stored-state";
 
 const repositoryRoot = resolve(import.meta.dirname, "../..");
 const directories: string[] = [];
@@ -261,7 +262,7 @@ describe("sandbox installation", () => {
     try {
       const authentication = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
       expect(authentication.mode()).toBe("token");
-      expect(authentication.authenticateInstallation(installationToken)).toMatchObject({ principalId: "installation", authenticationMethod: "installation_token" });
+      expect(holdsInstallationToken(store, installationToken)).toBe(true);
       expect(store.listPrincipals().map(principal => principal.kind)).toEqual(["installation"]);
     } finally {
       store.close();

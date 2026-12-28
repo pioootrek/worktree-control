@@ -9,23 +9,9 @@ export interface WorktreeStorageSample extends WorktreeStorageHistoryPoint {
   topDirectories: Array<{ name: string; bytes: number }>;
 }
 
-export interface NewProject {
-  name: string;
-  repositoryPath: string;
-  port: number;
-  launchPreset?: LaunchPreset;
-  /** Only with the explicit `godot-web` preset. */
-  godotWeb?: GodotWebConfig | null;
-}
-
 export interface ProjectGodotWebUpdate {
   launchPreset: Exclude<LaunchPreset, "auto">;
   godotWeb: GodotWebConfig | null;
-  executable: string;
-  args: string[];
-}
-
-export interface ProjectRegistration extends NewProject {
   executable: string;
   args: string[];
 }
@@ -73,21 +59,6 @@ export class ReservationError extends Error {
     super(message);
     this.name = "ReservationError";
   }
-}
-
-export interface ReservationRequest {
-  projectId: string;
-  worktreePath: string;
-  kind: "human" | "agent";
-  owner: string;
-  reason?: string;
-  ttlSeconds?: number;
-  maximumLifetimeSeconds?: number;
-  leaseTokenHash?: string;
-  idempotencyKey?: string;
-  binding?: ReservationBinding;
-  /** Normalized scoped mutation options; retries cannot alter TTL, placement or execution intent. */
-  requestFingerprint?: string;
 }
 
 export interface TestHistoryPosition { queuedAt: string; runId: string }
@@ -224,7 +195,6 @@ export interface StateStore extends ConfigurationStore {
   getTestHistoryCoverage(projectId: string): TestHistoryCoverage;
   listProjects(): Project[];
   getProject(id: string): Project | null;
-  addProject(input: ProjectRegistration): Project;
   /** Check durable deletion restrictions before stopping a managed runtime. */
   assertProjectRemovalAllowed(projectId: string): void;
   removeProject(projectId: string, actor: string): void;
@@ -262,13 +232,8 @@ export interface StateStore extends ConfigurationStore {
   saveWorktreeStorage(sample: WorktreeStorageSample): void;
   recordProjectEvent(projectId: string, eventType: string, actor: string, details: unknown): void;
   listWorktreeLaunches(projectId: string): Record<string, string>;
-  humanRuntime?(): import("@/server/modules/runtime").HumanRuntimeStore;
   getActiveReservation(projectId: string): Reservation | null;
   getEffectiveReservation(projectId: string, observedAt: string): Reservation | null;
-  acquireReservation(input: ReservationRequest): Reservation;
   authorizeReservation(projectId: string, owner: string, leaseTokenHash?: string, binding?: ReservationBinding | null): Reservation | null;
-  renewAgentReservation(projectId: string, reservationId: string, owner: string, leaseTokenHash: string, ttlSeconds: number, binding?: ReservationBinding | null): Reservation;
-  releaseAgentReservation(projectId: string, reservationId: string, owner: string, leaseTokenHash: string, binding?: ReservationBinding | null): void;
-  releaseReservation(projectId: string, owner: string, force?: boolean): void;
   close(): void;
 }

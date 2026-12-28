@@ -23,6 +23,7 @@ import {
   applyTestRunOriginMigration, TEST_RUN_ORIGIN_TABLES, TEST_RUN_ORIGIN_VERSION, testRunOriginChecksum, testRunOriginMigration,
 } from "./test-run-origin-migration";
 import { structuralSteps } from "./upgrade-plan";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 /**
  * Step 62 (D3-7): the empty origin table and its guards on a fresh database
@@ -141,7 +142,7 @@ describe("schema step 62 on durable installations", () => {
   it("sends a released schema-49 installation to the explicit upgrade, keeps its runs without an origin and then records new ones", async () => {
     const root = temporary(), path = join(root, "state.sqlite3");
     const old = openStoreAt49(path);
-    const project = old.addProject({ name: "App", repositoryPath: root, port: 3700, executable: "node", args: [] });
+    const project = addRegistration(old, { name: "App", repositoryPath: root, port: 3700, executable: "node", args: [] });
     const legacy = finished(run(project.id, root)), pending = run(project.id, root);
     try { old.saveTestRun(legacy, "legacy-key"); old.saveTestRun(pending); } finally { old.close(); }
 
@@ -167,7 +168,7 @@ describe("schema step 62 on durable installations", () => {
   it("keeps origins through a reopen, a backup and a restore, and still refuses their intent keys and run IDs", async () => {
     const root = temporary(), path = join(root, "state.sqlite3"), backup = join(root, "backup"), target = join(root, "restored", "state.sqlite3");
     const first = new SqliteStateStore(path);
-    const project = first.addProject({ name: "App", repositoryPath: root, port: 3700, executable: "node", args: [] });
+    const project = addRegistration(first, { name: "App", repositoryPath: root, port: 3700, executable: "node", args: [] });
     const saved = run(project.id, root), value = origin(saved, "kept");
     first.saveTestRun(saved, "kept", undefined, value);
     first.saveTestRun(finished(saved));

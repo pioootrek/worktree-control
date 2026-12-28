@@ -37,6 +37,7 @@ import { REMOTE_REPORT_MAX_ENVELOPE_BYTES } from "@/shared/contracts/remote-veri
 import type { RemoteInput, RemoteOperationId } from "@/shared/contracts/remote-operations";
 import type { RemoteResult } from "@/shared/contracts/remote-results";
 import type { RemoteWorkerReport } from "@/shared/contracts/remote-verification";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const dispose of cleanup.splice(0).reverse()) await dispose(); vi.unstubAllEnvs(); });
@@ -66,10 +67,10 @@ async function fixture(realCommands = false) {
   const workerStore = new SqliteStateStore(join(root, "worker.sqlite3"));
   cleanup.push(async () => { workerStore.close(); });
   // The controller is in token mode: one installation token submits requests, registers the worker and is what the worker signs in with.
-  const { identity, installation, authentication, installationToken } = tokenModeIdentity(controllerStore);
+  const { installation, authentication, installationToken } = tokenModeIdentity(controllerStore);
   const at = new Date().toISOString();
   controllerStore.saveKnowledgeProject({ id: "remote-project", name: "Fixture", status: "active", revision: 1, createdAt: at, updatedAt: at }, "fixture");
-  const local = workerStore.addProject({ name: "Worker fixture", repositoryPath: human, port: 3199, executable: "", args: [], launchPreset: "none" });
+  const local = addRegistration(workerStore, { name: "Worker fixture", repositoryPath: human, port: 3199, executable: "", args: [], launchPreset: "none" });
   const listen = async (server: Pick<Server, "listen" | "address">) => {
     await new Promise<void>(resolve => { server.listen(0, "127.0.0.1", () => resolve()); });
     return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -165,7 +166,7 @@ async function fixture(realCommands = false) {
     cleanup.push(() => client.close());
     return client;
   };
-  return { root, seed, human, workspaces, failedSha, fixedSha, connectMcp, retireWorker, expectUnknownCleanup: () => { unknownCleanup = true; }, jobs, get controllerStore() { return controller.store; }, workerStore, identity, installation, installationToken,
+  return { root, seed, human, workspaces, failedSha, fixedSha, connectMcp, retireWorker, expectUnknownCleanup: () => { unknownCleanup = true; }, jobs, get controllerStore() { return controller.store; }, workerStore, installation, installationToken,
     rotate: () => { token = authentication.rotateToken("fixture").token; }, post, call, register, status, recover, restart, get origin() { return controller.origin; }, worker, transport, execution, mappings, submit, finish,
     disconnect: (value: boolean) => { disconnected = value; }, disconnectPoll: (value: boolean) => { pollDisconnected = value; }, loseAck: () => { loseAck = true; }, commit };
 }

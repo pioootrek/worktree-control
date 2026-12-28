@@ -17,6 +17,7 @@ import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import type { TestRun } from "@/shared/contracts";
 import type { RemoteAssignment, RemoteWorkerReport } from "@/shared/contracts/remote-verification";
 import { hasUnconfirmedRemoteExecution, RemoteVerificationWorker, WorkerRecoveryService, type WorkerReceipt } from "./index";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { vi.restoreAllMocks(); for (const dispose of cleanup.splice(0).reverse()) await dispose(); });
@@ -30,7 +31,7 @@ function fixture() {
   const databasePath = join(root, "worker.sqlite3"), human = join(root, "human");
   mkdirSync(human);
   const stored = <T>(action: (store: SqliteStateStore) => T): T => { const store = new SqliteStateStore(databasePath); try { return action(store); } finally { store.close(); } };
-  const project = stored(store => store.addProject({ name: "Worker", repositoryPath: human, port: 3198, executable: "", args: [], launchPreset: "none" }));
+  const project = stored(store => addRegistration(store, { name: "Worker", repositoryPath: human, port: 3198, executable: "", args: [], launchPreset: "none" }));
   return { root, databasePath, human, project, stored };
 }
 /** The broker's rule: an attempt is offered until the first report about it. */

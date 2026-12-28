@@ -13,6 +13,7 @@ import { parseRemoteInput } from "@/shared/contracts/remote-operations";
 import { remoteReportSchema, type RemoteAssignment, type RemotePollResult } from "@/shared/contracts/remote-verification";
 import { RemoteVerificationWorker } from "./remote-worker";
 import type { WorkerReceipt } from "./connection-contracts";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -102,7 +103,7 @@ const waitingRun = () => localRun("local-project", "/fixture", { phase: "queued"
 it.each(["confirmed", "not_required", "unknown"] as const)("retains %s cleanup in an uncertain receipt after local history pruning and restart", async cleanup => {
   const f = fixture();
   let workerStore = new SqliteStateStore(f.workerPath);
-  const project = workerStore.addProject({ name: "Worker", repositoryPath: roots.at(-1)!, port: 3197, executable: "", args: [], launchPreset: "none" });
+  const project = addRegistration(workerStore, { name: "Worker", repositoryPath: roots.at(-1)!, port: 3197, executable: "", args: [], launchPreset: "none" });
   const run = localRun(project.id, project.repositoryPath, { phase: "interrupted" });
   run.telemetry!.cleanup = cleanup;
   workerStore.saveTestRun(run);

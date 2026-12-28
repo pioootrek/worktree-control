@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { AuthenticationError, AuthenticationService, type AuthenticationMode, type AuthenticationPolicy, type AuthenticationStore } from ".";
+import { holdsInstallationToken } from "../../../../tests/support/stored-state";
 
 const NOW = "2026-09-26T12:00:00.000Z";
 
@@ -39,14 +40,6 @@ function code(action: () => unknown): string | undefined {
 }
 
 describe("installation authentication policy", () => {
-  it("retains distinct individual agent and dedicated worker credentials in RBAC while closing owner and shared bearers", () => {
-    const auth = new AuthenticationService(memoryStore({ mode: "better-auth", token: null, generation: 0 }).store);
-    const actor = { principalId: "individual", credentialId: "credential" };
-    expect(auth.permitsCredential({ ...actor, principalKind: "agent", authenticationMethod: "agent_token" })).toBe(true);
-    expect(auth.permitsCredential({ ...actor, principalKind: "worker", authenticationMethod: "worker_token" })).toBe(true);
-    expect(auth.permitsCredential({ ...actor, principalKind: "owner", authenticationMethod: "owner_session" })).toBe(false);
-    expect(auth.permitsCredential({ ...actor, principalKind: "installation", authenticationMethod: "installation_token" })).toBe(false);
-  });
   it("generates the installation token once and persists only its verifier", () => {
     const memory = memoryStore();
     const auth = service(memory.store);
@@ -65,28 +58,26 @@ describe("installation authentication policy", () => {
     expect(memory.current().generation).toBe(1);
   });
 
-  it("verifies only the current token and rejects it after rotation", () => {
+  it("stores only the verifier of the current token, before and after a rotation", () => {
     const memory = memoryStore();
     const auth = service(memory.store);
     const first = auth.generateToken("local-cli").token;
-    expect(auth.verifyInstallationToken(first)).toBe(true);
-    expect(auth.verifyInstallationToken(`${first.slice(0, -1)}0`)).toBe(false);
-    expect(auth.verifyInstallationToken("not-a-token")).toBe(false);
+    expect(holdsInstallationToken(memory.store, first)).toBe(true);
 
     const second = auth.rotateToken("local-cli");
 
     expect(second.status.generation).toBe(2);
-    expect(auth.verifyInstallationToken(first)).toBe(false);
-    expect(auth.verifyInstallationToken(second.token)).toBe(true);
+    expect(holdsInstallationToken(memory.store, first)).toBe(false);
+    expect(holdsInstallationToken(memory.store, second.token)).toBe(true);
     expect(memory.events.map(({ event }) => event)).toEqual([
       "authentication.token_generated", "authentication.token_rotated",
     ]);
   });
 
-  it("requires an existing token before rotation and rejects every token without one", () => {
-    const auth = service(memoryStore().store);
-    expect(code(() => auth.rotateToken("local-cli"))).toBe("installation_token_missing");
-    expect(auth.verifyInstallationToken(`wsi_11111111-1111-4111-8111-111111111111_${"1".repeat(64)}`)).toBe(false);
+  it("requires an existing token before rotation", () => {
+    const memory = memoryStore();
+    expect(code(() => service(memory.store).rotateToken("local-cli"))).toBe("installation_token_missing");
+    expect(memory.current()).toEqual({ mode: "legacy", token: null, generation: 0 });
   });
 
   it("reports Better Auth as unavailable and keeps the active mode", () => {
@@ -136,49 +127,6 @@ describe("installation authentication policy", () => {
       .toBe("auth_mode_unavailable");
     expect(code(() => service(memoryStore({ mode: "token", token: null, generation: 0 }).store, ["legacy", "token"]).assertStartupPolicy()))
       .toBe("installation_token_missing");
-  });
-
-  it("authenticates the installation actor only in token mode and only with the current token", () => {
-    const memory = memoryStore();
-    let auth = service(memory.store, ["legacy", "token"]);
-    const first = auth.generateToken("local-cli").token;
-    expect(auth.authenticateInstallation(first)).toBeNull();
-
-    auth.setMode("token", "local-cli");
-    expect(auth.authenticateInstallation(first)).toBeNull();
-    auth = service(memory.store, ["legacy", "token"]);
-    const actor = auth.authenticateInstallation(first);
-    expect(actor).toEqual({
-      principalId: "installation",
-      principalKind: "installation",
-      credentialId: "11111111-1111-4111-8111-111111111111",
-      authenticationMethod: "installation_token",
-    });
-    expect(auth.isCurrentInstallationActor(actor!)).toBe(true);
-    expect(auth.isCurrentInstallationActor({ ...actor!, principalKind: "owner" })).toBe(false);
-
-    new AuthenticationService(memory.store).rotateToken("local-cli");
-    expect(auth.authenticateInstallation(first)).toBeNull();
-    expect(auth.isCurrentInstallationActor(actor!)).toBe(false);
-  });
-
-  it("selects open mode without a token and treats its anonymous actor as current only while open", () => {
-    const memory = memoryStore();
-    let auth = service(memory.store, ["legacy", "token", "open"]);
-    expect(auth.anonymousInstallation()).toBeNull();
-
-    expect(auth.setMode("open", "local-cli")).toMatchObject({ mode: "legacy", configuredMode: "open" });
-    auth = service(memory.store, ["legacy", "token", "open"]);
-    const anonymous = auth.anonymousInstallation()!;
-    expect(anonymous).toEqual({ principalId: "installation", principalKind: "installation", credentialId: "open", authenticationMethod: "none" });
-    expect(auth.isCurrentInstallationActor(anonymous)).toBe(true);
-    expect(auth.authenticateInstallation(auth.generateToken("local-cli").token)).toBeNull();
-
-    auth.setMode("token", "local-cli");
-    expect(auth.isCurrentInstallationActor(anonymous)).toBe(true);
-    auth = service(memory.store, ["legacy", "token", "open"]);
-    expect(auth.anonymousInstallation()).toBeNull();
-    expect(auth.isCurrentInstallationActor(anonymous)).toBe(false);
   });
 });
 

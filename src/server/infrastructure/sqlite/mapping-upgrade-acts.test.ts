@@ -9,7 +9,7 @@ import { configurationFixture } from "../../configuration-fixture";
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { resolveAppPaths, type AppPaths } from "../../paths";
 import { createControllerBackup, restoreControllerBackup } from "../../controller-backup";
-import { IdentityService, type AuthenticatedPrincipal } from "../../modules/identity";
+import type { AuthenticatedPrincipal } from "../../modules/identity";
 import { LegacyKnowledgeContentService } from "../../modules/knowledge/legacy-content-fixture";
 import { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } from "../../modules/backups";
 import { SqliteStateStore } from "./sqlite-state-store";
@@ -33,7 +33,8 @@ import { parseKnowledgeProjectSnapshot } from "../../modules/knowledge/project-t
 import { exact, plain } from "./fixtures/exact-rows";
 import { legacyRemote } from "./fixtures/legacy-remote";
 import { openStoreAt49 } from "./fixtures/released-schema";
-import { legacyOwnerActor, legacyOwnerAuthority, seedLegacyOwner, seedLegacyOwnerKnowledge, TRUSTED_INSTALLATION } from "./fixtures/legacy-identity";
+import { legacyOwnerActor, seedLegacyOwner, seedLegacyOwnerKnowledge } from "./fixtures/legacy-identity";
+import { addLegacyReservation, addRegistration } from "../../../../tests/support/stored-state";
 
 const TARGET = 51;
 const roots: string[] = [];
@@ -120,7 +121,7 @@ let ports = 5200;
 /**
  * A schema-49 installation built through the product's own write paths (confirmed witness, historical clock). Its owner
  * and owner session are the test-only legacy seed, since no product writer creates them any more (D3-1a); the Knowledge
- * service writes as that owner session through the seed's stand-in for the retired owner-session check, so every row
+ * fixture records that owner session as its author, so every row
  * keeps the owner provenance an installation of schema 49 recorded.
  */
 function installation(build?: (world: World) => void): AppPaths {
@@ -129,15 +130,15 @@ function installation(build?: (world: World) => void): AppPaths {
   try {
     const seeded = seedLegacyOwner(ownedFixtureDatabase(store), { at: PAST });
     const owner = legacyOwnerActor(seeded);
-    const knowledge = new LegacyKnowledgeContentService(store, legacyOwnerAuthority(new IdentityService(store, () => PAST, undefined, undefined, TRUSTED_INSTALLATION), seeded), () => PAST);
+    const knowledge = new LegacyKnowledgeContentService(store, () => PAST);
     const world: World = {
       store, owner, knowledge,
-      register: name => store.addProject({ name, repositoryPath: `${SECRET_PATH}/${name}-${ports}`, port: ports++, executable: "node", args: [] }).id,
+      register: name => addRegistration(store, { name, repositoryPath: `${SECRET_PATH}/${name}-${ports}`, port: ports++, executable: "node", args: [] }).id,
       project: name => seedLegacyOwnerKnowledge(store, owner.principalId, { name, permissions: ["knowledge:read", "knowledge:write"], at: PAST }).id,
       link: (project, registration) => { knowledge.setRuntimeLink(project, registration, store.getKnowledgeProject(project)!.revision, { idempotencyKey: randomUUID() }, owner); },
       remote: (id, name = `Remote ${id}`) => { legacyRemote(ownedFixtureDatabase(store)).identity(id, name, { sourceRemote: SECRET_REMOTE }); return id; },
       worker: (id, status = "active") => {
-        store.saveRemotePrincipal({ id: `${id}-principal`, kind: "worker", status }, "fixture");
+        store.savePrincipal({ id: `${id}-principal`, kind: "worker", status }, "fixture");
         legacyRemote(ownedFixtureDatabase(store)).worker(id, `${id}-principal`, `Worker ${id}`, status);
         return id;
       },
@@ -182,7 +183,7 @@ describe("project mapping: outcomes", () => {
     const { paths, ids } = world(w => {
       const linked = w.register("linked"), plain = w.register("plain"), knowledge = w.project("Linked knowledge");
       w.link(knowledge, linked); w.task(knowledge); w.store.devVault.commit(linked, 0, CIPHERTEXT);
-      w.store.acquireReservation({ projectId: linked, worktreePath: `${SECRET_PATH}/claimed`, kind: "human", owner: "fixture" });
+      addLegacyReservation(w.store, { projectId: linked, worktreePath: `${SECRET_PATH}/claimed`, kind: "human", owner: "fixture" });
       w.remote("remote-a"); w.worker("worker-a"); w.bind("worker-a", "remote-a", linked);
       return { linked, plain, knowledge };
     });
@@ -825,7 +826,7 @@ describe("project mapping: determinism", () => {
     expect(third.plan!.decisions).toEqual(first.plan!.decisions);
     expect(inspect(paths).planHash).toBe(third.planHash);
     const store = openStoreAt49(paths.databasePath);
-    try { store.addProject({ name: "late", repositoryPath: `${SECRET_PATH}/late`, port: ports++, executable: "node", args: [] }); } finally { store.close(); }
+    try { addRegistration(store, { name: "late", repositoryPath: `${SECRET_PATH}/late`, port: ports++, executable: "node", args: [] }); } finally { store.close(); }
     const changed = inspect(paths);
     expect(changed.plan!.base).not.toBe(third.plan!.base);
     expect(changed.planHash).not.toBe(third.planHash);

@@ -1,6 +1,6 @@
 import type { DatabaseAdmission } from "@/server/database-admission";
-import type { IdentityService, ProviderSessionActor } from "@/server/modules/identity";
-import type { KnowledgePermission } from "@/shared/contracts/authorization";
+import type { AuthenticationProviderRuntime } from "@/server/modules/authentication";
+import type { ProviderSessionActor } from "@/server/modules/identity";
 
 /**
  * Knowledge probes for the provider proofs after D3-3b.
@@ -27,11 +27,10 @@ import type { KnowledgePermission } from "@/shared/contracts/authorization";
  *
  * The proofs of runtime-issued provider actors (`runtime.authenticate`) have
  * no write left: nothing takes such an actor and writes Knowledge.
- * `providerAuthority` is the decision the retired application made before
- * its effect, without an effect: one admitted phase of the production
- * `IdentityService`, `describeIdentity` (the current provider session through
- * the issuing runtime, the active human) and then `authorizeKnowledge` on the
- * project. It adds no check of its own.
+ * `currentProviderActor` asks, in one admitted phase, what the browser
+ * routes ask before they serve a session: is this actor still current on the
+ * runtime that issued it (`isCurrentProviderSession`). It adds no check of
+ * its own and says nothing about roles.
  */
 export type ProjectStatusOperation = "project.archive" | "project.restore";
 export interface ProjectStatusChange {
@@ -66,16 +65,11 @@ export function retiredContentWrite(projectId: string, idempotencyKey = "retired
   return { operation: "create_task", input: { projectId, title: "Retired", description: "Must not be written", idempotencyKey } };
 }
 
-/**
- * The current authority of a runtime-issued provider actor on one project, in
- * one admitted phase: the identity it describes, or the production refusal
- * (`invalid_credential` for the actor, `knowledge_forbidden` for the project).
- */
-export function providerAuthority(admission: DatabaseAdmission, identity: Pick<IdentityService, "describeIdentity" | "authorizeKnowledge">,
-  actor: ProviderSessionActor, projectId: string, permission: KnowledgePermission = "knowledge:write") {
+/** The account of an actor that is current on `runtime`, or a refusal with the code `invalid_credential`. */
+export function currentProviderActor(admission: DatabaseAdmission, runtime: Pick<AuthenticationProviderRuntime, "isCurrentProviderSession">,
+  actor: ProviderSessionActor, now: () => string = () => new Date().toISOString()) {
   return admission.run(() => {
-    const described = identity.describeIdentity(actor);
-    identity.authorizeKnowledge(actor, projectId, permission, { allowArchived: true });
-    return described;
+    if (!runtime.isCurrentProviderSession(actor, now())) throw Object.assign(new Error("The provider actor is not current."), { code: "invalid_credential" });
+    return { principal: { id: actor.principalId, kind: actor.principalKind } };
   });
 }

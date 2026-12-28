@@ -134,10 +134,10 @@ remaining issuance paths; report the actual cut in the measurement ledger.
 
 The S1-4 decision is to keep credential usage recording off the shared
 operations surface. Verifying a bearer token, rechecking access and authorizing
-a replay leave `principal_credentials.last_used_at` unchanged. The legacy
-`IdentityService.authenticateBearer` still records successful uses until its
-callers move. A timestamp can therefore predate actual use, and a null value
-can belong to an active credential. D3-1 must never infer inactivity, expiry
+a replay leave `principal_credentials.last_used_at` unchanged. Its last writer
+left with the old authenticator, so a stored timestamp comes from an earlier
+release: it can predate actual use, and a null value can belong to an active
+credential. D3-1 must never infer inactivity, expiry
 or permission to revoke a credential from that field.
 
 The credential table is fenced. Updating a timestamp on a read would require

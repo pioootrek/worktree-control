@@ -31,6 +31,8 @@ import { knowledgeSchemas, type KnowledgeOperation } from "@/shared/contracts/kn
 import type { KnowledgeAttachmentLimits } from "@/shared/contracts/knowledge-attachments";
 import { knowledgeContentNames } from "@/shared/contracts/knowledge-content";
 import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
+import { addKnowledgeProject, knowledgeAuthority, storedCredentials, storedKnowledgeProjects } from "../../tests/support/stored-state";
+import { UNKNOWN_API_PATH } from "@/shared/contracts/unknown-api-path";
 
 /**
  * Real Knowledge transports after D3-3b.
@@ -65,9 +67,9 @@ async function setup() {
   cleanups.push(() => store.close());
   // A token-mode installation: its installation token administers and writes without a grant;
   // the two scoped agents are established through the store, granted and issued through the service.
-  const accounts = tokenModeIdentity(store), { identity, authentication, installation, installationToken } = accounts;
-  const project = identity.createKnowledgeProject({ name: "Knowledge without runtime" }, installation);
-  const privateProject = identity.createKnowledgeProject({ name: "Private" }, installation);
+  const accounts = tokenModeIdentity(store), { authentication, installation, installationToken } = accounts;
+  const project = addKnowledgeProject(store, "Knowledge without runtime", installation);
+  const privateProject = addKnowledgeProject(store, "Private", installation);
   const agentTokens: string[] = [];
   const agents: string[] = [];
   for (const label of ["first", "second"]) {
@@ -76,8 +78,8 @@ async function setup() {
     agentTokens.push(agent.token);
   }
   /** Seeds content directly as a released build stored it; never mounted on a transport under test. */
-  const seed = new LegacyKnowledgeContentService(store, identity);
-  const web = createControllerServer({ identity, authentication, webRoot: directory, host: "127.0.0.1", port: 0, accessToken: "pairing" });
+  const seed = new LegacyKnowledgeContentService(store);
+  const web = createControllerServer({ authentication, webRoot: directory });
   await new Promise<void>(resolve => web.server.listen(0, "127.0.0.1", resolve));
   cleanups.push(() => web.close());
   const base = `http://127.0.0.1:${(web.server.address() as AddressInfo).port}`;
@@ -88,7 +90,7 @@ async function setup() {
   });
   const paths = { serviceAccessPath: join(directory, "access.json"), databasePath: join(directory, "never-open.sqlite3") } as AppPaths;
   writeServiceAccess(paths.serviceAccessPath, { pid: process.pid, startedAt: new Date().toISOString(), version: "test", dashboardEndpoint: base, mcpEndpoint: null, accessUrl: base, logDirectory: directory });
-  return { store, identity, seed, installationToken, installation, project, privateProject, agents, agentTokens, base, http, paths, databasePath: join(directory, "state.sqlite3") };
+  return { store, seed, installationToken, installation, project, privateProject, agents, agentTokens, base, http, paths, databasePath: join(directory, "state.sqlite3") };
 }
 
 type Fixture = Awaited<ReturnType<typeof setup>>;
@@ -159,13 +161,12 @@ describe("retired legacy Knowledge HTTP and CLI (D3-3b)", () => {
           attachments: db.prepare("SELECT count(*) AS count FROM knowledge_attachments").get(),
           tasks: f.store.listTasks(projectId, 100, 0, {}).items, threads: f.store.listThreads(projectId, 100, 0, {}).items,
           replies: f.store.listReplies(projectId, thread.id, 100, 0).items, project: f.store.getKnowledgeProject(projectId),
-          projects: f.store.listKnowledgeProjects(null, 100, 0).items,
+          projects: storedKnowledgeProjects(f.store),
         };
       } finally { db.close(); }
     };
     const before = snapshot();
     expect(before.attachments).toEqual({ count: 0 });
-    const authorize = vi.spyOn(f.identity, "authorizeKnowledge");
     const fetches = vi.spyOn(globalThis, "fetch");
     for (const name of RETIRED) {
       const input = valid[name] ?? { projectId };
@@ -173,7 +174,7 @@ describe("retired legacy Knowledge HTTP and CLI (D3-3b)", () => {
       for (const [token, origin] of [[f.installationToken], [f.agentTokens[0]], ["legacy"], [null], [f.agentTokens[0], "https://foreign.test"]] as Array<[string | null, string?]>) {
         const response = await f.http(name, input, token, origin);
         expect(response.status, name).toBe(404);
-        expect(await response.json(), name).toEqual({ code: "not_found" });
+        expect(await response.json(), name).toEqual(UNKNOWN_API_PATH);
       }
       // The local command names the replacement before any credential, file, lock or request.
       const fetchesBefore = fetches.mock.calls.length;
@@ -192,13 +193,11 @@ describe("retired legacy Knowledge HTTP and CLI (D3-3b)", () => {
           method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify(body),
         });
         expect(response.status, body.action).toBe(404);
-        expect(await response.json(), body.action).toEqual({ code: "not_found" });
+        expect(await response.json(), body.action).toEqual(UNKNOWN_API_PATH);
       }
     }
     fetches.mockRestore();
-    expect(authorize).not.toHaveBeenCalled();
-    authorize.mockRestore();
-    expect(f.store.getKnowledgeRoleBinding(principalId, projectId)).toBeNull();
+    expect(knowledgeAuthority(f.store).getKnowledgeRoleBinding(principalId, projectId)).toBeNull();
     expect(snapshot()).toEqual(before);
     expect(f.store.listProjects()).toEqual([]);
     // The agents' sessions stay open and authenticated, with nothing registered for them on this listener.
@@ -274,7 +273,7 @@ async function operationsWorld(mode: "token" | "better-auth" = "better-auth", li
     const credentialId = randomUUID(), secret = `wts_${credentialId}_${randomBytes(32).toString("hex")}`;
     await admitted(() => {
       store.savePrincipal({ id, kind: "agent", status: "active" }, "fixture");
-      store.saveCredential({ id: credentialId, principalId: id, kind: "agent_token", label: "fixture", tokenPrefix: `wts_${credentialId}`,
+      storedCredentials(store).saveCredential({ id: credentialId, principalId: id, kind: "agent_token", label: "fixture", tokenPrefix: `wts_${credentialId}`,
         verifierHash: sha(secret), status: "active", expiresAt: null, createdAt: AT, revokedAt: null, lastUsedAt: null }, "fixture");
       for (const [role, projectId] of grants) insertGrant(id, role, projectId);
     });

@@ -1,9 +1,8 @@
-import { createHash } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import type { ProviderSessionActor, ProviderSessionAuthority } from "@/server/modules/identity";
+import type { ProviderSessionActor } from "@/server/modules/identity";
 import {
   AUTHENTICATION_PROVIDER_CONTRACT_VERSION,
   type AuthenticationProviderHost,
@@ -549,7 +548,7 @@ function providerRefusal(status: number, outcome: unknown): AuthenticationProvid
 }
 
 /** Controller operations over a loaded provider. Every provider call runs inside one exclusive borrow. */
-export class AuthenticationProviderRuntime implements ProviderSessionAuthority {
+export class AuthenticationProviderRuntime {
   readonly #input: LoadAuthenticationProviderInput;
   readonly #instance: AuthenticationProviderInstance;
   readonly #connection: ProviderSqliteConnection;
@@ -740,41 +739,6 @@ export class AuthenticationProviderRuntime implements ProviderSessionAuthority {
     return evidence.method === frozen.method && evidence.authenticatedAt === frozen.authenticatedAt && evidence.originalDeadline === frozen.originalDeadline
       && evidence.generation === frozen.generation && evidence.policyRevision === frozen.policyRevision && evidence.credential === frozen.credential
       && evidence.credentialBinding === frozen.credentialBinding && evidence.attemptId === frozen.attemptId;
-  }
-
-  /** Stable across requests and ordinary reboots only while the original committed session survives.
-   * The original evidence and mapping linkage are hashed, never released to a client or log.
-   */
-  resolveRuntimeSession(actor: ProviderSessionActor, now: string): import("../identity").ProviderRuntimeSession | null {
-    if (!this.isCurrentProviderSession(actor, now)) return null;
-    const original = this.#actors.get(actor)!;
-    const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-    const evidenceKey = digest(["wtc-human-evidence-v1", original.evidence, original.mappingLinkedAt, original.authentication]);
-    return Object.freeze({ principalId: original.principalId,
-      sessionKey: digest(["wtc-human-session-v1", this.#input.providerId, original.sessionId, original.subject,
-        original.principalId, original.principalKind, original.createdAt, original.mappingLinkedAt, evidenceKey]),
-      evidenceKey, generation: original.evidence.generation, deadline: original.expiresAt });
-  }
-
-  /** Capture only from an exact runtime-owned actor; no cookie/token is retained. */
-  captureRuntimeSession(actor: ProviderSessionActor, now: string): import("../identity").RetainedProviderSession | null {
-    const binding = this.resolveRuntimeSession(actor, now);
-    return binding ? Object.freeze({ ...binding, nativeSessionId: this.#actors.get(actor)!.sessionId }) : null;
-  }
-
-  /** Queue authority comes from current native rows, never from a reconstructed actor. */
-  validateRetainedRuntimeSession(reference: import("../identity").RetainedProviderSession, now: string): boolean {
-    if (this.disposed || !this.#supportsSessionAuthority() || !this.#input.storage.available() || !canonicalInstant(now)
-      || typeof reference?.nativeSessionId !== "string" || !reference.nativeSessionId || reference.nativeSessionId.length > 512) return false;
-    const state = this.#input.storage.currentSession(this.#input.providerId, reference.nativeSessionId);
-    const authority = state && evaluateSessionAuthority(state, now);
-    if (!state || !authority) return false;
-    const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-    const evidenceKey = digest(["wtc-human-evidence-v1", authority.evidence, state.mappingLinkedAt, authority.authentication]);
-    const sessionKey = digest(["wtc-human-session-v1", this.#input.providerId, reference.nativeSessionId, state.subject,
-      state.principalId, state.principalKind, state.createdAt, state.mappingLinkedAt, evidenceKey]);
-    return state.principalId === reference.principalId && sessionKey === reference.sessionKey && evidenceKey === reference.evidenceKey
-      && authority.evidence.generation === reference.generation && authority.deadline === reference.deadline;
   }
 
   /**

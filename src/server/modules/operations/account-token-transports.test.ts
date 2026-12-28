@@ -15,7 +15,6 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { listenAdminSocket } from "@/server/admin-socket";
 import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
-import { IdentityService } from "@/server/modules/identity";
 import { SESSION_COOKIE } from "@/server/transports/authentication-http-boundary";
 import { createOperationsHttp, type OperationsHttpRuntime } from "@/server/transports/operations-http";
 import { createOperationsMcp, isFullAuthorityTool, OPERATIONS_MCP_TOOLS } from "@/server/transports/operations-mcp";
@@ -25,6 +24,7 @@ import { iso, NOW } from "./adapters/credential-verifier-fixture";
 import { isReleasedTokenResult, TOKEN_OPERATION_IDS } from "./index";
 import { knowledgeFixture, type GrantRows, type KnowledgeFixture, type Mode } from "./knowledge-writes-fixture";
 import { EXPECTED_KNOWLEDGE_AGENT_TOOLS } from "./knowledge-expectations-fixture";
+import { watchCredentialUse } from "../../../../tests/support/stored-state";
 
 /**
  * D3-1c on every authenticated transport: `account.token_issue` and
@@ -168,11 +168,10 @@ async function world(mode: Mode) {
     records: await f.records(),
     audit: await all("SELECT id,event_type FROM controller_audit_events ORDER BY id"),
   });
-  const used = vi.spyOn(f.store, "recordCredentialUsed");
-  const legacyAuthentication = vi.spyOn(IdentityService.prototype, "authenticateBearer");
+  const used = watchCredentialUse(f.store);
   /** The caller a bearer authenticates as on the API, or its refusal. */
   const describeAs = (secret: string) => post("api", "session.describe", {}, { secret });
-  return { f, composed, runtime, counts, legacy, post, call, client, person, all, durable, used, legacyAuthentication, describeAs, sessions };
+  return { f, composed, runtime, counts, legacy, post, call, client, person, all, durable, used, describeAs, sessions };
 }
 type World = Awaited<ReturnType<typeof world>>;
 
@@ -185,7 +184,7 @@ function mcpError(reply: Reply): unknown {
 /** No token-shaped write, no credential use and no legacy path. */
 async function unchanged(w: World, before: Awaited<ReturnType<World["durable"]>>) {
   expect(await w.durable()).toEqual(before);
-  expect(w.used).not.toHaveBeenCalled(); expect(w.legacyAuthentication).not.toHaveBeenCalled(); expect(w.legacy).not.toHaveBeenCalled();
+  expect(w.used()).toEqual([]); expect(w.legacy).not.toHaveBeenCalled();
 }
 
 /** Every byte the database holds on disk, main file and write-ahead log. */
@@ -330,7 +329,7 @@ describe("token operations in better-auth mode", () => {
     expect(await w.post("api", "account.token_issue", request, { cookie: ada, key: "i-1" })).toMatchObject({ status: 200, body: { accountId: "bot", tokenId: issued.tokenId, expiresAt: null } });
     expect(await w.describeAs(issued.token!)).toMatchObject({ status: 401 });
     expect(await w.f.records()).toEqual(["i-1 account:ada completed", "i-2 account:ada completed"]);
-    expect(w.used).not.toHaveBeenCalled(); expect(w.legacyAuthentication).not.toHaveBeenCalled();
+    expect(w.used()).toEqual([]);
   });
 
   it("secret safety: neither the database files, the retained records, the audit nor the logs hold an issued token or its secret", async () => {

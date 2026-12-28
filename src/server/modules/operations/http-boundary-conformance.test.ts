@@ -50,6 +50,8 @@ import {
 } from "./knowledge-expectations-fixture";
 import { openStoreAt49 } from "@/server/infrastructure/sqlite/fixtures/released-schema";
 import { upgradeFixture } from "@/server/infrastructure/sqlite/fixtures/protected-security";
+import { humanAccounts, storedCredentials, watchCredentialUse } from "../../../../tests/support/stored-state";
+import { UNKNOWN_API_PATH } from "@/shared/contracts/unknown-api-path";
 
 /** Neighbour checklist from PR #161 (source lines at its mounting review).
  * Each row names an executable test below; controlled seams are labelled there.
@@ -57,7 +59,7 @@ import { upgradeFixture } from "@/server/infrastructure/sqlite/fixtures/protecte
  * :410 raw target                  | strict JSON, content type, path and all method refusals; normalized aliases
  * :418 mixed credentials           | preserves duplicate and mixed raw credentials
  * :423 browser/cookie hand-off     | cookie refusal precedes body, admission and even saturated unix capacity
- * :430 admission/safe failures     | matches legacy Retry-After during real provider-storage contention
+ * :430 admission/safe failures     | answers a retryable refusal during real provider-storage contention
  * :219 body ceiling                | %s enforces production byte ceilings before mint
  * :383/:445 maintenance after wait | %s keeps maintenance refusal; revalidates maintenance before releasing a buffered response
  * :337 origin                     | %s keeps maintenance refusal and origin policy without application work
@@ -145,10 +147,10 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
     const policy = store.getAuthenticationPolicy();
     store.saveAuthenticationPolicy({ ...policy, mode: mode as "open", token: { id: installation.slice(4, 40), prefix: installation.slice(0, 40), verifierHash: hash(installation), createdAt: iso(NOW) } }, "fixture", "fixture");
     store.savePrincipal({ id: "agent", kind: "agent", status: "active" }, "fixture");
-    store.saveCredential({ id: credentialId, principalId: "agent", kind: "agent_token", label: "fixture", tokenPrefix: agent.slice(0, 40), verifierHash: hash(agent), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
+    storedCredentials(store).saveCredential({ id: credentialId, principalId: "agent", kind: "agent_token", label: "fixture", tokenPrefix: agent.slice(0, 40), verifierHash: hash(agent), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
     for (const row of storedLegacy) {
       store.savePrincipal({ id: row.principal, kind: row.principalKind, status: "active" }, "fixture");
-      store.saveCredential({ id: row.secret.slice(4, 40), principalId: row.principal, kind: row.kind, label: "legacy fixture",
+      storedCredentials(store).saveCredential({ id: row.secret.slice(4, 40), principalId: row.principal, kind: row.kind, label: "legacy fixture",
         tokenPrefix: row.secret.slice(0, 40), verifierHash: hash(row.secret), status: "active", expiresAt: null,
         createdAt: iso(NOW), revokedAt: null, lastUsedAt: iso(NOW - 1000) }, "fixture");
     }
@@ -160,7 +162,7 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
     configurationRestartRequired: () => state.configChanged, runtime: () => cookieMount && state.providerState === "ready" ? { isSessionAuthorityEligible: () => !state.configChanged } : undefined });
   const world = createProviderWorld({ now: Date.now() });
   const session = world.passwordLogin(world.account("human"));
-  await store.admission.run(() => store.humanAccounts().createHumanPrincipal({ id: "human", kind: "human", status: "active" }, "fixture"));
+  await store.admission.run(() => humanAccounts(store).createHumanPrincipal({ id: "human", kind: "human", status: "active" }, "fixture"));
   const provider = { isSessionAuthorityEligible: vi.fn(() => true), providerId: "better-auth" as const,
     reader: cookieMount ? world.store : store.authenticationProviderStorage(), resolveRequest: vi.fn(() => ({ result: Promise.resolve(cookieMount ? { session, principalId: "human" } : null), settled: Promise.resolve() })) };
   if (storedSession) {
@@ -190,16 +192,13 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
     const result = built.supported ? await built.mint(...args) : await built.mint(); if (result.ok) await hooks.afterMint?.(); return result;
   } };
   const authentication = await store.admission.run(() => new AuthenticationService(store));
-  const oldAuthentication = { mode: () => authentication.mode(),
-    authenticateInstallation: vi.fn((secret: string) => authentication.authenticateInstallation(secret)),
-    anonymousInstallation: vi.fn(() => authentication.anonymousInstallation()) };
   // Real unix HTTP/parser/capacity/close; execute and its maintenance gate are
   // stubbed. The CLI command dispatcher is not exported independently of startup.
   const legacy = vi.fn((body: unknown) => { if (state.maintenance) throw new Error("Controller is in maintenance."); return hooks.legacy ? hooks.legacy(body) : { echo: body }; });
   writeFileSync(join(root, "index.html"), "fixture");
   const controller = createControllerServer({
-    webRoot: root, host: "127.0.0.1", port: 0, accessToken: "synthetic-pairing",
-    operationsCookieBoundary: cookieMount ? { origin: "https://controller.test", cookieBytes: 8192 } : undefined, authentication: oldAuthentication, operations: fault === "unmounted" ? undefined : runtime, maintenance: () => state.maintenance, admission: store.admission });
+    webRoot: root,
+    operationsCookieBoundary: cookieMount ? { origin: "https://controller.test", cookieBytes: 8192 } : undefined, authentication, operations: fault === "unmounted" ? undefined : runtime });
   await new Promise<void>(r => controller.server.listen(0, "127.0.0.1", r));
   cleanups.push(() => { apiOpen = false; return controller.close(); });
   const admin = await listenAdminSocket(socketPath, legacy, fault === "unmounted" ? undefined : runtime);
@@ -224,14 +223,14 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
   }
   const drivers = {
     api: createBoundaryDriver({ kind: "api", server: controller.server, close: () => controller.close(),
-      // The legacy router serves nothing since D3-11: this is an unknown endpoint, still behind its admission and authentication.
+      // An unknown endpoint: the API serves nothing beside its operations and the browser authentication.
       legacyPath: "/api/unlisted", acceptedCredentials: mode === "open" ? ["none"] : mode === "token" ? ["installation"] : mode === "better-auth" ? ["agent"] : [] }),
     unix: createBoundaryDriver({ kind: "unix", server: admin.server, socketPath, close: () => admin.close(),
       legacyPath: "/auth", acceptedCredentials: mode === "legacy" ? [] : ["none"] }),
   };
   const send = (listener: keyof typeof drivers, options?: Parameters<BoundaryDriver["send"]>[0]) => drivers[listener].send(options);
   const grant = () => store.admission.run(() => db.prepare("INSERT INTO account_grants(account_id,role,scope_kind,project_id,granted_at) VALUES('agent','reader','project','project-a',?)").run(iso(NOW)));
-  return { root, formerOwner, storedLegacy, unknownMachine, drivers, store, state, db, built, runtime, send, hooks, oldAuthentication, legacy, controller, admin, installation, agent, credentialId, grant, clock, socketPath, provider, session, world, logs };
+  return { root, formerOwner, storedLegacy, unknownMachine, drivers, store, state, db, built, runtime, send, hooks, legacy, controller, admin, installation, agent, credentialId, grant, clock, socketPath, provider, session, world, logs };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 const wire = (f: Fixture, listener: keyof Fixture["drivers"], ...args: Parameters<BoundaryDriver["wire"]>) => f.drivers[listener].wire(...args);
@@ -403,32 +402,38 @@ describe("raw operations namespace", () => {
 });
 
 describe("real API and unix acceptance", () => {
-  it.each(["open", "token", "better-auth", "legacy"])("full wire matrix in %s, with no old authentication or usage write", async mode => {
+  it.each(["open", "token", "better-auth", "legacy"])("full wire matrix in %s, with no credential use recorded", async mode => {
     const f = await fixture(mode);
-    const rows = ["none", "installation", "agent", "stored-worker", "unknown-machine", "unknown", "cookie", "header"];
+    const rows = ["none", "installation", "agent", "stored-worker", "unknown-machine", "unknown", "cookie", "header", "old-header",
+      "installation-header", "installation-old-header", "agent-header", "agent-old-header", "two-headers"];
     for (const listener of ["api", "unix"] as const) for (const credential of rows) {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (credential === "cookie") headers.Cookie = "__Secure-wtc.session=synthetic";
-      else if (credential === "header") headers["X-Worktree-Control-Token"] = "synthetic-pairing";
+      else if (credential === "two-headers") Object.assign(headers, { "X-Worktree-Control-Token": f.installation, "X-Worktree-Switcher-Token": f.installation });
+      // Both product headers, the current and the pre-rename one, carry the pairing token or a machine credential.
+      else if (credential.endsWith("header")) headers[credential.includes("old-") ? "X-Worktree-Switcher-Token" : "X-Worktree-Control-Token"]
+        = credential.startsWith("installation-") ? f.installation : credential.startsWith("agent-") ? f.agent : "synthetic-pairing";
       else if (credential !== "none") headers.Authorization = `Bearer ${credential === "installation" ? f.installation : credential === "agent" ? f.agent : credential === "stored-worker" ? f.storedLegacy[0].secret : credential === "unknown-machine" ? f.unknownMachine : "unrecognized"}`;
       const r = await f.send(listener, { headers }).reply;
-      const accepted = f.drivers[listener].acceptedCredentials.includes(credential);
+      // A product header names the same credential as the bearer of that shape.
+      const presented = !credential.endsWith("header") ? credential : credential.startsWith("installation-") ? "installation" : credential.startsWith("agent-") ? "agent" : "header";
+      const accepted = f.drivers[listener].acceptedCredentials.includes(presented);
       if (accepted) {
         expect(r.status).toBe(200); expect(r.body).toMatchObject({ mode, listener, actor: { kind: listener === "unix" ? "operator" : mode === "better-auth" ? "agent" : "installation" } });
         expect(r.headers["cache-control"]).toBe("no-store");
       } else {
         const reason = credential === "cookie" ? listener === "unix" || mode === "legacy" ? "provider_cookie_not_supported" : mode === "open" ? "credential_in_open_mode" : mode === "token" ? "credential_not_accepted_here" : "invalid_credential" : mode === "legacy" ? "unknown_mode"
-          : listener === "unix" ? "credential_on_local_listener" : credential === "header" ? "legacy_credential" : credential === "unknown" ? "unrecognized_credential"
+          : credential === "two-headers" ? "mixed_credentials" : listener === "unix" ? "credential_on_local_listener" : presented === "header" ? "legacy_credential" : credential === "unknown" ? "unrecognized_credential"
           : mode === "open" ? "credential_in_open_mode" : credential === "none" ? "credential_required"
-          : mode === "better-auth" && credential === "installation" ? "installation_token_in_account_mode"
+          : mode === "better-auth" && presented === "installation" ? "installation_token_in_account_mode"
           : mode === "better-auth" ? "invalid_credential" : "credential_not_accepted_here";
         expect(r.status).toBe(401); expect(r.body).toEqual(refusal(reason));
       }
     }
-    expect(f.oldAuthentication.authenticateInstallation.mock.calls.length).toBe(0); expect(f.oldAuthentication.anonymousInstallation.mock.calls.length).toBe(0); expect(f.legacy).not.toHaveBeenCalled();
+    expect(f.legacy).not.toHaveBeenCalled();
     await f.store.admission.run(() => {
-      expect(f.store.getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull();
-      for (const row of f.storedLegacy) expect(f.store.getCredentialForAuthentication(row.secret.slice(4, 40))?.lastUsedAt).toBe(iso(NOW - 1000));
+      expect(storedCredentials(f.store).getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull();
+      for (const row of f.storedLegacy) expect(storedCredentials(f.store).getCredentialForAuthentication(row.secret.slice(4, 40))?.lastUsedAt).toBe(iso(NOW - 1000));
     });
   });
 
@@ -436,7 +441,7 @@ describe("real API and unix acceptance", () => {
     const f = await fixture("better-auth"), row = f.storedLegacy.find(row => row.principal === principal)!;
     const before = await f.store.admission.run(() => {
       expect(f.store.getPrincipal(principal)).toMatchObject({ kind: principal, status: "active" });
-      const stored = f.store.getCredentialForAuthentication(row.secret.slice(4, 40));
+      const stored = storedCredentials(f.store).getCredentialForAuthentication(row.secret.slice(4, 40));
       expect(stored).toMatchObject({ kind: row.kind, verifierHash: hash(row.secret), principalId: principal, status: "active" });
       return stored;
     });
@@ -448,7 +453,7 @@ describe("real API and unix acceptance", () => {
       const result = await mint.mock.results.at(-1)!.value;
       expect(result).toEqual({ ok: false, error: reply.body.error }); expect(result).not.toHaveProperty("context");
     }
-    await f.store.admission.run(() => expect(f.store.getCredentialForAuthentication(row.secret.slice(4, 40))).toEqual(before));
+    await f.store.admission.run(() => expect(storedCredentials(f.store).getCredentialForAuthentication(row.secret.slice(4, 40))).toEqual(before));
   });
 
   it("refuses the retired owner session of an explicitly upgraded former owner on every listener, legacy MCP included, with no usage write", async () => {
@@ -483,7 +488,7 @@ describe("real API and unix acceptance", () => {
     for (const result of mint.mock.results) expect(await result.value).not.toHaveProperty("context");
     // An MCP client cannot open a session with it either.
     await expect(m.client(secret)).rejects.toThrow();
-    expect(m.usage).not.toHaveBeenCalled(); expect(w.usage).not.toHaveBeenCalled();
+    expect(m.usage()).toEqual([]); expect(w.usage()).toEqual([]);
     expect(await stored()).toEqual(before);
   }, 60_000);
 
@@ -597,8 +602,7 @@ describe("real API and unix acceptance", () => {
       }
     }
     expect(admission).not.toHaveBeenCalled(); expect(mint).not.toHaveBeenCalled(); expect(reads).toBe(0);
-    expect(f.oldAuthentication.authenticateInstallation).not.toHaveBeenCalled();
-    expect(f.oldAuthentication.anonymousInstallation).not.toHaveBeenCalled(); expect(f.legacy).not.toHaveBeenCalled();
+    expect(f.legacy).not.toHaveBeenCalled();
     expect(f.provider.isSessionAuthorityEligible).not.toHaveBeenCalled();
   });
 
@@ -622,8 +626,6 @@ describe("real API and unix acceptance", () => {
       expect((await f.send(listener).reply).body).toEqual(refusal("unknown_mode"));
     }
     expect(mint).toHaveBeenCalledTimes(2); expect(f.legacy).not.toHaveBeenCalled();
-    expect(f.oldAuthentication.authenticateInstallation).not.toHaveBeenCalled();
-    expect(f.oldAuthentication.anonymousInstallation).not.toHaveBeenCalled();
   });
 
   it("preserves duplicate and mixed raw credentials", async () => {
@@ -654,12 +656,11 @@ describe("real API and unix acceptance", () => {
     } finally { release.done(); await Promise.all(held.map(h => h.reply)); }
   });
 
-  it.each(["token", "better-auth"])("accepts bearer-like token headers in %s without invoking the old resolver", async mode => {
+  it.each(["token", "better-auth"])("accepts bearer-like token headers in %s through the operation runner", async mode => {
     const f = await fixture(mode);
     for (const name of ["X-Worktree-Control-Token", "X-Worktree-Switcher-Token"]) {
       expect((await f.send("api", { headers: { "Content-Type": "application/json", [name]: mode === "token" ? f.installation : f.agent } }).reply).status).toBe(200);
     }
-    expect(f.oldAuthentication.authenticateInstallation.mock.calls.length).toBe(0);
   });
 
   it("refuses browser headers and every credential on unix", async () => {
@@ -688,7 +689,7 @@ describe("real API and unix acceptance", () => {
       }
       for (const method of ["GET", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"]) expect((await f.send(listener, { method }).reply).body).toEqual(refusal("method_not_allowed", "invalid_request", 400, "none"));
     }
-    expect(f.legacy).not.toHaveBeenCalled(); expect(f.oldAuthentication.anonymousInstallation.mock.calls.length).toBe(0);
+    expect(f.legacy).not.toHaveBeenCalled();
   });
 
   it("answers HEAD and Upgrade inside the namespace through normal HTTP dispatch", async () => {
@@ -698,7 +699,7 @@ describe("real API and unix acceptance", () => {
       const raw = await protocolWire(f, listener, route, "GET");
       expect(raw).toContain("400 Bad Request"); expect(raw).toContain('"reason":"method_not_allowed"');
     }
-    expect(f.oldAuthentication.authenticateInstallation).not.toHaveBeenCalled(); expect(f.legacy).not.toHaveBeenCalled();
+    expect(f.legacy).not.toHaveBeenCalled();
   });
 
   it("starts both listeners without CONNECT or Upgrade listeners and closes every CONNECT target", async () => {
@@ -711,7 +712,6 @@ describe("real API and unix acceptance", () => {
         expect(await protocolWire(f, listener, target, "CONNECT")).toBe("");
         await vi.waitFor(async () => expect(await connectionCount(server)).toBe(0));
         expect(mint).not.toHaveBeenCalled(); expect(f.legacy).not.toHaveBeenCalled();
-        expect(f.oldAuthentication.anonymousInstallation).not.toHaveBeenCalled();
         expect((await f.send(listener, { headers: { "Content-Type": "application/json", Connection: "close" } }).reply).status).toBe(200);
         mint.mockClear();
       }
@@ -762,7 +762,7 @@ describe("real API and unix acceptance", () => {
       const reply = await new Promise<number>((resolve, reject) => {
         const call = request({ hostname: "127.0.0.1", port: (f.controller.server.address() as AddressInfo).port, path }, res => { res.resume(); res.on("end", () => resolve(res.statusCode!)); }); call.on("error", reject); call.end();
       });
-      expect(reply).toBe(path === "/" || path === "/index.html" || path === "/api/auth/status" ? 200 : 401);
+      expect(reply).toBe(path === "/" || path === "/index.html" || path === "/api/auth/status" ? 200 : 404);
     }
   });
 });
@@ -773,12 +773,11 @@ describe("boundary conformance through real listeners", () => {
     const observation = await maintenanceObservation(f, driver);
     assertMaintenance(observation);
     const mint = vi.spyOn(f.runtime, "mint");
-    // Unix neighbour maintenance is a stubbed executor gate; API gate is real.
+    // Unix neighbour maintenance is a stubbed executor gate. An unknown API path does no work that maintenance could gate.
     const effect = vi.fn(); f.hooks.legacy = effect;
-    // Every API path that the legacy router still answers is gated.
     const old = await f.send(listener, { path: driver.legacyPath }).reply;
     assertRefused(old, effect.mock.calls.length);
-    if (listener === "api") { expect(old.status).toBe(503); expect(old.body).toEqual({ code: "backup_busy", error: "backup_busy" }); }
+    if (listener === "api") { expect(old.status).toBe(404); expect(old.body).toEqual(UNKNOWN_API_PATH); }
     f.state.maintenance = false;
     if (listener === "api") assertRefused(await f.send(listener, { headers: { "Content-Type": "application/json", Origin: "https://foreign.example" } }).reply, mint.mock.calls.length);
     // Configuration belongs to provider sessions. No provider call is permitted in 5a.
@@ -792,7 +791,7 @@ describe("boundary conformance through real listeners", () => {
     const driver = f.drivers[listener], reply = await driver.send({ body }).reply;
     expect(reply.status).toBe(413); expect(reply.body).toEqual(refusal("request_too_large", "payload_too_large", 413, "none"));
     assertRefused(reply, mint.mock.calls.length);
-    // The API's legacy router reads no body any more (D3-11).
+    // The API reads no body beside its operations and the browser authentication.
     if (listener === "api") return;
     const effect = vi.fn(); f.hooks.legacy = effect;
     assertRefused(await f.send(listener, { path: driver.legacyPath, body }).reply, effect.mock.calls.length);
@@ -857,30 +856,26 @@ describe("boundary conformance through real listeners", () => {
     } finally { for (const pending of held) pending.call.destroy(); }
   });
 
-  it("matches legacy Retry-After during real provider-storage contention on both operations listeners", async () => {
+  it("answers a retryable refusal during real provider-storage contention on both operations listeners, while an unknown API path answers its 404 at once", async () => {
     const f = await fixture(), entered = pause(), release = pause();
     const borrow = f.store.authenticationProviderStorage().borrow(async () => { entered.done(); await release.promise; });
     await entered.promise;
     try {
-      const legacy = await f.drivers.api.send({ path: f.drivers.api.legacyPath }).reply;
-      expect(legacy.status).toBe(503); expect(legacy.body.code).toBe("database_busy");
-      expect(legacy.headers["retry-after"]).toBe("1");
       for (const driver of Object.values(f.drivers)) {
         const reply = await driver.send().reply;
         expect(reply.body).toEqual(refusal("admission_refused", "busy", 503, "retry"));
-        expect(reply.status).toBe(legacy.status); expect(reply.headers["retry-after"]).toBe(legacy.headers["retry-after"]);
+        expect(reply.status).toBe(503); expect(reply.headers["retry-after"]).toBe("1");
       }
       expect(f.legacy).not.toHaveBeenCalled();
-      // D3-3b: each retired legacy path answers 404 not_found before admission, so contention never reaches it and it
-      // carries no Retry-After; the unknown endpoint above was refused by admission itself.
+      // No other API path asks for admission, so contention never reaches it and it carries no Retry-After.
       // Node's client sends a DELETE unchunked, so the driver's default `{}` body would arrive unframed after the
       // request and break the connection; the DELETE probe sends an empty body, as the other DELETE cases do.
       const admitted = vi.spyOn(f.store.admission, "run");
-      for (const [method, path, body] of [["POST", "/api/projects", "{}"], ["DELETE", "/api/projects/fixture", ""], ["POST", "/api/knowledge", "{}"], ["POST", "/api/identity/admin", "{}"],
+      for (const [method, path, body] of [["POST", f.drivers.api.legacyPath, "{}"], ["POST", "/api/projects", "{}"], ["DELETE", "/api/projects/fixture", ""], ["POST", "/api/knowledge", "{}"], ["POST", "/api/identity/admin", "{}"],
         ["POST", "/api/projects/fixture/metadata/refresh", "{}"], ["POST", "/api/dev-vault", "{}"], ["POST", "/api/user-backups", "{}"], ["POST", "/api/backups", "{}"], ["GET", "/api/backups", ""], ["GET", "/api/dashboard", ""], ["GET", "/api/events", ""]]) {
         const retired = await f.drivers.api.send({ method, path, body }).reply
           .catch((error: unknown) => { throw new Error(`${method} ${path}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }); });
-        expect(retired.status, `${method} ${path}`).toBe(404); expect(retired.body, `${method} ${path}`).toEqual({ code: "not_found" });
+        expect(retired.status, `${method} ${path}`).toBe(404); expect(retired.body, `${method} ${path}`).toEqual(UNKNOWN_API_PATH);
         expect(retired.headers["retry-after"], `${method} ${path}`).toBeUndefined();
       }
       expect(admitted).not.toHaveBeenCalled();
@@ -1390,7 +1385,7 @@ async function workerFixture(mode = "open", plain = false, fault?: "early_releas
   execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", key, "-out", cert,
     "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"], { stdio: "ignore", timeout: 15_000 });
   const tls = { key: readFileSync(key), cert: readFileSync(cert) };
-  const usage = vi.spyOn(f.store, "recordCredentialUsed");
+  const usage = watchCredentialUse(f.store);
   const worker = createRemoteVerificationServer({ ...(plain ? { allowLoopbackHttpFixture: true } : { tls }), operations: f.runtime });
   await new Promise<void>(r => worker.server.listen(0, "127.0.0.1", r));
   f.state.workerOpen = true;
@@ -1486,16 +1481,16 @@ describe("worker HTTPS boundary conformance", () => {
     }
     const cookie = await f.driver.send({ slow: true, headers: { "Content-Type": "application/json", Cookie: "wtc.session=x" } }).reply;
     expect(cookie.status).toBe(401); expect(cookie.body).toEqual(refusal("provider_cookie_not_supported"));
-    expect(f.usage).not.toHaveBeenCalled(); expect(f.provider.resolveRequest).not.toHaveBeenCalled();
+    expect(f.usage()).toEqual([]); expect(f.provider.resolveRequest).not.toHaveBeenCalled();
     await f.store.admission.run(() => {
-      expect(f.store.getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull();
-      for (const row of f.storedLegacy) expect(f.store.getCredentialForAuthentication(row.secret.slice(4, 40))?.lastUsedAt).toBe(iso(NOW - 1000));
+      expect(storedCredentials(f.store).getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull();
+      for (const row of f.storedLegacy) expect(storedCredentials(f.store).getCredentialForAuthentication(row.secret.slice(4, 40))?.lastUsedAt).toBe(iso(NOW - 1000));
     });
     for (const path of [f.driver.legacyPath, "/remote-verification/v1/report"]) {
       const retired = await f.driver.send({ path, headers: auth(f.storedLegacy[0].secret), body: '{"version":1,"workerId":"worker"}' }).reply;
       expect({ status: retired.status, body: retired.body }).toEqual({ status: 404, body: { error: "not_found" } });
     }
-    expect(f.usage).not.toHaveBeenCalled();
+    expect(f.usage()).toEqual([]);
   });
 
   it.each(["open", "token", "better-auth"])("preserves mixed and duplicate credentials and refuses cookies before any work in %s", async mode => {
@@ -1517,7 +1512,7 @@ describe("worker HTTPS boundary conformance", () => {
       const reply = await f.driver.send({ path, headers: { "Content-Type": "application/json", Origin: "https://controller.test" } }).reply;
       if (path === route) workerGuard(reply, "origin_forbidden"); else expect(reply.body).toEqual({ error: "origin_forbidden" });
     }
-    expect(mint).not.toHaveBeenCalled(); expect(f.usage).not.toHaveBeenCalled();
+    expect(mint).not.toHaveBeenCalled(); expect(f.usage()).toEqual([]);
     expect((await f.driver.send({ headers: { "Content-Type": "application/json", "Sec-Fetch-Site": "cross-site" } }).reply).status).toBe(200);
     const plain = await workerFixture("open", true);
     plain.worker.server.prependListener("request", req => { Object.defineProperty(req.socket, "remoteAddress", { configurable: true, value: "192.0.2.1" }); });
@@ -1562,7 +1557,7 @@ describe("worker HTTPS boundary conformance", () => {
       expect(reply.status).toBe(400);
     }
     expect((await f.driver.send({ headers: { "Content-Type": "application/json", "X-Actor": "operator", "X-Session": "spoof", "X-Listener": "unix" } }).reply).body.actor.kind).toBe("installation");
-    expect(f.usage).not.toHaveBeenCalled();
+    expect(f.usage()).toEqual([]);
   });
 
   it("Node CONNECT closes without dispatch; Upgrade uses the shared raw parser and legacy routing", async () => {
@@ -1580,14 +1575,14 @@ describe("worker HTTPS boundary conformance", () => {
         socket.on("close", () => resolve(Buffer.concat(chunks).toString()));
         socket.once("secureConnect", () => socket.write(`CONNECT ${route} HTTP/1.1\r\nHost: localhost\r\n\r\n`));
       });
-      expect(bytes).toBe(""); expect(f.usage).not.toHaveBeenCalled();
+      expect(bytes).toBe(""); expect(f.usage()).toEqual([]);
     } finally { socket.destroy(); }
   });
 
   it("real admission contention keeps its retryable public reason", async () => {
     const f = await workerFixture(), entered = pause(), release = pause();
     const borrowed = f.store.authenticationProviderStorage().borrow(async () => { entered.done(); await release.promise; }); await entered.promise;
-    try { const reply = await f.driver.send().reply; expect(reply.body).toEqual(refusal("admission_refused", "busy", 503, "retry")); expect(reply.headers["retry-after"]).toBe("1"); expect(f.usage).not.toHaveBeenCalled(); }
+    try { const reply = await f.driver.send().reply; expect(reply.body).toEqual(refusal("admission_refused", "busy", 503, "retry")); expect(reply.headers["retry-after"]).toBe("1"); expect(f.usage()).toEqual([]); }
     finally { release.done(); await borrowed; }
   });
 
@@ -1701,7 +1696,7 @@ const jsonRpcRefusal = (reason: string) => ({ jsonrpc: "2.0", id: 7, error: { co
 const notificationConflict = (reason: string) => refusal(reason, "conflict", 409, "none");
 
 async function mcpFixture(mode = "open", fault?: "early_release", base?: Fixture) {
-  const f = base ?? await fixture(mode), usage = vi.spyOn(f.store, "recordCredentialUsed");
+  const f = base ?? await fixture(mode), usage = watchCredentialUse(f.store);
   const mcpOptions = { port: 0, operations: f.runtime };
   const mcp = createMcpControllerServer(mcpOptions);
   await new Promise<void>(r => mcp.server.listen(0, "127.0.0.1", r));
@@ -1745,7 +1740,7 @@ async function agentToken(f: Pick<Fixture, "store">, accountId: string, existing
   const secret = token("wts");
   await f.store.admission.run(() => {
     if (!existing) f.store.savePrincipal({ id: accountId, kind: "agent", status: "active" }, "fixture");
-    f.store.saveCredential({ id: secret.slice(4, 40), principalId: accountId, kind: "agent_token", label: "fixture", tokenPrefix: secret.slice(0, 40), verifierHash: hash(secret),
+    storedCredentials(f.store).saveCredential({ id: secret.slice(4, 40), principalId: accountId, kind: "agent_token", label: "fixture", tokenPrefix: secret.slice(0, 40), verifierHash: hash(secret),
       status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
   });
   return secret;
@@ -1861,7 +1856,7 @@ function holdFinalRelease(f: Fixture) {
 }
 
 describe("MCP listener boundary conformance", () => {
-  it.each(["open", "token", "better-auth", "legacy"])("stored matrix in %s on every method; unchanged legacy authentication", async mode => {
+  it.each(["open", "token", "better-auth", "legacy"])("stored matrix in %s on every method", async mode => {
     const f = await mcpFixture(mode), mint = vi.spyOn(f.runtime, "mint");
     for (const message of [mcpInitialize, mcpNotification, mcpList, mcpCall]) {
       for (const row of ["none", "installation", "agent", "worker", "unknown-machine", "unknown", "header", "cookie"]) {
@@ -1881,12 +1876,11 @@ describe("MCP listener boundary conformance", () => {
         }
       }
     }
-    expect(f.usage).not.toHaveBeenCalled();
-    expect(f.oldAuthentication.authenticateInstallation).not.toHaveBeenCalled(); expect(f.oldAuthentication.anonymousInstallation).not.toHaveBeenCalled();
+    expect(f.usage()).toEqual([]);
     expect(f.provider.resolveRequest).not.toHaveBeenCalled();
     await f.store.admission.run(() => {
-      expect(f.store.getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull();
-      for (const row of f.storedLegacy) expect(f.store.getCredentialForAuthentication(row.secret.slice(4, 40))?.lastUsedAt).toBe(iso(NOW - 1000));
+      expect(storedCredentials(f.store).getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull();
+      for (const row of f.storedLegacy) expect(storedCredentials(f.store).getCredentialForAuthentication(row.secret.slice(4, 40))?.lastUsedAt).toBe(iso(NOW - 1000));
     });
     if (f.built.supported) {
       // Every MCP operation is a tool except exactly the three coordination operations, which initialize, ping and DELETE carry.
@@ -1921,7 +1915,7 @@ describe("MCP listener boundary conformance", () => {
         const reply = await f.driver.send({ headers: mcpHeaders(secret), body: JSON.stringify(mcpList) }).reply;
         expect(reply.status).toBe(401); expect(reply.body).toEqual(refusal("credential_not_accepted_here"));
       }
-      expect(f.usage).not.toHaveBeenCalled();
+      expect(f.usage()).toEqual([]);
     }
   });
 
@@ -1959,7 +1953,7 @@ describe("MCP listener boundary conformance", () => {
     // Without a handle the same client is unbound again.
     expect((await client.callTool({ name: "session_describe", arguments: {} })).structuredContent).toMatchObject({ listener: "mcp", mode });
     expect(mint.mock.calls.at(-1)).toHaveLength(4);
-    expect(f.usage).not.toHaveBeenCalled();
+    expect(f.usage()).toEqual([]);
   });
 
   it.each(["open", "token", "better-auth", "legacy"])("%s mixed and duplicate raw credentials, cookie preflight and no provider/budget work", async mode => {
@@ -2028,7 +2022,6 @@ describe("MCP listener boundary conformance", () => {
     const deleted = await f.driver.send({ method: "DELETE" }).reply;
     expect(deleted.status).toBe(401); expect(deleted.body).toEqual(refusal("invalid_coordination_presentation")); expect(deleted.headers.allow).toBeUndefined();
     expect((await f.driver.send({ body: JSON.stringify([mcpCall]) }).reply).body.error.reason).toBe("invalid_request");
-    expect(f.oldAuthentication.anonymousInstallation).not.toHaveBeenCalled();
     const worker = await workerFixture("open", true);
     for (const driver of [f.drivers.api, f.drivers.unix, worker.driver]) for (const method of ["POST", "GET", "DELETE", "PUT", "HEAD", "OPTIONS"]) {
       const reply = await driver.send({ path: "/mcp/operations", method }).reply; expect(reply.status).toBe(404);
@@ -2267,8 +2260,8 @@ describe("MCP listener boundary conformance", () => {
     expect(new Set(mint.mock.calls.map(args => args[4]?.kind))).toEqual(new Set(["active", "close"]));
     expect(connect).not.toHaveBeenCalled(); expect(ticket).not.toHaveBeenCalled(); expect(sessions).not.toHaveBeenCalled();
     expect(await sessionRows(f)).toEqual([]);
-    expect(f.usage).not.toHaveBeenCalled();
-    await f.store.admission.run(() => expect(f.store.getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull());
+    expect(f.usage()).toEqual([]);
+    await f.store.admission.run(() => expect(storedCredentials(f.store).getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull());
     // Header-level faults stay before the body and mint whatever the credential: the presentation refusal, never a credential one.
     mint.mockClear();
     const body = JSON.stringify(mcpCall);
@@ -2512,8 +2505,7 @@ it.each(["open", "token", "better-auth", "legacy"])("MCP %s legacy secret header
       }
     }
   }
-  expect(f.usage).not.toHaveBeenCalled();
-  expect(f.oldAuthentication.authenticateInstallation).not.toHaveBeenCalled(); expect(f.oldAuthentication.anonymousInstallation).not.toHaveBeenCalled();
+  expect(f.usage()).toEqual([]);
 });
 
 /**
@@ -2913,13 +2905,12 @@ describe("D1c-3 MCP capacity diagnostics", () => {
     expect(aged.oldestUnusedSeconds).toBeGreaterThanOrEqual(30); expect(aged.oldestUnusedSeconds).toBeLessThan(aged.firstUseSeconds);
     // Reads are side-effect free: equal observations, no row, usage, revocation read or limiter change.
     const rows = await sessionRows(f), reader = credentialReads(f);
-    f.usage.mockClear();
     const reads = [await coordination(f), await coordination(f), await coordination(f)];
     for (const read of reads) {
       expect(stable(read)).toEqual(stable(aged));
       expect(read.oldestUnusedSeconds).toBeGreaterThanOrEqual(aged.oldestUnusedSeconds!); expect(read.oldestUnusedSeconds).toBeLessThan(read.firstUseSeconds);
     }
-    expect(reader).not.toHaveBeenCalled(); expect(f.usage).not.toHaveBeenCalled();
+    expect(reader).not.toHaveBeenCalled(); expect(f.usage()).toEqual([]);
     expect(await sessionRows(f)).toEqual(rows);
     // Maintenance: the read is unavailable, not zero, and records nothing.
     f.state.maintenance = true;
@@ -3105,7 +3096,7 @@ it("mounted responses and diagnostic sinks never disclose stored session or cred
   // The public wts_<uuid>_<secret> prefix embeds precisely the stored ID.
   expect(f.agent.slice(4, 40)).toBe(f.credentialId);
   await f.store.admission.run(() => {
-    expect(f.store.getCredentialForAuthentication(f.credentialId)).toMatchObject({ id: f.credentialId });
+    expect(storedCredentials(f.store).getCredentialForAuthentication(f.credentialId)).toMatchObject({ id: f.credentialId });
     expect(f.db.prepare('SELECT id FROM authentication_ba_session WHERE id=?').get(f.session.sessionId)).toEqual({ id: f.session.sessionId });
   });
   for (const driver of drivers) {
@@ -3182,7 +3173,7 @@ it.each(["token", "better-auth"])("worker %s recognized tokens in legacy header 
     const reply = await f.driver.send({ headers: { "Content-Type": "application/json", [name]: mode === "token" ? f.installation : f.agent } }).reply;
     expect(reply.status).toBe(200); expect(reply.body.actor.kind).toBe(mode === "token" ? "installation" : "agent");
   }
-  expect(f.usage).not.toHaveBeenCalled();
+  expect(f.usage()).toEqual([]);
 });
 
 /** Include non-enumerable Error fields and keys (notably HTTP header names). */
@@ -3496,8 +3487,7 @@ const refusalSites: Record<string, () => Promise<RefusalSite>> = {
     const f = await mcpFixture(), mint = vi.spyOn(f.runtime, "mint"), admission = vi.spyOn(f.store.admission, "run");
     return { status: 403, listener: "mcp", server: f.mcp.server,
       refused: () => f.driver.send({ headers: { ...mcpHeaders(), Origin: "http://attacker.invalid" }, body: JSON.stringify(mcpCall) }),
-      work: () => ({ mint: mint.mock.calls.length, admission: admission.mock.calls.length,
-        installation: f.oldAuthentication.authenticateInstallation.mock.calls.length + f.oldAuthentication.anonymousInstallation.mock.calls.length }),
+      work: () => ({ mint: mint.mock.calls.length, admission: admission.mock.calls.length }),
       release: async () => undefined, control: () => f.driver.send().reply };
   },
   "unix shared listener_capacity (admin-socket)": async () => {
@@ -3522,7 +3512,7 @@ const refusalSites: Record<string, () => Promise<RefusalSite>> = {
     const f = await workerFixture(), mint = vi.spyOn(f.runtime, "mint"), admission = vi.spyOn(f.store.admission, "run");
     return { status: 403, listener: "worker", server: f.worker.server,
       refused: () => f.driver.send({ headers: { "Content-Type": "application/json", Origin: "https://controller.test" } }),
-      work: () => ({ mint: mint.mock.calls.length, admission: admission.mock.calls.length, usage: f.usage.mock.calls.length }),
+      work: () => ({ mint: mint.mock.calls.length, admission: admission.mock.calls.length, usage: f.usage().length }),
       release: async () => undefined, control: () => f.driver.send().reply };
   },
   "worker non-loopback peer (remote-verification-http)": async () => {
@@ -3533,7 +3523,7 @@ const refusalSites: Record<string, () => Promise<RefusalSite>> = {
         f.worker.server.prependOnceListener("request", (request: IncomingMessage) => { Object.defineProperty(request.socket, "remoteAddress", { configurable: true, value: "192.0.2.1" }); });
         return f.driver.send();
       },
-      work: () => ({ mint: mint.mock.calls.length, admission: admission.mock.calls.length, usage: f.usage.mock.calls.length }),
+      work: () => ({ mint: mint.mock.calls.length, admission: admission.mock.calls.length, usage: f.usage().length }),
       release: async () => undefined, control: () => f.driver.send().reply };
   },
 };

@@ -12,6 +12,7 @@ import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
 import { testPresetTimeoutMigration, testPresetTimeoutChecksum } from "./test-preset-timeout-migration";
 import { WITHOUT_AUTHENTICATION_PROVIDER_STORAGE, rewindProviderSessionHistory } from "./fixtures/schema-rewind";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -20,7 +21,7 @@ it("upgrades schema 30 with empty overrides, preserves policies, rolls back fail
   const dir = mkdtempSync(join(tmpdir(), "wtc-timeout-migration-")); dirs.push(dir);
   const path = join(dir, "state.sqlite3");
   const store = new SqliteStateStore(path);
-  const project = store.addProject({ name: "Godot", repositoryPath: "/code/game", port: 3500, launchPreset: "none", executable: "", args: [] });
+  const project = addRegistration(store, { name: "Godot", repositoryPath: "/code/game", port: 3500, launchPreset: "none", executable: "", args: [] });
   configurationFixture(store, project.id).assign("godot:check", "tooling");
   store.setTestQueueSettings({ limit: 2 });
   store.close();
