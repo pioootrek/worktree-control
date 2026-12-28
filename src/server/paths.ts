@@ -10,7 +10,6 @@ export interface AppPaths {
   dataDirectory: string;
   databasePath: string;
   knowledgeAttachmentDirectory: string;
-  mcpTokenPath: string;
   serviceAccessPath: string;
   stateDirectory: string;
   logDirectory: string;
@@ -63,7 +62,6 @@ export function resolveAppPaths(dataDirectory?: string, stateDirectory?: string,
     dataDirectory: appDirectory,
     databasePath: join(appDirectory, "state.sqlite3"),
     knowledgeAttachmentDirectory: join(appDirectory, "knowledge-attachments"),
-    mcpTokenPath: join(appDirectory, "mcp-token"),
     serviceAccessPath: join(appStateDirectory, "service-access.json"),
     stateDirectory: appStateDirectory,
     logDirectory: join(appStateDirectory, "logs"),

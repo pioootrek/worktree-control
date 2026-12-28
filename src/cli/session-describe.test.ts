@@ -55,7 +55,9 @@ function fixture(mode = "token") {
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolveAppPaths(join(root, "data"), join(root, "state"));
   const store = new stores.SqliteStateStore(paths.databasePath);
-  store.saveAuthenticationPolicy({ ...store.getAuthenticationPolicy(), mode: mode as "token" }, "fixture", "fixture");
+  // No current writer stores the retired mode, so its fixture changes the stored row.
+  if (mode === "legacy") ownedFixtureDatabase(store).prepare("UPDATE controller_settings SET value_json=json_set(value_json,'$.mode','legacy') WHERE key='authentication'").run();
+  else store.saveAuthenticationPolicy({ ...store.getAuthenticationPolicy(), mode: mode as "token" }, "fixture", "fixture");
   store.close();
   const lines: string[] = [], write = (line: string) => { lines.push(line); };
   return { root, paths, lines, write, run: () => runSessionDescribe(["describe"], paths, write) };
@@ -194,9 +196,9 @@ describe("session describe CLI mount", () => {
     expect(existsSync(`${f.paths.databasePath}.owner.lock`)).toBe(false);
   }, 40_000);
 
-  it("legacy is refused by the boundary without output", async () => {
+  it("a stored legacy mode is refused by the ordinary opening without output", async () => {
     const f = fixture("legacy");
-    await expect(f.run()).rejects.toMatchObject({ error: operationError("unknown_mode", "unauthenticated", "reauthenticate", 401) });
+    await expect(f.run()).rejects.toMatchObject({ code: "upgrade_authentication_unsupported" });
     expect(f.lines).toEqual([]); expect(existsSync(f.paths.controllerLockPath)).toBe(false);
   });
 
@@ -284,8 +286,8 @@ describe("session describe CLI mount", () => {
     expect(JSON.stringify(f.lines)).not.toContain(session.sessionId);
   });
 
-  it("legacy on the real unix listener refuses unknown_mode without fallback", async () => {
-    const f = fixture("legacy"); owner(f); const store = new RealStore(f.paths.databasePath); cleanup.push(() => store.closeAfterDrain());
+  it("a controller running an unsupported mode refuses unknown_mode on the real unix listener without fallback", async () => {
+    const f = fixture(); owner(f); const store = new RealStore(f.paths.databasePath); cleanup.push(() => store.closeAfterDrain());
     const server = await listenAdminSocket(f.paths.adminSocketPath, vi.fn(), buildOperationsRuntime(options(store, "legacy")));
     cleanup.push(() => server.close()); const seen = observe();
     await expect(f.run()).rejects.toMatchObject({ error: operationError("unknown_mode", "unauthenticated", "reauthenticate", 401) });
@@ -660,10 +662,10 @@ describe("projects CLI mount (D2a)", () => {
     }
   });
 
-  it("legacy refuses every projects command offline without output", async () => {
+  it("a stored legacy mode refuses every projects command offline without output", async () => {
     const f = fixture("legacy");
     for (const args of [["list"], ["status", "project-a"], ["worktrees", "project-a"]]) {
-      await expect(runProjectsCommand(args, f.paths, f.write), args.join(" ")).rejects.toMatchObject({ error: operationError("unknown_mode", "unauthenticated", "reauthenticate", 401) });
+      await expect(runProjectsCommand(args, f.paths, f.write), args.join(" ")).rejects.toMatchObject({ code: "upgrade_authentication_unsupported" });
     }
     expect(f.lines).toEqual([]); expect(existsSync(f.paths.controllerLockPath)).toBe(false);
   });

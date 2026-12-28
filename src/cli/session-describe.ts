@@ -479,7 +479,7 @@ export interface ProjectReadResults {
   "project.worktrees": ProjectWorktreesResult;
 }
 
-/** One project read, for the private socket and the API alike (`path`, `success`) and for the offline runner (`release`). */
+/** One project read, for the private socket (`path`, `success`) and for the offline runner (`release`). */
 export function projectRead(operation: keyof ProjectReadResults, input: Record<string, unknown>): LockFirstRead {
   const success: Validator = operation === "project.list" ? zodValidator(projectList)
     : operation === "project.status" ? value => answersStatusRequest(input, value) : value => answersWorktreesRequest(input, value);
