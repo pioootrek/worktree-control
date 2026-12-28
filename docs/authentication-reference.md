@@ -28,8 +28,10 @@ status: "reference"
 > **Replaced on the integration branch.** D3-8 removed the separate account
 > dashboard, its tabs, its polling and the cookie contracts named below.
 > Accounts use the [shared dashboard](dashboard.md) over
-> `/api/operations/*`, with one event stream. The mode probe, the sign-in
-> steps and the sign-out protocol still work as described here.
+> `/api/operations/*`, with one event stream. The sign-in steps and the
+> sign-out protocol still work as described here. The mode probe no longer
+> treats `legacy` as a way in. See
+> [the retired mode](authentication.md#convert-a-legacy-installation-integration-branch).
 
 The static dashboard now probes the public `GET /api/auth/status` on load.
 Only a definitive, well-formed answer selects a surface: `legacy`, `open` or

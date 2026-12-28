@@ -277,9 +277,9 @@ text and an icon so meaning does not depend on color perception.
 - Install the controller as a persistent user-level service and prevent a
   second controller from taking ownership of the same state.
 - Allow a dirty worktree to run while showing a persistent warning.
-- Listen on configured local interfaces (LAN by default), require an ephemeral
-  pairing token for all control data and mutations, and reject arbitrary
-  commands or paths.
+- Listen on configured local interfaces (LAN by default), require the
+  configured authentication for all control data and mutations, and reject
+  arbitrary commands or paths.
 - Persist project configuration and the last selection; reconcile live process
   state after a control-plane restart.
 
@@ -322,6 +322,7 @@ design is in `docs/reservations-and-mcp.md`.
   `worktree-switcher` on 2026-10-05, as described above); retain a
   foreground mode for evaluation and make a user-level background service the
   recommended daily-use installation.
-- Listen on LAN interfaces by default and print an ephemeral secret pairing
-  link. Keep loopback-only operation available through `--host 127.0.0.1`;
+- Listen on LAN interfaces by default. Sign-in uses the
+  [authentication modes](authentication.md), and the integration branch prints no
+  secret link. Keep loopback-only operation available through `--host 127.0.0.1`;
   restrict any host firewall rule to the trusted LAN subnet.

@@ -160,8 +160,8 @@ not descendants, managed servers or proxies.
 In released versions, open **Resources → Sessions** for controller-wide observations, including when
 no runtime project is registered. `GET /api/mcp/diagnostics` reads the same
 snapshot as the owner CLI. It accepts the current installation authority and
-owner sessions through shared authentication and owner authorization. Legacy
-mode also accepts the existing dashboard pairing header. In credential-enforcing
+owner sessions through shared authentication and owner authorization. `0.2.0`
+`legacy` mode also accepts the existing dashboard pairing header. In credential-enforcing
 modes, valid agent and worker credentials receive 403, while missing, expired,
 revoked or invalid credentials receive 401. The route checks Origin, accepts
 only GET, and returns `Cache-Control: no-store`.

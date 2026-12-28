@@ -37,7 +37,8 @@ buffering option is required.
 ## Caddyfile logging guard
 
 The dashboard sends its access token (the installation token, or the pairing
-token in `legacy` mode) in the `X-Worktree-Control-Token` request header. During
+token of a `0.2.0` installation in `legacy` mode) in the
+`X-Worktree-Control-Token` request header. During
 the rename transition the controller also accepts the previous
 `X-Worktree-Switcher-Token` header from older clients. Caddy's default redaction
 covers standard authorization headers, but both product-specific headers must be
@@ -106,8 +107,10 @@ node dist/cli/index.js service install \
 
 Then verify `worktree-control service status`, open the address printed by
 `worktree-control service url` on a device that trusts the CA, and sign in with
-the installation token. In `legacy` mode that URL contains the private pairing
-token. Never place a token or pairing URL in shared logs or documentation.
+the installation token. In `0.2.0`, the URL of a `legacy` installation contains
+the private pairing token. The
+[integration branch has no pairing](authentication.md#convert-a-legacy-installation-integration-branch).
+Never place a token or pairing URL in shared logs or documentation.
 
 ## Public domain with an ACME certificate
 
@@ -131,8 +134,8 @@ node dist/cli/index.js service install \
   --public-url https://switcher.example.com
 ```
 
-Public TLS protects transport; the installation token (or the `legacy` pairing
-URL) is still an owner credential. In `token` mode this setup is not a
+Public TLS protects transport; the installation token (or the `0.2.0` `legacy`
+pairing URL) is still an owner credential. In `token` mode this setup is not a
 multi-user account system and does not authorize publishing the dashboard to
 arbitrary users. Optional individual accounts (`better-auth`) require this HTTPS
 origin, configured identically in the provider and in `--public-url`; see

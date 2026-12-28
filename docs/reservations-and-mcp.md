@@ -139,8 +139,10 @@ It runs inside the existing controller, so connecting an agent does not create
 another persistent Node.js process. The MCP SDK is loaded lazily on first use.
 In `token` mode the endpoint accepts the installation token or an active
 owner/agent/worker bearer credential;
-`legacy` installations use a persistent token stored in an owner-only file, and
-`open` mode requires none. `worktree-control config mcp` prints the client
+`0.2.0` installations in `legacy` mode use a persistent token stored in an
+owner-only file, and `open` mode requires none. The integration branch has
+[no `legacy` mode](authentication.md#convert-a-legacy-installation-integration-branch)
+and takes only the installation token in `token` mode. `worktree-control config mcp` prints the client
 configuration on explicit request. See [authentication modes](authentication.md). A future stdio command may act as a compatibility proxy for clients
 without Streamable HTTP support.
 

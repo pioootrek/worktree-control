@@ -647,7 +647,7 @@ deletes them, so D3-11 adds no code. The design, for the owner to decide:
 
 | Old path / unfinished obligation | Why it remains | Deleting or resolving step |
 | --- | --- | --- |
-| Legacy `/mcp` in `mcp-runtime.ts` | Closed in slice E: the runtime, its session governor and its place holder in the shared budget are deleted. `/mcp` answers 410 and the listener serves only `/mcp/operations` | F removes legacy mode |
+| Legacy `/mcp` in `mcp-runtime.ts` | Closed in slice E: the runtime, its session governor and its place holder in the shared budget are deleted. `/mcp` answers 410 and the listener serves only `/mcp/operations` | F2 removes active `legacy` mode and adds the [confirmed conversion](authentication.md#convert-a-legacy-installation-integration-branch). Later F work stays open |
 | Internal `IdentityService.describeIdentity` calls | Closed: D3-12 removed `remote-verification-controller.ts`, their last caller | None. D3-10a removed `UserSchedules.authorize`. D3-1a retired owner sessions and preserved historical author IDs |
 | Sensitive output field allowlists (D5) and source-reading residues (D8) | different application resources and awaited effects | each affected family, with exact DTO and await-site assertions |
 
@@ -768,7 +768,7 @@ past this checkpoint is implied by approving P.
 | Maintenance-backup deletion missing | D3-11 retention/cleanup command design; operator-controlled, owned bounded files |
 | upgrade_backup_failed hides its cause / 0700 requirement | S1 diagnostics and F installed upgrade negative case |
 | Ordinary startup cost unmeasured | S1 measurement and F final released-baseline timing |
-| Provisional schema consolidation, legacy conversion, startup upgrade policy | F; released migration checksums frozen and rehearsed |
+| Provisional schema consolidation, legacy conversion, startup upgrade policy | F; released migration checksums frozen and rehearsed. F2 covers the [legacy conversion](authentication.md#convert-a-legacy-installation-integration-branch) |
 
 The owner approved four release conditions on 2026-12-26 (Knowledge reply
 `711749d9`). F implements them:
