@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import type { RemoteConnectionStore, WorkerReceipt, WorkerReceiptSummary, WorkerRecoveryJournal } from "@/server/modules/remote-verification";
+import type { RemoteConnectionStore, RemoteRequestSearch, WorkerReceipt, WorkerReceiptSummary, WorkerRecoveryJournal } from "@/server/modules/remote-verification";
 import { remoteAssignmentSchema, type RemoteWorkerReport } from "@/shared/contracts/remote-verification";
 
 function payload<T>(row: unknown): T | null {
@@ -20,6 +20,38 @@ const REMOVABLE_RECEIPT = `json_extract(payload_json, '$.reports[#-1].phase') IN
   AND (json_extract(payload_json, '$.reports[#-1].execution.cleanup') IN ('confirmed','not_required')
     OR json_extract(payload_json, '$.reports[#-1].execution.cleanup') IS NULL AND json_type(payload_json, '$.recovery') IS NULL
       AND NOT EXISTS (SELECT 1 FROM json_each(payload_json, '$.reports') WHERE json_extract(value, '$.phase') IN ('running','succeeded')))`;
+/** How many successes a search for successful requests examines one by one before it reads the project's history instead. */
+const MAX_SUCCESSES = 200;
+const SUCCEEDED = `r.phase='completed' AND EXISTS (SELECT 1 FROM remote_verification_attempts a JOIN remote_workers w ON w.id=a.worker_id
+  WHERE a.id=(SELECT id FROM remote_verification_attempts WHERE request_id=r.id ORDER BY sequence DESC LIMIT 1)
+    AND a.phase='succeeded' AND a.worker_generation=w.generation AND w.status='active')`;
+const BEFORE = "(r.created_at,r.id)<(@at,@id)";
+/** A project's own requests, and those of one old remote identity. */
+const SOURCES = { project: "r.project_id=@source AND r.identity_project_id IS NULL", identity: "r.project_id IS NULL AND r.identity_project_id=@source" } as const;
+const requestPage = (from: string, conditions: string[]) => `SELECT r.id,r.created_at FROM ${from} WHERE ${conditions.join(" AND ")} ORDER BY r.created_at DESC,r.id DESC LIMIT @limit`;
+const matching = ({ requestedBy, workerId, succeeded }: RemoteRequestSearch) =>
+  [...(workerId === undefined ? [] : ["r.worker_id=@workerId"]), ...(requestedBy === undefined ? [] : ["r.requested_by=@requestedBy"]), ...(succeeded ? [SUCCEEDED] : [])];
+
+/**
+ * One source's requests by time. The index is named: without statistics SQLite
+ * may prefer the submitter's unique key and sort that principal's requests of
+ * every project.
+ */
+export function requestHistorySql(search: RemoteRequestSearch, source: keyof typeof SOURCES, continued: boolean): string {
+  const index = `remote_verification_requests_history${search.workerId === undefined ? "" : "_worker"}${search.requestedBy === undefined ? "" : "_submitter"}`;
+  return requestPage(`remote_verification_requests r INDEXED BY ${index}`, [SOURCES[source], ...matching(search), ...(continued ? [BEFORE] : [])]);
+}
+/** Those of the given requests that belong to the search. */
+export function requestSelectionSql(search: RemoteRequestSearch, continued: boolean): string {
+  return requestPage("json_each(@ids) c CROSS JOIN remote_verification_requests r ON r.id=c.value", [
+    "(r.project_id=@projectId OR r.identity_project_id IN (SELECT id FROM remote_project_identities WHERE parent_project_id=@projectId))",
+    ...matching(search), ...(continued ? [BEFORE] : [])]);
+}
+/** Successes of current registrations, of one worker or of all; never those of an earlier generation. */
+export function successesSql({ workerId }: RemoteRequestSearch): string {
+  return `SELECT a.request_id FROM remote_workers w CROSS JOIN remote_verification_attempts a INDEXED BY remote_verification_attempts_succeeded
+    WHERE ${workerId === undefined ? "" : "w.id=@workerId AND "}w.status='active' AND a.worker_id=w.id AND a.worker_generation=w.generation AND a.phase='succeeded' LIMIT @limit`;
+}
 /** Borrows the singleton owner's SQLite connection. */
 export class RemoteConnectionQueries implements RemoteConnectionStore {
   private readonly pendingCursors = new Map<string, [string, string]>();
@@ -56,6 +88,24 @@ export class RemoteConnectionQueries implements RemoteConnectionStore {
     if (last) this.pendingCursors.set(workerId, [last.created_at, last.id]);
     else this.pendingCursors.delete(workerId);
     return rows.filter(row => row.worker_id === workerId && row.deliverable).map(row => row.id);
+  }
+  projectRequests(search: RemoteRequestSearch, cursor: string | null, limit: number): string[] | null {
+    type Row = { id: string; created_at: string };
+    const read = (sql: string, values: object) => this.database.prepare(sql).all({ ...search, limit, ...values }) as Row[];
+    const selected = (ids: string[], anchor?: Row) => read(requestSelectionSql(search, anchor !== undefined), { ids: JSON.stringify(ids), at: anchor?.created_at, id: anchor?.id });
+    const anchor = cursor === null ? undefined : selected([cursor]).at(0);
+    if (cursor !== null && !anchor) return null;
+    if (search.succeeded) {
+      // Rare successes behind any number of failures: start from them. When there are many, the history meets a page of them soon.
+      const successes = this.database.prepare(successesSql(search)).pluck().all({ ...search, limit: MAX_SUCCESSES + 1 }) as string[];
+      if (successes.length <= MAX_SUCCESSES) return selected([...new Set(successes)], anchor).map(row => row.id);
+    }
+    const identities = this.database.prepare("SELECT id FROM remote_project_identities WHERE parent_project_id=? ORDER BY id").pluck().all(search.projectId) as string[];
+    const history = (kind: keyof typeof SOURCES, source: string) => read(requestHistorySql(search, kind, anchor !== undefined), { source, at: anchor?.created_at, id: anchor?.id });
+    // At most a page of each source is read; new requests never name an identity, so their number does not grow.
+    return [...history("project", search.projectId), ...identities.flatMap(id => history("identity", id))]
+      .sort((left, right) => left.created_at === right.created_at ? left.id < right.id ? 1 : -1 : left.created_at < right.created_at ? 1 : -1)
+      .slice(0, limit).map(row => row.id);
   }
   cancellationAttempts(workerId: string, limit = 100): string[] {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new RangeError("invalid_cancellation_page_limit");

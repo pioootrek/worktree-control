@@ -21,6 +21,7 @@ export interface RemoteOperations {
   readonly "remote_verification.submit": Mutation<"remote_verification.submit">;
   readonly "remote_verification.get": Read<"remote_verification.get">;
   readonly "remote_verification.get_logs": Read<"remote_verification.get_logs">;
+  readonly "remote_verification.list": Read<"remote_verification.list">;
   readonly "remote_verification.cancel": Mutation<"remote_verification.cancel">;
   readonly "worker.poll": Mutation<"worker.poll">;
   readonly "worker.report": Mutation<"worker.report">;
@@ -102,6 +103,29 @@ export function createRemoteOperations(configured: RemoteOperationPorts | undefi
       return value;
     },
     project: value => checked("remote_verification.get_logs", value),
+  };
+  const list: Read<"remote_verification.list"> = {
+    id: "remote_verification.list", kind: "read", excludedListeners: forCallers, parse: parse("remote_verification.list"),
+    resources: project, requirement: { require: onProject("tests:run", "project") }, publicKeys: ["items", "nextCursor"],
+    read(input, scope) {
+      const caller = durablePrincipal(scope.authority), mine = { kind: "remote_request", submitter: caller } as const;
+      const page = synchronous(ports().list(input, caller), "remote_verification_not_synchronous");
+      let rows: unknown;
+      try {
+        rows = { items: page.items.map(({ submitter, request }) => ({ ...request, own: sameRelation({ kind: "remote_request", submitter }, mine) })), nextCursor: page.nextCursor };
+      } catch { throw invalidResult(); }
+      const value = checked("remote_verification.list", rows), { items, nextCursor } = value;
+      // The page must be what was asked for: a row of another project, principal or worker would otherwise be released.
+      const asked = items.every((item, index) => {
+        const previous = items[index - 1];
+        return item.projectId === input.projectId && (!input.mine || item.own) && (input.workerId === undefined || item.workerId === input.workerId)
+          && (!input.succeeded || item.phase === "completed" && item.attempt?.phase === "succeeded")
+          && (!previous || previous.createdAt > item.createdAt || previous.createdAt === item.createdAt && previous.requestId > item.requestId);
+      });
+      if (!asked || nextCursor !== null && nextCursor !== items.at(-1)?.requestId) throw invalidResult();
+      return value;
+    },
+    project: value => checked("remote_verification.list", value),
   };
   const cancel: Mutation<"remote_verification.cancel"> = {
     id: "remote_verification.cancel", kind: "mutation", excludedListeners: forCallers, retain: true, parse: parse("remote_verification.cancel"),
@@ -191,6 +215,7 @@ export function createRemoteOperations(configured: RemoteOperationPorts | undefi
     "remote_verification.submit": Object.freeze(submit),
     "remote_verification.get": Object.freeze(get),
     "remote_verification.get_logs": Object.freeze(getLogs),
+    "remote_verification.list": Object.freeze(list),
     "remote_verification.cancel": Object.freeze(cancel),
     "worker.poll": Object.freeze(poll),
     "worker.report": Object.freeze(report),

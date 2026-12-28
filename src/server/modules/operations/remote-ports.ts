@@ -1,6 +1,6 @@
 import type { AccountId, ProjectId } from "@/shared/contracts/operations";
 import type { RemoteInput } from "@/shared/contracts/remote-operations";
-import type { ProjectWorker, RemoteResult } from "@/shared/contracts/remote-results";
+import type { ProjectWorker, RemoteRequestItem, RemoteResult } from "@/shared/contracts/remote-results";
 import type { StoredPrincipal } from "./requirements";
 
 /** Who a worker acts as: an agent account in account mode, the installation (`null`) in open and token mode. */
@@ -27,6 +27,10 @@ export interface RemoteOperationPorts extends RemoteResolutionPorts {
   submit(input: RemoteInput<"remote_verification.submit">, submitter: StoredPrincipal, commit: () => void): RemoteResult<"remote_verification.submit">;
   /** `own` is the operation's to add. */
   get(requestId: string): Omit<RemoteResult<"remote_verification.get">, "own">;
+  /** One page for the project the input names. `caller` is whose requests `mine` keeps; the submitter of each is for the operation alone. */
+  list(input: RemoteInput<"remote_verification.list">, caller: StoredPrincipal): {
+    readonly items: readonly { readonly submitter: StoredPrincipal; readonly request: Omit<RemoteRequestItem, "own"> }[]; readonly nextCursor: string | null;
+  };
   logs(requestId: string): RemoteResult<"remote_verification.get_logs">;
   cancel(requestId: string, commit: () => void): RemoteResult<"remote_verification.cancel">;
 

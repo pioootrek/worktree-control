@@ -16,7 +16,7 @@ import { SUPPORTED_SCHEMA_VERSION } from "./migration-registry";
 import { initializeSchema } from "./migrations";
 import { OPERATOR_AUTHORITY_COLUMNS, OPERATOR_GUARD_MESSAGES, OPERATOR_SUBMITTER_GUARDS } from "./operator-principal-migration";
 import {
-  applyRemoteRegistrationMigration, REMOTE_COLUMNS_BEFORE, REMOTE_REBUILT_TABLES, REMOTE_REGISTRATION_SECURITY_TABLES, REMOTE_REGISTRATION_VERSION,
+  applyRemoteRegistrationMigration, REMOTE_COLUMNS_BEFORE, REMOTE_HISTORY_INDEXES, REMOTE_REBUILT_TABLES, REMOTE_REGISTRATION_SECURITY_TABLES, REMOTE_REGISTRATION_VERSION,
   REMOTE_TABLE_DEFINITIONS, remoteRegistrationChecksum, remoteRegistrationFenceTriggers, remoteRegistrationMigration,
 } from "./remote-registration-migration";
 import { inspectSchema } from "./schema-inspection";
@@ -55,6 +55,8 @@ const triggers = (database: Database.Database) => new Map((database.prepare("SEL
 const expectedTriggers = (version: number) => new Map(schemaTriggersAt(version).map(({ name, sql }) => [name, sql]));
 const indexes = (database: Database.Database, tables: readonly string[] = REMOTE_REBUILT_TABLES) => database.prepare(`SELECT name,tbl_name,sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL
   AND tbl_name IN (${tables.map(() => "?").join(",")}) ORDER BY name`).all(...tables);
+/** The rebuilt tables and the one that only gets an index. */
+const INDEXED_TABLES = [...REMOTE_REBUILT_TABLES, "remote_project_identities"];
 const definition = (database: Database.Database, table: string) => {
   const sql = database.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").pluck().get(table) as string;
   return sql.slice(sql.indexOf("("));
@@ -129,7 +131,7 @@ describe("schema step 63: worker registrations and requests for projects", () =>
     const database = memory(62);
     populate(database);
     expect(() => validateDatabase(database, 62)).not.toThrow();
-    const before = exact(database), indexesBefore = indexes(database), triggersBefore = triggers(database);
+    const before = exact(database), indexesBefore = indexes(database, INDEXED_TABLES), triggersBefore = triggers(database);
     const others = () => database.prepare(`SELECT type,name,tbl_name,sql FROM sqlite_master WHERE type='table' AND name NOT IN ('remote_worker_projects',${REMOTE_REBUILT_TABLES.map(table => `'${table}'`).join(",")}) ORDER BY name`).all();
     const othersBefore = others();
 
@@ -142,8 +144,11 @@ describe("schema step 63: worker registrations and requests for projects", () =>
     expect(Object.keys(after.remote_workers)).toContain("41");
     expect(Object.keys(after.remote_verification_requests)).toContain("77");
     expect(Object.keys(after.remote_verification_attempts)).toContain("900");
-    expect(indexes(database)).toEqual(indexesBefore);
+    const isNew = ({ name }: { name: string }) => Object.hasOwn(REMOTE_HISTORY_INDEXES, name), indexesAfter = indexes(database, INDEXED_TABLES) as Array<{ name: string; sql: string }>;
+    expect(indexesAfter.filter(index => !isNew(index))).toEqual(indexesBefore);
     expect(indexesBefore.length).toBeGreaterThan(0);
+    expect(Object.fromEntries(indexesAfter.filter(isNew).map(({ name, sql }) => [name, sql])))
+      .toEqual(Object.fromEntries(Object.entries(REMOTE_HISTORY_INDEXES).map(([name, columns]) => [name, `CREATE INDEX ${name} ON ${columns}`])));
     expect(others()).toEqual(othersBefore);
     expect(triggers(database)).toEqual(expectedTriggers(63));
     for (const [name, sql] of triggersBefore) if (!OPERATOR_SUBMITTER_GUARDS.includes(name)) expect(triggers(database).get(name), name).toBe(sql);
@@ -201,7 +206,7 @@ describe("schema step 63: worker registrations and requests for projects", () =>
     expect(database.prepare("SELECT rowid,id,phase,version,worker_generation FROM remote_verification_attempts").all()).toEqual([{ rowid: 9, id: "attempt-old", phase: "running", version: 3, worker_generation: null }]);
     expect(database.prepare("SELECT id,principal_id,status,generation,registered_at FROM remote_workers").all()).toEqual([{ id: "worker-old", principal_id: "wp-old", status: "active", generation: 0, registered_at: null }]);
     for (const table of REMOTE_REBUILT_TABLES) expect(definition(database, table), table).toBe(REMOTE_TABLE_DEFINITIONS[table]);
-    expect(indexes(database)).toEqual(indexes(memory()));
+    expect(indexes(database, INDEXED_TABLES)).toEqual(indexes(memory(), INDEXED_TABLES));
     expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(triggers(database)).toEqual(expectedTriggers(63));
   });
@@ -288,6 +293,7 @@ describe("schema step 63: worker registrations and requests for projects", () =>
     expect(inspectSchema(database)).toEqual({ version: 62, fresh: false });
     expect(exact(database)).toEqual(before);
     expect(triggers(database)).toEqual(triggers(reference));
+    expect(indexes(database, INDEXED_TABLES)).toEqual(indexes(reference, INDEXED_TABLES));
     for (const table of REMOTE_REBUILT_TABLES) {
       expect(definition(database, table), table).toBe(definition(reference, table));
       expect(database.prepare(`SELECT name FROM pragma_table_info('${table}')`).pluck().all().sort()).toEqual([...REMOTE_COLUMNS_BEFORE[table]].sort());

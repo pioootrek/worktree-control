@@ -24,6 +24,9 @@ import { rebuildStatements, rebuildTables } from "./table-rebuild";
  *   was assigned under, NULL for an attempt of an old release.
  * - `remote_worker_projects` (new, fenced): the projects a worker verifies,
  *   with the presets it may run there.
+ * - Indexes for the request list (`REMOTE_HISTORY_INDEXES`). The queue index
+ *   begins with the phase, so a project's history would otherwise be found by
+ *   reading the whole installation's.
  *
  * The grant tables of old releases stay as data; nothing here reads them.
  */
@@ -103,6 +106,22 @@ const rebuilds = REMOTE_REBUILT_TABLES.map(table => ({
   table, columns: REMOTE_COLUMNS_BEFORE[table], statements: rebuildStatements(table, "_s63", REMOTE_TABLE_DEFINITIONS[table], copy(table)),
 }));
 
+/**
+ * A project's requests by time, with and without a submitter and a worker.
+ * Exactly one of the two project columns is set, so one index serves a project
+ * and an old remote identity: the other column is compared with NULL. An
+ * attempt that succeeded is found by its worker's generation, and an identity
+ * by the project it is mapped to.
+ */
+export const REMOTE_HISTORY_INDEXES = Object.freeze({
+  remote_verification_requests_history: "remote_verification_requests(project_id, identity_project_id, created_at, id)",
+  remote_verification_requests_history_submitter: "remote_verification_requests(project_id, identity_project_id, requested_by, created_at, id)",
+  remote_verification_requests_history_worker: "remote_verification_requests(project_id, identity_project_id, worker_id, created_at, id)",
+  remote_verification_requests_history_worker_submitter: "remote_verification_requests(project_id, identity_project_id, worker_id, requested_by, created_at, id)",
+  remote_verification_attempts_succeeded: "remote_verification_attempts(worker_id, worker_generation, request_id) WHERE phase = 'succeeded'",
+  remote_project_identities_parent: "remote_project_identities(parent_project_id, id)",
+});
+
 const additions = [`CREATE TABLE remote_worker_projects (
   worker_id TEXT NOT NULL REFERENCES remote_workers(id),
   project_id TEXT NOT NULL REFERENCES knowledge_projects(id),
@@ -110,6 +129,7 @@ const additions = [`CREATE TABLE remote_worker_projects (
   PRIMARY KEY(worker_id, project_id)
 ) WITHOUT ROWID`,
 "CREATE INDEX remote_worker_projects_project ON remote_worker_projects(project_id, worker_id)",
+...Object.entries(REMOTE_HISTORY_INDEXES).map(([name, columns]) => `CREATE INDEX ${name} ON ${columns}`),
 ...remoteRegistrationFenceTriggers.map(trigger => trigger.sql)];
 const retirement = OPERATOR_SUBMITTER_GUARDS.map(name => `DROP TRIGGER ${name}`);
 

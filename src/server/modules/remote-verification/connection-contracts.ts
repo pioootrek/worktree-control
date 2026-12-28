@@ -41,11 +41,21 @@ export function summarizeReceipt(receipt: WorkerReceipt): WorkerReceiptSummary {
   };
 }
 
+/** One search in a project's remote requests. `succeeded`: completed, and the latest attempt succeeded under the worker's current generation. */
+export interface RemoteRequestSearch { projectId: string; requestedBy?: string; workerId?: string; succeeded?: boolean }
+
 /** Uses the owning controller connection, including compound report transactions. */
 export interface RemoteConnectionStore {
   atomic<T>(operation: () => T): T;
   contact(workerId: string, at: string): void;
   pendingRequests(workerId: string): string[];
+  /**
+   * At most `limit` request IDs of one project, by creation time and ID, newest
+   * first: its own and those of the old remote identities mapped to it. Starts
+   * after the request `cursor`, and answers null when that one is not in this
+   * very search.
+   */
+  projectRequests(search: RemoteRequestSearch, cursor: string | null, limit: number): string[] | null;
   /** Advances one bounded page; limit reserves poll capacity for assignment cancellation. */
   cancellationAttempts(workerId: string, limit?: number): string[];
   requestCancellation(requestId: string, at: string): void;

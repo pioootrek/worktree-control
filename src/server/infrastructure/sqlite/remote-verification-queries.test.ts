@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AuthenticationPolicy } from "@/server/modules/authentication";
-import { RemoteVerificationService, type RemoteVerificationAttempt, type RemoteVerificationRequest, type RemoteWorkerRegistration } from "@/server/modules/remote-verification";
+import { RemoteVerificationService, type RemoteRequestSearch, type RemoteVerificationAttempt, type RemoteVerificationRequest, type RemoteWorkerRegistration } from "@/server/modules/remote-verification";
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { AuthenticationQueries } from "./authentication-queries";
 import { establishFixtureSecurity } from "./fixtures/protected-security";
@@ -14,7 +14,7 @@ import { legacyRemote } from "./fixtures/legacy-remote";
 import { openStoreAt49 } from "./fixtures/released-schema";
 import { SqliteStateStore } from "./index";
 import { initializeSchema } from "./migrations";
-import { RemoteConnectionQueries } from "./remote-connection-queries";
+import { RemoteConnectionQueries, requestHistorySql, requestSelectionSql, successesSql } from "./remote-connection-queries";
 import { RemoteVerificationQueries } from "./remote-verification-queries";
 import { inspectSchema } from "./schema-inspection";
 import { quarantineAuthority } from "./security-maintenance";
@@ -455,6 +455,161 @@ describe("the worker connection", () => {
     expect(cancellations).toEqual(["attempt-target", ...stale.slice(0, 99)]);
     // The page gave up one place for it, and what stood there comes next.
     expect(poll()).toMatchObject({ assignments: [], cancellations: [...stale.slice(99), "attempt-target"] });
+  });
+});
+
+describe("a project's requests, newest first", () => {
+  const at = (index: number) => new Date(Date.parse(T0) + index * 1000).toISOString();
+  const inA = { projectId: "project-a" };
+  type World = ReturnType<typeof world>;
+  function finish({ store }: Pick<World, "store">, id: string, phase: "succeeded" | "failed", change: Partial<RemoteVerificationAttempt> = {}) {
+    const first = attempt(id, change);
+    expect(store.createRemoteVerificationAttempt(first)).toBe(true);
+    expect(store.updateRemoteVerificationAttempt({ ...first, phase, version: 2, finishedAt: T2 }, 1, "completed")).toBe(true);
+  }
+  function registered() {
+    const w = world();
+    for (const id of ["worker-1", "worker-2"]) for (const projectId of ["project-a", "project-b"]) w.store.saveRemoteWorkerRegistration(worker({ id }), project({ workerId: id, projectId }), "installation");
+    return w;
+  }
+  /** Every page of a search, one after the other. */
+  function pages(connection: RemoteConnectionQueries, search: RemoteRequestSearch, size: number): string[][] {
+    const result: string[][] = [];
+    for (let cursor: string | null = null;;) {
+      const found = connection.projectRequests(search, cursor, size);
+      if (!found) throw new Error("the cursor of the previous page was refused");
+      if (found.length === 0) return result;
+      result.push(found);
+      cursor = found.at(-1)!;
+    }
+  }
+
+  it("finds its own and its mapped identities' requests, under every filter and on every page, and nobody else's", () => {
+    const w = registered(), { database, store, connection } = w, old = legacyRemote(database);
+    for (const id of ["mapped-1", "mapped-2", "elsewhere", "unmapped"]) old.identity(id);
+    database.exec("UPDATE project_mapping_clock SET value=value+1 WHERE singleton=1");
+    for (const [id, parent] of [["mapped-1", "project-a"], ["mapped-2", "project-a"], ["elsewhere", "project-b"]]) {
+      database.prepare("UPDATE remote_project_identities SET parent_project_id=?,mapping_version=(SELECT value FROM project_mapping_clock WHERE singleton=1) WHERE id=?").run(parent, id);
+    }
+    const all: Array<{ id: string; at: string; project: string | null; by: string; worker: string; succeeded: boolean }> = [];
+    const homes = [["project-a", null], ["project-b", null], ["project-a", "mapped-1"], ["project-a", "mapped-2"], ["project-b", "elsewhere"], [null, "unmapped"]] as const;
+    for (let index = 0; index < 72; index++) {
+      const [home, identity] = homes[index % homes.length], round = Math.floor(index / homes.length);
+      // Three requests in a row share an instant, and an ID says nothing about the time.
+      const row = { id: `r-${String((index * 29) % 72).padStart(2, "0")}`, at: at(Math.floor(index / 3)), project: home, by: round % 2 ? "agent-1" : "agent-2", worker: round % 3 ? "worker-1" : "worker-2", succeeded: false };
+      if (identity) old.request({ id: row.id, identity, workerId: row.worker, requestedBy: row.by, at: row.at });
+      else {
+        store.createRemoteVerificationRequest(request(row.id, { projectId: home!, workerId: row.worker, requestedBy: row.by, createdAt: row.at, updatedAt: row.at }));
+        if (round % 4 !== 3) { row.succeeded = round % 4 !== 0; finish(w, row.id, row.succeeded ? "succeeded" : "failed", { workerId: row.worker }); }
+      }
+      all.push(row);
+    }
+    for (const projectId of ["project-a", "project-b", "project-c"]) for (const requestedBy of [undefined, "agent-1", "operator"]) for (const workerId of [undefined, "worker-1", "missing"]) for (const succeeded of [undefined, true]) {
+      const expected = all.filter(row => row.project === projectId && (!requestedBy || row.by === requestedBy) && (!workerId || row.worker === workerId) && (!succeeded || row.succeeded))
+        .sort((left, right) => left.at === right.at ? left.id < right.id ? 1 : -1 : left.at < right.at ? 1 : -1).map(row => row.id);
+      const search = { projectId, requestedBy, workerId, succeeded }, name = JSON.stringify(search);
+      const found = pages(connection, search, 5);
+      expect(found.flat(), name).toEqual(expected);
+      expect(found.slice(0, -1).every(ids => ids.length === 5), name).toBe(true);
+    }
+    expect(connection.projectRequests(inA, null, 100)).toHaveLength(36);
+  });
+
+  it("continues only from a request of the same search", () => {
+    const w = registered(), { store, connection } = w;
+    store.createRemoteVerificationRequest(request("older"));
+    store.createRemoteVerificationRequest(request("anchor", { createdAt: at(1) }));
+    store.createRemoteVerificationRequest(request("foreign", { projectId: "project-b", createdAt: at(1) }));
+    const searches: RemoteRequestSearch[] = [inA, { ...inA, requestedBy: "agent-1" }, { ...inA, workerId: "worker-1" }];
+    for (const search of searches) expect(connection.projectRequests(search, "anchor", 21)).toEqual(["older"]);
+    for (const [cursor, search] of [["missing", inA], ["foreign", inA], ["anchor", { projectId: "project-b" }], ["anchor", { ...inA, requestedBy: "agent-2" }],
+      ["anchor", { ...inA, workerId: "worker-2" }], ["anchor", { ...inA, succeeded: true }]] as const) {
+      expect(connection.projectRequests(search, cursor, 21), JSON.stringify([cursor, search])).toBeNull();
+    }
+    // The last one of all has an empty page after it.
+    expect(connection.projectRequests(inA, "older", 21)).toEqual([]);
+  });
+
+  it("calls a request successful only by its latest attempt and under its worker's current registration", () => {
+    const w = registered(), { database, store, connection } = w;
+    const successes = () => connection.projectRequests({ ...inA, succeeded: true }, null, 21);
+    for (const [index, id] of ["good", "failed", "repeated", "open"].entries()) store.createRemoteVerificationRequest(request(id, { createdAt: at(index) }));
+    finish(w, "good", "succeeded"); finish(w, "failed", "failed"); finish(w, "repeated", "succeeded");
+    expect(successes()).toEqual(["repeated", "good"]);
+    database.prepare(`INSERT INTO remote_verification_attempts(id,request_id,worker_id,worker_generation,sequence,phase,version,accepted_at,last_reported_at)
+      VALUES('again','repeated','worker-1',1,2,'failed',1,?,?)`).run(T2, T2);
+    expect(successes()).toEqual(["good"]);
+    // Another project or preset leaves the registration as it is; another executor does not.
+    store.saveRemoteWorkerRegistration(worker(), project({ presetIds: ["node:lint"] }), "installation");
+    expect(successes()).toEqual(["good"]);
+    store.saveRemoteWorkerRegistration(worker({ generation: 2, accountId: "agent-2" }), project(), "installation");
+    expect(successes()).toEqual([]);
+    store.createRemoteVerificationAttempt(attempt("open", { workerGeneration: 2 }));
+    store.updateRemoteVerificationAttempt(attempt("open", { workerGeneration: 2, phase: "succeeded", version: 2, finishedAt: T2 }), 1, "completed");
+    expect(successes()).toEqual(["open"]);
+    store.saveRemoteWorkerRegistration(worker({ generation: 2, accountId: "agent-2", status: "revoked" }), project(), "installation");
+    expect(successes()).toEqual([]);
+    expect(connection.projectRequests(inA, null, 21)).toEqual(["open", "repeated", "failed", "good"]);
+  });
+
+  it("finds a success in this project behind more successes elsewhere than it examines one by one", () => {
+    const w = registered(), { store, connection } = w;
+    store.createRemoteVerificationRequest(request("here"));
+    finish(w, "here", "succeeded");
+    for (let index = 0; index < 201; index++) { store.createRemoteVerificationRequest(request(`there-${index}`, { projectId: "project-b", createdAt: at(index) })); finish(w, `there-${index}`, "succeeded"); }
+    for (const search of [inA, { ...inA, workerId: "worker-1" }]) {
+      expect(connection.projectRequests({ ...search, succeeded: true }, null, 21)).toEqual(["here"]);
+      expect(connection.projectRequests({ ...search, succeeded: true }, "here", 21)).toEqual([]);
+    }
+    expect(connection.projectRequests({ projectId: "project-b", succeeded: true }, null, 2)).toEqual(["there-200", "there-199"]);
+  });
+
+  it("reads one page of requests and no report, and does not read the history for a success that is not there", () => {
+    const w = registered(), { database, store, connection } = w;
+    for (let index = 0; index < 25; index++) { store.createRemoteVerificationRequest(request(`r-${String(index).padStart(2, "0")}`, { createdAt: at(index) })); finish(w, `r-${String(index).padStart(2, "0")}`, "failed"); }
+    connection.requestCancellation("r-24", T2);
+    const prepare = vi.spyOn(database, "prepare"), requests = vi.spyOn(store, "getRemoteVerificationRequest");
+    const page = broker(w).list(inA, undefined);
+    expect(page.items.map(item => item.request.id)).toEqual(Array.from({ length: 20 }, (_, index) => `r-${String(24 - index).padStart(2, "0")}`));
+    expect(page.nextCursor).toBe("r-05");
+    expect(page.items[0]).toMatchObject({ cancellationRequested: true, attempt: { phase: "failed" }, executionUncertain: false });
+    expect(page.items[1]!.cancellationRequested).toBe(false);
+    expect(requests).toHaveBeenCalledTimes(20);
+    expect(broker(w).list({ ...inA, cursor: "r-05" }, undefined)).toMatchObject({ items: [4, 3, 2, 1, 0].map(index => ({ request: { id: `r-0${index}` } })), nextCursor: null });
+    expect(() => broker(w).list({ ...inA, cursor: "missing" }, undefined)).toThrowError(expect.objectContaining({ code: "invalid_cursor" }));
+    const statements = () => prepare.mock.calls.map(([sql]) => String(sql));
+    expect(statements().some(sql => sql.includes("remote_verification_requests_history"))).toBe(true);
+    prepare.mockClear();
+    expect(connection.projectRequests({ ...inA, workerId: "worker-1", succeeded: true }, null, 21)).toEqual([]);
+    expect(statements().some(sql => sql.includes("remote_verification_requests_history"))).toBe(false);
+    expect(statements().join()).not.toContain("remote_verification_reports");
+  });
+
+  it("seeks one project or identity by the index of each filter, in order, without a sort or a scan", () => {
+    const { database } = registered();
+    const values = { source: "project-a", projectId: "project-a", requestedBy: "agent-1", workerId: "worker-1", ids: "[]", at: T0, id: "r", limit: 21 };
+    const plan = (sql: string) => (database.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(values) as Array<{ detail: string }>).map(row => row.detail);
+    for (const requestedBy of [undefined, "agent-1"]) for (const workerId of [undefined, "worker-1"]) for (const succeeded of [undefined, true]) for (const continued of [false, true]) {
+      const search = { projectId: "project-a", requestedBy, workerId, succeeded };
+      const index = `remote_verification_requests_history${workerId ? "_worker" : ""}${requestedBy ? "_submitter" : ""}`;
+      const columns = ["project_id=?", "identity_project_id=?", ...(workerId ? ["worker_id=?"] : []), ...(requestedBy ? ["requested_by=?"] : []), ...(continued ? ["(created_at,id)<(?,?)"] : [])];
+      for (const source of ["project", "identity"] as const) {
+        const details = plan(requestHistorySql(search, source, continued)), name = `${source} ${JSON.stringify({ ...search, continued })}\n${details.join("\n")}`;
+        expect(details.filter(detail => detail.startsWith("SEARCH r ") && detail.endsWith(`INDEX ${index} (${columns.join(" AND ")})`)), name).toHaveLength(1);
+        expect(details.filter(detail => /SCAN|TEMP B-TREE/.test(detail) && !/^SCAN CONSTANT ROW/.test(detail)), name).toEqual([]);
+      }
+      // The given requests are looked up by ID; only they are sorted.
+      const selection = plan(requestSelectionSql(search, continued)), name = selection.join("\n");
+      expect(selection.some(detail => /^SEARCH r USING .*INDEX \S+ \(id=\?\)/.test(detail)), name).toBe(true);
+      expect(selection.filter(detail => detail.includes("SCAN") && !detail.startsWith("SCAN c ")), name).toEqual([]);
+    }
+    for (const workerId of [undefined, "worker-1"]) {
+      const details = plan(successesSql({ projectId: "project-a", workerId })), name = details.join("\n");
+      expect(details.some(detail => detail.startsWith("SEARCH a ") && detail.includes("remote_verification_attempts_succeeded (worker_id=? AND worker_generation=?)")), name).toBe(true);
+      // Without a worker only the short table of workers is read whole.
+      expect(details.filter(detail => detail.includes("SCAN")).map(detail => detail.split(" ")[1]), name).toEqual(workerId ? [] : ["w"]);
+    }
+    expect(plan("SELECT id FROM remote_project_identities WHERE parent_project_id=@projectId ORDER BY id").join()).toMatch(/remote_project_identities_parent \(parent_project_id=\?\)$/);
   });
 });
 
