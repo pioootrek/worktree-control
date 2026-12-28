@@ -269,6 +269,11 @@ describe("actual built CLI provider administration (isolated controller, zero ma
     expect(accounts(f)).toEqual([]); expect(authorityRows(f)).toEqual(authority);
     await f.restart(["--public-url", ORIGIN]);
     expect(body(await f.cliResult(["auth", "status"]))).toMatchObject({ activeMode: "better-auth", configuredMode: "better-auth", restartRequired: false, generation: policy.generation });
+    // Local diagnostics need no account; the installation token, which this mode refuses, is supplied and stays unused.
+    const doctor = await f.cliResult(["doctor"]), configured = await f.cliResult(["config", "mcp"]);
+    expect(doctor).toMatchObject({ code: 0, stdout: expect.stringMatching(/\(controller\).*: 0/) });
+    expect(body(configured)).toMatchObject({ headers: { Authorization: expect.stringMatching(/^Bearer <[^<>]+>$/) } });
+    for (const { stdout, stderr } of [doctor, configured]) expect((stdout + stderr).includes(f.installationToken)).toBe(false);
     const id = await createHuman(f);
     expect(body(await f.cliResult(["account", "list"]))).toMatchObject({ items: [{ accountId: id, kind: "human", status: "active" }], nextCursor: null });
     // In live better-auth the retired enrollment and recovery are still unknown actions and enroll nothing.

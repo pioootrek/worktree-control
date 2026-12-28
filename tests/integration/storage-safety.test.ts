@@ -23,6 +23,15 @@ function fixture(withDatabase=true) {
   return {root,data,state,backup,args,env,database:join(data,"state.sqlite3")};
 }
 async function run(f:ReturnType<typeof fixture>,args:string[]){return exec(process.execPath,[cli,...args,...f.args],{env:f.env,timeout:15000});}
+/** The operator's explicit conversion of a legacy-mode installation, bound to the plan it inspects. */
+async function convertLegacy(f:ReturnType<typeof fixture>,maintenance:string){
+  await expect(run(f,["upgrade","inspect"])).rejects.toMatchObject({code:1,stdout:"",stderr:expect.stringContaining("convertLegacyTo")});
+  const decisions=join(f.root,"decisions.json");writeFileSync(decisions,JSON.stringify({convertLegacyTo:"token"}),{mode:0o600});
+  const upgrade=JSON.parse((await run(f,["upgrade","inspect","--decisions",decisions])).stdout) as {state:string;planHash:string};
+  expect(upgrade.state).toBe("upgrade_needed");
+  expect(JSON.parse((await run(f,["upgrade","apply","--expect",upgrade.planHash,"--backup-dir",maintenance])).stdout)).toMatchObject({state:"current",planHash:upgrade.planHash});
+}
+async function describeStatus(httpPort:number,token:string){return (await fetch(`http://127.0.0.1:${httpPort}/api/operations/session.describe`,{method:"POST",headers:{"Content-Type":"application/json",Authorization:`Bearer ${token}`},body:"{}"})).status;}
 async function stop(child:ChildProcess){if(child.exitCode!==null||child.signalCode!==null)return;const ended=once(child,"exit");child.kill("SIGTERM");await ended;}
 async function port():Promise<number>{return new Promise((accept,reject)=>{const server=createServer();server.once("error",reject);server.listen(0,"127.0.0.1",()=>{const address=server.address();if(!address||typeof address==="string")throw Error("No fixture port");server.close(error=>error?reject(error):accept(address.port));});});}
 
@@ -119,12 +128,13 @@ describe("built SQLite safety CLI",()=>{
     const establishedBytes=readFileSync(f.database);
     await refusedStart('"code":"upgrade_required"');
     expect(readFileSync(f.database)).toEqual(establishedBytes);
-    const upgrade=JSON.parse((await run(f,["upgrade","inspect"])).stdout) as {state:string;planHash:string};
-    expect(upgrade.state).toBe("upgrade_needed");
-    const applied=JSON.parse((await run(f,["upgrade","apply","--expect",upgrade.planHash,"--backup-dir",maintenance])).stdout) as {backup:string};
-    expect(applied).toMatchObject({state:"current",planHash:upgrade.planHash});
+    // Schema 12 predates authentication modes: its migration selects legacy, which only the operator's decision leaves.
+    await convertLegacy(f,maintenance);
     expect(readdirSync(maintenance).sort()).toEqual([expect.stringMatching(/^pre-establishment-v12-/),expect.stringMatching(new RegExp(`^pre-upgrade-v${SUPPORTED_SCHEMA_VERSION}-`))].sort());
-    // The schedule ledger of an earlier release waits for a mode: its rewrite is that of the first start outside `legacy`.
+    // The converted installation waits for its token, which no start issues.
+    await refusedStart("auth token generate");
+    const {token}=JSON.parse((await run(f,["auth","token","generate"])).stdout) as {token:string};
+    // The first start rewrites the schedule ledger of an earlier release and keeps a copy of it.
     const records=`${f.database}.backup-operations`,ledger=join(records,"user-schedules.json"),payload={executions:[],format:2,mutationGeneration:"0".repeat(32),mutations:[],schedules:[]};
     const released=JSON.stringify({payload,sha256:createHash("sha256").update(JSON.stringify(payload)).digest("hex")});
     mkdirSync(records,{recursive:true,mode:0o700});writeFileSync(ledger,released,{mode:0o600});
@@ -134,11 +144,12 @@ describe("built SQLite safety CLI",()=>{
       const deadline=Date.now()+15000;
       while(!existsSync(join(f.state,"service-access.json"))){if(child.exitCode!==null)throw Error(`Fixture exited: ${child.exitCode}`);if(Date.now()>deadline)throw Error("Fixture startup timed out");await new Promise(accept=>setTimeout(accept,30));}
       expect((await fetch(`http://127.0.0.1:${httpPort}/`)).status).toBe(200);
-      // The upgrade keeps the mode.
-      const access=JSON.parse(readFileSync(join(f.state,"service-access.json"),"utf8"));expect(access.authenticationMode).toBe("legacy");
+      const access=JSON.parse(readFileSync(join(f.state,"service-access.json"),"utf8"));expect(access.authenticationMode).toBe("token");
+      expect(await describeStatus(httpPort,token)).toBe(200);
       expect(existsSync(f.backup)).toBe(false);
     } finally {await stop(child);}
-    expect(readFileSync(ledger,"utf8")).toBe(released);expect(existsSync(join(records,"user-schedules.format-2.json"))).toBe(false);
+    expect(JSON.parse(readFileSync(ledger,"utf8")).payload).toEqual({format:3,schedules:[],executions:[]});
+    expect(JSON.parse(readFileSync(join(records,"user-schedules.format-2.json"),"utf8")).payload).toEqual(payload);
     expect(schemaVersion()).toBe(SUPPORTED_SCHEMA_VERSION);
     expect(existsSync(join(f.state,"controller.lock"))).toBe(false);expect(existsSync(`${f.database}.owner.lock`)).toBe(false);
   });
@@ -155,15 +166,16 @@ describe("built SQLite safety CLI",()=>{
     // The explicit establishment migrates the old store's structure to the supported schema, marker pending; the upgrade completes it.
     const established=JSON.parse((await run(f,["auth","fence","establish","--expect",inspection.preflight,"--backup-dir",join(f.root,"maintenance")])).stdout) as {trusted:boolean;quarantined:boolean};
     expect(established).toMatchObject({trusted:true,quarantined:false,nextStep:"upgrade inspect"});
-    const upgrade=JSON.parse((await run(f,["upgrade","inspect"])).stdout) as {planHash:string};
-    await run(f,["upgrade","apply","--expect",upgrade.planHash,"--backup-dir",join(f.root,"maintenance")]);
+    await convertLegacy(f,join(f.root,"maintenance"));
+    const {token}=JSON.parse((await run(f,["auth","token","generate"])).stdout) as {token:string};
     const httpPort=await port();
     const child=spawn(process.execPath,[cli,"start","--service-mode","--no-open","--no-mcp","--host","127.0.0.1","--port",String(httpPort),...f.args],{env:f.env,stdio:"ignore"});
     try {
       const deadline=Date.now()+15000;
       while(!existsSync(join(f.state,"service-access.json"))){if(child.exitCode!==null)throw Error(`Fixture exited: ${child.exitCode}`);if(Date.now()>deadline)throw Error("Fixture startup timed out");await new Promise(accept=>setTimeout(accept,30));}
       expect((await fetch(`http://127.0.0.1:${httpPort}/`)).status).toBe(200);
-      const access=JSON.parse(readFileSync(join(f.state,"service-access.json"),"utf8"));expect(access.authenticationMode).toBe("legacy");
+      const access=JSON.parse(readFileSync(join(f.state,"service-access.json"),"utf8"));expect(access.authenticationMode).toBe("token");
+      expect(await describeStatus(httpPort,token)).toBe(200);
       // The offline backup still proves the old schema.
       expect(JSON.parse(readFileSync(join(f.backup,"manifest.json"),"utf8")).database.schemaVersion).toBe(12);
     } finally {await stop(child);}

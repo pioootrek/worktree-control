@@ -607,13 +607,20 @@ async function main() {
     // With a token that would reach the HTTP API, the removed commands are still refused before any gateway.
     await refuseRemovedProjectList({ ...runtimeEnv, WORKTREE_CONTROL_TOKEN: token });
     await refuseRemovedRegistrationCommands({ ...runtimeEnv, WORKTREE_CONTROL_TOKEN: token }, project.id);
-    // The token-aware HTTP gateway stays exercised through doctor: in token mode a supplied token selects the
-    // controller's recorded local endpoint (the operations API), not the private socket, and it sees the one registration.
-    const doctor = await run(cliCommand, ["doctor", ...common], { cwd: root, env: { ...runtimeEnv, WORKTREE_CONTROL_TOKEN: token } });
-    const doctorLines = doctor.stdout.split("\n").map(line => line.trimEnd());
-    check(doctorLines.includes("OK  Application state (controller); registered projects: 1") && doctorLines.includes("Worktree Control is ready."),
-      `Installed doctor did not read one registered project from the running controller over HTTP: ${redact(doctor.stdout)}`);
-    check(!`${doctor.stdout}${doctor.stderr}`.includes(token) && !/wsi_/.test(`${doctor.stdout}${doctor.stderr}`), "Installed doctor output exposed the installation token.");
+    // doctor and config mcp are local: they need no token, and a supplied one, even a wrong one, is neither used nor repeated.
+    const foreign = `wsi_${randomUUID()}_${"0".repeat(64)}`;
+    for (const credential of [{}, { WORKTREE_CONTROL_TOKEN: token }, { WORKTREE_CONTROL_TOKEN: foreign }, { WORKTREE_SWITCHER_TOKEN: foreign }]) {
+      const options = { cwd: root, env: { ...runtimeEnv, ...credential } };
+      const doctor = await run(cliCommand, ["doctor", ...common], options);
+      const doctorLines = doctor.stdout.split("\n").map(line => line.trimEnd());
+      check(doctorLines.includes("OK  Application state (controller); registered projects: 1") && doctorLines.includes("Worktree Control is ready."),
+        `Installed doctor did not read one registered project from the running controller: ${redact(doctor.stdout)}`);
+      const configured = await run(cliCommand, ["config", "mcp", "--mcp-port", String(mcpPort), ...common], options);
+      const configuration = JSON.parse(configured.stdout);
+      check(configuration.url === `http://127.0.0.1:${mcpPort}/mcp/operations` && /^Bearer <[^<>]+>$/.test(configuration.headers?.Authorization),
+        "Installed config mcp did not print the MCP address with a token placeholder.");
+      check(!/wsi_/.test([doctor, configured].map(({ stdout, stderr }) => `${stdout}${stderr}`).join("")), "Installed local diagnostics exposed an installation token.");
+    }
   });
 
   await step("installation-backup-verifier", async () => {

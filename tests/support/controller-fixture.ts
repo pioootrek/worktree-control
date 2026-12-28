@@ -36,7 +36,9 @@ export interface HttpResult<T> { status: number; ok: boolean; body: T & { error?
 export interface FixtureMcpClient { call<T>(name: string, args?: Record<string, unknown>): Promise<T>; close(): Promise<void> }
 export interface FixtureCliResult { code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }
 export interface ControllerFixture {
-  endpoint: string; accessUrl: string; projects: FixtureProject[];
+  endpoint: string;
+  /** The local sign-in page. No address carries the installation token (F2); `signInToDashboard` types it. */
+  accessUrl: string; projects: FixtureProject[];
   paths: { base: string; data: string; state: string };
   processState(): { pid: number | undefined; code: number | null; signal: NodeJS.Signals | null };
   signal(signal: NodeJS.Signals): void;
@@ -117,7 +119,7 @@ export interface ControllerFixture {
   diagnostics(): string;
 }
 
-async function freePort(): Promise<number> {
+export async function freePort(): Promise<number> {
   return new Promise((resolvePort, reject) => {
     const server = createServer();
     server.once("error", reject);
@@ -257,7 +259,7 @@ export async function startControllerFixture(projectCount = 3, projectKinds: Fix
       throw error;
     }
     // With --public-url the advertised access URL is public; fixture transports stay local.
-    endpoint = new URL(access.localDashboardEndpoint ?? access.accessUrl).origin; accessUrl = `${endpoint}/#token=${encodeURIComponent(token)}`;
+    endpoint = new URL(access.localDashboardEndpoint ?? access.accessUrl).origin; accessUrl = `${endpoint}/`;
   };
   const stop = async () => {
     if (!child) return;
