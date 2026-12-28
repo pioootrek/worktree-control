@@ -963,14 +963,14 @@ markers and content IDs remain unchanged. Provider mappings/session projections
 allow only active owner/human kinds; opaque actors freeze and compare exact kind
 and mapping link time. Provider contract/storage/native tables are unchanged.
 
-Protected human lifecycle and Knowledge membership operations share
-`ProviderAdminApplication` and `HumanAccountService` across private IPC/offline
-CLI. They do not import the provider. A human membership uses the A1 binding's
-revision as aggregate CAS for grant, binding and audit in one immediate
-transaction. Legacy grant/role mutators refuse these targets. Ordinary humans
-need both active rows and explicit read/write grants; roles only restrict them.
-No installation/runtime role table or cookie administration authority is added.
-See [ordinary human accounts](authentication.md#ordinary-humans-and-knowledge-memberships-a3-i24).
+The `0.2.0` release candidate stored Knowledge memberships of ordinary humans as
+a grant and a role binding. Those rows remain, and no request decides access
+from them. The
+[account](authentication.md#manage-accounts-integration-branch) and
+[role](authentication.md#manage-roles-integration-branch) operations manage
+people now, and access to a project comes from their roles.
+See [ordinary human accounts](authentication.md#ordinary-humans-and-knowledge-memberships-a3-i24)
+for the commands of the release candidate.
 
 ## Database admission
 
