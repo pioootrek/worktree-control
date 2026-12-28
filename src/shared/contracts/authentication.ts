@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { AuthenticationMode } from "./operations";
+import type { AuthenticationMode } from "./authentication-modes";
 
 /** Public browser DTOs. Private CLI status and provider-native records stay server-only. */
 export interface BrowserAuthenticationStatus { mode: AuthenticationMode; loginAvailable: boolean }

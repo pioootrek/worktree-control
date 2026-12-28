@@ -1,7 +1,7 @@
 import { authenticationJson, hasProviderCookie, type AuthenticationHttp } from "./transports/authentication-http";
 import { createHttpServerCloser } from "./http-server-lifecycle";
 import type { BrowserAuthenticationStatus } from "@/shared/contracts/authentication";
-import { authenticationModes } from "@/shared/contracts/operations";
+import { authenticationModes } from "@/shared/contracts/authentication-modes";
 import { UNKNOWN_API_PATH } from "@/shared/contracts/unknown-api-path";
 import { CONTROLLER_TOKEN_HEADER, LEGACY_CONTROLLER_TOKEN_HEADER } from "@/shared/controller-token";
 import { createOperationsHttp, type OperationsHttpRuntime } from "./transports/operations-http";

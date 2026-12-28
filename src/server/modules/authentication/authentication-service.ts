@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 
-import { authenticationModes } from "@/shared/contracts/operations";
+import { authenticationModes } from "@/shared/contracts/authentication-modes";
 import { validateAuthenticationPolicy } from "./policy-validation";
 import type {
   AuthenticationMode,

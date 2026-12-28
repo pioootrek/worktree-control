@@ -1,4 +1,4 @@
-import type { AuthenticationMode } from "@/shared/contracts/operations";
+import type { AuthenticationMode } from "@/shared/contracts/authentication-modes";
 
 /** Installation-wide authentication policy selected by the local administrator. The retired `legacy` value exists only in historical readers. */
 export type { AuthenticationMode };

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { authenticationModes } from "@/shared/contracts/operations";
+import { authenticationModes } from "@/shared/contracts/authentication-modes";
 import type { AuthenticationPolicy } from "./contracts";
 
 const policySchema = z.object({

@@ -6,7 +6,7 @@ import { ownerKey, ownsRecord, type BackupOwner } from "./backup-owner";
 import { BackupError, type BackupPolicy } from "./policy";
 import { readRecord, recordHash, writeRecord } from "./records";
 import type { BackupCopyDto } from "@/shared/contracts/backup-results";
-import { authenticationModes } from "@/shared/contracts/operations";
+import { authenticationModes } from "@/shared/contracts/authentication-modes";
 import { RESTORE_CONFIRMATION } from "@/shared/contracts/backup-operations";
 import { acknowledgeVerifiedControllerRestoreRequest, executeControllerRestoreRequest, findControllerRestoreRequest, finishControllerRestoreRequest, interruptUnpreparedRestoreRequests, requestControllerRestore, RestoreRequestError, type RestoreRequestPolicy } from "@/server/restore-requests";
 import { FINISHED_RESTORE_HANDOFF_STATES, getOwnedRestoreStatus, restoreHandoffSchema, type ControllerBackupManifest, type RestoreActor, type RestoreHandoff } from "@/server/infrastructure/sqlite";

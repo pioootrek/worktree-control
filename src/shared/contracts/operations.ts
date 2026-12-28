@@ -1,3 +1,4 @@
+import type { AuthenticationMode } from "./authentication-modes";
 import type { ProjectWorker } from "./remote-results";
 /**
  * Browser-safe vocabulary of the unified authorization contract (Knowledge
@@ -102,9 +103,7 @@ export type ActorKind = typeof actorKinds[number];
 /** `installation` and `operator` hold full authority; human and agent are evaluated by grants. */
 export const fullAuthorityKinds: readonly ActorKind[] = Object.freeze(["installation", "operator"]);
 
-/** Target modes. The former `legacy` mode is not part of the contract and accepts nothing. */
-export const authenticationModes = Object.freeze(["open", "token", "better-auth"] as const);
-export type AuthenticationMode = typeof authenticationModes[number];
+export { authenticationModes, type AuthenticationMode } from "./authentication-modes";
 /**
  * Listener boundaries. `api` is the TCP HTTP API (including the browser), `mcp`
  * the TCP MCP endpoint, `worker` the remote-worker protocol, `unix` the local

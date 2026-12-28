@@ -1,7 +1,7 @@
 import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
-import type { AuthenticationMode } from "../server/modules/authentication";
+import { authenticationModes } from "../shared/contracts/authentication-modes";
 
 export interface ServiceAccessRecord {
   pid: number;
@@ -51,7 +51,7 @@ export function publicDashboardEndpoint(record: ServiceAccessRecord): string {
   return record.publicDashboardEndpoint ?? record.dashboardEndpoint;
 }
 
-const SIGN_IN_MODES: ReadonlySet<unknown> = new Set<AuthenticationMode>(["open", "token", "better-auth"]);
+const SIGN_IN_MODES: ReadonlySet<unknown> = new Set(authenticationModes);
 
 /**
  * The sign-in page of a running service, or null when its record names no mode this version
