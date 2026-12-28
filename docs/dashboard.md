@@ -184,31 +184,34 @@ project get no work and can only be withdrawn.
   also registers the worker for the installation in all its projects. The page
   says so before you confirm.
 
-### Remote requests
-
-Below the workers, **Workers** lists the selected project's remote requests,
-newest first, 20 to a page, also when the project has no registered worker.
-With **All projects**, choose the project whose history you want; this includes
-projects without a registration. Each request shows its status and reason of
-failure, worker, preset, time, request ID and full commit SHA; the last two can
-be copied. **Mine** keeps your own requests; with the installation token or in
-`open` mode those are all requests of the installation. Use it to find a
-request when you are not sure that a submission arrived, and see
-[what to compare](remote-verification-plan.md#check-the-worker-and-submit-a-check).
-
-**Cancel** needs `tests:run`. It appears on an unfinished request of your own
-and, with `workers:manage`, on any unfinished one, and asks you to confirm the
-request ID. It records that a cancellation was requested; only the worker
-confirms that the test stopped. If the answer is lost, the view reads the
-request again.
-
-The connection steps of a worker show the date of an earlier successful request
-of this project, when there is one. It is history, not proof that the current
-configuration works.
-
 A form you have begun waits in the tab when you open another view or sign in
 again. If the answer to a registration was lost, send the same one again; it is
 never saved twice.
+
+### Tests sent to workers
+
+Below the workers, **Tests sent to workers** lists the selected project's remote
+requests, newest first, 20 to a page, also when the project has no registered
+worker. It needs `tests:run`. With **All projects**, choose the project under
+**Project's tests**; this includes projects without a registration on this
+installation, and archived ones. Each row shows the state, the reason of a
+failure, the preset, the worker, the time of submission, and the request ID and
+full commit SHA, which you can copy. **Newer** and **Older** change pages.
+**Only mine** keeps your own requests; with the installation token or in `open`
+mode it is called **Only sent by this installation** and covers all its clients.
+Use the list to find a request when you are not sure that a submission arrived,
+and see [what to compare](remote-verification-plan.md#check-the-worker-and-submit-a-check).
+
+**Cancel…** appears on your own request while it can still be cancelled and,
+with `workers:manage`, on anyone's. It asks you to confirm. A request that no
+worker has taken is cancelled at once. For a test that a worker already has, the
+cancellation is only requested until the worker confirms it, and the test may go
+on or even finish. If the answer is lost, check the state in the list.
+
+A worker's **Setup** page shows an earlier successful test of this project, with
+its date and commit, when the worker has reported and the page ends with the
+command that sends a test. It is history, not proof that the current
+configuration works.
 
 ## Installation backups
 

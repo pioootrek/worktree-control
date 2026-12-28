@@ -3726,8 +3726,9 @@ answers `conflict` / `remote_request_unmapped`.
 **Listing.** `list` returns the requests of one project that `get` would
 release to the same caller: those of every submitter, including agents, old
 requests mapped to the project and requests of withdrawn workers. A request
-without a project is never listed. Archived projects can be listed too. The
-project is resolved and the caller checked again at release.
+without a project is never listed. Archived projects can be listed too. Like
+other reads, one synchronous phase makes a fresh decision, reads and projects
+the page.
 
 The input is `{projectId, mine?, workerId?, succeeded?, cursor?}`, strict.
 `mine` keeps the current principal's requests; in `open` and `token` mode that
@@ -3744,8 +3745,10 @@ names no request of this project under the same filters is refused with
 `invalid_request` / `invalid_cursor`, whether or not the request exists
 elsewhere.
 
-**After a lost or uncertain submission.** When `submit` answers
-`previous_attempt_outcome_unknown` with `inspect_first`, or no answer arrives,
+**After a lost or uncertain submission.** `submit` can answer 503
+`finalization_unconfirmed` or 409 `outcome_unknown`, both with `inspect_first`,
+and a later attempt with the same key can answer
+`previous_attempt_outcome_unknown`. In these cases, or when no answer arrives,
 list the project with `mine` and compare the time, the full commit SHA, the
 preset and the worker. Read a candidate with `get`. The list does not tie a
 request to an idempotency key, so identical submissions cannot be told apart.
