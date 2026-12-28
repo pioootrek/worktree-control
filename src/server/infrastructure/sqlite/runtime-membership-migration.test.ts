@@ -15,7 +15,7 @@ import { applyGodotWebMigration } from "./godot-web-migration";
 import { applyTestRunRequesterMigration } from "./test-run-requester-migration";
 import { runtimeMembershipMigration, runtimeMembershipChecksum } from "./runtime-membership-migration";
 import { SqliteStateStore } from "./sqlite-state-store";
-import { runtimeMemberships } from "../../../../tests/support/stored-state";
+import { runtimeMemberships, storedCredentials } from "../../../../tests/support/stored-state";
 
 /** Frozen pre-42 DDL plus the actual unchanged 42..44 transformations, independent of initializeSchema/45. */
 function genuine44(db: Database.Database) {
@@ -62,7 +62,7 @@ describe("runtime membership migration 45", () => {
         expect(restored.schemaVersion()).toBe(63);
         // Revoked by the resume's quarantine, then again by the upgrade's reset: each advances the revision.
         expect(runtimeMemberships(restored).getRuntimeMembership("human", "runtime")).toMatchObject({...row,revision:row.revision+2,revokedAt:expect.any(String),updatedAt:expect.any(String)});
-        expect(restored.listPrincipalCredentials("human")).toEqual([]);
+        expect(storedCredentials(restored).listPrincipalCredentials("human")).toEqual([]);
         expect(restored.hasAuthenticationProviderData()).toBe(false);
       } finally { restored.close(); }
     } finally { store.close(); rmSync(root, { recursive: true, force: true }); }

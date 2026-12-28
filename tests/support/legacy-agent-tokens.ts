@@ -1,6 +1,7 @@
 import { legacyAgentTokens } from "../../src/server/legacy-agent-token-fixture";
 import type { PrincipalCredential } from "../../src/server/modules/identity";
 import { withFixtureInstallation, withFixtureStore, type FixtureDirectories, type FixtureKind } from "./legacy-knowledge-grants";
+import { storedCredentials } from "./stored-state";
 
 export interface LegacyAgentTokenInput { principalId: string; label: string; expiresAt?: string }
 export interface LegacyAgentToken { principalId: string; credentialId: string; token: string }
@@ -47,7 +48,7 @@ export function issueLegacyAgentTokens(
 
 /** The stored public credential metadata of one principal, read under the same lock; never a verifier. */
 export function readLegacyAgentCredentials(directories: FixtureDirectories, principalId: string, kind: FixtureKind = "integration"): LegacyAgentCredential[] {
-  return withFixtureStore(directories, kind, store => store.listPrincipalCredentials(principalId).map(credential => ({
+  return withFixtureStore(directories, kind, store => storedCredentials(store).listPrincipalCredentials(principalId).map(credential => ({
     id: credential.id, principalId: credential.principalId, kind: credential.kind, label: credential.label, tokenPrefix: credential.tokenPrefix,
     status: credential.status, expiresAt: credential.expiresAt, createdAt: credential.createdAt, revokedAt: credential.revokedAt, lastUsedAt: credential.lastUsedAt,
   })));

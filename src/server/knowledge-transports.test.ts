@@ -31,7 +31,8 @@ import { knowledgeSchemas, type KnowledgeOperation } from "@/shared/contracts/kn
 import type { KnowledgeAttachmentLimits } from "@/shared/contracts/knowledge-attachments";
 import { knowledgeContentNames } from "@/shared/contracts/knowledge-content";
 import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
-import { addKnowledgeProject, knowledgeAuthority, storedKnowledgeProjects } from "../../tests/support/stored-state";
+import { addKnowledgeProject, knowledgeAuthority, storedCredentials, storedKnowledgeProjects } from "../../tests/support/stored-state";
+import { UNKNOWN_API_PATH } from "@/shared/contracts/unknown-api-path";
 
 /**
  * Real Knowledge transports after D3-3b.
@@ -173,7 +174,7 @@ describe("retired legacy Knowledge HTTP and CLI (D3-3b)", () => {
       for (const [token, origin] of [[f.installationToken], [f.agentTokens[0]], ["legacy"], [null], [f.agentTokens[0], "https://foreign.test"]] as Array<[string | null, string?]>) {
         const response = await f.http(name, input, token, origin);
         expect(response.status, name).toBe(404);
-        expect(await response.json(), name).toEqual({ code: "not_found" });
+        expect(await response.json(), name).toEqual(UNKNOWN_API_PATH);
       }
       // The local command names the replacement before any credential, file, lock or request.
       const fetchesBefore = fetches.mock.calls.length;
@@ -192,7 +193,7 @@ describe("retired legacy Knowledge HTTP and CLI (D3-3b)", () => {
           method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify(body),
         });
         expect(response.status, body.action).toBe(404);
-        expect(await response.json(), body.action).toEqual({ code: "not_found" });
+        expect(await response.json(), body.action).toEqual(UNKNOWN_API_PATH);
       }
     }
     fetches.mockRestore();
@@ -272,7 +273,7 @@ async function operationsWorld(mode: "token" | "better-auth" = "better-auth", li
     const credentialId = randomUUID(), secret = `wts_${credentialId}_${randomBytes(32).toString("hex")}`;
     await admitted(() => {
       store.savePrincipal({ id, kind: "agent", status: "active" }, "fixture");
-      store.saveCredential({ id: credentialId, principalId: id, kind: "agent_token", label: "fixture", tokenPrefix: `wts_${credentialId}`,
+      storedCredentials(store).saveCredential({ id: credentialId, principalId: id, kind: "agent_token", label: "fixture", tokenPrefix: `wts_${credentialId}`,
         verifierHash: sha(secret), status: "active", expiresAt: null, createdAt: AT, revokedAt: null, lastUsedAt: null }, "fixture");
       for (const [role, projectId] of grants) insertGrant(id, role, projectId);
     });

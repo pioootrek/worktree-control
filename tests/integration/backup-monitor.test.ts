@@ -2,6 +2,7 @@ import { afterEach, expect, it } from "vitest";
 import { startControllerFixture, waitFor, type ControllerFixture } from "../support/controller-fixture";
 import type { BackupJobDto, BackupResult } from "../../src/shared/contracts/backup-results";
 import type { BackupMonitorReport } from "../../src/cli/backup-monitor";
+import { UNKNOWN_API_PATH } from "../../src/shared/contracts/unknown-api-path";
 
 let fixture: ControllerFixture | undefined;
 afterEach(async () => { await fixture?.close(); fixture = undefined; });
@@ -22,7 +23,7 @@ it("probes the built controller independently, respects local-only policy and de
   expect(await f.operation<BackupResult<"backup.monitor">>("backup.monitor", {})).toMatchObject({ status: 200, body: { format: 1, scheduleEnabled: true, maintenance: false,
     local: { lastAttempt: { state: "succeeded", error: null }, error: null }, remote: { enabled: false, pending: 0 } } });
   expect(await f.operation("backup.monitor", { enabled: true })).toMatchObject({ status: 400, body: { error: { reason: "invalid_backup_input" } } });
-  expect(await f.requestResult("/api/backups", { method: "POST", body: JSON.stringify({ action: "backup-monitor", enabled: true }) })).toEqual({ status: 404, ok: false, body: { code: "not_found" } });
+  expect(await f.requestResult("/api/backups", { method: "POST", body: JSON.stringify({ action: "backup-monitor", enabled: true }) })).toEqual({ status: 404, ok: false, body: UNKNOWN_API_PATH });
   await f.stop();
   await expect(f.cli(["backup", "monitor", "--enabled"])).rejects.toMatchObject({ code: 3, stdout: expect.stringContaining("controller_unavailable") });
   expect(JSON.parse(await f.cli(["backup", "monitor"]))).toMatchObject({ severity: "disabled", alerts: [] });

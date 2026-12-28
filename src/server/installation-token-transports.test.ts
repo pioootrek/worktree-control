@@ -20,7 +20,8 @@ import { IDENTITY_REMOVED, removedCommandRefusal } from "../cli/help";
 import { writeServiceAccess } from "../cli/service-access";
 import { scopedAgent } from "./infrastructure/sqlite/fixtures/token-mode-identity";
 import { knowledgeContentNames } from "@/shared/contracts/knowledge-content";
-import { addKnowledgeProject, installationActor, knowledgeAuthority, runtimeAccess, watchCredentialUse, storedKnowledgeProjects } from "../../tests/support/stored-state";
+import { addKnowledgeProject, installationActor, knowledgeAuthority, runtimeAccess, storedCredentials, storedKnowledgeProjects, watchCredentialUse } from "../../tests/support/stored-state";
+import { UNKNOWN_API_PATH } from "@/shared/contracts/unknown-api-path";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 /** The legacy claim and runtime routes, retired with the joint cutover (D3-4/D3-5): `/api/operations/claim.*`, `runtime.*` and `runtime.metrics` replace them. */
@@ -131,7 +132,7 @@ describe("installation token mode across transports", () => {
     const f = await setup();
     // The path that once bootstrapped an owner from the pairing token.
     const bootstrap = await fetch(`${f.base}/api/identity/bootstrap`, { method: "POST", headers: { "X-Worktree-Control-Token": "pairing", "Content-Type": "application/json" }, body: "{}" });
-    expect([bootstrap.status, await bootstrap.json()]).toEqual([404, { code: "not_found" }]);
+    expect([bootstrap.status, await bootstrap.json()]).toEqual([404, UNKNOWN_API_PATH]);
     const probe = (headers: Record<string, string>) => describeSession(f.base, headers);
     const other = `${f.installationToken.slice(0, -1)}${f.installationToken.endsWith("0") ? "1" : "0"}`;
 
@@ -162,7 +163,7 @@ describe("installation token mode across transports", () => {
     const grants = knowledgeAuthority(f.store).listKnowledgeProjectGrants(f.agent.id);
     expect(grants).toEqual([expect.objectContaining({ projectId: f.project.id })]);
     expect([...grants[0]!.permissions].sort()).toEqual(["attachments:read", "knowledge:read"]);
-    const credentials = f.store.listPrincipalCredentials(f.agent.id);
+    const credentials = storedCredentials(f.store).listPrincipalCredentials(f.agent.id);
     expect(credentials).toEqual([expect.objectContaining({ id: f.agentCredential.id, kind: "agent_token", status: "active" })]);
     const used = watchCredentialUse(f.store);
     // Every Knowledge name, the lifecycle writes with the current revision: one answer for the installation, the reader and no credential.
@@ -170,7 +171,7 @@ describe("installation token mode across transports", () => {
       const input = (RETIRED_LIFECYCLE as readonly string[]).includes(operation) ? { ...f.lifecycle(), runtimeProjectId: null } : { projectId: f.project.id };
       const retired = await f.knowledgeCall(token, operation, input);
       expect(retired.status, operation).toBe(404);
-      expect(await retired.json(), operation).toEqual({ code: "not_found" });
+      expect(await retired.json(), operation).toEqual(UNKNOWN_API_PATH);
     }
     // The legacy grant and role administration (D3-1b), the agent token and runtime credential administration
     // (D3-1c, rows 11.8, 11.10, 11.21 and 11.22) and the last action, create-knowledge-project (D3-3b, replaced by
@@ -179,7 +180,7 @@ describe("installation token mode across transports", () => {
       const response = await f.admin(token, body);
       expect(response.status, body.action).toBe(404);
       const text = await response.text();
-      expect(JSON.parse(text), body.action).toEqual({ code: "not_found" });
+      expect(JSON.parse(text), body.action).toEqual(UNKNOWN_API_PATH);
       expect(text).not.toContain("wts_");
     }
     // `GET /api/identity` and `POST /api/runtime/read` were retired earlier (D3-1e, rows 11.1 and 1.1), the legacy
@@ -187,14 +188,14 @@ describe("installation token mode across transports", () => {
     for (const path of ["/api/identity", "/api/runtime/read", ...RETIRED_CLAIM_RUNTIME_PATHS]) for (const method of ["GET", "POST"]) {
       const retired = await fetch(`${f.base}${path}`, { method, headers: { Authorization: `Bearer ${f.installationToken}`, "X-Worktree-Control-Token": f.installationToken } });
       expect(retired.status, `${method} ${path}`).toBe(404);
-      expect(await retired.json(), `${method} ${path}`).toEqual({ code: "not_found" });
+      expect(await retired.json(), `${method} ${path}`).toEqual(UNKNOWN_API_PATH);
     }
     expect(used()).toEqual([]);
     expect(f.store.getKnowledgeProject(f.project.id)).toEqual(before);
     expect(f.knowledgeProjects()).toEqual(projects);
     expect(knowledgeAuthority(f.store).listKnowledgeProjectGrants(f.agent.id)).toEqual(grants);
     expect(knowledgeAuthority(f.store).listKnowledgeRoleBindings(f.agent.id)).toEqual([]);
-    expect(f.store.listPrincipalCredentials(f.agent.id)).toEqual(credentials);
+    expect(storedCredentials(f.store).listPrincipalCredentials(f.agent.id)).toEqual(credentials);
     expect(runtimeAccess(f.store).listRuntimeCredentialScopes(f.agentCredential.id)).toEqual([]);
     expect(f.lifecycleHistory()).toEqual([]);
     // Positive control: the same token still signs in on this listener.
@@ -216,10 +217,10 @@ describe("installation token mode across transports", () => {
     expect(await describeSession(f.base, { Authorization: `Bearer ${accountToken}` })).toEqual(refused("credential_not_accepted_here"));
     const retired = await f.knowledgeCall(accountToken, "archive_project", f.lifecycle());
     expect(retired.status).toBe(404);
-    expect(await retired.json()).toEqual({ code: "not_found" });
+    expect(await retired.json()).toEqual(UNKNOWN_API_PATH);
     expect((await f.admin(accountToken, { action: "create-knowledge-project", name: "Account" })).status).toBe(404);
     // Refused before usage: the credential is untouched, still active and never marked used.
-    expect(f.store.getCredentialForAuthentication(tokenId)).toMatchObject({ status: "active", revokedAt: null, lastUsedAt: null });
+    expect(storedCredentials(f.store).getCredentialForAuthentication(tokenId)).toMatchObject({ status: "active", revokedAt: null, lastUsedAt: null });
     // Positive control in the same token-mode controller: the installation signs in.
     expect(await describeSession(f.base, { Authorization: `Bearer ${f.installationToken}` })).toEqual(INSTALLATION);
     // The same rows under the shared better-auth agent verifier: the account token is valid.
@@ -253,7 +254,7 @@ describe("installation token mode across transports", () => {
       for (const operation of RETIRED_LIFECYCLE) {
         const retired = await f.knowledgeCall(token, operation, { ...f.lifecycle(), runtimeProjectId: null });
         expect(retired.status, operation).toBe(404);
-        expect(await retired.json(), operation).toEqual({ code: "not_found" });
+        expect(await retired.json(), operation).toEqual(UNKNOWN_API_PATH);
       }
       expect((await f.knowledgeCall(token, "create_task", {
         projectId: f.project.id, title: "Anonymous task", description: "Open mode", idempotencyKey: "open-task",
@@ -264,14 +265,14 @@ describe("installation token mode across transports", () => {
     expect(f.knowledgeProjects()).toEqual(projects);
     // Owner bootstrap was removed (D3-1a): open mode serves no such endpoint, and never issues an owner session.
     const bootstrap = await fetch(`${f.base}/api/identity/bootstrap`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-    expect([bootstrap.status, await bootstrap.json()]).toEqual([404, { code: "not_found" }]);
+    expect([bootstrap.status, await bootstrap.json()]).toEqual([404, UNKNOWN_API_PATH]);
     // Open mode once described the anonymous installation on `GET /api/identity`. Both retired routes
     // are now the same terminal 404 for an anonymous caller and for any ignored credential.
     const retiredHeaders: Record<string, string>[] = [{}, { Authorization: `Bearer ${f.agentToken}` }];
     for (const path of ["/api/identity", "/api/runtime/read", ...RETIRED_CLAIM_RUNTIME_PATHS]) for (const headers of retiredHeaders) {
       const retired = await fetch(`${f.base}${path}`, { headers });
       expect(retired.status, path).toBe(404);
-      expect(await retired.json(), path).toEqual({ code: "not_found" });
+      expect(await retired.json(), path).toEqual(UNKNOWN_API_PATH);
     }
     expect(f.lifecycleHistory()).toEqual([]);
 
@@ -322,7 +323,7 @@ describe("installation token mode across transports", () => {
     expect(f.store.getKnowledgeProject(f.project.id)).toEqual(before);
     expect(f.knowledgeProjects()).toEqual(projects);
     expect(knowledgeAuthority(f.store).listKnowledgeProjectGrants(f.agent.id)).toEqual([expect.objectContaining({ projectId: f.project.id })]);
-    expect(f.store.listPrincipalCredentials(f.agent.id)).toEqual([expect.objectContaining({ id: f.agentCredential.id, status: "active", revokedAt: null })]);
+    expect(storedCredentials(f.store).listPrincipalCredentials(f.agent.id)).toEqual([expect.objectContaining({ id: f.agentCredential.id, status: "active", revokedAt: null })]);
     expect(f.lifecycleHistory()).toEqual([]);
   });
 

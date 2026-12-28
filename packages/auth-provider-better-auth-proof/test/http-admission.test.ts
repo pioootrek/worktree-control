@@ -11,6 +11,7 @@ import { cleanupStrictRoots, closeStrictProof, pauseProvisioning, sleep, strictP
 import { request } from "./server-request";
 import { seedAgentKnowledgeGrant, seedAgentWithToken, seedKnowledgeProject } from "./account-seeds";
 import { legacyStatusWrite, RETIRED_KNOWLEDGE_ROUTE, retiredContentWrite } from "./legacy-knowledge-probes";
+import { UNKNOWN_API_PATH } from "../../../src/shared/contracts/unknown-api-path";
 
 afterEach(cleanupStrictRoots);
 
@@ -73,10 +74,10 @@ describe("strict HTTP admission with a real paused provider", () => {
       await hold.paused;
       for (const token of [machine.token, http.token, "invalid-fixture"]) {
         for (const body of [JSON.stringify(legacyStatusWrite(project.id, "http-once", 1)), JSON.stringify(retiredContentWrite(project.id)), "{", "{}"]) {
-          expect(await request(http.server, RETIRED_KNOWLEDGE_ROUTE, token, body).completed).toMatchObject({ status: 404, body: { code: "not_found" } });
+          expect(await request(http.server, RETIRED_KNOWLEDGE_ROUTE, token, body).completed).toMatchObject({ status: 404, body: UNKNOWN_API_PATH });
         }
         for (const body of [JSON.stringify({ action: "create", idempotencyKey: "http-once" }), "{", "{}"]) {
-          expect(await request(http.server, "/api/backups", token, body).completed).toMatchObject({ status: 404, body: { code: "not_found" } });
+          expect(await request(http.server, "/api/backups", token, body).completed).toMatchObject({ status: 404, body: UNKNOWN_API_PATH });
         }
       }
     } finally { hold.resume(); await hold.pending; }

@@ -7,6 +7,7 @@ import type { KnowledgeAttachment, KnowledgeAttachmentLimits, KnowledgeAttachmen
 import { isKnowledgeContentWrite, knowledgeContentNames, parseKnowledgeContent, type KnowledgeContentName } from "../../src/shared/contracts/knowledge-content";
 import { COORDINATION_HEADER, installationIdentity, operationRefusal, type CoordinationFixture, type OperationAnswer } from "./coordination-fixture";
 import { mountDashboard, type FixtureDashboard, type FixtureRegistry } from "./dashboard-fixture";
+import { UNKNOWN_API_PATH } from "../../src/shared/contracts/unknown-api-path";
 
 /**
  * The Knowledge surface of the installation dashboard as the controller serves it after D3-2c, for the
@@ -288,7 +289,7 @@ export function createKnowledgeOperations(): KnowledgeOperationsFixture {
         });
         // Retired with no alias (D3-3b): the listener refuses the path before any authentication or dispatch.
         violation(`/api/knowledge ${operation || "(no operation)"}: the route was retired in D3-3b`);
-        await route.fulfill({ status: 404, json: { code: "not_found" } }).catch(() => undefined);
+        await route.fulfill({ status: 404, json: UNKNOWN_API_PATH }).catch(() => undefined);
       });
     },
   };

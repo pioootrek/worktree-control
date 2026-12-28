@@ -15,6 +15,7 @@ import { ACCOUNT_DISABLE_SESSION_LIMIT, ACCOUNT_GET_GRANTS_LIMIT, createAccountO
 import type { AuthenticationContext } from "./authentication-context";
 import { knowledgeFixture, type GrantRows, type KnowledgeFixture, type Mode } from "./knowledge-writes-fixture";
 import { OperationRegistry, type Operation } from "./operation";
+import { storedCredentials } from "../../../../tests/support/stored-state";
 
 /**
  * D3-1a: `account.list`, `account.get`, `account.create` and
@@ -78,7 +79,7 @@ async function world(mode: Mode = "better-auth", setup: { retention?: boolean } 
       for (let index = 0; index < count; index++) {
         const credentialId = randomUUID(), secret = token("wts", credentialId);
         const revoked = index % 2 === 1;
-        f.store.saveCredential({ id: credentialId, principalId: id, kind: "agent_token", label: `token ${index}`, tokenPrefix: `wts_${credentialId}`,
+        storedCredentials(f.store).saveCredential({ id: credentialId, principalId: id, kind: "agent_token", label: `token ${index}`, tokenPrefix: `wts_${credentialId}`,
           verifierHash: hash(secret), status: revoked ? "revoked" : "active", expiresAt: null, createdAt: iso(at + index * 1000),
           revokedAt: revoked ? iso(at + index * 1000 + 1) : null, lastUsedAt: index === 0 ? iso(at - 5000) : null }, "fixture");
         ids.push(credentialId);

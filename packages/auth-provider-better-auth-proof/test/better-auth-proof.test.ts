@@ -12,7 +12,7 @@ import { AuthenticationProviderError, AuthenticationService } from "@/server/mod
 import type { ProofFaultInjection } from "../src/index";
 import { seedAgent, seedAgentWithToken, seedKnowledgeProject } from "./account-seeds";
 import { cleanupRoots, Client, count, loadProof, ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD, proofFixture, readCommitted, SESSION_POLICY, storeFixture } from "./fixture";
-import { addRegistration } from "../../../tests/support/stored-state";
+import { addRegistration, storedCredentials } from "../../../tests/support/stored-state";
 
 afterEach(() => { vi.useRealTimers(); cleanupRoots(); });
 
@@ -353,7 +353,7 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
     const faults: ProofFaultInjection = {};
     const f = await provisioned(faults);
     try {
-      const machine = f.store.getCredentialForAuthentication(seedAgentWithToken(f.store, "worker").credential.id);
+      const machine = storedCredentials(f.store).getCredentialForAuthentication(seedAgentWithToken(f.store, "worker").credential.id);
       const client = new Client(f.runtime);
       await client.signIn();
       faults.beforeRecoveryCommit = async () => { throw new Error("recovery failure"); };
@@ -371,7 +371,7 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
         { kind: "session", providerId: "better-auth", sessionId: expect.any(String), subject: f.subject },
       ]);
       expect(machine).toMatchObject({ status: "active", revokedAt: null });
-      expect(f.store.getCredentialForAuthentication(machine!.id)).toEqual(machine);
+      expect(storedCredentials(f.store).getCredentialForAuthentication(machine!.id)).toEqual(machine);
       expect(f.store.getPrincipal(f.human.principalId)).toEqual({ id: f.human.principalId, kind: "human", status: "active" });
       const unlinked = storeFixture();
       const other = await loadProof(unlinked.store);
@@ -489,7 +489,7 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
         read: (() => { try { f.store.listProjects(); } catch (error) { return (error as { code?: string }).code; } })(),
         write: (() => { try { addRegistration(f.store, { name: "competing", repositoryPath: join(f.root, "c"), port: 3712, executable: "node", args: [] }); } catch (error) { return (error as { code?: string }).code; } })(),
         prepared: (() => { try { prepared.get(); } catch (error) { return (error as { code?: string }).code; } })(),
-        credential: (() => { try { f.store.getCredentialForAuthentication(machine.credential.id); } catch (error) { return (error as { code?: string }).code; } })(),
+        credential: (() => { try { storedCredentials(f.store).getCredentialForAuthentication(machine.credential.id); } catch (error) { return (error as { code?: string }).code; } })(),
         backup: await errorCode(() => createControllerBackup(f.store, join(f.root, "blocked"), { applicationVersion: "test", attachmentDirectory: join(f.root, "attachments") })),
       };
       expect(attempts).toEqual({ read: "busy", write: "busy", prepared: "busy", credential: "busy", backup: "busy" });

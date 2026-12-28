@@ -11,6 +11,7 @@ import { McpError } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { SandboxDescriptor } from "../../src/cli/sandbox";
+import { UNKNOWN_API_PATH } from "../../src/shared/contracts/unknown-api-path";
 
 const repositoryRoot = resolve(import.meta.dirname, "../..");
 const cli = join(repositoryRoot, "dist/cli/index.js");
@@ -144,7 +145,7 @@ describe("worktree-control sandbox", () => {
       for (const [operation, input] of retiredLegacy) {
         const response = await legacy(token, operation, input);
         expect(response.status, operation).toBe(404);
-        expect(await response.json(), operation).toEqual({ code: "not_found" });
+        expect(await response.json(), operation).toEqual(UNKNOWN_API_PATH);
       }
     }
     // The replacement serves the installation only: past authorization the stale revision is its one refusal, and a
@@ -181,7 +182,7 @@ describe("worktree-control sandbox", () => {
         const response = await administer(token, body);
         expect(response.status, String(body.action)).toBe(404);
         const text = await response.text();
-        expect(JSON.parse(text), String(body.action)).toEqual({ code: "not_found" });
+        expect(JSON.parse(text), String(body.action)).toEqual(UNKNOWN_API_PATH);
         expect(text, String(body.action)).not.toMatch(/wts_|wsi_/);
       }
     }

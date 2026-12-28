@@ -43,7 +43,7 @@ import { validateDatabase } from "./database-validation";
 import type { TestRun } from "@/shared/contracts";
 import type { KnowledgeRole, KnowledgeRoleBinding } from "./fixtures/knowledge-authority-queries";
 import type { RuntimeDelegation } from "./fixtures/runtime-access-queries";
-import { addLegacyReservation, addRegistration, humanAccounts, knowledgeAuthority, providerLeases, releaseLegacyReservation, runtimeAccess, runtimeMemberships } from "../../../../tests/support/stored-state";
+import { addLegacyReservation, addRegistration, humanAccounts, knowledgeAuthority, providerLeases, releaseLegacyReservation, runtimeAccess, runtimeMemberships, storedCredentials } from "../../../../tests/support/stored-state";
 
 const TARGET = 52;
 const roots: string[] = [];
@@ -188,7 +188,7 @@ interface Ids {
  * runtime membership; remote principal and worker grants; reservations;
  * remote requests), some already revoked or released, all with historical
  * times. The agents' tokens, whose issue and revocation D3-1c moved to the
- * account operations, are the store's own writers through the test-only
+ * account operations, are fixture writers through the test-only
  * {@link legacyAgentTokens}, with the installation actor as author. What only the retired owner session wrote comes from the
  * test-only legacy seed (the owner, its session, agents) or the fixture
  * writers with the owner as author (its Knowledge grant and manager role; the
@@ -222,7 +222,7 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
     // A worker principal and its token as the writers removed in D3-12 stored them.
     const workerPrincipal = randomUUID(), workerToken = randomUUID();
     store.savePrincipal({ id: workerPrincipal, kind: "worker", status: "active" }, owner.principalId);
-    store.saveCredential({ id: workerToken, principalId: workerPrincipal, kind: "worker_token", label: "worker", tokenPrefix: `wts_${workerToken}`,
+    storedCredentials(store).saveCredential({ id: workerToken, principalId: workerPrincipal, kind: "worker_token", label: "worker", tokenPrefix: `wts_${workerToken}`,
       verifierHash: sha(`wts_${workerToken}_${randomBytes(32).toString("hex")}`), status: "active", expiresAt: null, createdAt: PAST, revokedAt: null, lastUsedAt: null }, owner.principalId);
     const remote = legacyRemote(ownedFixtureDatabase(store));
     remote.worker("worker-a", workerPrincipal, "Worker A");

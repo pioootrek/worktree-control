@@ -1,10 +1,9 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 import { runtimeActions, type RuntimeAction } from "@/shared/contracts/runtime-access";
-import type { RuntimeCredentialScope, RuntimeDelegation } from "./infrastructure/sqlite/fixtures/runtime-access-queries";
 import { OPERATOR_PRINCIPAL_ID, type PrincipalCredential } from "./modules/identity";
 import type { SqliteStateStore } from "./sqlite-store";
-import { runtimeAccess } from "../../tests/support/stored-state";
+import { runtimeAccess, type RuntimeCredentialScope, type RuntimeDelegation } from "../../tests/support/stored-state";
 
 /**
  * Test-only scoped runtime rows of an earlier release: delegations and scoped

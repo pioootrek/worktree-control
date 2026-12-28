@@ -17,9 +17,9 @@ status: "reference"
 > slice, not `0.2.0`: the A5 integration made account mode selectable after
 > validated readiness, mounts the closed routes in an account-mode boot and
 > ships the account dashboard. Constraints that still hold are repeated in the
-> operator guide. The authorization integration branch has neither the
-> `ProviderKnowledgeApplication` nor the `IdentityService` shown below: the
-> operation runner decides who a caller is and what they may do.
+> operator guide. On the authorization integration branch the operation
+> runner alone decides who a caller is and what they may do. The
+> `IdentityService` and `ProviderKnowledgeApplication` of these slices are gone.
 > See the [current transport contract](authentication.md#transport-contract)
 > before adapting a client.
 
@@ -261,12 +261,13 @@ MFA, and no ASVS Level 2 conformance is claimed.
 
 ### Shared controller provider composition (P1)
 
-`src/cli/index.ts` constructs `createControllerAuthentication` once and passes its
-IdentityService to the controller, MCP, Knowledge, vault and other application
-services. Protected administration and the internal bounded-browser preparation
+`src/cli/index.ts` constructs `createControllerAuthentication` once. On the
+integration branch it gives the operation runner a reader for the provider's
+current session and the check that sessions may be used now; no service
+receives an identity of its own. Protected administration and the internal bounded-browser preparation
 method share its single retained load promise, pinned private configuration and
 provider runtime. Repeated browser preparation returns the same adapter and its
-capacity counter; changing its origin, Knowledge service, runtime read service or trusted fixture peer
+capacity counter; changing its origin or trusted fixture peer
 requires a new owner. The stopped CLI uses the same composition through
 `createAuthenticationAdministration`. Neither path opens another database or
 upgrades a core admission into a provider borrow.
@@ -366,9 +367,10 @@ queue or capacity. Humans cannot own an agent lease. P2b1 additionally recognize
 authority; an ordinary reader still sees `none` or `other` with no `ownClaim`.
 This slice adds no SSE, waits or cursors.
 
-Authentication uses the real provider cookie outside core admission. Shared
-IdentityService and application policy require the exact runtime-owned actor,
-current session/principal/evidence and explicit membership. Git discovery
+Authentication uses the real provider cookie outside core admission. The
+application required the exact runtime-owned actor, current
+session/principal/evidence and explicit membership; the operation runner has
+replaced that check on the integration branch. Git discovery
 releases admission and checks current authority after readmission. The adapter
 rechecks and emits the response in the final admitted phase. Logout, recovery,
 expiry, disablement, revoked/removed/invalid membership and missing provider
@@ -734,26 +736,12 @@ authenticate. Its public fields are `principalId`, `principalKind: "owner" | "hu
 `credentialId: null` and `authenticationMethod: "provider_session"`. No A2
 credential, bearer or `owner_session` is manufactured.
 
-Use the same runtime as `IdentityService`'s seventh constructor argument. The
-application wrapper owns or joins admission for each call:
+On the integration branch only sign-in's own routes use this actor, for
+example to change a password or a factor. Operations do not take it: the
+[operation runner](authorization-contract.md#operations-and-the-runner) reads
+the current session itself and names the account.
 
-```ts
-import { ProviderKnowledgeApplication } from "@/server/modules/authentication";
-import { IdentityService } from "@/server/modules/identity";
-import { KnowledgeService } from "@/server/modules/knowledge";
-
-// `runtime` is explicitly loaded by the isolated proof, never production bootstrap.
-const identity = new IdentityService(store, undefined, undefined, undefined,
-  undefined, store, runtime);
-const application = new ProviderKnowledgeApplication(store.admission, identity,
-  new KnowledgeService(store, identity));
-const actor = await runtime.authenticate(headers); // Outside core admission.
-if (!actor) throw new Error("Authentication required.");
-const result = await application.execute(knowledgeRequest, actor);
-const metadata = await application.describeIdentity(actor);
-```
-
-Every authenticated application check synchronously reads the stored session,
+Every check of an actor synchronously reads the stored session,
 exact active mapping and active owner or human principal through the guarded SQLite
 owner. The projection selects no token, password, email or name and neither
 calls Kysely nor borrows the provider. Missing authority, foreign/disposed
@@ -769,12 +757,8 @@ notifications are not an authorization cache. This validity adapter supports
 Better Auth 1.7.14, implementation `0.0.0-proof.5`, storage revision 3. Other
 provider/version combinations need their own verified adapter.
 
-Each `ProviderKnowledgeApplication.execute` call is a synchronous Knowledge
-phase with ordinary project/action grants, role ceilings, revisions
-and idempotency checks. Mapping alone grants nothing. Call the application
-again after an idle or lifecycle-lock wait to revalidate before the next effect
-or retained result. `describeIdentity` returns safe principal/grant metadata
-with `credential: null`; it returns no provider session/subject identifiers.
+Mapping alone grants nothing. Check the actor again after an idle or
+lifecycle-lock wait, before the next effect or retained result.
 
 Provider actors do not satisfy owner administration, token issuance/renewal,
 runtime sponsorship/control, privileged Knowledge approval, schedule credential
@@ -782,9 +766,9 @@ persistence, remote recovery attribution or the independent A4 vault proof.
 Password-only provider evidence is not fresh privileged human proof or MFA.
 
 The real-provider tests in `provider-authorization.test.ts` cover current
-session/mapping/principal/grant/role state after queue/idle/project-lock waits,
-receipt replay, failed notifications, rollback, exact object ownership,
-substitution, expiry, disposal, drain and the privilege ceilings. The seven
+session/mapping/principal state after queue/idle/project-lock waits,
+failed notifications, rollback, exact object ownership,
+substitution, expiry, disposal and drain. The seven
 `provider-session-history-migration.test.ts` cases cover genuine 38-to-39
 preservation/rollback, malformed schema refusal, watermarks and full/logical
 backup transfer. These checks establish this bounded handoff, not full A3.

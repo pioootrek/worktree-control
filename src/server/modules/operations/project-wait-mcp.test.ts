@@ -12,7 +12,7 @@ import { iso, NOW } from "./adapters/credential-verifier-fixture";
 import { answer, knowledgeFixture, type GrantRows, type KnowledgeFixture } from "./knowledge-writes-fixture";
 import { MAX_PROJECT_REGISTRATIONS } from "./project-reads";
 import { PROJECT_WAIT_MAX_WAITERS } from "./project-wait";
-import { addRegistration } from "../../../../tests/support/stored-state";
+import { addRegistration, storedCredentials } from "../../../../tests/support/stored-state";
 
 /**
  * D3-3c `project_wait` on `/mcp/operations` through the real composition:
@@ -337,7 +337,7 @@ async function world(limits?: Parameters<typeof createOperationsMcp>[0]["limits"
     f.store.updateProjectLaunch(id, { tlsMode: "off", tlsKeyPath: null, tlsCertPath: null, tlsCaPath: null, executable: "node", args: ["other.js"] }, "fixture");
   });
   const revokeCredential = (who: Who) => f.admitted(() => {
-    expect(f.store.revokeCredential(who.credential.slice(4, 40), iso(f.clock.now), "fixture")).toBe(true);
+    expect(storedCredentials(f.store).revokeCredential(who.credential.slice(4, 40), iso(f.clock.now), "fixture")).toBe(true);
   });
   const rows = () => f.admitted(() => f.database.prepare("SELECT id, closed_at AS closedAt FROM coordination_sessions ORDER BY id").all() as Row[]);
 

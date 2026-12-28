@@ -1,5 +1,6 @@
 import { authenticationJson, hasProviderCookie, type AuthenticationHttp } from "./transports/authentication-http";
 import { createHttpServerCloser } from "./http-server-lifecycle";
+import { UNKNOWN_API_PATH } from "@/shared/contracts/unknown-api-path";
 import { CONTROLLER_TOKEN_HEADER, LEGACY_CONTROLLER_TOKEN_HEADER } from "@/shared/controller-token";
 import { createOperationsHttp, type OperationsHttpRuntime } from "./transports/operations-http";
 import { createReadStream, existsSync, statSync } from "node:fs";
@@ -86,10 +87,12 @@ export function createControllerServer(options: {
       }
       // The parsed path alone decides, whatever the Host header says, so another spelling of an API path is one too.
       const { pathname } = new URL(request.url ?? "/", "http://controller.invalid");
-      // Every API path is answered above or does not exist. A provider cookie, and in better-auth mode a credential
-      // of another mode, is refused above by its shape alone. Everything else gets this one answer, whatever the method:
-      // it checks no credential and reads no body and no database, so it says nothing about any of them.
-      if (pathname.startsWith("/api/")) { authenticationJson(response, 404, { code: "not_found" }); return; }
+      // Every API path is answered above or does not exist. Some requests for a path that does not exist are refused above
+      // by their shape: a provider cookie, in better-auth mode a credential of another mode, a target that begins with
+      // `/api/auth` and, while browser sign-in is mounted, any target with `auth` in it, which sign-in answers as its own.
+      // Everything else gets this one answer, whatever the method: it checks no credential and reads no body and no
+      // database, so it says nothing about any of them.
+      if (pathname.startsWith("/api/")) { authenticationJson(response, 404, UNKNOWN_API_PATH); return; }
       // The dashboard's files come from the package alone. They need no database, so
       // the page opens, and says what is wrong, also while the installation cannot use its data.
       answerFile(request, response, pathname);

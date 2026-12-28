@@ -42,7 +42,7 @@ import { loadAttachmentLimits } from "../server/modules/knowledge";
 import { knowledgeAttachmentNames } from "../shared/contracts/knowledge-attachment-operations";
 import { PassThrough, Readable } from "node:stream";
 import { initializeOperationRetention } from "../server/bootstrap/operation-retention";
-import { addRegistration, humanAccounts, watchCredentialUse } from "../../tests/support/stored-state";
+import { addRegistration, humanAccounts, storedCredentials, watchCredentialUse } from "../../tests/support/stored-state";
 
 vi.mock("node:fs", async importOriginal => ({ ...await importOriginal<typeof import("node:fs")>() }));
 
@@ -208,7 +208,7 @@ describe("session describe CLI mount", () => {
     } }, "fixture", "fixture");
     if (mode === "better-auth") {
       seeded.savePrincipal({ id: "fixture-agent", kind: "agent", status: "active" }, "fixture");
-      seeded.saveCredential({ id: credentialId, principalId: "fixture-agent", kind: "agent_token", label: "fixture", tokenPrefix: secret.slice(0, 40),
+      storedCredentials(seeded).saveCredential({ id: credentialId, principalId: "fixture-agent", kind: "agent_token", label: "fixture", tokenPrefix: secret.slice(0, 40),
         verifierHash: hash(secret), status: "active", expiresAt: null, createdAt: new Date().toISOString(), revokedAt: null, lastUsedAt: null }, "fixture");
       ownedFixtureDatabase(seeded).prepare("INSERT INTO account_grants(account_id,role,scope_kind,project_id,granted_at) VALUES(?,?,?,?,?)")
         .run("fixture-agent", "admin", "installation", null, new Date().toISOString());

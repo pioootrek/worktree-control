@@ -115,10 +115,6 @@ export interface IdentityStore {
   getPrincipal(id: string): Principal | null;
   listPrincipals(kind?: PrincipalKind): Principal[];
   savePrincipal(principal: Principal, actor: string): void;
-  getCredentialForAuthentication(id: string): CredentialAuthenticationRecord | null;
-  saveCredential(credential: CredentialAuthenticationRecord, actor: string): void;
-  listPrincipalCredentials(principalId: string): PrincipalCredential[];
-  revokeCredential(id: string, revokedAt: string, actor: string): boolean;
   getKnowledgeProject(id: string): KnowledgeProject | null;
   saveKnowledgeProject(project: KnowledgeProject, actor: string): void;
 }

@@ -50,7 +50,8 @@ import {
 } from "./knowledge-expectations-fixture";
 import { openStoreAt49 } from "@/server/infrastructure/sqlite/fixtures/released-schema";
 import { upgradeFixture } from "@/server/infrastructure/sqlite/fixtures/protected-security";
-import { humanAccounts, watchCredentialUse } from "../../../../tests/support/stored-state";
+import { humanAccounts, storedCredentials, watchCredentialUse } from "../../../../tests/support/stored-state";
+import { UNKNOWN_API_PATH } from "@/shared/contracts/unknown-api-path";
 
 /** Neighbour checklist from PR #161 (source lines at its mounting review).
  * Each row names an executable test below; controlled seams are labelled there.
@@ -146,10 +147,10 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
     const policy = store.getAuthenticationPolicy();
     store.saveAuthenticationPolicy({ ...policy, mode: mode as "open", token: { id: installation.slice(4, 40), prefix: installation.slice(0, 40), verifierHash: hash(installation), createdAt: iso(NOW) } }, "fixture", "fixture");
     store.savePrincipal({ id: "agent", kind: "agent", status: "active" }, "fixture");
-    store.saveCredential({ id: credentialId, principalId: "agent", kind: "agent_token", label: "fixture", tokenPrefix: agent.slice(0, 40), verifierHash: hash(agent), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
+    storedCredentials(store).saveCredential({ id: credentialId, principalId: "agent", kind: "agent_token", label: "fixture", tokenPrefix: agent.slice(0, 40), verifierHash: hash(agent), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
     for (const row of storedLegacy) {
       store.savePrincipal({ id: row.principal, kind: row.principalKind, status: "active" }, "fixture");
-      store.saveCredential({ id: row.secret.slice(4, 40), principalId: row.principal, kind: row.kind, label: "legacy fixture",
+      storedCredentials(store).saveCredential({ id: row.secret.slice(4, 40), principalId: row.principal, kind: row.kind, label: "legacy fixture",
         tokenPrefix: row.secret.slice(0, 40), verifierHash: hash(row.secret), status: "active", expiresAt: null,
         createdAt: iso(NOW), revokedAt: null, lastUsedAt: iso(NOW - 1000) }, "fixture");
     }
@@ -431,8 +432,8 @@ describe("real API and unix acceptance", () => {
     }
     expect(f.legacy).not.toHaveBeenCalled();
     await f.store.admission.run(() => {
-      expect(f.store.getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull();
-      for (const row of f.storedLegacy) expect(f.store.getCredentialForAuthentication(row.secret.slice(4, 40))?.lastUsedAt).toBe(iso(NOW - 1000));
+      expect(storedCredentials(f.store).getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull();
+      for (const row of f.storedLegacy) expect(storedCredentials(f.store).getCredentialForAuthentication(row.secret.slice(4, 40))?.lastUsedAt).toBe(iso(NOW - 1000));
     });
   });
 
@@ -440,7 +441,7 @@ describe("real API and unix acceptance", () => {
     const f = await fixture("better-auth"), row = f.storedLegacy.find(row => row.principal === principal)!;
     const before = await f.store.admission.run(() => {
       expect(f.store.getPrincipal(principal)).toMatchObject({ kind: principal, status: "active" });
-      const stored = f.store.getCredentialForAuthentication(row.secret.slice(4, 40));
+      const stored = storedCredentials(f.store).getCredentialForAuthentication(row.secret.slice(4, 40));
       expect(stored).toMatchObject({ kind: row.kind, verifierHash: hash(row.secret), principalId: principal, status: "active" });
       return stored;
     });
@@ -452,7 +453,7 @@ describe("real API and unix acceptance", () => {
       const result = await mint.mock.results.at(-1)!.value;
       expect(result).toEqual({ ok: false, error: reply.body.error }); expect(result).not.toHaveProperty("context");
     }
-    await f.store.admission.run(() => expect(f.store.getCredentialForAuthentication(row.secret.slice(4, 40))).toEqual(before));
+    await f.store.admission.run(() => expect(storedCredentials(f.store).getCredentialForAuthentication(row.secret.slice(4, 40))).toEqual(before));
   });
 
   it("refuses the retired owner session of an explicitly upgraded former owner on every listener, legacy MCP included, with no usage write", async () => {
@@ -776,7 +777,7 @@ describe("boundary conformance through real listeners", () => {
     const effect = vi.fn(); f.hooks.legacy = effect;
     const old = await f.send(listener, { path: driver.legacyPath }).reply;
     assertRefused(old, effect.mock.calls.length);
-    if (listener === "api") { expect(old.status).toBe(404); expect(old.body).toEqual({ code: "not_found" }); }
+    if (listener === "api") { expect(old.status).toBe(404); expect(old.body).toEqual(UNKNOWN_API_PATH); }
     f.state.maintenance = false;
     if (listener === "api") assertRefused(await f.send(listener, { headers: { "Content-Type": "application/json", Origin: "https://foreign.example" } }).reply, mint.mock.calls.length);
     // Configuration belongs to provider sessions. No provider call is permitted in 5a.
@@ -874,7 +875,7 @@ describe("boundary conformance through real listeners", () => {
         ["POST", "/api/projects/fixture/metadata/refresh", "{}"], ["POST", "/api/dev-vault", "{}"], ["POST", "/api/user-backups", "{}"], ["POST", "/api/backups", "{}"], ["GET", "/api/backups", ""], ["GET", "/api/dashboard", ""], ["GET", "/api/events", ""]]) {
         const retired = await f.drivers.api.send({ method, path, body }).reply
           .catch((error: unknown) => { throw new Error(`${method} ${path}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }); });
-        expect(retired.status, `${method} ${path}`).toBe(404); expect(retired.body, `${method} ${path}`).toEqual({ code: "not_found" });
+        expect(retired.status, `${method} ${path}`).toBe(404); expect(retired.body, `${method} ${path}`).toEqual(UNKNOWN_API_PATH);
         expect(retired.headers["retry-after"], `${method} ${path}`).toBeUndefined();
       }
       expect(admitted).not.toHaveBeenCalled();
@@ -1482,8 +1483,8 @@ describe("worker HTTPS boundary conformance", () => {
     expect(cookie.status).toBe(401); expect(cookie.body).toEqual(refusal("provider_cookie_not_supported"));
     expect(f.usage()).toEqual([]); expect(f.provider.resolveRequest).not.toHaveBeenCalled();
     await f.store.admission.run(() => {
-      expect(f.store.getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull();
-      for (const row of f.storedLegacy) expect(f.store.getCredentialForAuthentication(row.secret.slice(4, 40))?.lastUsedAt).toBe(iso(NOW - 1000));
+      expect(storedCredentials(f.store).getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull();
+      for (const row of f.storedLegacy) expect(storedCredentials(f.store).getCredentialForAuthentication(row.secret.slice(4, 40))?.lastUsedAt).toBe(iso(NOW - 1000));
     });
     for (const path of [f.driver.legacyPath, "/remote-verification/v1/report"]) {
       const retired = await f.driver.send({ path, headers: auth(f.storedLegacy[0].secret), body: '{"version":1,"workerId":"worker"}' }).reply;
@@ -1739,7 +1740,7 @@ async function agentToken(f: Pick<Fixture, "store">, accountId: string, existing
   const secret = token("wts");
   await f.store.admission.run(() => {
     if (!existing) f.store.savePrincipal({ id: accountId, kind: "agent", status: "active" }, "fixture");
-    f.store.saveCredential({ id: secret.slice(4, 40), principalId: accountId, kind: "agent_token", label: "fixture", tokenPrefix: secret.slice(0, 40), verifierHash: hash(secret),
+    storedCredentials(f.store).saveCredential({ id: secret.slice(4, 40), principalId: accountId, kind: "agent_token", label: "fixture", tokenPrefix: secret.slice(0, 40), verifierHash: hash(secret),
       status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
   });
   return secret;
@@ -1878,8 +1879,8 @@ describe("MCP listener boundary conformance", () => {
     expect(f.usage()).toEqual([]);
     expect(f.provider.resolveRequest).not.toHaveBeenCalled();
     await f.store.admission.run(() => {
-      expect(f.store.getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull();
-      for (const row of f.storedLegacy) expect(f.store.getCredentialForAuthentication(row.secret.slice(4, 40))?.lastUsedAt).toBe(iso(NOW - 1000));
+      expect(storedCredentials(f.store).getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull();
+      for (const row of f.storedLegacy) expect(storedCredentials(f.store).getCredentialForAuthentication(row.secret.slice(4, 40))?.lastUsedAt).toBe(iso(NOW - 1000));
     });
     if (f.built.supported) {
       // Every MCP operation is a tool except exactly the three coordination operations, which initialize, ping and DELETE carry.
@@ -2260,7 +2261,7 @@ describe("MCP listener boundary conformance", () => {
     expect(connect).not.toHaveBeenCalled(); expect(ticket).not.toHaveBeenCalled(); expect(sessions).not.toHaveBeenCalled();
     expect(await sessionRows(f)).toEqual([]);
     expect(f.usage()).toEqual([]);
-    await f.store.admission.run(() => expect(f.store.getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull());
+    await f.store.admission.run(() => expect(storedCredentials(f.store).getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull());
     // Header-level faults stay before the body and mint whatever the credential: the presentation refusal, never a credential one.
     mint.mockClear();
     const body = JSON.stringify(mcpCall);
@@ -3095,7 +3096,7 @@ it("mounted responses and diagnostic sinks never disclose stored session or cred
   // The public wts_<uuid>_<secret> prefix embeds precisely the stored ID.
   expect(f.agent.slice(4, 40)).toBe(f.credentialId);
   await f.store.admission.run(() => {
-    expect(f.store.getCredentialForAuthentication(f.credentialId)).toMatchObject({ id: f.credentialId });
+    expect(storedCredentials(f.store).getCredentialForAuthentication(f.credentialId)).toMatchObject({ id: f.credentialId });
     expect(f.db.prepare('SELECT id FROM authentication_ba_session WHERE id=?').get(f.session.sessionId)).toEqual({ id: f.session.sessionId });
   });
   for (const driver of drivers) {

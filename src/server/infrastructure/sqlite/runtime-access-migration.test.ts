@@ -18,7 +18,7 @@ import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
 import { runtimeAccessChecksum, runtimeAccessMigration } from "./runtime-access-migration";
 import { WITHOUT_AUTHENTICATION_PROVIDER_STORAGE, rewindProviderSessionHistory } from "./fixtures/schema-rewind";
-import { addLegacyReservation, addRegistration, runtimeAccess } from "../../../../tests/support/stored-state";
+import { addLegacyReservation, addRegistration, runtimeAccess, storedCredentials } from "../../../../tests/support/stored-state";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -83,7 +83,7 @@ describe("runtime access migration 36", () => {
     } finally { db.close(); }
     const reopened = openStoreAt49(f.path);
     try {
-      expect(reopened.getCredentialForAuthentication(f.generic)).toMatchObject({ principalId: f.agent.id, status: "active" });
+      expect(storedCredentials(reopened).getCredentialForAuthentication(f.generic)).toMatchObject({ principalId: f.agent.id, status: "active" });
       // The compatibility lease is still usable by its unbound session, never by a credential-bound caller.
       expect(reopened.authorizeReservation(f.project.id, "agent:mcp:legacy", leaseTokenHash("legacy-secret"))?.id).toBe(f.lease.id);
       expect(() => reopened.authorizeReservation(f.project.id, "agent:mcp:legacy", leaseTokenHash("legacy-secret"),
@@ -134,7 +134,7 @@ describe("runtime access migration 36", () => {
       const issued = authority.issue({ principalId: f.agent.id, label: "scoped", projects: [{ projectId: f.project.id, actions: ["projects:read"] }] });
       scopedToken = issued.token; scopes = issued.scopes;
       // Positive control: the credential is active before the backup, so its revocation below comes from the restore.
-      expect(f.store.getCredentialForAuthentication(issued.credential.id)).toMatchObject({ status: "active", revokedAt: null });
+      expect(storedCredentials(f.store).getCredentialForAuthentication(issued.credential.id)).toMatchObject({ status: "active", revokedAt: null });
       await createControllerBackup(f.store, backup, { applicationVersion: "test", attachmentDirectory: join(f.root, "attachments") });
     } finally { f.store.close(); }
     const path = join(f.root, "restored.sqlite3");
@@ -145,7 +145,7 @@ describe("runtime access migration 36", () => {
       expect(()=>finishBackupHandoff(path, { authentication: restored.getAuthenticationPolicy() } as unknown as Parameters<typeof finishBackupHandoff>[1], restored)).toThrow(/security_fence/);
       expect(runtimeAccess(restored).getRuntimeDelegation(f.agent.id, f.project.id)).toMatchObject({ sponsorId, actions: ["projects:read"] });
       const credentialId = scopedToken.split("_")[1]!;
-      expect(restored.getCredentialForAuthentication(credentialId)).toMatchObject({ status: "revoked", revokedAt: expect.any(String) });
+      expect(storedCredentials(restored).getCredentialForAuthentication(credentialId)).toMatchObject({ status: "revoked", revokedAt: expect.any(String) });
       expect(runtimeAccess(restored).listRuntimeCredentialScopes(credentialId)).toEqual(scopes);
     } finally { restored.close(); }
   });

@@ -29,7 +29,7 @@ async function expectRetiredClientRoutes(f: ControllerFixture, headers: Record<s
   const probes = [["/api/backups", { method: "GET" }], ["/api/backups", { method: "POST", body: JSON.stringify({ action: "create", idempotencyKey: "retired" }) }], ["/api/identity", { method: "GET" }], ["/api/runtime/read", { method: "POST", body: JSON.stringify({ operation: "list-projects" }) }]] as const;
   for (const [path, init] of probes) {
     const result = await f.requestResult<Record<string, unknown>>(path, { ...init, headers });
-    expect(result, `${label}: ${path}`).toEqual({ status: 404, ok: false, body: { code: "not_found" } });
+    expect(result, `${label}: ${path}`).toEqual({ status: 404, ok: false, body: UNKNOWN_API_PATH });
   }
 }
 
@@ -83,7 +83,7 @@ describe("operational backups in the packaged controller", () => {
     expect(scopedCredential.principalId).toBe(principalId);
     // Before the copy: the retired Knowledge route does not tell a live scoped token from anything else, and the
     // installation token that will be restored is live.
-    expect(await retiredKnowledge(f, scopedCredential.token)).toEqual({ status: 404, ok: false, body: { code: "not_found" } });
+    expect(await retiredKnowledge(f, scopedCredential.token)).toEqual({ status: 404, ok: false, body: UNKNOWN_API_PATH });
     expect(await describeSession(f, f.installationToken)).toMatchObject(installationDescribed);
     const key = "live-copy";
     const copy = await completedCopy(f, key);
@@ -133,7 +133,7 @@ describe("operational backups in the packaged controller", () => {
     expect(listed.status).toBe(200);
     expect(listed.body.items.map(item => item.registrations.length).sort()).toEqual([0, 1]);
     expect(listed.body.items.flatMap(item => item.registrations)).toMatchObject([{ registrationId: project.id, phase: "stopped" }]);
-    expect(await retiredKnowledge(f, scopedCredential.token)).toEqual({ status: 404, ok: false, body: { code: "not_found" } });
+    expect(await retiredKnowledge(f, scopedCredential.token)).toEqual({ status: 404, ok: false, body: UNKNOWN_API_PATH });
     // The removed routes answer the same 404 to the fresh, the stale and the revoked scoped credential alike.
     await expectRetiredClientRoutes(f, { "x-worktree-control-token": f.installationToken }, "fresh installation token");
     await expectRetiredClientRoutes(f, { "x-worktree-control-token": previousToken }, "pre-restore installation token");
@@ -178,7 +178,7 @@ describe("operational backups in the packaged controller", () => {
     expect(await f.operation("backup.overview", { intervalSeconds: 60 })).toMatchObject(refused(400, "invalid_backup_input"));
     expect(await f.operation("backup.create", { uiActions: ["restore"] }, { key: "configure" })).toMatchObject(refused(400, "invalid_backup_input"));
     for (const init of [{ method: "GET" }, { method: "PATCH", body: JSON.stringify({ intervalSeconds: 60 }) }, { method: "POST", body: JSON.stringify({ action: "configure", uiActions: ["restore"] }) }]) {
-      expect(await f.requestResult("/api/backups", init), init.method).toEqual({ status: 404, ok: false, body: { code: "not_found" } });
+      expect(await f.requestResult("/api/backups", init), init.method).toEqual({ status: 404, ok: false, body: UNKNOWN_API_PATH });
     }
     expect((await f.operation<BackupResult<"backup.overview">>("backup.overview", {})).body).toEqual(overview.body);
   });
@@ -422,6 +422,7 @@ describe("restores of accounts", () => {
     const held = join(provider.directory, "hold"), hook = join(provider.directory, "hold.mjs");
     await writeFile(hook, `import { existsSync } from "node:fs";
 import { ServerResponse } from "node:http";
+import { UNKNOWN_API_PATH } from "../../src/shared/contracts/unknown-api-path";
 const emit = ServerResponse.prototype.emit;
 ServerResponse.prototype.emit = function (event, ...values) {
   if ((event !== "finish" && event !== "close") || !this.req?.url?.endsWith("/backup.restore") || !existsSync(${JSON.stringify(held)})) return emit.call(this, event, ...values);

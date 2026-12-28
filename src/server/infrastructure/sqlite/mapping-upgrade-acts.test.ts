@@ -34,7 +34,7 @@ import { exact, plain } from "./fixtures/exact-rows";
 import { legacyRemote } from "./fixtures/legacy-remote";
 import { openStoreAt49 } from "./fixtures/released-schema";
 import { legacyOwnerActor, seedLegacyOwner, seedLegacyOwnerKnowledge } from "./fixtures/legacy-identity";
-import { addRegistration } from "../../../../tests/support/stored-state";
+import { addLegacyReservation, addRegistration } from "../../../../tests/support/stored-state";
 
 const TARGET = 51;
 const roots: string[] = [];
@@ -183,7 +183,7 @@ describe("project mapping: outcomes", () => {
     const { paths, ids } = world(w => {
       const linked = w.register("linked"), plain = w.register("plain"), knowledge = w.project("Linked knowledge");
       w.link(knowledge, linked); w.task(knowledge); w.store.devVault.commit(linked, 0, CIPHERTEXT);
-      w.store.acquireReservation({ projectId: linked, worktreePath: `${SECRET_PATH}/claimed`, kind: "human", owner: "fixture" });
+      addLegacyReservation(w.store, { projectId: linked, worktreePath: `${SECRET_PATH}/claimed`, kind: "human", owner: "fixture" });
       w.remote("remote-a"); w.worker("worker-a"); w.bind("worker-a", "remote-a", linked);
       return { linked, plain, knowledge };
     });

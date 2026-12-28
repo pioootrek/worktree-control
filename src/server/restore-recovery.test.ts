@@ -20,7 +20,7 @@ import { getOwnedRestoreStatus, prepareOwnedRestore, recoverOwnedRestore, restor
 import { executeControllerRestoreRequest, findControllerRestoreRequest, requestControllerRestore } from "./restore-requests";
 import { createFencedDatabase, openStoreAt } from "./infrastructure/sqlite/fixtures/released-schema";
 import { legacyOwnerActor, seedLegacyOwner, seedLegacyOwnerKnowledge, type LegacyOwnerSession } from "./infrastructure/sqlite/fixtures/legacy-identity";
-import { addRegistration } from "../../tests/support/stored-state";
+import { addRegistration, storedCredentials } from "../../tests/support/stored-state";
 
 vi.mock("node:fs", async importOriginal => ({ ...await importOriginal<typeof import("node:fs")>() }));
 const roots: string[] = [];
@@ -72,7 +72,7 @@ async function assertNew(f: Awaited<ReturnType<typeof fixture>>) {
     expect(store.listProjects().map(project => project.name)).toEqual(["New runtime"]);
     // The restored owner is the same account, converted, and its historical session is revoked.
     expect(store.getPrincipal(f.owner.principalId)).toMatchObject({ id: f.owner.principalId, kind: "human" });
-    expect(store.getCredentialForAuthentication(f.owner.credentialId)).toMatchObject({ kind: "owner_session", status: "revoked" });
+    expect(storedCredentials(store).getCredentialForAuthentication(f.owner.credentialId)).toMatchObject({ kind: "owner_session", status: "revoked" });
   }
   finally { store.close(); }
   expect(readFileSync(join(f.attachments, sha.slice(0, 2), sha))).toEqual(bytes);

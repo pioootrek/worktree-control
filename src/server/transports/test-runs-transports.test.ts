@@ -15,6 +15,7 @@ import { TEST_RUN_TOOLS } from "./test-run-expectations-fixture";
 import {
   COMMAND_SENTINEL, eventually, FAILING, HELD, OUTPUT_SENTINEL, QUICK, released, testRunTransports, type Outcome, type TestRunTransports,
 } from "./test-run-transports-fixture";
+import { storedCredentials } from "../../../tests/support/stored-state";
 
 /**
  * The fourteen test-run operations (D3-7) as a caller sees them on
@@ -53,7 +54,7 @@ async function world(mode: Mode = "better-auth") {
     return f.agents.get(id)!;
   };
   const revoke = (credential: string) => f.admitted(() => {
-    expect(f.store.revokeCredential(credential.slice(4, 40), iso(f.clock.now), "fixture")).toBe(true);
+    expect(storedCredentials(f.store).revokeCredential(credential.slice(4, 40), iso(f.clock.now), "fixture")).toBe(true);
   });
   const claim = () => f.admitted(() => f.store.claimSlots().readSlot(w.registrationId, f.clock.now)?.claim ?? null);
   return { ...w, f, agent, revoke, claim };

@@ -14,6 +14,7 @@ import { OwnedSqliteDatabase, SqliteStateStore } from "./index";
 import { TestSummaryQueries } from "./test-summary-queries";
 import { historyScanSql } from "./test-history-queries";
 import { addRegistration } from "../../../../tests/support/stored-state";
+import { UNKNOWN_API_PATH } from "@/shared/contracts/unknown-api-path";
 
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -355,7 +356,7 @@ describe("verification history after registry cutover", () => {
       for (const headers of variants) {
         const response = await f.get(operation, query, headers);
         expect(response.status).toBe(404);
-        expect(await response.json()).toEqual({ code: "not_found" });
+        expect(await response.json()).toEqual(UNKNOWN_API_PATH);
       }
     }
   });

@@ -1,8 +1,7 @@
 import { knowledgePermissions } from "@/shared/contracts/authorization";
-import type { KnowledgeProjectGrant, KnowledgeRoleBinding } from "./infrastructure/sqlite/fixtures/knowledge-authority-queries";
 import type { AuthenticatedPrincipal, KnowledgePermission } from "./modules/identity";
 import type { SqliteStateStore } from "./sqlite-store";
-import { knowledgeAuthority } from "../../tests/support/stored-state";
+import { knowledgeAuthority, type KnowledgeProjectGrant, type KnowledgeRoleBinding } from "../../tests/support/stored-state";
 
 /**
  * Test-only writers for the Knowledge grant and role rows an earlier release

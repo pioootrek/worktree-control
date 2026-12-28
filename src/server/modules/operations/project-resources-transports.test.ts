@@ -21,7 +21,7 @@ import { OPERATIONS_MCP_RESOURCE_TEMPLATES, PROJECT_RESOURCE_LIST_LIMIT, PROJECT
 import { MAX_PROJECT_WORKTREES, PROJECT_LIST_DEFAULT_LIMIT } from "./project-reads";
 import type { Reply } from "./http-boundary-driver";
 import { hash, iso, NOW, token } from "./adapters/credential-verifier-fixture";
-import { addRegistration } from "../../../../tests/support/stored-state";
+import { addRegistration, storedCredentials } from "../../../../tests/support/stored-state";
 
 /**
  * D3-1e (dispositions row 1.R): the three project resources on the real
@@ -85,7 +85,7 @@ async function fixture(mode: "open" | "better-auth", setup: Setup = {}) {
     const policy = store.getAuthenticationPolicy();
     store.saveAuthenticationPolicy({ ...policy, mode, token: { id: installation.slice(4, 40), prefix: installation.slice(0, 40), verifierHash: hash(installation), createdAt: iso(NOW) } }, "fixture", "fixture");
     store.savePrincipal({ id: "agent", kind: "agent", status: "active" }, "fixture");
-    store.saveCredential({ id: agent.slice(4, 40), principalId: "agent", kind: "agent_token", label: "fixture", tokenPrefix: agent.slice(0, 40), verifierHash: hash(agent), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
+    storedCredentials(store).saveCredential({ id: agent.slice(4, 40), principalId: "agent", kind: "agent_token", label: "fixture", tokenPrefix: agent.slice(0, 40), verifierHash: hash(agent), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
     for (const id of ["project-a", "project-b"]) {
       store.saveKnowledgeProject({ id, name: id, status: setup.archived && id === "project-b" ? "archived" : "active", revision: 1, createdAt: iso(NOW), updatedAt: iso(NOW) }, "fixture");
     }

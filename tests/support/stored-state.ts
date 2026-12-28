@@ -2,13 +2,17 @@ import { createHash, randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
 import type { GodotWebConfig } from "../../src/shared/contracts/godot-web";
 import type { LaunchPreset, Project, Reservation } from "../../src/shared/contracts";
+import { CredentialQueries } from "../../src/server/infrastructure/sqlite/fixtures/credential-queries";
 import { HumanAccountQueries } from "../../src/server/infrastructure/sqlite/fixtures/human-account-queries";
-import { HumanRuntimeQueries } from "../../src/server/infrastructure/sqlite/fixtures/human-runtime-queries";
+import { assertBeforeClaimCutover, HumanRuntimeQueries } from "../../src/server/infrastructure/sqlite/fixtures/human-runtime-queries";
 import { KnowledgeAuthorityQueries } from "../../src/server/infrastructure/sqlite/fixtures/knowledge-authority-queries";
 import { RuntimeAccessQueries } from "../../src/server/infrastructure/sqlite/fixtures/runtime-access-queries";
 import { RuntimeMembershipQueries } from "../../src/server/infrastructure/sqlite/fixtures/runtime-membership-queries";
 import type { SqliteStateStore } from "../../src/server/infrastructure/sqlite/sqlite-state-store";
 import type { CredentialAuthenticatedPrincipal, KnowledgeProject } from "../../src/server/modules/identity";
+
+export type { KnowledgeProjectGrant, KnowledgeRoleBinding } from "../../src/server/infrastructure/sqlite/fixtures/knowledge-authority-queries";
+export type { RuntimeCredentialScope, RuntimeDelegation } from "../../src/server/infrastructure/sqlite/fixtures/runtime-access-queries";
 
 /**
  * Stored rows for tests, on a store the test owns.
@@ -65,9 +69,13 @@ export interface LegacyReservationSeed {
   binding?: { principalId: string; credentialId: string };
 }
 
-/** An unreleased reservation of a release before schema 61. The table's own guards refuse a second one. */
+/**
+ * An unreleased reservation of a release before schema 61. The table's own guards refuse a second one, and a store at
+ * schema 61 or above is refused: a claim there is a slot, so no installation holds such a row.
+ */
 export function addLegacyReservation(store: SqliteStateStore, input: LegacyReservationSeed): Reservation {
   const database = databaseOf(store), now = Date.now(), at = new Date(now).toISOString(), agent = input.kind === "agent";
+  assertBeforeClaimCutover(database);
   const reservation: Reservation = {
     id: randomUUID(), projectId: input.projectId, worktreePath: input.worktreePath, kind: input.kind, owner: input.owner,
     reason: input.reason ?? null, createdAt: at,
@@ -97,6 +105,8 @@ export function releaseLegacyReservation(store: SqliteStateStore, projectId: str
   })();
 }
 
+/** The stored machine credentials, those of earlier releases included. */
+export const storedCredentials = (store: SqliteStateStore): CredentialQueries => new CredentialQueries(databaseOf(store));
 /** The stored human accounts and their legacy Knowledge memberships. */
 export const humanAccounts = (store: SqliteStateStore): HumanAccountQueries => new HumanAccountQueries(databaseOf(store));
 /** The stored legacy runtime memberships of human accounts. */

@@ -1,7 +1,8 @@
 import type { KnowledgePermission } from "@/shared/contracts/authorization";
-import { assertNotReservedOperatorId, type KnowledgeProjectRuntimeLink } from "@/server/modules/identity";
+import type { KnowledgeProjectRuntimeLink } from "@/server/modules/identity";
 import type Database from "better-sqlite3";
 import { IdentityQueries } from "../identity-queries";
+import { assertNotReservedOperatorId } from "./reserved-operator-id";
 
 export interface KnowledgeProjectGrant {
   principalId: string;

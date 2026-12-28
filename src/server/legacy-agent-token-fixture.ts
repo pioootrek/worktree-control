@@ -1,5 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import type { AuthenticatedPrincipal, IdentityStore, PrincipalCredential } from "./modules/identity";
+import type { AuthenticatedPrincipal, PrincipalCredential } from "./modules/identity";
+import type { SqliteStateStore } from "./sqlite-store";
+import { storedCredentials } from "../../tests/support/stored-state";
 
 /**
  * Test-only writer for agent tokens an earlier release stored.
@@ -7,7 +9,7 @@ import type { AuthenticatedPrincipal, IdentityStore, PrincipalCredential } from 
  * In production an agent token is issued and revoked only by
  * `account.token_issue` and `account.token_revoke`, for a better-auth
  * account. Tests of stored history need agents holding several tokens at
- * once, so this writes them through the store's own writers (each in its own
+ * once, so this writes them through the fixture class `CredentialQueries` (each in its own
  * transaction, with its audit event), never raw SQL.
  *
  * It writes only what a release could have left: a token of an active agent,
@@ -28,10 +30,8 @@ export interface LegacyAgentTokens {
   revoke(credentialId: string): void;
 }
 
-type LegacyAgentTokenStore = Pick<IdentityStore, "getPrincipal" | "getCredentialForAuthentication" | "saveCredential" | "revokeCredential">;
-
 export function legacyAgentTokens(
-  store: LegacyAgentTokenStore,
+  store: SqliteStateStore,
   actor: AuthenticatedPrincipal,
   clock: () => string = () => new Date().toISOString(),
   id: () => string = randomUUID,
@@ -66,14 +66,14 @@ export function legacyAgentTokens(
         revokedAt: null,
         lastUsedAt: null,
       };
-      store.saveCredential({ ...credential, verifierHash: createHash("sha256").update(token, "utf8").digest("hex") }, actor.principalId);
+      storedCredentials(store).saveCredential({ ...credential, verifierHash: createHash("sha256").update(token, "utf8").digest("hex") }, actor.principalId);
       return { credential, token };
     },
     revoke(credentialId) {
-      const credential = store.getCredentialForAuthentication(credentialId);
+      const credential = storedCredentials(store).getCredentialForAuthentication(credentialId);
       const principal = credential ? store.getPrincipal(credential.principalId) : null;
       if (credential?.kind !== "agent_token" || principal?.kind !== "agent"
-        || !store.revokeCredential(credential.id, clock(), actor.principalId)) {
+        || !storedCredentials(store).revokeCredential(credential.id, clock(), actor.principalId)) {
         throw new Error("Nie znaleziono poświadczenia.");
       }
     },

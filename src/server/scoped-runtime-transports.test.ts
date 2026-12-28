@@ -15,7 +15,8 @@ import { AuthenticationService } from "./modules/authentication";
 import { resolveAppPaths } from "./paths";
 import { syntheticRuntimeAuthority } from "./scoped-runtime-authority-fixture";
 import { SqliteStateStore } from "./sqlite-store";
-import { addRegistration, runtimeAccess, watchCredentialUse, storedKnowledgeProjects } from "../../tests/support/stored-state";
+import { addRegistration, runtimeAccess, storedCredentials, storedKnowledgeProjects, watchCredentialUse } from "../../tests/support/stored-state";
+import { UNKNOWN_API_PATH } from "@/shared/contracts/unknown-api-path";
 
 const all: RuntimeAction[] = ["projects:read", "claims:manage", "runtime:control"];
 const configurationActions: RuntimeAction[] = [...all, "profiles:select", "config:write"];
@@ -78,12 +79,12 @@ describe("scoped runtime HTTP and CLI boundaries", () => {
         ["POST", "/api/runtime/tests"], ["POST", "/api/settings/test-queue"]] as const) {
         const response = await fetch(`${f.base}${path}`, { method, headers, ...(method === "POST" ? { body: "{}" } : {}) });
         expect(response.status, path).toBe(404);
-        expect(await response.json(), path).toEqual({ code: "not_found" });
+        expect(await response.json(), path).toEqual(UNKNOWN_API_PATH);
       }
     }
     // The removed HTTP revoke-token (D3-1c, row 11.10) left with the whole route (D3-3b) and revokes nothing.
     expect((await f.admin({ action: "revoke-token", credentialId: first.credential.id })).status).toBe(404);
-    expect(f.store.getCredentialForAuthentication(first.credential.id)).toMatchObject({ status: "active", revokedAt: null });
+    expect(storedCredentials(f.store).getCredentialForAuthentication(first.credential.id)).toMatchObject({ status: "active", revokedAt: null });
   });
 
   it("answers the retired identity administration route with a terminal 404 for every action and caller, before authentication, recording no credential usage (D3-3b)", async () => {
@@ -92,11 +93,11 @@ describe("scoped runtime HTTP and CLI boundaries", () => {
     // A worker principal and its token, as an old release stored them: nothing issues or accepts one any more (D3-12).
     const worker = { id: randomUUID() }, workerCredentialId = randomUUID(), workerToken = `wts_${workerCredentialId}_${"a".repeat(64)}`;
     f.store.savePrincipal({ id: worker.id, kind: "worker", status: "active" }, "fixture");
-    f.store.saveCredential({ id: workerCredentialId, principalId: worker.id, kind: "worker_token", label: "worker", tokenPrefix: `wts_${workerCredentialId}`,
+    storedCredentials(f.store).saveCredential({ id: workerCredentialId, principalId: worker.id, kind: "worker_token", label: "worker", tokenPrefix: `wts_${workerCredentialId}`,
       verifierHash: createHash("sha256").update(workerToken).digest("hex"), status: "active", expiresAt: null, createdAt: new Date().toISOString(), revokedAt: null, lastUsedAt: null }, "fixture");
     const delegation = runtimeAccess(f.store).getRuntimeDelegation(target.principalId, target.projectId);
-    const credentials = f.store.listPrincipalCredentials(target.principalId);
-    const workerCredentials = f.store.listPrincipalCredentials(worker.id);
+    const credentials = storedCredentials(f.store).listPrincipalCredentials(target.principalId);
+    const workerCredentials = storedCredentials(f.store).listPrincipalCredentials(worker.id);
     const scopes = runtimeAccess(f.store).listRuntimeCredentialScopes(f.issued[0].credential.id);
     const knowledgeProjects = () => storedKnowledgeProjects(f.store).map(project => project.name).sort();
     const projects = knowledgeProjects();
@@ -126,7 +127,7 @@ describe("scoped runtime HTTP and CLI boundaries", () => {
         const response = await f.admin(body, token);
         expect(response.status, `${body.action} ${token === null ? "anonymous" : "authenticated"}`).toBe(404);
         const text = await response.text();
-        expect(JSON.parse(text), body.action).toEqual({ code: "not_found" });
+        expect(JSON.parse(text), body.action).toEqual(UNKNOWN_API_PATH);
         expect(text).not.toContain("wts_");
       }
     }
@@ -135,9 +136,9 @@ describe("scoped runtime HTTP and CLI boundaries", () => {
     expect(used()).toEqual([]);
     expect(knowledgeProjects()).toEqual(projects);
     expect(runtimeAccess(f.store).getRuntimeDelegation(target.principalId, target.projectId)).toEqual(delegation);
-    expect(f.store.listPrincipalCredentials(target.principalId)).toEqual(credentials);
-    expect(f.store.listPrincipalCredentials(worker.id)).toEqual(workerCredentials);
-    expect(f.store.getCredentialForAuthentication(f.issued[1].credential.id)).toMatchObject({ status: "active", revokedAt: null });
+    expect(storedCredentials(f.store).listPrincipalCredentials(target.principalId)).toEqual(credentials);
+    expect(storedCredentials(f.store).listPrincipalCredentials(worker.id)).toEqual(workerCredentials);
+    expect(storedCredentials(f.store).getCredentialForAuthentication(f.issued[1].credential.id)).toMatchObject({ status: "active", revokedAt: null });
     expect(runtimeAccess(f.store).listRuntimeCredentialScopes(f.issued[0].credential.id)).toEqual(scopes);
   });
 
@@ -146,7 +147,7 @@ describe("scoped runtime HTTP and CLI boundaries", () => {
     const target = { principalId: f.agents[0].id, projectId: f.projects[0].id };
     const delegation = runtimeAccess(f.store).getRuntimeDelegation(target.principalId, target.projectId);
     const scopes = runtimeAccess(f.store).listRuntimeCredentialScopes(f.issued[0].credential.id);
-    const credentials = f.store.listPrincipalCredentials(target.principalId);
+    const credentials = storedCredentials(f.store).listPrincipalCredentials(target.principalId);
     const knowledgeProjects = () => storedKnowledgeProjects(f.store).map(project => project.name).sort();
     const projects = knowledgeProjects();
     const fetches = vi.spyOn(globalThis, "fetch");
@@ -174,7 +175,7 @@ describe("scoped runtime HTTP and CLI boundaries", () => {
     expect(knowledgeProjects()).toEqual(projects);
     expect(runtimeAccess(f.store).getRuntimeDelegation(target.principalId, target.projectId)).toEqual(delegation);
     expect(runtimeAccess(f.store).listRuntimeCredentialScopes(f.issued[0].credential.id)).toEqual(scopes);
-    expect(f.store.listPrincipalCredentials(target.principalId)).toEqual(credentials);
+    expect(storedCredentials(f.store).listPrincipalCredentials(target.principalId)).toEqual(credentials);
     const db = unmanagedFixtureDatabase(f.paths.databasePath, { readonly: true });
     try {
       const persisted = JSON.stringify(db.prepare("SELECT * FROM principal_credentials").all()) + JSON.stringify(db.prepare("SELECT * FROM controller_audit_events").all());

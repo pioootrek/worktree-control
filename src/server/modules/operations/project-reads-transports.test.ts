@@ -22,7 +22,7 @@ import { createOperationsMcp } from "@/server/transports/operations-mcp";
 import { createOperationsHttp } from "@/server/transports/operations-http";
 import { hash, iso, NOW, token } from "./adapters/credential-verifier-fixture";
 import { MAX_PROJECT_REGISTRATIONS } from "./project-reads";
-import { addRegistration } from "../../../../tests/support/stored-state";
+import { addRegistration, storedCredentials } from "../../../../tests/support/stored-state";
 
 /**
  * D2a transport parity: the three project reads through the production
@@ -54,7 +54,7 @@ async function fixture(mode: "open" | "token" | "better-auth" | "legacy",
     const policy = store.getAuthenticationPolicy();
     store.saveAuthenticationPolicy({ ...policy, mode, token: { id: installation.slice(4, 40), prefix: installation.slice(0, 40), verifierHash: hash(installation), createdAt: iso(NOW) } }, "fixture", "fixture");
     store.savePrincipal({ id: "agent", kind: "agent", status: "active" }, "fixture");
-    store.saveCredential({ id: agent.slice(4, 40), principalId: "agent", kind: "agent_token", label: "fixture", tokenPrefix: agent.slice(0, 40), verifierHash: hash(agent), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
+    storedCredentials(store).saveCredential({ id: agent.slice(4, 40), principalId: "agent", kind: "agent_token", label: "fixture", tokenPrefix: agent.slice(0, 40), verifierHash: hash(agent), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
     for (const id of ["project-a", "project-b"]) store.saveKnowledgeProject({ id, name: id, status: "active", revision: 1, createdAt: iso(NOW), updatedAt: iso(NOW) }, "fixture");
     for (let index = 0; index < (setup.extraProjects ?? 0); index++) {
       const id = `extra-${String(index).padStart(4, "0")}`;

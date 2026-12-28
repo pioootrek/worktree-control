@@ -106,7 +106,8 @@ Unix still requires access to the private socket; offline requires the exclusive
 lock and ordinary store admission. Unsupported `legacy` answers `unknown_mode`
 on operations. Besides the browser's sign-in routes no other API path accepts a
 credential: `/api/auth/status` answers everybody, and an unknown path is
-`not_found`.
+`not_found`, except where a fixed refusal comes first
+("Retired callers" under [project reads](#project-reads-d2a)).
 
 Recorded release blockers, with owners:
 
@@ -2143,12 +2144,22 @@ schemas of these DTOs.
 **Retired callers (D3-1e, part 2).** The CLI rejects the singular
 `project list` before opening the store or contacting the controller.
 `/api/identity` and `/api/runtime/read` have no handlers or aliases.
-Existing credential and browser boundary refusals take precedence. A
-provider session reaching an unknown route gets 401 `invalid_credential`.
-Otherwise the API answers 404 `not_found`, as it does for every unknown path
-under `/api/`: the same body whatever the method, without checking a
-credential or reading the request body or the database. An answer on an unknown path
-therefore says nothing about a credential. Ask `session.describe` for that.
+Fixed refusals take precedence on an unknown path. They look at the
+request's shape and check no credential:
+
+- A provider cookie gets 401 `invalid_credential` in every mode. In
+  `better-auth`, so does a credential of another mode.
+- A path that begins with `/api/auth` and is no sign-in route, such as
+  `/api/authx`, gets 401 `invalid_credential` in every mode.
+- While browser sign-in is mounted, it answers every target that contains
+  `auth`, such as `/api/unauthorized`. That is 401 `invalid_credential`, or
+  before it a refusal of its own boundary: 400, 403 or 421 for the shape,
+  origin or host of the request, and 503 while the database is not available.
+
+Otherwise the API answers 404 `not_found`: the same body whatever the method
+or caller, without checking a credential or reading the request body or the
+database. An answer on an unknown path therefore says nothing about a
+credential. Ask `session.describe` for that.
 D3-3b also retires `/api/identity/admin` in favour of `project.create`.
 
 The browser sends every operation through one

@@ -18,6 +18,7 @@ import { createOperationsHttp } from "@/server/transports/operations-http";
 import { acquireLargeOperation, OPERATIONS_LARGE_BODY_BYTES, OPERATIONS_LARGE_REQUESTS } from "@/server/transports/operations-large-body";
 import { createOperationsMcp } from "@/server/transports/operations-mcp";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
+import { storedCredentials } from "../../../../tests/support/stored-state";
 
 /**
  * D3-2c: the shared budget of large operations requests on real listeners.
@@ -164,7 +165,7 @@ async function world() {
       token: { id: installationToken.slice(4, 40), prefix: installationToken.slice(0, 40), verifierHash: sha(installationToken), createdAt: AT } }, "fixture", "fixture");
     store.saveKnowledgeProject({ id: P, name: P, status: "active", revision: 1, createdAt: AT, updatedAt: AT }, "fixture");
     store.savePrincipal({ id: "bot", kind: "agent", status: "active" }, "fixture");
-    store.saveCredential({ id: credentialId, principalId: "bot", kind: "agent_token", label: "fixture", tokenPrefix: `wts_${credentialId}`,
+    storedCredentials(store).saveCredential({ id: credentialId, principalId: "bot", kind: "agent_token", label: "fixture", tokenPrefix: `wts_${credentialId}`,
       verifierHash: sha(bot), status: "active", expiresAt: null, createdAt: AT, revokedAt: null, lastUsedAt: null }, "fixture");
     // A project grant row, written directly: no release command grants a project role yet.
     database.prepare("INSERT INTO account_grants(account_id,role,scope_kind,project_id,granted_at) VALUES(?,?,'project',?,?)").run("bot", "operator", P, AT);
@@ -197,9 +198,9 @@ async function world() {
     const id = randomUUID(), secret = agentToken(id);
     const row = { id, principalId: "bot", kind: "agent_token" as const, label: "fixture", tokenPrefix: `wts_${id}`,
       verifierHash: sha(secret), status: "active" as const, expiresAt: null, createdAt: AT, revokedAt: null, lastUsedAt: null };
-    await admitted(() => { store.saveCredential(row, "fixture"); });
+    await admitted(() => { storedCredentials(store).saveCredential(row, "fixture"); });
     // Revoked through the store's own revocation, which must find the credential active.
-    const revoke = async () => { expect(await admitted(() => store.revokeCredential(id, AT, "fixture")), `revocation of ${id}`).toBe(true); };
+    const revoke = async () => { expect(await admitted(() => storedCredentials(store).revokeCredential(id, AT, "fixture")), `revocation of ${id}`).toBe(true); };
     return { secret, revoke };
   };
 

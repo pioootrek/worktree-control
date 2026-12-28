@@ -33,7 +33,7 @@ import { createFencedDatabase, openStoreAt, openStoreAt49, RELEASED_SCHEMA_VERSI
 import { upgradeFixture } from "./fixtures/protected-security";
 import { schemaTriggersAt } from "./security-coverage";
 import { orderedRows } from "./fixtures/exact-rows";
-import { holdsInstallationToken } from "../../../../tests/support/stored-state";
+import { holdsInstallationToken, storedCredentials } from "../../../../tests/support/stored-state";
 
 vi.mock("node:fs", async original=>({...await original<typeof import("node:fs")>()}));
 vi.mock("./database-validation", async original=>({...await original<typeof import("./database-validation")>()}));
@@ -482,7 +482,7 @@ describe("external security checkpoint",()=>{
     await sql(f.store,`INSERT INTO authentication_ba_two_factor(id,secret,backupCodes,userId) VALUES('f','old','old','subject')`);
     const snapshot=join(f.root,"snapshot.sqlite3");await f.store.backup(snapshot);
     if(kind==="mode")new AuthenticationService(f.store).setMode("open","local-cli");
-    if(kind==="credential")f.store.revokeCredential(owner.credentialId,new Date().toISOString(),"local-cli");
+    if(kind==="credential")storedCredentials(f.store).revokeCredential(owner.credentialId,new Date().toISOString(),"local-cli");
     if(kind==="account")await sql(f.store,`UPDATE remote_principals SET status='revoked' WHERE id='${owner.principalId}'`);
     if(kind==="grant")await sql(f.store,`UPDATE authentication_provider_subjects SET status='revoked',revoked_at='2026-11-07T01:00:00.000Z'`);
     if(kind==="native-password")await sql(f.store,`UPDATE authentication_ba_account SET password='new'`);
@@ -494,7 +494,7 @@ describe("external security checkpoint",()=>{
     const restored=await upgraded(f.paths);
     try {
       expect(holdsInstallationToken(restored, f.token)).toBe(false);
-      expect(restored.getCredentialForAuthentication(owner.credentialId)?.status).toBe("revoked");
+      expect(storedCredentials(restored).getCredentialForAuthentication(owner.credentialId)?.status).toBe("revoked");
       // The upgrade converted the owner to a human account with its ID and status.
       expect(restored.getPrincipal(owner.principalId)).toEqual({id:owner.principalId,kind:"human",status:"active"});
       const db=unmanagedFixtureDatabase(f.paths.databasePath,{readonly:true});try {

@@ -4,7 +4,7 @@ import { openStoreAt49 } from "@/server/infrastructure/sqlite/fixtures/released-
 import { upgradeFixture } from "@/server/infrastructure/sqlite/fixtures/protected-security";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import { OPERATOR_PRINCIPAL_ID, type CredentialAuthenticatedPrincipal, type KnowledgeProject } from "@/server/modules/identity";
-import { humanAccounts, knowledgeAuthority } from "../../../tests/support/stored-state";
+import { humanAccounts, knowledgeAuthority, storedCredentials } from "../../../tests/support/stored-state";
 
 /**
  * Synthetic schema-58 account seeds for the provider proofs (D3-1a). Test
@@ -41,14 +41,14 @@ export interface SeededToken { token: string; credential: { id: string }; actor:
 /** One active agent bearer in the product's `wts_<id>_<secret>` format, stored only as its verifier. */
 export function seedToken(store: SqliteStateStore, principalId: string, label = "fixture", expiresAt: string | null = null): SeededToken {
   const id = randomUUID(), token = `wts_${id}_${randomBytes(32).toString("hex")}`;
-  store.saveCredential({ id, principalId, kind: "agent_token", label, tokenPrefix: `wts_${id}`, verifierHash: verifierOf(token),
+  storedCredentials(store).saveCredential({ id, principalId, kind: "agent_token", label, tokenPrefix: `wts_${id}`, verifierHash: verifierOf(token),
     status: "active", expiresAt, createdAt: now(), revokedAt: null, lastUsedAt: null }, "fixture");
   return { token, credential: { id }, actor: { principalId, principalKind: "agent", credentialId: id, authenticationMethod: "agent_token" } };
 }
 
 /** Revokes one seeded machine credential. */
 export function revokeSeededToken(store: SqliteStateStore, credentialId: string): void {
-  if (!store.revokeCredential(credentialId, now(), "fixture")) throw new Error("Seeded credential was not active.");
+  if (!storedCredentials(store).revokeCredential(credentialId, now(), "fixture")) throw new Error("Seeded credential was not active.");
 }
 
 /** An agent with one active token: the machine caller of the legacy bearer proofs. */

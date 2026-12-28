@@ -5,14 +5,17 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AuthenticationRequestBudget } from "./bootstrap/authentication-request-budget";
 import { buildOperationsRuntime, createControllerOperationEligibility } from "./bootstrap/operations-runtime";
 import { createControllerServer, type ControllerServer } from "./http-server";
-import { AuthenticationService } from "./modules/authentication";
+import { directAdmission } from "./database-admission";
+import { AuthenticationService, type AuthenticationProviderRuntime } from "./modules/authentication";
 import { SqliteStateStore } from "./sqlite-store";
+import { AuthenticationHttp } from "./transports/authentication-http";
 import { ownedFixtureDatabase } from "./unmanaged-sqlite-fixture";
+import { storedCredentials } from "../../tests/support/stored-state";
 
 const controllers: ControllerServer[] = [];
 const stores: SqliteStateStore[] = [];
@@ -33,7 +36,7 @@ async function fixture(options: Omit<Parameters<typeof createControllerServer>[0
 }
 
 /** The listener with the real operations over a store that holds an installation token and an agent's account token; `session` answers who it takes the caller for. */
-async function sessionFixture(mode: "legacy" | "open" | "token" | "better-auth", publicOrigin?: string) {
+async function sessionFixture(mode: "legacy" | "open" | "token" | "better-auth", publicOrigin?: string, browserAuthentication?: AuthenticationHttp) {
   const directory = mkdtempSync(join(tmpdir(), "worktree-control-http-store-"));
   directories.push(directory);
   const store = new SqliteStateStore(join(directory, "state.sqlite3"));
@@ -49,14 +52,14 @@ async function sessionFixture(mode: "legacy" | "open" | "token" | "better-auth",
     projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
     listeners: { api: () => true },
   });
-  const { base } = await fixture({ publicOrigin, operations, authentication: { mode: () => mode } });
+  const { base } = await fixture({ publicOrigin, operations, browserAuthentication, authentication: { mode: () => mode } });
   const session = async (headers: Record<string, string> = {}) => {
     const response = await fetch(`${base}/api/operations/session.describe`, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: "{}" });
     const body = await response.json() as { actor?: { kind: string }; error?: { reason: string } };
     return [response.status, body.actor?.kind ?? body.error?.reason];
   };
   /** Every row this connection wrote since it opened, and the agent token's recorded use. */
-  const written = () => ({ rows: ownedFixtureDatabase(store).prepare("SELECT total_changes()").pluck().get(), used: store.getCredentialForAuthentication(tokenId)?.lastUsedAt });
+  const written = () => ({ rows: ownedFixtureDatabase(store).prepare("SELECT total_changes()").pluck().get(), used: storedCredentials(store).getCredentialForAuthentication(tokenId)?.lastUsedAt });
   return { base, installationToken, agentToken, session, written };
 }
 
@@ -79,7 +82,17 @@ function raw(base: string, path: string, options: { method?: string; headers?: R
   });
 }
 
-const NOT_FOUND = JSON.stringify({ code: "not_found" });
+/** The browser's sign-in as an account-mode controller mounts it, over a provider that must never be asked. */
+function browserSignIn(unavailable: () => boolean = () => false) {
+  const authenticateRequest = vi.fn<AuthenticationProviderRuntime["authenticateRequest"]>(), browser = vi.fn<AuthenticationProviderRuntime["browser"]>();
+  const adapter = new AuthenticationHttp({ origin: "https://controller.test", admission: directAdmission, maintenance: unavailable,
+    limits: { passwordBodyBytes: 4096, webAuthnBodyBytes: 32_768, cookieBytes: 8192, bodyTimeoutMs: 10_000, json: { maxDepth: 8, maxFields: 64 }, reservedCompletionSlots: 0 },
+    runtime: { authenticateRequest, browser } as unknown as AuthenticationProviderRuntime, status: () => ({ mode: "better-auth", loginAvailable: true }) });
+  return { adapter, untouched: () => { expect(authenticateRequest).not.toHaveBeenCalled(); expect(browser).not.toHaveBeenCalled(); } };
+}
+
+/** Written out here once, so that a change of the text is a change of this test. */
+const NOT_FOUND = '{"code":"not_found","error":"This API path does not exist. Operations are at /api/operations/{id}."}';
 /**
  * Paths an earlier release served, each with a body its handler accepted, so that only the missing route can
  * refuse it. None has an alias.
@@ -112,6 +125,7 @@ const UNKNOWN = ["/api/", "/api/unknown", "/api/identity/", "/api/identityx", "/
 /** Targets whose parsed path is an API path, whatever the raw one looks like. */
 const SPELLINGS = ["/./api/unknown", "/x/../api/unknown", "/x/%2e%2e/api/projects", "//other.invalid/api/unknown"];
 const COOKIE = "__Secure-wtc.session_token=fixture";
+const NO_HEADERS: Record<string, string> = {};
 
 describe("controller access boundary", () => {
   it("serves the dashboard's files beside the API", async () => {
@@ -129,7 +143,7 @@ describe("controller access boundary", () => {
 
   it("has no MCP address: with a provider cookie or without one it is a file nobody has", async () => {
     const f = await fixture();
-    for (const path of ["/mcp", "/mcp/operations"]) for (const headers of [{}, { Cookie: COOKIE }]) {
+    for (const path of ["/mcp", "/mcp/operations"]) for (const headers of [NO_HEADERS, { Cookie: COOKIE }]) {
       const missing = await fetch(`${f.base}${path}`, { headers });
       expect([missing.status, await missing.text()], path).toEqual([404, "Not found"]);
       expect((await fetch(`${f.base}${path}`, { method: "POST", headers, body: "{}" })).status, path).toBe(405);
@@ -154,7 +168,7 @@ describe("controller access boundary", () => {
     expect(await session()).toEqual(mode === "open" ? [200, "installation"] : [401, mode === "legacy" ? "unknown_mode" : "credential_required"]);
   });
 
-  it.each(["open", "token", "better-auth"] as const)("answers every unknown API path in %s mode with one 404 that depends on no method, credential or body and writes nothing", async mode => {
+  it.each(["legacy", "open", "token", "better-auth"] as const)("answers every unknown API path in %s mode with one 404 that depends on no method, credential or body and writes nothing", async mode => {
     const f = await sessionFixture(mode);
     const wrong = `${f.installationToken.slice(0, -1)}${f.installationToken.endsWith("0") ? "1" : "0"}`;
     const credentials: Record<string, Record<string, string>> = {
@@ -196,8 +210,9 @@ describe("controller access boundary", () => {
     // Answered from the target alone: the announced body never arrives.
     expect(await raw(f.base, "/api/projects", { method: "POST", headers: { ...credentials["agent token"], "Content-Type": "application/json", "Content-Length": "1048576" } })).toEqual({ status: 404, body: NOT_FOUND });
     expect(f.written()).toEqual(before);
-    // The same listener does take the mode's own credential for a caller.
-    expect(await f.session(mode === "open" ? {} : { Authorization: `Bearer ${mode === "token" ? f.installationToken : f.agentToken}` })).toEqual([200, mode === "better-auth" ? "agent" : "installation"]);
+    // The same listener does take the mode's own credential for a caller; legacy mode has none on the operations.
+    expect(await f.session(mode === "open" ? {} : { Authorization: `Bearer ${mode === "better-auth" ? f.agentToken : f.installationToken}` }))
+      .toEqual(mode === "legacy" ? [401, "unknown_mode"] : [200, mode === "better-auth" ? "agent" : "installation"]);
     expect((await fetch(`${f.base}/`)).status).toBe(200);
   }, 60_000);
 
@@ -217,6 +232,43 @@ describe("controller access boundary", () => {
       const refused = await fetch(`${token.base}${path}`, { method: "POST", headers: { Cookie: COOKIE, Authorization: `Bearer ${token.installationToken}` }, body: "{}" });
       expect([refused.status, await refused.json()], path).toEqual([401, { code: "invalid_credential" }]);
     }
+    expect(f.written()).toEqual(before);
+  });
+
+  it("lets the mounted browser sign-in answer an unknown path with `auth` in it, and still answers 404 for the others", async () => {
+    let unavailable = false;
+    const signIn = browserSignIn(() => unavailable), f = await sessionFixture("better-auth", "https://controller.test", signIn.adapter), before = f.written();
+    const Host = "controller.test", agent = { Authorization: `Bearer ${f.agentToken}` };
+    const claimed = ["/api/unauthorized", "/api/projects/x/author", "/api/authx", "/api/auth/unknown", "/api/unknown/auth"];
+    const answer = async (path: string, headers: Record<string, string>, method = "GET") => {
+      const response = await raw(f.base, path, { method, headers });
+      return [response.status, response.body];
+    };
+    const refused = (code: string) => JSON.stringify({ code });
+    for (const path of claimed) for (const credential of [NO_HEADERS, agent]) {
+      for (const method of ["GET", "POST"]) expect(await answer(path, { Host, ...credential }, method), `${method} ${path}`).toEqual([401, refused("invalid_credential")]);
+      // Sign-in's own boundary comes before that.
+      expect(await answer(path, { Host: "other.test", ...credential }), path).toEqual([421, refused("invalid_authority")]);
+      expect(await answer(path, { Host, Origin: "https://attacker.invalid", ...credential }), path).toEqual([403, refused("origin_forbidden")]);
+      expect(await answer(`${path}?a=1`, { Host, ...credential }), path).toEqual([400, refused("invalid_request")]);
+    }
+    unavailable = true;
+    for (const path of claimed) expect(await answer(path, { Host }), path).toEqual([503, refused("database_unavailable")]);
+    // Without the word sign-in never looks at the request: not at its host and not at the database.
+    for (const path of [...UNKNOWN, "/api/projects", "/api/knowledge"]) for (const credential of [NO_HEADERS, agent]) for (const host of [Host, "other.test"]) {
+      expect(await answer(path, { Host: host, ...credential }), path).toEqual([404, NOT_FOUND]);
+    }
+    signIn.untouched();
+    expect(f.written()).toEqual(before);
+  });
+
+  it.each(["legacy", "open", "token", "better-auth"] as const)("refuses every unknown path that begins with /api/auth in %s mode", async mode => {
+    const f = await sessionFixture(mode), before = f.written();
+    for (const path of ["/api/authx", "/api/auth", "/api/auth/", "/api/auth/unknown"]) for (const method of ["GET", "POST"]) for (const headers of [NO_HEADERS, { Authorization: `Bearer ${f.agentToken}` }]) {
+      expect(await raw(f.base, path, { method, headers }), `${method} ${path}`).toEqual({ status: 401, body: JSON.stringify({ code: "invalid_credential" }) });
+    }
+    // Sign-in is not mounted here, so the word further on in a path means nothing.
+    expect(await raw(f.base, "/api/unauthorized")).toEqual({ status: 404, body: NOT_FOUND });
     expect(f.written()).toEqual(before);
   });
 

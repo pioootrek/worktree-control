@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readCommitted } from "./fixture";
 import { REGISTRATION, runtimeFixture, WORKTREE } from "./runtime-operations-fixture";
+import { UNKNOWN_API_PATH } from "../../../src/shared/contracts/unknown-api-path";
 
 const target = { registrationId: REGISTRATION };
 const staging = { ...target, name: "staging" };
@@ -31,7 +32,7 @@ describe("D3-6: provider configuration through /api/operations", () => {
       "test-environment-profiles", "test-preset-timeouts", "test-preset-profiles"];
     for (const path of ["/api/runtime/configuration", ...paths.map(name => `/api/projects/${REGISTRATION}/${name}`)]) {
       expect(await maintainer.call(path, legacy), path).toMatchObject({ status: 401, body: { code: "invalid_credential" } });
-      expect(await maintainer.call(path, legacy, {}, false), path).toMatchObject({ status: 404, body: { code: "not_found" } });
+      expect(await maintainer.call(path, legacy, {}, false), path).toMatchObject({ status: 404, body: UNKNOWN_API_PATH });
     }
     expect(listTrees).not.toHaveBeenCalled();
     expect(changed).not.toHaveBeenCalled();

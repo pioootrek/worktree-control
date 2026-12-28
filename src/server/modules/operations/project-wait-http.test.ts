@@ -16,7 +16,7 @@ import { STATUS_WAIT_CLOSED, StatusWaitPool } from "../status";
 import { hash, iso, NOW, token } from "./adapters/credential-verifier-fixture";
 import { MAX_PROJECT_REGISTRATIONS } from "./project-reads";
 import { PROJECT_WAIT_MAX_WAITERS } from "./project-wait";
-import { addRegistration } from "../../../../tests/support/stored-state";
+import { addRegistration, storedCredentials } from "../../../../tests/support/stored-state";
 
 /**
  * D3-3c: `project.wait` released over real HTTP on the API, unix and worker
@@ -82,7 +82,7 @@ async function fixture(setup: { agents?: number; extra?: number } = {}) {
     store.saveAuthenticationPolicy({ ...policy, mode: "better-auth", token: { id: installation.slice(4, 40), prefix: installation.slice(0, 40), verifierHash: hash(installation), createdAt: iso(NOW) } }, "fixture", "fixture");
     agents.forEach((secret, index) => {
       store.savePrincipal({ id: `agent-${index}`, kind: "agent", status: "active" }, "fixture");
-      store.saveCredential({ id: secret.slice(4, 40), principalId: `agent-${index}`, kind: "agent_token", label: "fixture", tokenPrefix: secret.slice(0, 40), verifierHash: hash(secret), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
+      storedCredentials(store).saveCredential({ id: secret.slice(4, 40), principalId: `agent-${index}`, kind: "agent_token", label: "fixture", tokenPrefix: secret.slice(0, 40), verifierHash: hash(secret), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
     });
     for (const id of ["project-a", "project-b", "project-empty"]) store.saveKnowledgeProject({ id, name: id, status: "active", revision: 1, createdAt: iso(NOW), updatedAt: iso(NOW) }, "fixture");
     const register = (name: string, parent: string) => {

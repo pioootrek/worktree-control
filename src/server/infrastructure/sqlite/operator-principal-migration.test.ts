@@ -7,6 +7,7 @@ import { OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND, OPERATOR_PROVENANCE_MET
 import { ReservedOperatorPrincipalError, type CredentialAuthenticationRecord, type Principal } from "@/server/modules/identity";
 import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { validateDatabase } from "./database-validation";
+import { CredentialQueries } from "./fixtures/credential-queries";
 import { HumanAccountQueries } from "./fixtures/human-account-queries";
 import { KnowledgeAuthorityQueries, type KnowledgeProjectGrant, type KnowledgeRoleBinding } from "./fixtures/knowledge-authority-queries";
 import { IdentityQueries } from "./identity-queries";
@@ -415,7 +416,7 @@ describe("schema step 56: the reserved operator author", () => {
   it("refuses the reserved author in every account writer before anything is written, and never returns it as an account", () => {
     const database = at();
     database.pragma("foreign_keys=ON");
-    const identity = new KnowledgeAuthorityQueries(database), humans = new HumanAccountQueries(database);
+    const identity = new KnowledgeAuthorityQueries(database), credentials = new CredentialQueries(database), humans = new HumanAccountQueries(database);
     const audit = () => database.prepare("SELECT count(*) FROM controller_audit_events").pluck().get();
     const before = { principals: principals(database), audit: audit() };
     expect(identity.getPrincipal("operator")).toBeNull();
@@ -428,7 +429,7 @@ describe("schema step 56: the reserved operator author", () => {
       ["savePrincipal (the reserved author)", () => identity.savePrincipal({ id: "operator", kind: "operator", status: "active" } as unknown as Principal, "local-cli")],
       ["savePrincipal (another ID with the reserved kind)", () => identity.savePrincipal({ id: "agent-9", kind: "operator", status: "active" } as unknown as Principal, "local-cli")],
       // The first-owner writers were retired with owner principals (D3-1a): no product writer can create an owner at all.
-      ["saveCredential", () => identity.saveCredential(credential, "local-cli")],
+      ["saveCredential", () => credentials.saveCredential(credential, "local-cli")],
       ["saveKnowledgeProjectGrant", () => identity.saveKnowledgeProjectGrant({ principalId: "operator" } as unknown as KnowledgeProjectGrant, "local-cli")],
       ["saveKnowledgeRoleBinding", () => identity.saveKnowledgeRoleBinding({ principalId: "operator", projectId: "project-a", role: "operator" } as unknown as KnowledgeRoleBinding, 0, "local-cli")],
       ["createHumanPrincipal", () => humans.createHumanPrincipal({ id: "operator", kind: "human", status: "active" }, "local-cli")],
@@ -449,7 +450,7 @@ describe("schema step 56: the reserved operator author", () => {
   it("guards principal IDs and kinds only: a credential, worker or other object whose own ID is the reserved ID is written for a real account", () => {
     const database = at();
     database.pragma("foreign_keys=ON");
-    const identity = new IdentityQueries(database), remote = legacyRemote(database);
+    const identity = new CredentialQueries(database), remote = legacyRemote(database);
     const credential = (id: string, principalId: string, kind: CredentialAuthenticationRecord["kind"], hash: string) => ({ id, principalId, kind, label: "x", tokenPrefix: "wtc_x", verifierHash: hash.repeat(64),
       status: "active", expiresAt: null, createdAt: AT, revokedAt: null, lastUsedAt: null }) as CredentialAuthenticationRecord;
     // The first owner and its session credential, the credential called by the reserved ID, as the retired bootstrap wrote them (test-only legacy seed).

@@ -40,6 +40,16 @@ function resolveImport(from: string, specifier: string): string | undefined {
 
 const graph = new Map(files.map((file) => [file, imports(file).map((specifier) => ({ specifier, target: resolveImport(file, specifier) }))]));
 
+const repositoryName = (file: string) => relative(resolve("."), file).replaceAll("\\", "/");
+/** Files only tests may load: suites, their helpers and everything that seeds or fakes stored state. */
+const testOnly = (name: string) => /^tests\//.test(name) || /^packages\/[^/]+\/test\//.test(name) || /(?:^|\/)fixtures\//.test(name)
+  || /(?:-fixture|\.test|\.test-support)\.tsx?$/.test(name);
+const packageSources = readdirSync(resolve("packages")).flatMap(name => {
+  const sources = resolve("packages", name, "src");
+  return existsSync(sources) ? readdirSync(sources, { recursive: true })
+    .filter((file): file is string => typeof file === "string" && /\.tsx?$/.test(file)).map(file => resolve(sources, file)) : [];
+});
+
 describe("codebase boundaries", () => {
   it("keeps browser code and shared contracts independent of privileged code", () => {
     const violations: string[] = [];
@@ -57,6 +67,19 @@ describe("codebase boundaries", () => {
       }
     }
     expect(violations).toEqual([]);
+  });
+
+  it("keeps the test support, the fixtures and the suites out of every production file", () => {
+    const edges = [...graph, ...packageSources.map(file => [file, imports(file).map(specifier => ({ specifier, target: resolveImport(file, specifier) }))] as const)]
+      .flatMap(([file, targets]) => targets.flatMap(({ target }) => target ? [[repositoryName(file), repositoryName(target)] as const] : []));
+    expect(edges.filter(([file, target]) => !testOnly(file) && testOnly(target)).map(edge => edge.join(" -> "))).toEqual([]);
+    // The check sees such files: both kinds of edge exist, and only between files of tests. Packages are read too.
+    const reached = edges.filter(([file, target]) => testOnly(file) && testOnly(target)).map(([, target]) => target);
+    expect(reached).toContain("tests/support/stored-state.ts");
+    expect(reached.some(target => target.startsWith("src/server/infrastructure/sqlite/fixtures/"))).toBe(true);
+    expect(edges.some(([file]) => file.startsWith("packages/"))).toBe(true);
+    for (const name of ["tests/support/x.ts", "packages/a/test/x.ts", "src/server/x/fixtures/y.ts", "src/server/x-fixture.ts", "src/x.test.tsx", "src/x.test-support.ts"]) expect(testOnly(name), name).toBe(true);
+    for (const name of ["src/server/test-runs.ts", "src/features/tests/view.tsx", "src/server/fixtures-list.ts", "packages/a/src/x.ts"]) expect(testOnly(name), name).toBe(false);
   });
 
   it("requires imports through the public API of extracted server modules", () => {

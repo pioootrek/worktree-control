@@ -5,6 +5,7 @@ import { configurationFixture } from "@/server/configuration-fixture";
 import { seedProjectRole } from "./account-seeds";
 import { HUMAN_PASSWORD } from "./fixture";
 import { PRESET, REGISTRATION, runtimeFixture, SECRET, type Reply } from "./runtime-operations-fixture";
+import { UNKNOWN_API_PATH } from "../../../src/shared/contracts/unknown-api-path";
 
 /**
  * D3-7: human test runs of real provider sessions through `/api/operations`,
@@ -79,7 +80,7 @@ describe("D3-7: human test runs through /api/operations", () => {
     const f = await fixture();
     const legacy = { operation: "enqueue", projectId: REGISTRATION, worktreePath: f.worktree, presetId: PRESET, idempotencyKey: "legacy" };
     expect(await f.operator.call("/api/runtime/tests", legacy)).toMatchObject({ status: 401, body: { code: "invalid_credential" } });
-    expect(await f.operator.call("/api/runtime/tests", legacy, {}, false)).toMatchObject({ status: 404, body: { code: "not_found" } });
+    expect(await f.operator.call("/api/runtime/tests", legacy, {}, false)).toMatchObject({ status: 404, body: UNKNOWN_API_PATH });
     expect(await f.runs()).toEqual([]);
     expect(f.spawns()).toBe(0);
   });

@@ -46,7 +46,7 @@ import { EXPECTED_REMOTE_IDS, EXPECTED_WORKER_PROTOCOL_IDS } from "@/server/tran
 import { EXPECTED_PROJECT_TRANSFER_IDS } from "@/server/transports/project-transfer-expectations-fixture";
 import { EXPECTED_TEST_RUN_IDS } from "@/server/transports/test-run-expectations-fixture";
 import { createProviderWorld } from "./adapters/provider-session-fixture";
-import { humanAccounts } from "../../../../tests/support/stored-state";
+import { humanAccounts, storedCredentials } from "../../../../tests/support/stored-state";
 
 const roots: string[] = [], stores: SqliteStateStore[] = [];
 afterEach(() => {
@@ -98,7 +98,7 @@ async function fixture(mode = "better-auth", withProvider = false, admissionTime
   const agent = (id = "agent") => {
     store.savePrincipal({ id, kind: "agent", status: "active" }, "fixture");
     const credentialId = randomUUID(), secret = token("wts", credentialId);
-    store.saveCredential({ id: credentialId, principalId: id, kind: "agent_token", label: "fixture", tokenPrefix: `wts_${credentialId}`,
+    storedCredentials(store).saveCredential({ id: credentialId, principalId: id, kind: "agent_token", label: "fixture", tokenPrefix: `wts_${credentialId}`,
       verifierHash: hash(secret), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
     return { credentialId, secret };
   };
@@ -398,7 +398,7 @@ describe("real operations composition under strict admission", () => {
       if (change === "account") f.store.savePrincipal({ id: "agent", kind: "agent", status: "revoked" }, "fixture");
       else if (change === "fingerprint") f.database.prepare("UPDATE principal_credentials SET created_at=? WHERE id=?").run(iso(NOW - 1), a.credentialId);
       else if (change === "rotation") f.database.prepare("UPDATE principal_credentials SET verifier_hash=? WHERE id=?").run(hash(token("wts", a.credentialId)), a.credentialId);
-      else f.store.revokeCredential(a.credentialId, iso(NOW), "fixture");
+      else storedCredentials(f.store).revokeCredential(a.credentialId, iso(NOW), "fixture");
     });
     expect(await f.composition!.runner.run(sessionDescribe, context, {})).toMatchObject(unauthenticated("credential_no_longer_valid"));
   });

@@ -16,7 +16,7 @@ import { AuthenticationService, loadAuthenticationProvider, type AuthenticationP
 import { disableSeededAccount, revokeAgentKnowledgeGrant, seedAgentKnowledgeGrant, seedAgentWithToken, seedHuman, seedKnowledgeProject } from "./account-seeds";
 import { cliFixture } from "./cli-provider-fixture";
 import { Client, loadProof, HUMAN_EMAIL, HUMAN_PASSWORD, readCommitted } from "./fixture";
-import { knowledgeAuthority } from "../../../tests/support/stored-state";
+import { knowledgeAuthority, storedCredentials } from "../../../tests/support/stored-state";
 
 let address=180;
 const ip=()=>`203.0.113.${address++}`;
@@ -100,7 +100,7 @@ describe("real protected provider restore quarantine",()=>{
     if(edge==="logout")expect((await browser.call("/sign-out",{body:{}})).status).toBe(200);
     if(edge==="disable")await current.store.admission.run(()=>disableSeededAccount(current.store,human.id));
     if(edge==="grant")revokeAgentKnowledgeGrant(current.store,agent.id,project.id);
-    if(edge==="machine")current.store.revokeCredential(machine.credential.id,new Date().toISOString(),"local-cli");
+    if(edge==="machine")storedCredentials(current.store).revokeCredential(machine.credential.id,new Date().toISOString(),"local-cli");
     if(edge==="mode")await current.store.admission.run(()=>new AuthenticationService(current.store).setMode("open","local-cli"));
     await current.close();copyFileSync(snapshot,f.paths.databasePath);
     expect(()=>f.open()).toThrow(/security_fence/);
@@ -114,7 +114,7 @@ describe("real protected provider restore quarantine",()=>{
     await upgradeFixture(f.paths.databasePath);
     current=f.open();try{
       // This is the actual P1 lifetime and P3a protected recovery, after the durable receipt.
-      expect(current.store.getCredentialForAuthentication(machine.credential.id)?.status).toBe("revoked");
+      expect(storedCredentials(current.store).getCredentialForAuthentication(machine.credential.id)?.status).toBe("revoked");
       expect(knowledgeAuthority(current.store).getKnowledgeProjectGrant(agent.id,project.id)?.revokedAt).not.toBeNull();
       const recovered=await current.recover("fixture-post-restore-password-4"), old=new Client(recovered,ip());
       expect(await recovered.resolve(new Headers({cookie}))).toBeNull();

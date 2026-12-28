@@ -28,12 +28,10 @@ import type {
   RemoteWorkerRegistration,
 } from "@/server/modules/remote-verification";
 import type {
-  CredentialAuthenticationRecord,
   IdentityStore,
   KnowledgeProject,
   KnowledgeProjectRuntimeLink,
   Principal,
-  PrincipalCredential,
 } from "@/server/modules/identity";
 import { isKnowledgeProjectId, OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND } from "@/server/modules/identity";
 import { AccountProtection, recoverIssuedSessions, validateSessionRowPolicy, type AuthenticationPolicy, type AuthenticationProviderStorage, type AuthenticationStore, type SessionRowPolicy } from "@/server/modules/authentication";
@@ -941,22 +939,6 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
 
   savePrincipal(principal: Principal, actor: string): void {
     this.identity.savePrincipal(principal, actor);
-  }
-
-  getCredentialForAuthentication(id: string): CredentialAuthenticationRecord | null {
-    return this.identity.getCredentialForAuthentication(id);
-  }
-
-  saveCredential(credential: CredentialAuthenticationRecord, actor: string): void {
-    this.identity.saveCredential(credential, actor);
-  }
-
-  listPrincipalCredentials(principalId: string): PrincipalCredential[] {
-    return this.identity.listPrincipalCredentials(principalId);
-  }
-
-  revokeCredential(id: string, revokedAt: string, actor: string): boolean {
-    return this.identity.revokeCredential(id, revokedAt, actor);
   }
 
   getKnowledgeProject(id: string): KnowledgeProject | null {

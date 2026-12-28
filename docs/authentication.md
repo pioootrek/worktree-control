@@ -3167,9 +3167,9 @@ retired. Use the [project operations](#manage-projects-and-registrations-integra
 to manage projects and registrations. The usual request and credential
 checks run first. A provider cookie on the retired route gets
 `401 invalid_credential` from the browser adapter. Requests that reach
-the API router get 404, the answer of every unknown path under `/api/` to
-every caller. Neither response runs a Knowledge operation or tells whether
-a credential is valid.
+the API router get 404, the one answer to every caller for a path under
+`/api/` that does not exist. Neither response runs a Knowledge operation or
+tells whether a credential is valid.
 The table below describes the release candidate unless marked otherwise.
 
 | Entry point in active RBAC | Application enforcement |

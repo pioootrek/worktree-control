@@ -13,6 +13,7 @@ import type { AuthenticationContext } from "./authentication-context";
 import * as operations from "./index";
 import { knowledgeFixture, type GrantRows, type KnowledgeFixture, type Mode } from "./knowledge-writes-fixture";
 import type { Operation } from "./operation";
+import { storedCredentials } from "../../../../tests/support/stored-state";
 
 /**
  * D3-1c: `account.token_issue` and `account.token_revoke` over the real
@@ -221,7 +222,7 @@ describe("account.token_issue", () => {
     // A historical second active token (from an older issuer) is revoked as well.
     const legacyId = randomUUID(), legacy = bearer("wts", legacyId);
     await f.admitted(() => {
-      f.store.saveCredential({ id: legacyId, principalId: "bot", kind: "agent_token", label: "legacy", tokenPrefix: `wts_${legacyId}`, verifierHash: hash(legacy),
+      storedCredentials(f.store).saveCredential({ id: legacyId, principalId: "bot", kind: "agent_token", label: "legacy", tokenPrefix: `wts_${legacyId}`, verifierHash: hash(legacy),
         status: "active", expiresAt: null, createdAt: iso(NOW - 1), revokedAt: null, lastUsedAt: null }, "fixture");
     });
     const ada = await (await person("ada", { admin: true })).context();
@@ -416,7 +417,7 @@ describe("account.token_issue", () => {
     // A generated ID that already names a token of the account.
     const reused = randomUUID();
     await f.admitted(() => {
-      f.store.saveCredential({ id: reused, principalId: "bot", kind: "agent_token", label: "older", tokenPrefix: `wts_${reused}`, verifierHash: hash(bearer("wts", reused)),
+      storedCredentials(f.store).saveCredential({ id: reused, principalId: "bot", kind: "agent_token", label: "older", tokenPrefix: `wts_${reused}`, verifierHash: hash(bearer("wts", reused)),
         status: "revoked", expiresAt: null, createdAt: iso(NOW - 10), revokedAt: iso(NOW - 5), lastUsedAt: null }, "fixture");
     });
     expect(await runWith(custom({}, { id: () => reused }).issue, "reused")).toEqual(before("internal", 500, "token_id_collision"));

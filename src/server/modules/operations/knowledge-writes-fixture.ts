@@ -17,7 +17,7 @@ import type { AuthenticationContext } from "./authentication-context";
 import { createKnowledgeWrites, type KnowledgeWritePorts } from "./knowledge-writes";
 import type { AnyOperation } from "./operation";
 import type { MutationReleaseOptions, MutationReleaseResult } from "./runner";
-import { humanAccounts } from "../../../../tests/support/stored-state";
+import { humanAccounts, storedCredentials } from "../../../../tests/support/stored-state";
 
 /**
  * Real-store fixture of `knowledge.create_thread` (D2b-2) for the operation and
@@ -104,7 +104,7 @@ export async function knowledgeFixture(mode: StoredMode, setup: { retention?: bo
     const credentialId = randomUUID(), secret = token("wts", credentialId);
     await admitted(() => {
       current.store.savePrincipal({ id, kind: "agent", status: "active" }, "fixture");
-      current.store.saveCredential({ id: credentialId, principalId: id, kind: "agent_token", label: "fixture", tokenPrefix: `wts_${credentialId}`,
+      storedCredentials(current.store).saveCredential({ id: credentialId, principalId: id, kind: "agent_token", label: "fixture", tokenPrefix: `wts_${credentialId}`,
         verifierHash: hash(secret), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
       for (const [role, projectId] of grants) grantNow(id, role, projectId);
     });

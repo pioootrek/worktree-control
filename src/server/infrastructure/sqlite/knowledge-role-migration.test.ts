@@ -14,7 +14,7 @@ import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
 import { knowledgeRoleChecksum, knowledgeRoleMigration } from "./knowledge-role-migration";
 import { WITHOUT_AUTHENTICATION_PROVIDER_STORAGE, rewindProviderSessionHistory } from "./fixtures/schema-rewind";
-import { addKnowledgeProject, knowledgeAuthority } from "../../../../tests/support/stored-state";
+import { addKnowledgeProject, knowledgeAuthority, storedCredentials } from "../../../../tests/support/stored-state";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -97,7 +97,7 @@ describe("Knowledge role migration and persistence", () => {
       // Knowledge access is a membership of the account families, not a legacy grant or role.)
       expect(restored.getPrincipal(target.principalId)).toMatchObject({ kind: "human", status: "active" });
       expect(knowledgeAuthority(restored).getKnowledgeProjectGrant(target.principalId, target.projectId)).toMatchObject({ revokedAt: expect.any(String) });
-      expect(restored.getCredentialForAuthentication(f.token.split("_")[1]!)).toMatchObject({ kind: "owner_session", status: "revoked", revokedAt: expect.any(String) });
+      expect(storedCredentials(restored).getCredentialForAuthentication(f.token.split("_")[1]!)).toMatchObject({ kind: "owner_session", status: "revoked", revokedAt: expect.any(String) });
     } finally { restored.close(); }
     const db = unmanagedFixtureDatabase(path, { readonly: true });
     try {

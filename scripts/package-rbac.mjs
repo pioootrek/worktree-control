@@ -19,6 +19,7 @@ import {
   byOperation, createKnowledgeAcceptance, KNOWLEDGE_ATTACHMENT_TOOLS, KNOWLEDGE_CONTENT_TOOLS, KNOWLEDGE_FULL_AUTHORITY_TOOLS, KNOWLEDGE_MODULE_URL, KNOWLEDGE_TOOLS,
   RETIRED_LEGACY_KNOWLEDGE, withKnowledgeOperationTools,
 } from "./package-rbac-knowledge.mjs";
+import { UNKNOWN_API_PATH } from "./unknown-api-path.mjs";
 const exec = promisify(execFile);
 const repository = resolve(import.meta.dirname, "..");
 // Baselines: `public-0.1.1` (default) fetches the exact registry release and checks
@@ -256,7 +257,7 @@ async function knowledgeRouteRetired(token, projectId) {
   assert.equal(before.project?.status, "active", "The retired route's probe names an active project.");
   const input = { projectId, idempotencyKey: "installed-retired-knowledge-route", expectedRevision: before.project.revision };
   const retired = await cookieJar().call("/api/knowledge", { operation: "archive_project", input }, { Authorization: `Bearer ${token}` });
-  assert.deepEqual([retired.status, retired.body], [404, { code: "not_found" }], "The legacy knowledge route is retired for every bearer.");
+  assert.deepEqual([retired.status, retired.body], [404, UNKNOWN_API_PATH], "The legacy knowledge route is retired for every bearer.");
   assert.deepEqual(read(), { ...before, legacy: 0 }, "The retired route archived nothing and retained no legacy record.");
 }
 /** One request to the legacy `/api/knowledge` envelope with `secret` as bearer (none in open mode): status and body only. */
@@ -478,7 +479,7 @@ const RETIRED_CLIENT_ROUTES = Object.freeze([
   { path: "/api/backups", method: "POST", body: { action: "create", idempotencyKey: "installed-retired-copy" }, replacement: "the backup operations" },
 ]);
 /** The whole answer of a removed route: no field of the old identity or runtime-read DTO, no other route's answer. */
-const RETIRED_ROUTE_ANSWERS = Object.freeze({ 404: Object.freeze({ code: "not_found" }), 401: Object.freeze({ code: "invalid_credential" }) });
+const RETIRED_ROUTE_ANSWERS = Object.freeze({ 404: UNKNOWN_API_PATH, 401: Object.freeze({ code: "invalid_credential" }) });
 /** Every probe of a removed route: label, mode, credential class and status only, never a credential or a body. */
 const retiredRouteEvidence = [];
 /** A plain HTTP client of the removed routes with exactly one credential header, or none. */
@@ -4551,7 +4552,7 @@ async function projectMutationsInstalled({ installationToken, agentToken }) {
       for (const [path, method, body] of [[`/api/projects/${detached}`, "DELETE"],
         ["/api/projects", "POST", { name: "Retired route", repositoryPath: sourceRepository, port: await freePort(), launchPreset: "none" }]]) {
         const reply = await call(path, method, body);
-        assert.deepEqual([reply.status, JSON.parse(reply.text)], [404, { code: "not_found" }], `${method} on a retired project route is the fixed 404`);
+        assert.deepEqual([reply.status, JSON.parse(reply.text)], [404, UNKNOWN_API_PATH], `${method} on a retired project route is the fixed 404`);
       }
     });
     evidence.network.push({ surface: "mcp", mode: "token", operation: "registration.attach", keyed: true, replayed: ["mcp", "api"], unkeyedRepeat: "repository_registered",

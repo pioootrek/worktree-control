@@ -15,7 +15,7 @@ import type { KnowledgeError } from "@/server/modules/knowledge";
 import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import type { KnowledgeHistoryEntry, KnowledgePage, KnowledgeRelation, KnowledgeRelationView, KnowledgeReply, KnowledgeReplyPage, KnowledgeTask, KnowledgeThread } from "@/shared/contracts/knowledge";
 import { parseKnowledgeContent, type KnowledgeContentName } from "@/shared/contracts/knowledge-content";
-import { addRegistration, agentActor, installationActor, knowledgeAuthority } from "../../../../tests/support/stored-state";
+import { addRegistration, agentActor, installationActor, knowledgeAuthority, storedCredentials } from "../../../../tests/support/stored-state";
 
 /**
  * Knowledge records over the real SQLite store. Content runs on the active
@@ -57,7 +57,7 @@ function setup(ids: string[] = []) {
     tokenPrefix: `wts_${AGENT_CREDENTIAL_ID}`, verifierHash: createHash("sha256").update(agentToken).digest("hex"), status: "active",
     expiresAt: null, createdAt: NOW, revokedAt: null, lastUsedAt: null,
   };
-  store.saveCredential(credential, "test");
+  storedCredentials(store).saveCredential(credential, "test");
   store.saveKnowledgeProject({ id: "project-1", name: "Knowledge", status: "active", revision: 1, createdAt: NOW, updatedAt: NOW }, "test");
   knowledgeAuthority(store).saveKnowledgeProjectGrant({ principalId: "agent-1", projectId: "project-1", permissions: ["knowledge:read", "knowledge:write"], revokedAt: null }, "test");
   const actor = agentActor("agent-1", AGENT_CREDENTIAL_ID);
