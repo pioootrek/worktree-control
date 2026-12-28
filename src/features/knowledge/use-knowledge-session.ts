@@ -2,11 +2,11 @@
 
 import { useEffect, useMemo } from "react";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
-import type { ProjectReadCredential } from "@/features/projects/project-reads-client";
+import type { OperationCredential } from "@/features/operations/operation-client";
 import { createKnowledgeSession, type KnowledgeCredential } from "./knowledge-client";
 
 /** The credential named by its kind and token alone, so an equal credential in a new object keeps the session. */
-function credentialOf(kind: ProjectReadCredential["kind"], token: string | undefined): ProjectReadCredential {
+function credentialOf(kind: OperationCredential["kind"], token: string | undefined): OperationCredential {
   return kind === "installation" || kind === "agent" ? { kind, token: token ?? "" } : { kind };
 }
 
@@ -17,7 +17,7 @@ function credentialOf(kind: ProjectReadCredential["kind"], token: string | undef
  * login of the previous one is no longer reported. The callback is reported
  * at most once per session and only while it is mounted.
  */
-export function useKnowledgeSession(credential: ProjectReadCredential, coordination: TabCoordination, onSessionLost?: () => void): KnowledgeCredential {
+export function useKnowledgeSession(credential: OperationCredential, coordination: TabCoordination, onSessionLost?: () => void): KnowledgeCredential {
   const kind = credential.kind;
   const token = "token" in credential ? credential.token : undefined;
   const session = useMemo(() => createKnowledgeSession(credentialOf(kind, token), coordination, onSessionLost), [kind, token, coordination, onSessionLost]);

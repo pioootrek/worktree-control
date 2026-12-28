@@ -15,10 +15,8 @@ import {
 } from "@/features/projects/project-management-model";
 import { useManagementReads } from "@/features/projects/project-management-reads";
 import { ConfirmChangeView, ProjectDetailView, ProjectListView, confirmHint } from "@/features/projects/project-management-views";
-import {
-  projectMutation,
-  type ProjectId, type ProjectMutationId, type ProjectMutationResults, type ProjectReadCredential, type RegistrationId,
-} from "@/features/projects/project-reads-client";
+import type { OperationCredential } from "@/features/operations/operation-client";
+import { projectMutation, type ProjectId, type ProjectMutationId, type ProjectMutationResults, type RegistrationId } from "@/features/projects/project-reads-client";
 import { useSystemSession } from "@/features/system/system-session";
 import type { TranslationKey, TranslationValues } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";
@@ -74,7 +72,7 @@ import { useI18n } from "@/i18n/provider";
 export interface ProjectManagementDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  credential: ProjectReadCredential;
+  credential: OperationCredential;
   coordination: TabCoordination;
   onSessionLost: () => void;
   onChanged: () => void;
@@ -160,7 +158,7 @@ function focusKey(view: View, ready: boolean): string {
 }
 
 function ManagementSession({ credential, coordination, onSessionLost, onChanged, holdRef, initial }: {
-  credential: ProjectReadCredential;
+  credential: OperationCredential;
   coordination: TabCoordination;
   onSessionLost: () => void;
   onChanged: () => void;

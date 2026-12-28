@@ -68,7 +68,7 @@ export function WorkerForm({ registration, step, projectId, mode, workers, prese
 
   // The only account that can do the work is the answer already.
   const fitting = agents.items.filter(({ executor }) => executor === true);
-  const only = mode === "account" && draft.accountId === null && !agents.more && fitting.length === 1 ? fitting[0]!.accountId : null;
+  const only = mode === "better-auth" && draft.accountId === null && !agents.more && fitting.length === 1 ? fitting[0]!.accountId : null;
   const current: WorkerDraft = only === null ? draft : { ...draft, accountId: only };
   const problems = draftProblems(current, mode, others);
   const problem = (...names: WorkerProblem[]) => { const found = checked ? names.find(name => problems.includes(name)) : undefined; return found === undefined ? null : problemText(found, t); };
@@ -77,7 +77,7 @@ export function WorkerForm({ registration, step, projectId, mode, workers, prese
   const input = draftInput(current, projectId, mode);
   // A worker the installation registered has to name an account before anything else.
   const unchanged = stored !== null && changesNothing(stored, input) && problems.length === 0;
-  const renews = stored !== null && (changesExecutor(stored, input) || (mode === "account" && stored.accountId === null));
+  const renews = stored !== null && (changesExecutor(stored, input) || (mode === "better-auth" && stored.accountId === null));
 
   // The controller knows of another executor the page could not: one registered for another project, or a moment ago.
   const differs = failure?.reason === "worker_executor_differs";
@@ -170,7 +170,7 @@ export function WorkerForm({ registration, step, projectId, mode, workers, prese
           <Note id={`${id}-presets-note`} problem={presetsProblem}>{t("workers.presetsHint", { count: draft.presetIds.length, most: WORKER_MAX_PRESETS })}</Note>
         </fieldset>
 
-        {mode === "account" && <AccountField id={id} agents={agents} accountId={current.accountId} chosen={draft.accountId !== null} locked={locked} problem={problem("account")} places={places} triggerRef={accountTrigger} onChoose={accountId => update({ accountId })} />}
+        {mode === "better-auth" && <AccountField id={id} agents={agents} accountId={current.accountId} chosen={draft.accountId !== null} locked={locked} problem={problem("account")} places={places} triggerRef={accountTrigger} onChoose={accountId => update({ accountId })} />}
       </div>
 
       {open && !sending && failure === null && <Alert variant="warning" data-worker-open><TriangleAlert aria-hidden /><AlertDescription>{t("workers.open")}</AlertDescription></Alert>}

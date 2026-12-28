@@ -63,8 +63,8 @@ describe("knowledge view hints", () => {
   });
 
   it("keys a credential handle by identity and never by its contents", () => {
-    const first = Object.freeze({ access: "installation" }) as KnowledgeCredential;
-    const second = Object.freeze({ access: "installation" }) as KnowledgeCredential;
+    const first = Object.freeze({ kind: "installation" }) as KnowledgeCredential;
+    const second = Object.freeze({ kind: "installation" }) as KnowledgeCredential;
     expect(credentialKey(first)).toBe(credentialKey(first));
     expect(credentialKey(first)).not.toBe(credentialKey(second));
     expect(credentialKey(first)).toMatch(/^session-\d+$/);

@@ -4,7 +4,8 @@ import { useCallback, useEffect, useMemo, useRef } from "react";
 
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import { classifyMutationFailure, classifyReadFailure, IntentKeys, type FailureKind, type ReadFailure } from "@/features/projects/project-management-model";
-import { ProjectReadError, vaultOperation, type ProjectReadCredential, type VaultReadId } from "@/features/projects/project-reads-client";
+import { type OperationCredential, OperationError } from "@/features/operations/operation-client";
+import { vaultOperation, type VaultReadId } from "@/features/projects/project-reads-client";
 import { useI18n } from "@/i18n/provider";
 import type { VaultMutationId } from "@/shared/contracts/vault-operations";
 import type { VaultResult } from "@/shared/contracts/vault-results";
@@ -37,10 +38,10 @@ export interface VaultSession {
   write<N extends VaultMutationId>(operation: N, input: object, attempt: string): Promise<VaultResult<N>>;
 }
 
-interface Scope { credential: ProjectReadCredential; tab: TabCoordination; keys: IntentKeys }
+interface Scope { credential: OperationCredential; tab: TabCoordination; keys: IntentKeys }
 
 export function useVaultSession({ credential, tab, onSessionLost }: {
-  credential: ProjectReadCredential;
+  credential: OperationCredential;
   tab: TabCoordination;
   onSessionLost: () => void;
 }): VaultSession {
@@ -71,7 +72,7 @@ export function useVaultSession({ credential, tab, onSessionLost }: {
         const read = classifyReadFailure(error);
         const over = ended(scope, read);
         if (over || read === "session") throw over;
-        const reason = error instanceof ProjectReadError ? error.reason : null;
+        const reason = error instanceof OperationError ? error.reason : null;
         throw new VaultFailure(vaultReadFailureText(read, reason, latest.current.t), { reason, read });
       }
     },

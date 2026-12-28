@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { pilotSummary } from "@/features/telemetry/telemetry-fixtures.test-support";
-import { ProjectReadError, isDashboardTestRunMutationId, isDashboardTestRunOperationId, isKeyedTestRunMutation, testRunOperation, type ProjectReadCredential } from "./project-reads-client";
+import { type OperationCredential, OperationError } from "@/features/operations/operation-client";
+import { isDashboardTestRunMutationId, isDashboardTestRunOperationId, isKeyedTestRunMutation, testRunOperation } from "./project-reads-client";
 
 // The dashboard's test-run operations (D3-7) on `/api/operations/<id>`: keys, binding and the checked answer.
 const INSTALLATION_TOKEN = `wsi_${"0123abcd-".repeat(4)}_${"a".repeat(64)}`;
-const installation: ProjectReadCredential = { kind: "installation", token: INSTALLATION_TOKEN };
+const installation: OperationCredential = { kind: "installation", token: INSTALLATION_TOKEN };
 const RUN = "7e570000-0000-4000-8000-000000000001";
 const OTHER_RUN = "7e570000-0000-4000-8000-000000000002";
 const WINDOW = { registrationId: "web", from: "2026-11-23T16:30:45.000Z", to: "2026-12-23T16:30:45.000Z" };
@@ -26,8 +27,8 @@ const sent = (fetch: ReturnType<typeof stub>, index = 0) => {
 };
 const failureOf = async (promise: Promise<unknown>) => {
   const error = await promise.then(() => null, (cause: unknown) => cause);
-  expect(error).toBeInstanceOf(ProjectReadError);
-  return error as ProjectReadError;
+  expect(error).toBeInstanceOf(OperationError);
+  return error as OperationError;
 };
 afterEach(() => vi.unstubAllGlobals());
 

@@ -4,7 +4,6 @@ import {
 import type { ComponentType } from "react";
 
 import type { SessionAccess } from "@/features/dashboard/session-access";
-import type { WorkspaceSession } from "@/features/dashboard/workspace-session";
 import type { TranslationKey } from "@/i18n/messages";
 import type { Permission } from "@/shared/contracts/operations";
 import { AccountsPage, RolesPage, SecurityPage } from "./accounts-page";
@@ -18,8 +17,6 @@ import type { ViewProps } from "./view-props";
 import { WorkersPage } from "./workers-page";
 import { AnalysisPage, KnowledgePage, LogsPage, ResourcesPage, TestsPage, WorktreesPage } from "./workspace-pages";
 
-type Kind = WorkspaceSession["kind"];
-
 /** One view: the only place that says how it is named, reached and permitted, and what draws it. */
 export interface ViewDef {
   id: ViewId;
@@ -29,8 +26,8 @@ export interface ViewDef {
   key: string;
   /** Shows registrations, so the project choice applies to it. */
   ofProjects: boolean;
-  /** The kinds of session that have it; left out, every kind. */
-  kinds?: readonly Kind[];
+  /** It concerns accounts, so a session that acts for none does not have it, whatever its permissions. */
+  needsAccount?: boolean;
   /** Whether the session may use it; without it the view is left out of the sidebar, the palette and the shortcuts. */
   offered: (access: SessionAccess) => boolean;
   /** What a session it is not offered to lacks. */
@@ -78,11 +75,11 @@ export const VIEWS: readonly ViewDef[] = [
     Page: SystemPage,
   },
   { id: "accounts", icon: Users, label: "accountAdmin.title", key: "u", ofProjects: false, offered: inInstallation("accounts:manage"), permission: "accounts:manage", Page: AccountsPage },
-  { id: "roles", icon: UserCog, label: "account.tab.roles", key: "o", ofProjects: false, kinds: ["account"], offered: inAnyProject("roles:manage"), permission: "roles:manage", Page: RolesPage },
-  { id: "security", icon: ShieldCheck, label: "account.tab.security", key: "y", ofProjects: false, kinds: ["account"], offered: always, permission: null, inUserMenu: true, Page: SecurityPage },
+  { id: "roles", icon: UserCog, label: "account.tab.roles", key: "o", ofProjects: false, needsAccount: true, offered: inAnyProject("roles:manage"), permission: "roles:manage", Page: RolesPage },
+  { id: "security", icon: ShieldCheck, label: "account.tab.security", key: "y", ofProjects: false, needsAccount: true, offered: always, permission: null, inUserMenu: true, Page: SecurityPage },
 ];
 
-export const existsFor = ({ kinds }: ViewDef, kind: Kind) => kinds === undefined || kinds.includes(kind);
+export const existsFor = ({ needsAccount }: ViewDef, { accountId }: SessionAccess) => !needsAccount || accountId !== null;
 
 /** The view of an address that names none: the first one of the sidebar the session may use. */
 export const firstView = (views: readonly ViewDef[]): ViewId => views.find(({ inUserMenu }) => !inUserMenu)?.id ?? "configuration";

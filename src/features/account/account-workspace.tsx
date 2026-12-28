@@ -5,14 +5,14 @@ import { useState } from "react";
 import { CommandsProvider } from "@/features/commands";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import type { WorkspaceSession } from "@/features/dashboard/workspace-session";
-import type { ProjectReadCredential } from "@/features/projects/project-reads-client";
+import type { OperationCredential } from "@/features/operations/operation-client";
 import { WorkspaceShell } from "@/features/shell/workspace-shell";
 import { useI18n } from "@/i18n/provider";
 import type { SessionLostNotice } from "./session-lost-notice";
 import type { AccountSession } from "./use-account-session";
 
 /** The workspace reads and writes with the account's HttpOnly cookie alone. */
-const ACCOUNT_CREDENTIAL: ProjectReadCredential = Object.freeze({ kind: "session" });
+const ACCOUNT_CREDENTIAL: OperationCredential = Object.freeze({ kind: "session" });
 
 /**
  * The dashboard of one signed-in generation: mount it anew for the next one. Its callbacks belong to that generation, so
@@ -29,14 +29,13 @@ export function AccountWorkspace({ session, generation, coordination, onSignOut,
 }) {
   const { t, locale } = useI18n();
   const [workspaceSession] = useState<WorkspaceSession>(() => ({
-    kind: "account", key: `account:${generation}`, credential: ACCOUNT_CREDENTIAL, described: null,
+    key: `account:${generation}`, credential: ACCOUNT_CREDENTIAL, accountId: session.principal.id, described: null,
     coordination: () => coordination,
-    end: reason => { if (reason === "signOut") onSignOut(); else onSessionLost(); },
+    end: (reason, notice) => { if (reason === "signOut") onSignOut(); else onSessionLost(notice); },
   }));
   return (
     <CommandsProvider>
-      <WorkspaceShell session={workspaceSession} installation={null}
-        account={{ id: session.principal.id, onSessionLost, onReauthenticate: onSignOut }}
+      <WorkspaceShell session={workspaceSession}
         who={t("account.sessionInfo", {
           kind: t("account.role.human"),
           method: t(`account.method.${session.authentication.method}`),

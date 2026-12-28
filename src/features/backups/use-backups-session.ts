@@ -5,7 +5,8 @@ import { useCallback, useEffect, useMemo, useRef } from "react";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import type { LargeRequestPriority } from "@/features/projects/large-request-gate";
 import { classifyMutationFailure, classifyReadFailure, type ReadFailure } from "@/features/projects/project-management-model";
-import { backupOperation, ProjectReadError, type ProjectReadCredential } from "@/features/projects/project-reads-client";
+import { type OperationCredential, OperationError } from "@/features/operations/operation-client";
+import { backupOperation } from "@/features/projects/project-reads-client";
 import { useI18n } from "@/i18n/provider";
 import type { BackupInput } from "@/shared/contracts/backup-operations";
 import type { BackupResult } from "@/shared/contracts/backup-results";
@@ -45,10 +46,10 @@ export interface BackupsSession {
   write<N extends WriteId>(operation: N, input: BackupInput<N>, idempotencyKey: string): Promise<BackupResult<N>>;
 }
 
-interface Scope { credential: ProjectReadCredential; tab: TabCoordination }
+interface Scope { credential: OperationCredential; tab: TabCoordination }
 
 export function useBackupsSession({ credential, tab, onSessionLost }: {
-  credential: ProjectReadCredential;
+  credential: OperationCredential;
   tab: TabCoordination;
   onSessionLost: () => void;
 }): BackupsSession {
@@ -76,7 +77,7 @@ export function useBackupsSession({ credential, tab, onSessionLost }: {
         if (signal?.aborted) throw error;
         const read = classifyReadFailure(error);
         if (read === "session") throw lost(scope, false);
-        const reason = error instanceof ProjectReadError ? error.reason : null;
+        const reason = error instanceof OperationError ? error.reason : null;
         throw new BackupsFailure(readFailureText(read, reason, latest.current.t), { reason, read, contact: contactOf(error) });
       }
     },

@@ -1,32 +1,15 @@
 import type { ReadFailure } from "@/features/projects/project-management-model";
-import type { ProjectId, ProjectListItem, ProjectReadCredential, ProjectStatusResult, SessionDescription } from "@/features/projects/project-reads-client";
+import type { ProjectId, ProjectListItem, ProjectStatusResult, SessionDescription } from "@/features/projects/project-reads-client";
 import type { Outcome } from "@/features/projects/read-outcome";
 import { hasPlacement, type RegistrationEntry } from "@/features/projects/registration-snapshot";
 import { covers, type Scope } from "./refresh-plan";
 
 /**
- * The installation's credential, and the registry as every session shows it: `project.list` decides which registrations are shown and
+ * The registry as every session shows it: `project.list` decides which registrations are shown and
  * gives their summaries, `project.status` replaces a project's summaries with detail entries and completes a project
  * the list truncated. A parentless registration has no status; its list entry carries the detail. Pure functions;
  * `useWorkspace` owns the requests.
  */
-
-/** In-memory marker of an open-mode session. It is never sent as a credential to the operations surface. */
-export const OPEN_ACCESS = "open-mode";
-
-/**
- * The controller's installation bearer grammar (`wsi_<uuid>_<64 hex>`), also
- * enforced by the project reads client. Checked here first so that a token of
- * another kind (a pairing token, an agent or owner token, a typo) is refused
- * locally before the dashboard sends it anywhere.
- */
-const INSTALLATION_TOKEN = /^wsi_[0-9a-f-]{36}_[0-9a-f]{64}$/;
-
-/** The one credential the installation dashboard may use for a token, or null when it may not use it at all. */
-export function installationCredential(token: string): ProjectReadCredential | null {
-  if (token === OPEN_ACCESS) return { kind: "open" };
-  return token.length === 105 && INSTALLATION_TOKEN.test(token) ? { kind: "installation", token } : null;
-}
 
 const entriesOf = (items: readonly ProjectListItem[]): RegistrationEntry[] => items.flatMap(item => item.registrations as RegistrationEntry[]);
 

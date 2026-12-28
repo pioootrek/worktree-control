@@ -2151,10 +2151,11 @@ credential or reading the request body or the database. An answer on an unknown 
 therefore says nothing about a credential. Ask `session.describe` for that.
 D3-3b also retires `/api/identity/admin` in favour of `project.create`.
 
-The browser [project client](../src/features/projects/project-reads-client.ts)
-selects one credential per request. It sends cookies only for a provider
-session, omits cookies for bearer and open requests and refuses redirects.
-It checks the actor, mode, listener and full authority in `session.describe`
+The browser sends every operation through one
+[operation client](../src/features/operations/operation-client.ts), which uses
+one credential per request. It sends cookies only for a provider session, omits
+cookies for bearer and open requests and refuses redirects. The
+[project client](../src/features/projects/project-reads-client.ts) checks the actor, mode, listener and full authority in `session.describe`
 against the credential. The description can contain only a prefix of visible
 projects. The client obtains the catalogue from `project.list`, follows
 its cursors and checks the order and uniqueness of projects and registrations.

@@ -127,7 +127,7 @@ test("rejected shared Knowledge access keeps the Worktree Control session and of
 // a delay.
 
 const SECOND_TOKEN = `wsi_22222222-2222-4222-8222-222222222222_${"b".repeat(64)}`;
-/** The dashboard's in-memory open-mode marker; no request carries it. */
+/** A word that is no token, which earlier versions used for open mode; no request carries it. */
 const OPEN_MARKER = "open-mode";
 const SIGN_IN = "Sign in to Worktree Control";
 const unauthenticated = (reason: string) => ({ status: 401, json: { error: { category: "unauthenticated", status: 401, reason, retry: "reauthenticate", effect: null } } });

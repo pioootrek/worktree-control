@@ -283,8 +283,11 @@ const CONTROLS: readonly ControlGroup[] = [
     ],
   },
   {
-    view: "accounts", anchor: page => page.locator("[data-installation-accounts], [data-account-administration]"),
-    rows: [["create an account", forKind("account"), page => button(page, "accountAdmin.create.open")]],
+    view: "accounts", anchor: page => page.locator("[data-account-administration]"),
+    rows: [
+      ["create an account", forKind("account"), page => button(page, "accountAdmin.create.open")],
+      ["how to turn accounts on", forKind("installation"), page => page.locator("[data-accounts-not-enabled]")],
+    ],
   },
   {
     view: "roles", anchor: page => page.locator("[data-project-roles]"),

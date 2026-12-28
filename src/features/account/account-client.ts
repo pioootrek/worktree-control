@@ -91,8 +91,3 @@ export const passkeyOptions = (kind: PasskeyOptionsKind, signal?: AbortSignal) =
   call<BrowserFactorResult>(`/api/auth/passkey/generate-${kind}-options`, { signal });
 export const passkeyVerify = (kind: PasskeyVerifyKind, response: unknown, signal?: AbortSignal) =>
   call<BrowserFactorResult>(`/api/auth/passkey/verify-${kind}`, { body: { response }, signal });
-
-/** A 401 on the closed surface means the session is gone or never valid; the caller returns to sign-in. A 403 is a current-authority denial, not session loss. */
-export function isSessionLoss(error: unknown): boolean {
-  return error instanceof AccountApiError && error.status === 401;
-}

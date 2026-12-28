@@ -20,10 +20,11 @@ import { ViewSearch } from "@/features/commands";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import { AlertTriangle, Check, ChevronLeft, ChevronRight, FolderKey, LoaderCircle, Plus, RefreshCw, ShieldAlert, UserPlus, X } from "lucide-react";
+import type { OperationCredential, OperationError } from "@/features/operations/operation-client";
 import {
   isAccountNotFound, isForbidden, isResourceHidden, isRevisionConflict, isSensitiveProjectRole, mayHaveTakenEffect, newIntentKey, projectRoles,
   recipientAccepts, rolePermissions, roleRecipient, toAccountId, toProjectId, tookEffect,
-  type AccountAdminCredential, type AccountId, type AccountOperationError, type ProjectId, type ProjectRole, type RoleChangeResult,
+  type AccountId, type ProjectId, type ProjectRole, type RoleChangeResult,
   type RoleListItem, type RoleRevision,
 } from "./account-admin-client";
 import { AdminRefusal, AttemptError, IneffectiveRole, StatusBadge, describeAdminError, describeRoleChangeError, focusable, roleName } from "./account-admin-views";
@@ -31,8 +32,6 @@ import { filterHolders } from "./account-admin-model";
 import type { AccountMutationResult } from "./use-account-administration";
 import { useProjectRoles, type ProjectRoles as Roles } from "./use-project-roles";
 
-/** Account mode authenticates only with the same-origin HttpOnly session cookie. */
-const SESSION_CREDENTIAL: AccountAdminCredential = Object.freeze({ kind: "session" });
 const RECENT_LIMIT = 8;
 
 type T = ReturnType<typeof useI18n>["t"];
@@ -48,7 +47,8 @@ type T = ReturnType<typeof useI18n>["t"];
  * previous project's reads and mutations and drops its rows. Projects opened
  * here are suggested again while the view stays mounted; nothing is stored.
  */
-export function ProjectRolesView({ currentAccountId, projectId, projects, onOpenProject, onSessionLost, onReauthenticate }: {
+export function ProjectRolesView({ credential, currentAccountId, projectId, projects, onOpenProject, onSessionLost, onReauthenticate }: {
+  credential: OperationCredential;
   currentAccountId: string;
   /** The `rolesProject` URL parameter as given; validated here before any request. */
   projectId: string | null;
@@ -88,6 +88,7 @@ export function ProjectRolesView({ currentAccountId, projectId, projects, onOpen
           key={valid}
           projectId={valid}
           name={projects.find(({ id }) => id === valid)?.name}
+          credential={credential}
           currentAccountId={currentAccountId}
           onSessionLost={onSessionLost}
           onReauthenticate={onReauthenticate}
@@ -138,7 +139,8 @@ const committedBeforeRefusal = (result: AccountMutationResult<unknown>) =>
   result.outcome === "refused" && (isForbidden(result.error) || isResourceHidden(result.error)) && tookEffect(result.error);
 
 /** The roles of one project, keyed by it: a project change remounts this and discards everything it held. */
-function ProjectRolesPanel({ projectId, name, currentAccountId, onSessionLost, onReauthenticate }: {
+function ProjectRolesPanel({ credential, projectId, name, currentAccountId, onSessionLost, onReauthenticate }: {
+  credential: OperationCredential;
   projectId: ProjectId;
   /** Left out for a project that is not listed. */
   name?: string;
@@ -184,7 +186,7 @@ function ProjectRolesPanel({ projectId, name, currentAccountId, onSessionLost, o
     setNotice(null); setGranting(null); setRevoking(null);
   }, []);
   const lost = useCallback(() => { signInOwnsFocus.current = true; onSessionLost(); }, [onSessionLost]);
-  const roles = useProjectRoles({ credential: SESSION_CREDENTIAL, projectId, onUnauthenticated: lost, onAuthorityReset: reset, onPageReleased: accessProven });
+  const roles = useProjectRoles({ credential, projectId, onUnauthenticated: lost, onAuthorityReset: reset, onPageReleased: accessProven });
   const { access, list } = roles;
   const allowed = access === "allowed";
   const refusal = access === "denied" || access === "disabled" || access === "unauthenticated" || access === "hidden" ? access : null;
@@ -512,7 +514,7 @@ function Holder({ item, isSelf }: { item: RoleListItem; isSelf: boolean }) {
  * this request and keeps the dialog open, or a refused change. A missing or
  * hidden project never gets here: it ends the epoch and closes the dialog.
  */
-function describeGrantError(t: T, error: AccountOperationError | null): string | undefined {
+function describeGrantError(t: T, error: OperationError | null): string | undefined {
   if (isAccountNotFound(error)) return t("accountRoles.error.noAccount");
   return describeRoleChangeError(t, error);
 }
@@ -556,7 +558,7 @@ function GrantRoleDialog({ projectId, request, revision, roles, onClose, returnF
   const [typed, setTyped] = useState("");
   const [key, setKey] = useState(newIntentKey);
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState<AccountOperationError | null>(null);
+  const [error, setError] = useState<OperationError | null>(null);
   const [attempted, setAttempted] = useState(false);
   const group = useId();
   const accountInput = useId();
@@ -706,7 +708,7 @@ function RevokeRoleDialog({ projectId, request, isSelf, roles, onClose, returnFo
   const { t } = useI18n();
   const [typed, setTyped] = useState("");
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState<AccountOperationError | null>(null);
+  const [error, setError] = useState<OperationError | null>(null);
   const [attempted, setAttempted] = useState(false);
   const inputId = useId();
   const completed = useRef(false);

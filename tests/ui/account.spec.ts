@@ -1230,24 +1230,30 @@ async function mountInstallationAccounts(page: Page, options: Parameters<typeof 
   return { ops, shell, held, reads };
 }
 
-/** The Accounts view of the installation. */
-const installationAccounts = (page: Page) => page.locator("[data-installation-accounts]");
+/** The one Accounts view, which every kind of session opens. */
+const accountsView = (page: Page) => page.locator("[data-account-administration]");
 
-test("installation dashboard: the Accounts view explains disabled account administration with the installation bearer only", async ({ page }) => {
+/** Accounts are not enabled: the view says what they are and what to do, and offers no control that cannot work. */
+async function expectNotEnabled(page: Page, now: "accountAdmin.notEnabled.nowToken" | "accountAdmin.notEnabled.nowOpen", after: "accountAdmin.notEnabled.afterToken" | "accountAdmin.notEnabled.after") {
+  const accounts = accountsView(page);
+  const explained = accounts.locator("[data-accounts-not-enabled]");
+  await expect(explained.getByRole("heading", { name: en("accountAdmin.notEnabled.title"), exact: true })).toBeVisible();
+  for (const key of ["accountAdmin.notEnabled.what", now, "accountAdmin.notEnabled.prepare", "accountAdmin.notEnabled.choose", "accountAdmin.notEnabled.restart", after] as const) {
+    await expect(explained).toContainText(en(key));
+  }
+  await expect(explained.getByText("worktree-control auth mode set better-auth", { exact: true })).toBeVisible();
+  await expect(explained.getByRole("link", { name: en("accountAdmin.notEnabled.guide") })).toHaveAttribute("href", /\/docs\/authentication\.md#turn-on-account-mode$/);
+  // The only button copies the command.
+  await expect(accounts.getByRole("button")).toHaveCount(1);
+  await expect(accounts.locator("[data-account-refusal]")).toHaveCount(0);
+}
+
+test("installation dashboard: the Accounts view says how to turn accounts on, with the installation bearer only", async ({ page }) => {
   const { ops, shell, reads } = await mountInstallationAccounts(page, { accessToken: INSTALLATION_TOKEN });
   await openView(page, "accountAdmin.title");
-  const accounts = installationAccounts(page);
-  await expect(accounts.locator('[data-account-refusal="disabled"]')).toContainText(en("accountAdmin.refusal.disabled"));
-  // Roles do not exist in open and token mode; the view says so instead of offering them.
-  await expect(accounts.locator("[data-installation-roles-note]")).toHaveText(en("accountAdmin.installation.roles"));
-  await expect(accounts.getByRole("button", { name: en("accountAdmin.create.open") })).toHaveCount(0);
-  await expect(accounts.getByRole("button", { name: en("accountAdmin.disable.open") })).toHaveCount(0);
-  await accounts.getByRole("button", { name: en("accountAdmin.refusal.retry"), exact: true }).click();
-  await expect.poll(() => ops.calls.length).toBe(2);
-  await expect(accounts.locator('[data-account-refusal="disabled"]')).toBeVisible();
-  for (const call of ops.calls) {
-    expect(call).toMatchObject({ operation: "account.list", body: {}, key: null, authorization: `Bearer ${INSTALLATION_TOKEN}`, productToken: null, cookie: null });
-  }
+  await expectNotEnabled(page, "accountAdmin.notEnabled.nowToken", "accountAdmin.notEnabled.afterToken");
+  expect(ops.calls).toHaveLength(1);
+  expect(ops.calls[0]).toMatchObject({ operation: "account.list", body: {}, key: null, authorization: `Bearer ${INSTALLATION_TOKEN}`, productToken: null, cookie: null });
   // The shared reads the dashboard made went to its own fixture, with the installation bearer only, and so did its tab binding.
   await expect.poll(() => reads.map(read => read.operation)).toEqual(expect.arrayContaining(["config.read"]));
   for (const read of reads) expect(read).toMatchObject({ authorization: `Bearer ${INSTALLATION_TOKEN}`, productToken: null, cookie: null });
@@ -1256,14 +1262,29 @@ test("installation dashboard: the Accounts view explains disabled account admini
   ]);
 
   await selectLanguage(page);
-  await expect(accounts).toContainText(translate("pl", "accountAdmin.refusal.disabled.title"));
+  await expect(accountsView(page)).toContainText(translate("pl", "accountAdmin.notEnabled.title"));
+  expect(shell.errors).toEqual([]);
+});
+
+test("installation dashboard: an account list that cannot be read is read again from the page", async ({ page }) => {
+  const { ops, shell } = await mountInstallationAccounts(page, { accessToken: INSTALLATION_TOKEN });
+  ops.override = () => publicError("unavailable", 503, "database_unavailable", "retry", null);
+  await openView(page, "accountAdmin.title");
+  const accounts = accountsView(page);
+  await expect(accounts.getByRole("alert")).toBeVisible();
+  // Whether accounts are enabled is not known yet, so the page neither says that they are not nor offers to create one.
+  await expect(accounts.locator("[data-accounts-not-enabled]")).toHaveCount(0);
+  await expect(accounts.getByRole("button", { name: en("accountAdmin.create.open"), exact: true })).toHaveCount(0);
+  ops.override = null;
+  await accounts.getByRole("button", { name: en("accountAdmin.refresh"), exact: true }).click();
+  await expectNotEnabled(page, "accountAdmin.notEnabled.nowToken", "accountAdmin.notEnabled.afterToken");
   expect(shell.errors).toEqual([]);
 });
 
 test("installation dashboard: open mode sends no credential, not even the open-mode placeholder", async ({ page }) => {
   const open = await mountInstallationAccounts(page, { openMode: true, openWithToken: false });
   await openView(page, "accountAdmin.title");
-  await expect(installationAccounts(page).locator('[data-account-refusal="disabled"]')).toBeVisible();
+  await expectNotEnabled(page, "accountAdmin.notEnabled.nowOpen", "accountAdmin.notEnabled.after");
   expect(open.ops.calls).toHaveLength(1);
   expect(open.ops.calls[0]).toMatchObject({ operation: "account.list", authorization: null, productToken: null, cookie: null });
   expect(JSON.stringify(open.ops.calls)).not.toContain("open-mode");
@@ -1295,44 +1316,31 @@ test("installation dashboard: a legacy token is refused at sign-in, never stored
   expect(legacy.shell.errors).toEqual([]);
 });
 
-test("installation dashboard: a released list is read-only, keyboard detail returns focus, and leaving discards a pending read", async ({ page }) => {
+test("installation dashboard: accounts the controller lists are shown on the same page until it refuses them", async ({ page }) => {
   const { ops, shell, held } = await mountInstallationAccounts(page, { accessToken: INSTALLATION_TOKEN });
   ops.mode = "allowed";
   // One column: the list or the detail.
   await page.setViewportSize({ width: 900, height: 800 });
   await openView(page, "accountAdmin.title");
-  const accounts = installationAccounts(page);
+  const accounts = accountsView(page);
   await expect(accounts.locator("[data-account-row]")).toHaveCount(20);
-  await expect(accounts).toContainText(en("accountAdmin.installation.readOnly"));
-  // The search works here too, and Back from the detail finds it as it was.
+  await expect(accounts.locator("[data-accounts-not-enabled]")).toHaveCount(0);
+  await expect(accounts.getByRole("button", { name: en("accountAdmin.create.open"), exact: true })).toBeEnabled();
+  // This session is no account, so nothing speaks of the reader's own one.
+  await expect(accounts).not.toContainText(en("accountAdmin.introOwn"));
+  // Back from the detail finds the search as it was.
   const search = accounts.getByRole("searchbox", { name: en("accountAdmin.search"), exact: true });
   await search.fill("reader");
   await expect(accounts.locator("[data-account-row]")).toHaveCount(1);
   await row(page, "human-reader").focus();
   await page.keyboard.press("Enter");
   await expect(detailHeading(page, "human-reader")).toBeFocused();
-  await expect(accounts.locator('[data-account-detail="human-reader"]')).toContainText("reader");
-  await expect(accounts.getByRole("button", { name: en("accountAdmin.disable.open") })).toHaveCount(0);
-  // Roles are shown, never changed, here: no administrator control and no link into role management.
-  await expect(accounts.locator("[data-admin-role]")).toHaveCount(0);
+  // Roles on a project are managed as an account, so no link leads there.
   await expect(accounts.getByRole("button", { name: en("accountAdmin.detail.manageRoles", { id: "fixture-web" }) })).toHaveCount(0);
-  await expect(accounts.getByRole("button", { name: en("accountAdmin.create.open") })).toHaveCount(0);
-  // A human's sign-in is never set up or recovered here.
-  await expect(accounts.locator("[data-provider-credential], [data-provider-open]")).toHaveCount(0);
-  await expect(accounts.getByRole("button", { name: en("accountAdmin.provider.enroll") })).toHaveCount(0);
   await accounts.getByRole("button", { name: en("accountAdmin.back"), exact: true }).click();
   await expect(row(page, "human-reader")).toBeFocused();
   await expect(search).toHaveValue("reader");
   await search.fill("");
-  // Token metadata is shown read-only: no issue, replacement or revocation here.
-  await row(page, "agent-ci").click();
-  await expect(detailHeading(page, "agent-ci")).toBeFocused();
-  await expect(accounts.locator("[data-account-tokens] li")).toHaveCount(8);
-  await expect(accounts.locator("[data-token-revoke]")).toHaveCount(0);
-  await expect(accounts.locator("[data-token-issue]")).toHaveCount(0);
-  await expect(accounts.getByRole("button", { name: en("accountAdmin.tokenIssue.replace") })).toHaveCount(0);
-  await accounts.getByRole("button", { name: en("accountAdmin.back"), exact: true }).click();
-  await expect(row(page, "agent-ci")).toBeFocused();
 
   // A pending read is cancelled with the view; its late answer has nowhere to go.
   ops.override = call => (call.operation === "account.list" ? "hold" : null);
@@ -1343,7 +1351,13 @@ test("installation dashboard: a released list is read-only, keyboard detail retu
   await held[0]!.fulfill({ status: 200, json: { items: [], nextCursor: null } }).catch(() => undefined);
   ops.override = null;
   await openView(page, "accountAdmin.title");
-  await expect(installationAccounts(page).locator("[data-account-row]")).toHaveCount(20);
+  await expect(accountsView(page).locator("[data-account-row]")).toHaveCount(20);
+
+  // An offered control is only a hint: the controller turns accounts off under the page, and its answer decides.
+  ops.mode = "disabled";
+  await accounts.getByRole("button", { name: en("accountAdmin.refresh"), exact: true }).click();
+  await expectNotEnabled(page, "accountAdmin.notEnabled.nowToken", "accountAdmin.notEnabled.afterToken");
+  await expect(accounts.locator("[data-account-row]")).toHaveCount(0);
   for (const call of ops.calls) expect(call).toMatchObject({ authorization: `Bearer ${INSTALLATION_TOKEN}`, productToken: null, key: null });
   expect(shell.errors).toEqual([]);
 });

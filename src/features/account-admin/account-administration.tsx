@@ -13,21 +13,20 @@ import { Label } from "@/components/ui/label";
 import { ViewEmpty } from "@/components/view-state";
 import { useI18n } from "@/i18n/provider";
 import { AlertTriangle, Ban, Copy, KeyRound, LoaderCircle, Plus, RefreshCw, ShieldCheck, ShieldMinus } from "lucide-react";
+import type { OperationCredential, OperationError } from "@/features/operations/operation-client";
 import {
   DEFAULT_TOKEN_LABEL, TOKEN_LABEL_MAX, deliversToken, isForbidden, isLastAdmin, isLoginStale, isRequestInProgress, isResourceHidden,
   isRevisionConflict, isTokenNotFound, isUnauthenticated, localInstant, mayHaveTakenEffect, newIntentKey, tokenLabelProblem, tookEffect,
-  type AccountAdminCredential, type AccountDetail, type AccountDisableResult, type AccountId, type AccountKind, type AccountOperationError,
+  type AccountDetail, type AccountDisableResult, type AccountId, type AccountKind,
   type AccountProviderReceipt, type AccountTokenIssueInput, type AccountTokenReceipt, type AccountTokenRevokeResult, type AccountTokenSummary, type ProjectId,
   type RecoveryFactors, type RoleChangeResult, type RoleRevision,
 } from "./account-admin-client";
 import {
   AccountDetailPanel, AccountList, AdminRefusal, AttemptError, describeRoleChangeError, describeTokenError, focusable, formatInstant,
 } from "./account-admin-views";
+import { AccountsNotEnabled } from "./accounts-not-enabled";
 import { ProviderCredentialActions, ProviderCredentialDialog, type ProviderAction } from "./provider-credential";
 import { useAccountAdministration, type AccountAdministration as Administration } from "./use-account-administration";
-
-/** Account mode authenticates only with the same-origin HttpOnly session cookie. */
-const SESSION_CREDENTIAL: AccountAdminCredential = Object.freeze({ kind: "session" });
 
 /**
  * The open token dialog of the open agent account, by a number unique to each
@@ -42,8 +41,9 @@ type TokenDialogRequest = TokenDialog extends infer D ? D extends TokenDialog ? 
 interface ProviderDialog { opening: number; action: ProviderAction; accountId: AccountId }
 
 /**
- * The Accounts view of the account-mode dashboard: a paged list, an explicit
- * detail, and the two mutations an installation administrator may perform.
+ * The Accounts view of every session: a paged list, an explicit detail, and
+ * what an installation administrator may change. Where the controller answers
+ * that accounts are not enabled, it explains them instead of offering controls.
  * Authority is the server's: the view renders what each answer proves and
  * never infers rights from the session. Leaving the view or changing the
  * session remounts it, which cancels reads and discards late answers. A
@@ -55,11 +55,12 @@ interface ProviderDialog { opening: number; action: ProviderAction; accountId: A
  * token still on screen, and to the sign-in dialog of a human account (set up
  * or recover), which takes any typed password with it.
  */
-export function AccountAdministration({ currentAccountId, onSessionLost, onReauthenticate, onManageProject }: {
-  /** The signed-in account; disabling it ends this session. */
-  currentAccountId: string;
+export function AccountAdministration({ credential, currentAccountId, onSessionLost, onReauthenticate, onManageProject }: {
+  credential: OperationCredential;
+  /** The signed-in account, whose disabling ends this session; null for a session of the installation itself. */
+  currentAccountId: string | null;
   /**
-   * The session cookie stopped being valid. The optional notice key is shown
+   * The session's credential stopped being valid. The optional notice key is shown
    * on the sign-in screen: a confirmed self-disable, or one whose outcome is
    * unknown because the session ended before the answer; or a session that a
    * recovery of one's own account ended.
@@ -126,11 +127,15 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
     returnTo.current = null;
     selfRecoveryUnknown.current = false;
   }, []);
-  const admin = useAccountAdministration({ credential: SESSION_CREDENTIAL, onUnauthenticated: lost, onAuthorityReset: reset });
+  const admin = useAccountAdministration({ credential, onUnauthenticated: lost, onAuthorityReset: reset });
 
   const { access, list, detail } = admin;
   const allowed = access === "allowed";
   const reload = () => { setLostAfterSave(null); signInOwnsFocus.current = false; admin.reload(); };
+  /** While access is not known, the controls are announced only to a session of an account: any other one may never get them. */
+  const offers = allowed || (access !== "disabled" && currentAccountId !== null);
+  /** A list that could not be read is read again from here, whoever asked. */
+  const refreshes = offers || (access === "pending" && list.phase === "failed");
   const refusal = access === "denied" || access === "disabled" || access === "unauthenticated" ? access : null;
 
   /**
@@ -282,23 +287,23 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="grid gap-1">
           <h2 id="accounts-heading" ref={heading} tabIndex={-1} className="text-lg font-semibold outline-none" data-accounts-focus>{t("accountAdmin.title")}</h2>
-          <p className="max-w-prose text-sm text-muted-foreground">{t("accountAdmin.intro")}</p>
+          {access !== "disabled" && <p className="max-w-prose text-sm text-muted-foreground">{t("accountAdmin.intro")}{currentAccountId !== null && ` ${t("accountAdmin.introOwn")}`}</p>}
         </div>
-        <div className="flex flex-wrap gap-2">
+        {refreshes && <div className="flex flex-wrap gap-2">
           <Button type="button" variant="outline" onClick={refusal ? reload : admin.refresh} disabled={access === "pending" && list.phase === "loading"}>
             <RefreshCw aria-hidden />{t("accountAdmin.refresh")}
           </Button>
-          <Button ref={createTrigger} type="button" onClick={() => { setNotice(null); openings.current += 1; setCreating(openings.current); }} disabled={!allowed}
+          {offers && <Button ref={createTrigger} type="button" onClick={() => { setNotice(null); openings.current += 1; setCreating(openings.current); }} disabled={!allowed}
             aria-describedby={allowed ? undefined : "accounts-create-unavailable"}>
             <Plus aria-hidden />{t("accountAdmin.create.open")}
-          </Button>
-        </div>
-        {!allowed && <p id="accounts-create-unavailable" className="w-full text-xs text-muted-foreground">{t(access === "pending" ? "accountAdmin.create.pending" : "accountAdmin.create.unavailable")}</p>}
+          </Button>}
+        </div>}
+        {offers && !allowed && <p id="accounts-create-unavailable" className="w-full text-xs text-muted-foreground">{t(access === "pending" ? "accountAdmin.create.pending" : "accountAdmin.create.unavailable")}</p>}
       </div>
       <div role="status" aria-live="polite" aria-atomic="true" className="empty:hidden">
         {allowed && notice && <Alert variant="success" role="presentation" data-account-notice><AlertDescription className="break-words">{notice}</AlertDescription></Alert>}
       </div>
-      {refusal ? (
+      {refusal === "disabled" ? <AccountsNotEnabled access={credential.kind} /> : refusal ? (
         <AdminRefusal access={refusal} onRetry={reload}>
           {lostAfterSave && (
             <span className="max-w-prose font-medium" data-saved-before-loss={lostAfterSave}>
@@ -445,7 +450,7 @@ function CreateAccountDialog({ admin, onClose, returnFocus, onCreated, onReauthe
   const [kind, setKind] = useState<AccountKind>("human");
   const [key, setKey] = useState(newIntentKey);
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState<AccountOperationError | null>(null);
+  const [error, setError] = useState<OperationError | null>(null);
   const [attempted, setAttempted] = useState(false);
   const group = useId();
   /** An answer that arrives after this dialog closed (a refusal, a reset or leaving the view) is never applied. */
@@ -526,7 +531,7 @@ function DisableAccount({ account, isSelf, admin, returnFocus, onDisabled, onSel
   const [key, setKey] = useState<string | null>(null);
   const [typed, setTyped] = useState("");
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState<AccountOperationError | null>(null);
+  const [error, setError] = useState<OperationError | null>(null);
   const [attempted, setAttempted] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   /** A completed disable re-reads the detail, which removes this trigger; focus then belongs on the detail heading. */
@@ -649,7 +654,7 @@ function AdminRoleControl({ account, isSelf, admin, returnFocus, onChanged, onSa
   const [request, setRequest] = useState<{ accountId: AccountId; expectedRevision: RoleRevision; grant: boolean; key: string } | null>(null);
   const [typed, setTyped] = useState("");
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState<AccountOperationError | null>(null);
+  const [error, setError] = useState<OperationError | null>(null);
   const [attempted, setAttempted] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const completed = useRef(false);
@@ -828,7 +833,7 @@ function IssueTokenDialog({ accountId, replacing, admin, onClose, returnFocus, o
   const [expiryInvalid, setExpiryInvalid] = useState(false);
   const [key, setKey] = useState(newIntentKey);
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState<AccountOperationError | null>(null);
+  const [error, setError] = useState<OperationError | null>(null);
   const [attempted, setAttempted] = useState(false);
   const [outcome, setOutcome] = useState<IssueOutcome | null>(null);
   /**
@@ -1104,7 +1109,7 @@ function RevokeTokenDialog({ accountId, token, admin, onClose, returnFocus, onRe
   const { t } = useI18n();
   const [key] = useState(newIntentKey);
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState<AccountOperationError | null>(null);
+  const [error, setError] = useState<OperationError | null>(null);
   const [attempted, setAttempted] = useState(false);
   const completed = useRef(false);
   /** An attempt in this dialog may have taken effect and no released answer followed it: closing re-reads the account. */

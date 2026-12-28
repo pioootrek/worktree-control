@@ -243,7 +243,7 @@ function knowledge(name: string, input: Record<string, unknown>): unknown {
 // The two sessions -------------------------------------------------------------------------------
 
 /** `manager`: the maintainer who also holds `backups:manage`. */
-export type SessionName = "installation" | "maintainer" | "manager" | "administrator";
+export type SessionName = "installation" | "open" | "maintainer" | "manager" | "administrator";
 const CAPACITY = { enabled: true, limit: 4, used: 2, available: 2, holders: [{ projectId: WEB, projectName: "storefront-web", phase: "running" as const }, { projectId: "storefront-api", projectName: "storefront-api", phase: "running" as const }] };
 
 /** A daily schedule and three copies, one of them never verified. */
@@ -364,7 +364,7 @@ const workersWorld = (accounts: boolean): FixtureWorkers["stored"] => {
 /** What a picture may change afterwards, and what the fixture found wrong with the page's requests. */
 interface World { errors: string[]; vault: FixtureVault; userBackups: FixtureUserBackups; backups: FixtureBackups; workers: FixtureWorkers; archive: (projectId: string) => void }
 
-async function mountInstallation(page: Page): Promise<World> {
+async function mountInstallation(page: Page, openMode = false): Promise<World> {
   const all = places();
   const operations = createKnowledgeOperations();
   operations.handle(({ name, input }) => {
@@ -374,12 +374,12 @@ async function mountInstallation(page: Page): Promise<World> {
   });
   const projects = PROJECTS.map(project => ({ ...project, registrationIds: all.filter(({ projectId }) => projectId === project.projectId).map(({ id }) => id), status: "active" as "active" | "archived" }));
   const fixture = await mountDashboard(page, { ...dashboardFixture(), projects: all.map(snapshotOf), capacity: CAPACITY, testQueue: { limit: 1, running: 1, queued: 1 } }, {
+    ...(openMode ? { openMode, openWithToken: false } : {}),
     registry: {
       projects,
       claims: Object.fromEntries(all.flatMap(({ id, claim }) => (claim ? [[id, claim]] : []))),
     },
-    // Account administration is off in token mode.
-    operationApi: (request, operation) => (operation === "account.list" ? publicError("unavailable", 503, "accounts_not_enabled", "none", null) : operations.serve(request, operation)),
+    operationApi: (request, operation) => operations.serve(request, operation),
   });
   fixture.system.diagnostics = mcpDiagnosticsFixture;
   Object.assign(fixture.vault, vaultWorld());
@@ -438,4 +438,4 @@ async function mountMaintainer(page: Page, installationPermissions: readonly Ins
 }
 
 /** Mounts the invented installation for one session. */
-export const mountWorld = (page: Page, session: SessionName): Promise<World> => (session === "installation" ? mountInstallation(page) : session === "administrator" ? mountMaintainer(page, ADMIN_INSTALLATION_PERMISSIONS, true) : mountMaintainer(page, session === "manager" ? ["backups:manage"] : []));
+export const mountWorld = (page: Page, session: SessionName): Promise<World> => (session === "installation" || session === "open" ? mountInstallation(page, session === "open") : session === "administrator" ? mountMaintainer(page, ADMIN_INSTALLATION_PERMISSIONS, true) : mountMaintainer(page, session === "manager" ? ["backups:manage"] : []));

@@ -4,10 +4,9 @@ import {
 } from "@/shared/contracts/project-mutations";
 import type { TranslationKey } from "@/i18n/messages";
 import { projectId as parseProjectId, registrationId as parseRegistrationId } from "@/shared/contracts/operations";
+import { OperationError } from "@/features/operations/operation-client";
 import {
-  ProjectReadError,
-  type ProjectId, type ProjectListItem, type ProjectStatusResult, type RegistrationId, type RegistrationSummary,
-  type SessionDescription,
+  type ProjectId, type ProjectListItem, type ProjectStatusResult, type RegistrationId, type RegistrationSummary, type SessionDescription,
 } from "@/features/projects/project-reads-client";
 
 /**
@@ -516,7 +515,7 @@ const REASON = /^[a-z][a-z0-9_]{0,63}$/;
 const UNCERTAIN_REASONS: ReadonlySet<string> = new Set(["request_in_progress", "previous_attempt_outcome_unknown"]);
 
 export function classifyMutationFailure(error: unknown): MutationFailure {
-  if (!(error instanceof ProjectReadError)) return { kind: "unknown", reason: null, keepKey: true, refresh: true };
+  if (!(error instanceof OperationError)) return { kind: "unknown", reason: null, keepKey: true, refresh: true };
   const reason = REASON.test(error.reason) ? error.reason : null;
   if (error.status === 401) return { kind: "session", reason, keepKey: true, refresh: false };
   if (error.effect === "committed" || error.effect === "cleanup_unconfirmed") return { kind: "committed", reason, keepKey: true, refresh: true };
@@ -592,7 +591,7 @@ export function reasonKey(reason: string | null): TranslationKey | null {
 export type ReadFailure = "access" | "busy" | "unavailable" | "failed";
 
 export function classifyReadFailure(error: unknown): ReadFailure | "session" {
-  if (!(error instanceof ProjectReadError)) return "failed";
+  if (!(error instanceof OperationError)) return "failed";
   if (error.status === 401) return "session";
   if (error.status === 403 || error.status === 404) return "access";
   if (error.category === "busy" || error.category === "rate_limited") return "busy";

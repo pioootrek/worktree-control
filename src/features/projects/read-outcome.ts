@@ -1,13 +1,13 @@
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import { classifyReadFailure, type ReadFailure } from "./project-management-model";
-import type { ProjectReadCredential } from "./project-reads-client";
+import type { OperationCredential } from "@/features/operations/operation-client";
 
 /** One read of the installation dashboard's refresh: its value, or why it is missing. */
 export type Outcome<T> = { ok: true; value: T } | { ok: false; failure: ReadFailure };
 
 /** What every read of one refresh shares. */
 export interface RefreshReadOptions {
-  credential: ProjectReadCredential;
+  credential: OperationCredential;
   tab: TabCoordination;
   signal: AbortSignal;
   /** A failure that ends the whole refresh (a refused credential, a cancellation): it rejects instead of being kept. */

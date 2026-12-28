@@ -11,10 +11,11 @@ import { ViewSearch } from "@/features/commands";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import { AlertTriangle, ArrowLeft, ChevronLeft, ChevronRight, LogOut, RefreshCw, Settings2 } from "lucide-react";
+import type { OperationError } from "@/features/operations/operation-client";
 import {
   ACCOUNT_TOKENS_LIMIT, isAccountNotFound, isLastAdmin, isLoginStale, isRequestInProgress, isRevisionConflict, isRevocableTokenId, isTokenNotFound,
   mayHaveTakenEffect, recipientAccepts, toAccountId,
-  type AccountDetail, type AccountId, type AccountOperationError, type AccountSummary, type AccountTokenSummary, type ProjectId, type ProjectRole,
+  type AccountDetail, type AccountId, type AccountSummary, type AccountTokenSummary, type ProjectId, type ProjectRole,
 } from "./account-admin-client";
 import { NO_ACCOUNT_FILTER, filterAccounts, liveTokens, tokenState, type AccountFilter } from "./account-admin-model";
 import type { AccountDetailView, AccountListView, AdminAccess } from "./use-account-administration";
@@ -23,7 +24,7 @@ import type { RolesAccess } from "./use-project-roles";
 type T = ReturnType<typeof useI18n>["t"];
 
 /** A localized description of one failure; the reason code stays visible for anything without a dedicated message. */
-export function describeAdminError(t: T, error: AccountOperationError | null): string {
+export function describeAdminError(t: T, error: OperationError | null): string {
   if (!error) return t("accountAdmin.error.unavailable");
   if (isLastAdmin(error)) return t("accountAdmin.error.lastAdmin");
   if (isLoginStale(error)) return t("accountAdmin.error.loginStale");
@@ -33,7 +34,7 @@ export function describeAdminError(t: T, error: AccountOperationError | null): s
   if (mayHaveTakenEffect(error)) return t("accountAdmin.error.outcomeUnknown");
   if (isAccountNotFound(error)) return t("accountAdmin.error.notFound");
   if (error.category === "rate_limited") return t("accountAdmin.error.rateLimited");
-  if (error.category === "unavailable" || error.category === "busy") return t("accountAdmin.error.unavailable");
+  if (error.category === "unavailable" || error.category === "busy" || error.reason === "transport_failed") return t("accountAdmin.error.unavailable");
   return t("accountAdmin.error.failed", { reason: error.reason });
 }
 
@@ -43,7 +44,7 @@ export function describeAdminError(t: T, error: AccountOperationError | null): s
  * archived project, the grant limit, or another invalid request. Each of
  * these was refused before any effect.
  */
-export function describeRoleChangeError(t: T, error: AccountOperationError | null): string | undefined {
+export function describeRoleChangeError(t: T, error: OperationError | null): string | undefined {
   switch (error?.reason) {
     case "invalid_role_recipient": return t("accountRoles.error.recipient");
     case "account_disabled": return t("accountRoles.error.accountDisabled");
@@ -58,7 +59,7 @@ export function describeRoleChangeError(t: T, error: AccountOperationError | nul
  * A refused token issue or revocation in words, or undefined for the shared
  * descriptions. Each of these was refused before any effect.
  */
-export function describeTokenError(t: T, error: AccountOperationError | null): string | undefined {
+export function describeTokenError(t: T, error: OperationError | null): string | undefined {
   if (isTokenNotFound(error)) return t("accountAdmin.tokenRevoke.error.notFound");
   switch (error?.reason) {
     case "invalid_token_recipient": return t("accountAdmin.tokenIssue.error.recipient");
@@ -103,13 +104,13 @@ export function StatusBadge({ status }: { status: AccountSummary["status"] }) {
 }
 
 /**
- * A refusal that cleared the rows: administration disabled by mode, denied by
+ * A refusal that cleared the rows: roles disabled by mode, access denied by
  * authority, a rejected credential or, for project roles, a project that is
  * missing or not visible. `scope` picks the account or the project-role
  * wording; `children` adds context that names no other account.
  */
 export function AdminRefusal(props: (
-  | { scope?: "accountAdmin"; access: Exclude<AdminAccess, "pending" | "allowed"> }
+  | { scope?: "accountAdmin"; access: Exclude<AdminAccess, "pending" | "allowed" | "disabled"> }
   | { scope: "accountRoles"; access: Exclude<RolesAccess, "pending" | "allowed"> }
 ) & { onRetry: () => void; children?: ReactNode }) {
   const { t } = useI18n();
@@ -155,7 +156,7 @@ export function FreshLoginHint({ onReauthenticate }: { onReauthenticate: () => v
  * when the caller gives one. `message` overrides the generic description.
  */
 export function AttemptError({ error, onReauthenticate, onConflictRefresh, message }: {
-  error: AccountOperationError | null;
+  error: OperationError | null;
   onReauthenticate: () => void;
   onConflictRefresh?: () => void;
   message?: string;

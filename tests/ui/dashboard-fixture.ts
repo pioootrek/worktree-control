@@ -240,6 +240,8 @@ export function fixtureRegistryAnswer(request: Request, operation: string, data:
   if (!/^application\/json\b/i.test(headers["content-type"] ?? "")) return invalidRequest();
   let body: unknown;
   try { body = request.postDataJSON(); } catch { return invalidRequest(); }
+  // Accounts and their roles exist in account mode alone.
+  if (/^(account|role)\./.test(operation)) return operationError("unavailable", 503, "accounts_not_enabled", "none");
   const items = registryItems(data, registry);
   if (operation === "session.describe") {
     if (!exactKeys(body, [])) return invalidRequest();

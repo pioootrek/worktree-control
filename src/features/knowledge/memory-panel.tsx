@@ -8,7 +8,7 @@ import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import type { KnowledgeInput, KnowledgePage } from "@/shared/contracts/knowledge";
 import type { KnowledgeSearchHit } from "@/shared/contracts/knowledge-memory";
-import { knowledgeRequest, type KnowledgeAccess, type KnowledgeCredential } from "./knowledge-client";
+import { knowledgeRequest, type KnowledgeCredential } from "./knowledge-client";
 import type { KnowledgeApprovalHint } from "./knowledge-hints";
 import { closesReader } from "./list-keyboard";
 import { MemoryEditorDialog } from "./memory-editor-dialog";
@@ -22,15 +22,13 @@ type MemoryPanelProps = {
   token: KnowledgeCredential; principalId: string; projectId: string; recordId: string; writable: boolean; changeVersion: number;
   /** Which approval control to offer, from the session description, or `unavailable` outside an active project; the controller decides each approval. */
   approval: KnowledgeApprovalHint | "unavailable";
-  /** Selects the editors' draft storage: account principal keys, or the installation dashboard's draft session. */
-  access: KnowledgeAccess;
   onSelect: (tab: KnowledgeTab, id: string, replyId?: string, fromSearch?: boolean) => void;
   /** True once after the view was opened to search. */
   takeSearchFocus: () => boolean;
 };
 
 /** The search over every kind of record and the reader of memories. The search stays while records open and close. */
-export function MemoryPanel({ token, access, principalId, projectId, recordId, writable, approval, changeVersion, onSelect, takeSearchFocus }: MemoryPanelProps) {
+export function MemoryPanel({ token, principalId, projectId, recordId, writable, approval, changeVersion, onSelect, takeSearchFocus }: MemoryPanelProps) {
   const { t } = useI18n();
   const [search, setSearch] = useState<MemorySearchState | null>(null);
   const [version, setVersion] = useState(0);
@@ -107,11 +105,11 @@ export function MemoryPanel({ token, access, principalId, projectId, recordId, w
           onRetry={readAgain} onPage={offset => changeSearch({ ...search, offset })} onOpen={openResult}
           emptyAction={isMemoryNarrowed(search) ? <Button size="sm" variant="outline" onClick={clearFilters}>{t("knowledge.clearFilters")}</Button> : undefined} />
       </div>
-      {recordId && <MemoryReader key={recordId} token={token} access={access} principalId={principalId} projectId={projectId} recordId={recordId} writable={writable} approval={approval}
+      {recordId && <MemoryReader key={recordId} token={token} principalId={principalId} projectId={projectId} recordId={recordId} writable={writable} approval={approval}
         changeVersion={changeVersion} version={version} expanded={readerExpanded} onExpandedChange={setReaderExpanded}
         onChanged={readAgain} onHold={setHeld} onSelect={id => select("memory", id)} onClose={closeReader} />}
     </div>
-    <MemoryEditorDialog open={addingOver === recordId} trigger={() => addRef.current} token={token} access={access} principalId={principalId} projectId={projectId}
+    <MemoryEditorDialog open={addingOver === recordId} trigger={() => addRef.current} token={token} principalId={principalId} projectId={projectId}
       onClose={() => setAddingOver(null)} onConflict={readAgain} onSaved={id => { readAgain(); select("memory", id); }} />
   </div>;
 }

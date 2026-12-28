@@ -10,11 +10,11 @@ import { useI18n } from "@/i18n/provider";
 import type { ViewProps } from "./view-props";
 
 export function ConfigurationPage(props: ViewProps) {
-  const { workspace: { access, data, knowledge }, account, selected } = props;
+  const { workspace: { access, data, knowledge }, selected } = props;
   const { t } = useI18n();
   const may = { read: access.any("secrets:read"), write: access.any("secrets:write") };
-  // A role with values alone lists no project, so an account may name a registration it does not see.
-  const byId = account && knowledge && (offered(may.read) || offered(may.write)) ? knowledge : null;
+  // A role with values alone lists no project, so a session with roles may name a registration it does not see.
+  const byId = access.limited && knowledge && (offered(may.read) || offered(may.write)) ? knowledge : null;
   const unlisted = data.projects.length === 0;
 
   return (

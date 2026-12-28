@@ -1,4 +1,4 @@
-import { openEventStream, type ProjectReadCredential } from "@/features/projects/project-reads-client";
+import { type OperationCredential, openEventStream } from "@/features/operations/operation-client";
 import { START_RETRY_MS } from "@/lib/retry";
 import { decodeEventFrame, type EventFrame } from "@/shared/contracts/event-operations";
 
@@ -137,7 +137,7 @@ function waitForRetry(delayMs: number, signal: AbortSignal): Promise<void> {
 
 export interface EventSubscription {
   /** The session's own credential, as every read of the session sends it. */
-  credential: ProjectReadCredential;
+  credential: OperationCredential;
   onChange: (frame: ChangeFrame) => void;
   /**
    * The stream is open. It replays nothing, so what changed before is unknown: everything shown is read again, after the
