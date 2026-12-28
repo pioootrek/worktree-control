@@ -232,7 +232,10 @@ const CONTROLS: readonly ControlGroup[] = [
   },
   {
     view: "workers", anchor: page => page.locator("[data-workers-view]"),
-    rows: [["register a worker", needsAll("workers:manage"), page => page.locator("[data-worker-register]:not(:disabled)")]],
+    rows: [
+      ["register a worker", needsAll("workers:manage"), page => page.locator("[data-worker-register]:not(:disabled)")],
+      ["the tests sent to the workers", needs("tests:run"), page => page.locator("[data-remote-requests]")],
+    ],
   },
   {
     view: "knowledge", only: forKind("account"), anchor: page => page.locator("[data-knowledge-workspace]"),
