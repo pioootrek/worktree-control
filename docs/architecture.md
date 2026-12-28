@@ -2451,7 +2451,10 @@ offline only and do not pass the ordinary admission check: they are how a
 database becomes current. The decisions file is read before any lock: a regular
 file (no symbolic link), at most 8 MiB (the plan's own bound), UTF-8 JSON without
 duplicate keys, with the mapping keys `links`, `bindings` and `isolate` and the
-authentication key `convertLegacyTo`. Anything else is `upgrade_invalid_input`. Inspect prints the status, the plan
+authentication key `convertLegacyTo`. A file that fails these read or JSON
+checks is `upgrade_invalid_input`. Parsed decisions with an unknown key or an
+invalid value, such as another `convertLegacyTo`, are
+`upgrade_decisions_invalid`. Inspect prints the status, the plan
 hash, the normalised decisions, the operator's lines and the review, never the
 plan itself. Only the runner imports the composition (and a test fixture), and
 only the CLI entry imports the runner (`schema-entry-points.test.ts`).

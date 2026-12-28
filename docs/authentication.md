@@ -1881,8 +1881,8 @@ and `service install` refuse and ask you to run `auth token generate` first.
 Run it in a terminal, save the token, then repeat the command.
 
 - **Browser:** the dashboard asks for the token and keeps it for the browser
-  tab's session. **Sign out** forgets it. `service open` and `service url` open
-  the dashboard without a secret.
+  tab's session. **Sign out** forgets it. `service open` opens the dashboard in
+  a browser and `service url` prints its address, both without a secret.
 - **CLI against a running controller (`0.2.0`):** export
   `WORKTREE_CONTROL_TOKEN`. Offline `project` and `auth` commands need no token.
   On the integration branch, the local operator commands, `doctor` and
@@ -1893,8 +1893,9 @@ Run it in a terminal, save the token, then repeat the command.
   New runtime delegation/credential commands require a real owner session.
 - **MCP:** send `Authorization: Bearer <token>`. In `0.2.0`, `config mcp`
   prints a placeholder, or the real token when `WORKTREE_CONTROL_TOKEN` is set.
-  On the integration branch it always prints a placeholder. Put the token into
-  the client's private configuration yourself.
+  On the integration branch it prints a placeholder in `token` and
+  `better-auth` modes and no `Authorization` header in `open` mode. Put the
+  credential into the client's private configuration yourself.
 
 On the integration branch, [Knowledge content commands](#use-knowledge-content-integration-branch)
 use local operator authority even when a token is set. [Hub import](#import-a-hub-plan-locally)
@@ -2002,8 +2003,8 @@ New installations differ from earlier releases:
 - The first interactive `start` or `service install` creates the installation
   token and prints it once. Without an interactive terminal, both refuse until
   `auth token generate` creates it.
-- The controller prints no pairing link. `service open` and `service url` show
-  the sign-in page.
+- The controller prints no pairing link. `service open` opens the sign-in page
+  and `service url` prints its address.
 - `config mcp` prints a token placeholder unless `WORKTREE_CONTROL_TOKEN` is
   set.
 - Online CLI commands need `WORKTREE_CONTROL_TOKEN`.
@@ -2107,8 +2108,10 @@ it, `start` and `service install` refuse, also in an interactive terminal, and
 so do `auth mode set` and `auth token rotate`. `auth status` reports
 `requiresTokenGeneration`.
 
-An installation in `open`, `token` or `better-auth` mode needs no decision. The
-upgrade keeps its mode and installation token.
+An installation in `open`, `token` or `better-auth` mode needs no
+`convertLegacyTo` decision, and the upgrade keeps its mode and installation
+token. It may still need other [upgrade decisions](#upgrade-decisions), such as
+project mappings.
 
 The upgrade refuses these cases without converting anything.
 
@@ -2128,15 +2131,18 @@ installation needs no conversion either.
 
 - **Browser pairing.** Neither the controller nor the CLI prints a pairing link.
   A bookmarked link with a token signs nobody in, and the dashboard removes the
-  token from the address without using it. `service open` and `service url`
-  print the address without a secret, also when an earlier version left a
-  pairing link in its access record.
+  token from the address without using it. `service open` opens a browser and
+  `service url` prints the address. For a supported mode, both use only the
+  origin from the access record, even when an earlier version left a pairing
+  link there. Both refuse a record with a missing or unsupported mode, such as
+  an old `legacy` record.
 - **The `mcp-token` file.** It is never read or deleted for you. Once you no
   longer need the previous version, delete `mcp-token` from your data directory
   yourself. Keep its content out of logs and issues.
 - **Token variables for local diagnostics.** `doctor` and `config mcp` need
-  no token and ignore `WORKTREE_CONTROL_TOKEN`. `config mcp` prints a
-  placeholder, never a credential.
+  no token and ignore `WORKTREE_CONTROL_TOKEN`. `config mcp` never prints a
+  credential. It prints no `Authorization` header in `open` mode and only a
+  placeholder in `token` or `better-auth` mode.
 
 ### Upgrade an installation from 0.2.0
 
