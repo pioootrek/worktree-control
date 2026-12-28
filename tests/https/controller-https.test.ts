@@ -8,8 +8,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 
-import { chromium } from "@playwright/test";
+import { chromium, expect as pwExpect } from "@playwright/test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import { translate } from "../../src/i18n/messages";
+import { mainNavigation } from "../ui/shell-actions";
 
 const execFileAsync = promisify(execFile);
 const repositoryRoot = resolve(import.meta.dirname, "../..");
@@ -355,17 +358,17 @@ describe("controller HTTPS through Caddy", () => {
     expect(reopened.text).toMatch(/^event: ready\n/);
     for (const stream of [...streams, reopened]) stream.close();
 
-    // The local CLI behind the public HTTPS origin: the `projects list` read through the controller's private socket,
-    // and doctor's project reads through the recorded local endpoint with the installation token.
+    // The local CLI behind the public HTTPS origin: `projects list` and doctor's project reads both go through the
+    // controller's private socket, without any token.
     const cli = await execFileAsync(process.execPath, [
       join(repositoryRoot, "dist/cli/index.js"), "projects", "list", "--data-dir", data, "--state-dir", state,
     ], { env: controlledEnvironment });
     expect(JSON.parse(cli.stdout)).toEqual({ items: [], nextCursor: null });
     const doctor = await execFileAsync(process.execPath, [
       join(repositoryRoot, "dist/cli/index.js"), "doctor", "--data-dir", data, "--state-dir", state,
-    ], { env: { ...controlledEnvironment, WORKTREE_CONTROL_TOKEN: token } });
+    ], { env: controlledEnvironment });
     expect(doctor.stdout).toContain("OK  Application state (controller); registered projects: 0");
-    // The legacy `project list` is removed without an alias, even with a token that reaches the controller.
+    // The legacy `project list` is removed without an alias, also with a token in the environment.
     const removed = await execFileAsync(process.execPath, [
       join(repositoryRoot, "dist/cli/index.js"), "project", "list", "--json", "--data-dir", data, "--state-dir", state,
     ], { env: { ...controlledEnvironment, WORKTREE_CONTROL_TOKEN: token } }).then(() => null, (error: { code?: number; stdout?: string; stderr?: string }) => error);
@@ -428,6 +431,7 @@ describe("controller HTTPS through Caddy", () => {
     const certificate = new X509Certificate(await readFile(replacementCertificate.certificate));
     const spki = certificate.publicKey.export({ type: "spki", format: "der" });
     const spkiHash = createHash("sha256").update(spki).digest("base64");
+    let browserConsole = "";
     const browser = await chromium.launch({
       args: [
         `--ignore-certificate-errors-spki-list=${spkiHash}`,
@@ -436,11 +440,44 @@ describe("controller HTTPS through Caddy", () => {
     });
     try {
       const page = await browser.newPage();
+      const requests: Array<{ url: string; headers: string; body: string }> = [];
+      page.on("request", (request) => {
+        requests.push({ url: request.url(), headers: JSON.stringify(request.headers()), body: request.postData() ?? "" });
+      });
+      page.on("console", (message) => { browserConsole += `${message.text()}\n`; });
+      page.on("pageerror", (error) => { browserConsole += `${error.message}\n`; });
+      const dashboard = page.getByRole("heading", { name: translate("en", "empty.title"), exact: true });
+      const field = page.getByLabel(translate("en", "access.token"), { exact: true });
+
+      // A sign-in link of an earlier version, with a token the controller accepts, signs nobody in.
       await page.goto(`${publicOrigin}/#token=${encodeURIComponent(token)}`);
-      await page.getByRole("heading", { name: /Add your first project|Dodaj pierwszy projekt/ }).waitFor({ state: "visible" });
+      await page.getByRole("heading", { name: translate("en", "access.title"), exact: true }).waitFor({ state: "visible" });
+      await pwExpect(page.locator("[data-retired-link]")).toHaveText(translate("en", "access.retiredLink"));
+      await pwExpect(field).toHaveValue("");
+      await pwExpect(page).toHaveURL(`${publicOrigin}/`);
+      await pwExpect(dashboard).toHaveCount(0);
+      await pwExpect(mainNavigation(page)).toHaveCount(0);
+      expect(await page.content()).not.toContain(token);
+      expect(await page.evaluate(() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }, document.cookie]))).not.toContain(token);
+      // The page asked the controller what it needs, and no request carried the token of the link.
+      expect(requests.map(({ url }) => new URL(url).pathname)).toContain("/api/operations/session.describe");
+      expect(requests.filter((request) => Object.values(request).some((part) => part.includes(token)))).toEqual([]);
+
+      // Typing the token is not enough; submitting it signs in through the proxy.
+      await field.fill(token);
+      await pwExpect(dashboard).toHaveCount(0);
+      expect(requests.filter((request) => request.headers.includes(token))).toEqual([]);
+      await page.getByRole("button", { name: translate("en", "access.submit"), exact: true }).click();
+      await dashboard.waitFor({ state: "visible" });
+      await pwExpect(mainNavigation(page)).toBeVisible();
+      await pwExpect(field).toHaveCount(0);
       const browserUrl = new URL(page.url());
       expect(browserUrl.origin).toBe(publicOrigin);
       expect(browserUrl.hash).toBe("");
+      expect(browserUrl.href).not.toContain(token);
+      // The token travels in the authorization header alone, never in an address or a body.
+      expect(requests.some((request) => request.headers.includes(`Bearer ${token}`))).toBe(true);
+      expect(requests.filter(({ url, body }) => url.includes(token) || body.includes(token))).toEqual([]);
     } finally {
       await browser.close();
     }
@@ -449,5 +486,6 @@ describe("controller HTTPS through Caddy", () => {
     const diagnostics = `${controller.output()}\n${caddy!.output()}\n${await readFile(accessLog, "utf8")}`;
     expect(diagnostics).toContain(syntheticMarker);
     expect(diagnostics).not.toContain(token);
+    expect(browserConsole).not.toContain(token);
   });
 });

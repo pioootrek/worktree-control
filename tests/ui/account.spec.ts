@@ -248,6 +248,8 @@ test("a failed mode probe shows a retriable error instead of a sign-in form", as
 for (const [name, answer] of [
   ["a dropped connection", "network"],
   ["a 503", { status: 503, json: { code: "service_unavailable" } }],
+  ["a 503 without a usable body", { status: 503, json: {} }],
+  ["a 500 with the code of an unavailable mode", { status: 500, json: { code: "auth_mode_unavailable" } }],
   ["a 200 without a usable body", { json: {} }],
   ["a 200 with an unknown mode", { json: { mode: "kerberos", loginAvailable: false } }],
   ["a 200 claiming a token mode with a login surface", { json: { mode: "token", loginAvailable: true } }],
@@ -294,6 +296,49 @@ for (const locale of ["pl", "en"] as const) {
     await page.getByRole("button", { name: t("account.retry"), exact: true }).click();
     await expect(page.getByRole("heading", { name: t("access.title"), exact: true })).toBeVisible();
     await expect(page.getByText(t("access.retiredLink"), { exact: true })).toBeVisible();
+    expect(fixture.errors).toEqual([]);
+  });
+}
+
+for (const locale of ["pl", "en"] as const) {
+  test(`a controller that refuses to name its mode is told apart from one that cannot answer, and opens once it names one (${locale})`, async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.addInitScript(([key, value]) => localStorage.setItem(key!, value!), [storageKey("locale"), locale]);
+    const t = (key: TranslationKey) => translate(locale, key);
+    const secret = "ui-fixture-token";
+    const detail = "ui-fixture-refusal-detail";
+    const answer: { status: number; json: unknown } = { status: 503, json: { code: "auth_mode_unavailable", error: detail } };
+    const fixture = await mountAccount(page, { authStatusAnswer: answer, search: `#token=${secret}` });
+    const probes = () => fixture.requests.filter(request => request.path === "/api/auth/status").length;
+    const failure = page.getByRole("alert").filter({ hasText: t("account.modeUnrecognized") });
+    await expect(failure).toContainText(t("account.modeUnrecognizedHelp"));
+    await expect(page.getByText(t("account.modeProbeFailed"), { exact: true })).toHaveCount(0);
+    // No surface of any mode opens in its place.
+    await expect(page.locator("form")).toHaveCount(0);
+    await expect(mainNavigation(page, locale)).toHaveCount(0);
+    expect(await accessibilityFaults(page.locator("main"))).toEqual([]);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    // Neither the secret of the link nor the text of the refusal is shown, and the page asked for the mode alone.
+    expect((await secretPlacement(page, secret)).holders).toEqual([]);
+    const content = await page.content();
+    expect([secret, detail].filter(text => content.includes(text))).toEqual([]);
+    expect(JSON.stringify(fixture.requests)).not.toContain(secret);
+    expect([...new Set(fixture.requests.map(request => request.path))]).toEqual(["/api/auth/status"]);
+
+    // The retry asks again, and the same refusal says the same.
+    const asked = probes();
+    await failure.getByRole("button", { name: t("account.retry"), exact: true }).click();
+    await expect.poll(probes).toBeGreaterThan(asked);
+    await expect(failure).toBeVisible();
+    // Another 503 is a fault of the controller, not of its mode. The page finds it by itself.
+    answer.json = { code: "service_unavailable" };
+    await expect(page.getByText(t("account.modeProbeFailed"), { exact: true })).toBeVisible({ timeout: 15_000 });
+    await expect(failure).toHaveCount(0);
+    await expect(page.locator("form")).toHaveCount(0);
+    answer.status = 200;
+    answer.json = { mode: "token", loginAvailable: false };
+    await page.getByRole("button", { name: t("account.retry"), exact: true }).click();
+    await expect(page.getByRole("heading", { name: t("access.title"), exact: true })).toBeVisible();
     expect(fixture.errors).toEqual([]);
   });
 }

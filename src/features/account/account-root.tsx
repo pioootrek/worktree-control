@@ -10,7 +10,7 @@ import { removeAccountSelection } from "@/features/dashboard/project-selection";
 import { forgetAddressedProject } from "@/features/shell/use-view-address";
 import { AlertTriangle, LoaderCircle } from "lucide-react";
 import { START_RETRY_MS } from "@/lib/retry";
-import { authStatus } from "./account-client";
+import { AccountApiError, authStatus } from "./account-client";
 import { AccountWorkspace } from "./account-workspace";
 import { LoginForm } from "./login-form";
 import { useRetiredLink } from "./retired-link";
@@ -23,8 +23,8 @@ import { useAccountSession } from "./use-account-session";
  * decides which surface the controller offers: closed account mode renders
  * the account flow, open/token modes render the dashboard of the installation.
  * Only a definitive, well-formed 200 answer selects a surface. Account mode
- * with an unavailable provider, the retired pairing mode, an answer in no known
- * form and a controller that does not answer each render a retriable state that
+ * with an unavailable provider, the retired pairing mode, a mode that is not
+ * known and a controller that does not answer each render a retriable state that
  * says which it is, instead of a misleading token form; that state asks again by
  * itself every few seconds, so the page opens once the controller can answer.
  */
@@ -37,6 +37,14 @@ const PROBE_FAILURES = {
   unrecognized: { title: "account.modeUnrecognized", help: "account.modeUnrecognizedHelp" },
   error: { title: "account.modeProbeFailed", help: "account.modeProbeFailedHelp" },
 } as const satisfies Record<Exclude<ProbeOutcome, "installation" | "account">, { title: TranslationKey; help: TranslationKey }>;
+
+/**
+ * A controller that runs in no mode it supports says so with this one refusal. Every other failure, another 503
+ * included, says nothing about the mode.
+ */
+function outcomeOfFailure(cause: unknown): ProbeOutcome {
+  return cause instanceof AccountApiError && cause.status === 503 && cause.code === "auth_mode_unavailable" ? "unrecognized" : "error";
+}
 
 export function AccountRoot() {
   const { t } = useI18n();
@@ -54,7 +62,7 @@ export function AccountRoot() {
     };
     authStatus(abort.signal)
       .then(status => { if (!abort.signal.aborted) settle(signInModeOf(status)); })
-      .catch(() => { if (!abort.signal.aborted) settle("error"); });
+      .catch((cause: unknown) => { if (!abort.signal.aborted) settle(outcomeOfFailure(cause)); });
     return () => { abort.abort(); window.clearTimeout(timer); };
   }, [attempt]);
 
