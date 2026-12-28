@@ -1,11 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import {
-  ProjectReadError, claimOperation, isClaimOperationId, isRuntimeMutationId, runtimeMetrics, runtimeOperation, type ProjectReadCredential,
-} from "./project-reads-client";
+import { type OperationCredential, OperationError } from "@/features/operations/operation-client";
+import { claimOperation, isClaimOperationId, isRuntimeMutationId, runtimeMetrics, runtimeOperation } from "./project-reads-client";
 
 const INSTALLATION_TOKEN = `wsi_${"0123abcd-".repeat(4)}_${"a".repeat(64)}`;
-const installation: ProjectReadCredential = { kind: "installation", token: INSTALLATION_TOKEN };
+const installation: OperationCredential = { kind: "installation", token: INSTALLATION_TOKEN };
 const CLAIM = "0a1b2c3d-0000-4000-8000-000000000001";
 const OTHER_CLAIM = "0a1b2c3d-0000-4000-8000-000000000002";
 const EXPIRES = "2026-12-22T10:00:00.000Z";
@@ -27,8 +26,8 @@ const sent = (fetch: ReturnType<typeof stub>, index = 0) => {
 };
 const failureOf = async (promise: Promise<unknown>) => {
   const error = await promise.then(() => null, (cause: unknown) => cause);
-  expect(error).toBeInstanceOf(ProjectReadError);
-  return error as ProjectReadError;
+  expect(error).toBeInstanceOf(OperationError);
+  return error as OperationError;
 };
 afterEach(() => vi.unstubAllGlobals());
 

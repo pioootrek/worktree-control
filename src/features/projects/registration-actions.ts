@@ -1,6 +1,7 @@
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import type { TranslationKey } from "@/i18n/messages";
-import { claimOperation, runtimeOperation, type ProjectReadCredential } from "@/features/projects/project-reads-client";
+import type { OperationCredential } from "@/features/operations/operation-client";
+import { claimOperation, runtimeOperation } from "@/features/projects/project-reads-client";
 import type { ClaimHeldResult, ClaimReleasedResult } from "@/shared/contracts/claims";
 import type { RuntimeMutationId } from "@/shared/contracts/runtime-operations";
 import {
@@ -21,7 +22,7 @@ export type ReserveAction = "acquire" | "renew" | "release" | "force-release";
 export type RuntimeAction = "start" | "stop" | "restart" | "switch" | "force-stop";
 
 /** What an action needs to be sent: the session's credential and the tab's coordination handle. */
-export interface ActionSession { credential: ProjectReadCredential; tab: TabCoordination }
+export interface ActionSession { credential: OperationCredential; tab: TabCoordination }
 
 /** Why an action was not sent: the registry view does not hold what the action needs. Nothing was requested. */
 export type Unavailable = "claim_exists" | "claim_unknown" | "claim_not_own" | "claim_not_other" | "worktree_required" | "archived"

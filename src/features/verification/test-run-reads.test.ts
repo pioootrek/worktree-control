@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
-import { ProjectReadError, type ClaimedRegistrationStatus } from "@/features/projects/project-reads-client";
+import { OperationError } from "@/features/operations/operation-client";
+import { type ClaimedRegistrationStatus } from "@/features/projects/project-reads-client";
 import type { RegistrationView } from "@/features/projects/registry-claims";
 import { ownReservation } from "./own-reservation";
 import { NO_TEST_ACTIVITY, TEST_WINDOW_MARGIN_MS, UNKNOWN_TEST_QUEUE, testsActiveIn, testWindowEnd } from "./test-activity";
@@ -104,14 +105,14 @@ describe("readTestActivity", () => {
 
   it("keeps a failure with its registration alone and rejects the refresh for a fatal one", async () => {
     mocked.answer = async (_operation, input) => {
-      if (input.registrationId === "denied") throw new ProjectReadError(403, "permission_denied");
+      if (input.registrationId === "denied") throw new OperationError(403, "permission_denied");
       return page([]);
     };
     const read = await readTestActivity(["denied", "ok"], options());
     expect(read.get("denied")).toEqual({ ok: false, failure: "access" });
     expect(read.get("ok")).toMatchObject({ ok: true });
 
-    const refused = new ProjectReadError(401, "invalid_credential");
+    const refused = new OperationError(401, "invalid_credential");
     mocked.answer = async () => { throw refused; };
     await expect(readTestActivity(["a"], options({ fatal: cause => cause === refused }))).rejects.toBe(refused);
   });

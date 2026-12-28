@@ -16,13 +16,17 @@ export interface SessionAccess {
   /** Whether at least one project grants them all. */
   any(...permissions: ProjectPermission[]): Hint;
   configuration(registrationId: string): ConfigurationAccess;
+  /** The session is described as holding less than everything, so it may use what it does not see listed. */
+  readonly limited: boolean;
+  /** See `actingAccount`. */
+  readonly accountId: string | null;
 }
 
 export type InstallationPermission = SessionDescription["installationPermissions"][number];
 export type ProjectPermission = SessionDescription["projects"][number]["permissions"][number];
 
-const UNKNOWN: SessionAccess = {
-  installation: () => "unknown", project: () => "unknown", onProject: () => "unknown", any: () => "unknown", configuration: () => UNKNOWN_ACCESS,
+const UNKNOWN: Omit<SessionAccess, "accountId"> = {
+  installation: () => "unknown", project: () => "unknown", onProject: () => "unknown", any: () => "unknown", configuration: () => UNKNOWN_ACCESS, limited: false,
 };
 
 /**
@@ -36,9 +40,21 @@ export function holderRights(description: SessionDescription | null): string {
   return description.projects.filter(({ permissions }) => permissions.includes("claims:manage")).map(({ projectId }) => projectId).sort().join(" ");
 }
 
-/** `parents`: each listed registration's project, null for one of no project. */
-export function sessionAccess(description: SessionDescription | null, parents: ReadonlyMap<string, ProjectId | null>): SessionAccess {
-  if (description === null) return UNKNOWN;
+/**
+ * The account the session acts for, or null when it is the installation itself: in token and open mode nobody has an
+ * account, and every account and role operation answers `accounts_not_enabled`, although full authority holds the
+ * permissions for them. So it says whether what concerns accounts exists for the session at all. `signedIn` is the
+ * account the sign-in proved, which stands until the first description.
+ */
+export function actingAccount(description: SessionDescription | null, signedIn: string | null): string | null {
+  if (description === null) return signedIn;
+  return description.mode === "better-auth" ? description.actor.accountId : null;
+}
+
+/** `parents`: each listed registration's project, null for one of no project. `signedIn`: see `actingAccount`. */
+export function sessionAccess(description: SessionDescription | null, parents: ReadonlyMap<string, ProjectId | null>, signedIn: string | null = null): SessionAccess {
+  const accountId = actingAccount(description, signedIn);
+  if (description === null) return { ...UNKNOWN, accountId };
   const { fullAuthority, projectsTruncated } = description;
   const granted = new Map(description.projects.map(({ projectId, permissions }) => [projectId as string, new Set<ProjectPermission>(permissions)]));
   const hint = (allowed: boolean): Hint => (allowed ? "allowed" : "denied");
@@ -49,6 +65,8 @@ export function sessionAccess(description: SessionDescription | null, parents: R
     return hint(wanted.every(permission => permissions.has(permission)));
   };
   return {
+    limited: !fullAuthority,
+    accountId,
     installation: permission => hint(fullAuthority || description.installationPermissions.includes(permission)),
     project(registrationId, permission) {
       if (fullAuthority) return "allowed";

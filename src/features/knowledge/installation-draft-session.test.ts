@@ -83,14 +83,14 @@ describe("installation draft session", () => {
     expect(storage.getItem(scopedKey)).not.toBeNull();
     expect(openKnowledgeDraftStore("installation", taskDraft).read()).toEqual({ body: "token draft", idempotencyKey: "k1" });
     expect(openKnowledgeDraftStore("open", taskDraft).read()).toBeNull();
-    expect(openKnowledgeDraftStore("account", taskDraft).read()).toBeNull();
+    expect(openKnowledgeDraftStore("session", taskDraft).read()).toBeNull();
     endInstallationDraftSession();
     expect(storage.getItem(scopedKey)).toBeNull();
     expect(entries()).toEqual([]);
   });
 
   it("keeps account drafts under the account principal and adds no installation storage", () => {
-    const store = openKnowledgeDraftStore("account", accountTaskDraft);
+    const store = openKnowledgeDraftStore("session", accountTaskDraft);
     store.write({ body: "account draft", idempotencyKey: "a1" });
     expect(JSON.parse(storage.getItem(ACCOUNT_KEY)!)).toEqual({ body: "account draft", idempotencyKey: "a1" });
     expect(storage.getItem(SCOPE_KEY)).toBeNull();
@@ -98,7 +98,7 @@ describe("installation draft session", () => {
     expect(openKnowledgeDraftStore("installation", accountTaskDraft).read()).toBeNull();
     endInstallationDraftSession();
     expect(store.live()).toBe(true);
-    expect(openKnowledgeDraftStore("account", accountTaskDraft).read()).toEqual({ body: "account draft", idempotencyKey: "a1" });
+    expect(openKnowledgeDraftStore("session", accountTaskDraft).read()).toEqual({ body: "account draft", idempotencyKey: "a1" });
   });
 
   it("recovers a draft after a reload of the same session, with its retry key", async () => {
@@ -125,16 +125,16 @@ describe("installation draft session", () => {
     expect(store.read()).toBeNull();
   });
 
-  for (const access of ["installation", "open", "account"] as const) {
-    it(`keeps a newer draft of a reopened editor when the closed editor's late save answers (${access})`, () => {
-      const identity = access === "account" ? accountTaskDraft : taskDraft;
+  for (const kind of ["installation", "open", "session"] as const) {
+    it(`keeps a newer draft of a reopened editor when the closed editor's late save answers (${kind})`, () => {
+      const identity = kind === "session" ? accountTaskDraft : taskDraft;
       const saved = { title: "Held", body: "held body", idempotencyKey: "k1", error: null };
       const newer = { ...saved, body: "newer body" };
       // The editor stores its draft and sends the save; the person closes it while the answer is held.
-      const closed = openKnowledgeDraftStore(access, identity);
+      const closed = openKnowledgeDraftStore(kind, identity);
       closed.write(saved);
       // The same editor opens again, restores the draft and changes it under the same retry key.
-      const reopened = openKnowledgeDraftStore(access, identity);
+      const reopened = openKnowledgeDraftStore(kind, identity);
       expect(reopened.read()).toEqual(saved);
       reopened.write(newer);
       // The late answer may discard only the draft its save stored.
@@ -156,41 +156,41 @@ describe("installation draft session", () => {
     });
   }
 
-  for (const access of ["installation", "open", "account"] as const) {
-    it(`removes the superseded draft a full quota left behind once its save is confirmed (${access})`, () => {
+  for (const kind of ["installation", "open", "session"] as const) {
+    it(`removes the superseded draft a full quota left behind once its save is confirmed (${kind})`, () => {
       const quota = new QuotaStorage();
       vi.stubGlobal("sessionStorage", quota);
-      const identity = access === "account" ? accountTaskDraft : taskDraft;
+      const identity = kind === "session" ? accountTaskDraft : taskDraft;
       const stale = { title: "A", body: "a", idempotencyKey: "k1", error: null };
       const sent = { ...stale, body: "ab" };
       // The editor stores A; the quota then refuses AB, which the save sends under the same key.
-      const editor = openKnowledgeDraftStore(access, identity);
+      const editor = openKnowledgeDraftStore(kind, identity);
       editor.write(stale);
       quota.full = true;
       editor.write(sent);
       // Failure or an unknown outcome: the entry keeps A with its key for recovery.
-      expect(openKnowledgeDraftStore(access, identity).read()).toEqual(stale);
+      expect(openKnowledgeDraftStore(kind, identity).read()).toEqual(stale);
       // Another value than the one storage refused removes nothing.
       editor.discardSaved({ ...stale, body: "other" });
-      expect(openKnowledgeDraftStore(access, identity).read()).toEqual(stale);
+      expect(openKnowledgeDraftStore(kind, identity).read()).toEqual(stale);
       // The confirmed AB supersedes A: reopening starts from the record, not from A under the used key.
       editor.discardSaved(sent);
-      expect(openKnowledgeDraftStore(access, identity).read()).toBeNull();
+      expect(openKnowledgeDraftStore(kind, identity).read()).toBeNull();
     });
 
-    it(`keeps a reopened editor's draft when a closed editor's save of a refused value answers late (${access})`, () => {
+    it(`keeps a reopened editor's draft when a closed editor's save of a refused value answers late (${kind})`, () => {
       const quota = new QuotaStorage();
       vi.stubGlobal("sessionStorage", quota);
-      const identity = access === "account" ? accountTaskDraft : taskDraft;
+      const identity = kind === "session" ? accountTaskDraft : taskDraft;
       const stale = { title: "A", body: "a", idempotencyKey: "k1", error: null };
       const sent = { ...stale, body: "ab" };
-      const closed = openKnowledgeDraftStore(access, identity);
+      const closed = openKnowledgeDraftStore(kind, identity);
       closed.write(stale);
       quota.full = true;
       closed.write(sent);
       quota.full = false;
       // The same editor opens again and stores a draft under the same key, here byte for byte A.
-      const reopened = openKnowledgeDraftStore(access, identity);
+      const reopened = openKnowledgeDraftStore(kind, identity);
       expect(reopened.read()).toEqual(stale);
       reopened.write(stale);
       closed.discardSaved(sent);
@@ -201,11 +201,11 @@ describe("installation draft session", () => {
       expect(reopened.read()).toEqual(newer);
     });
 
-    it(`forgets a refused value once a later write is stored (${access})`, () => {
+    it(`forgets a refused value once a later write is stored (${kind})`, () => {
       const quota = new QuotaStorage();
       vi.stubGlobal("sessionStorage", quota);
-      const identity = access === "account" ? accountTaskDraft : taskDraft;
-      const editor = openKnowledgeDraftStore(access, identity);
+      const identity = kind === "session" ? accountTaskDraft : taskDraft;
+      const editor = openKnowledgeDraftStore(kind, identity);
       editor.write({ body: "a", idempotencyKey: "k1" });
       quota.full = true;
       editor.write({ body: "ab", idempotencyKey: "k1" });
@@ -236,40 +236,40 @@ describe("installation draft session", () => {
     expect(store.read()).toBeNull();
   });
 
-  for (const access of ["installation", "open", "account"] as const) {
-    it(`removes the draft a reloaded editor restored once its save of a refused value is confirmed (${access})`, async () => {
+  for (const kind of ["installation", "open", "session"] as const) {
+    it(`removes the draft a reloaded editor restored once its save of a refused value is confirmed (${kind})`, async () => {
       const quota = new QuotaStorage();
       vi.stubGlobal("sessionStorage", quota);
-      const identity = access === "account" ? accountTaskDraft : taskDraft;
+      const identity = kind === "session" ? accountTaskDraft : taskDraft;
       const stale = { title: "A", body: "a", idempotencyKey: "k1", error: null };
       const sent = { ...stale, body: "ab" };
-      openKnowledgeDraftStore(access, identity).write(stale);
+      openKnowledgeDraftStore(kind, identity).write(stale);
       quota.full = true;
       // The page reloads while the quota refuses every write: the new editor reads A but never stores it.
       vi.resetModules();
       const reloaded = await import("./installation-draft-session");
-      const editor = reloaded.openKnowledgeDraftStore(access, identity);
+      const editor = reloaded.openKnowledgeDraftStore(kind, identity);
       expect(editor.read()).toEqual(stale);
       editor.write(sent);
       // Failure or an unknown outcome keeps A; another store's read leaves the editor's right in place.
-      expect(reloaded.openKnowledgeDraftStore(access, identity).read()).toEqual(stale);
+      expect(reloaded.openKnowledgeDraftStore(kind, identity).read()).toEqual(stale);
       editor.discardSaved({ ...stale, body: "other" });
       expect(editor.read()).toEqual(stale);
       // The confirmed AB under the same key supersedes the restored A.
       editor.discardSaved(sent);
-      expect(reloaded.openKnowledgeDraftStore(access, identity).read()).toBeNull();
+      expect(reloaded.openKnowledgeDraftStore(kind, identity).read()).toBeNull();
     });
 
-    it(`removes the draft a reopened editor restored once its save of a refused value is confirmed (${access})`, () => {
+    it(`removes the draft a reopened editor restored once its save of a refused value is confirmed (${kind})`, () => {
       const quota = new QuotaStorage();
       vi.stubGlobal("sessionStorage", quota);
-      const identity = access === "account" ? accountTaskDraft : taskDraft;
+      const identity = kind === "session" ? accountTaskDraft : taskDraft;
       const stale = { title: "A", body: "a", idempotencyKey: "k1", error: null };
       const sent = { ...stale, body: "ab" };
-      const closed = openKnowledgeDraftStore(access, identity);
+      const closed = openKnowledgeDraftStore(kind, identity);
       closed.write(stale);
       quota.full = true;
-      const reopened = openKnowledgeDraftStore(access, identity);
+      const reopened = openKnowledgeDraftStore(kind, identity);
       expect(reopened.read()).toEqual(stale);
       reopened.write(sent);
       expect(closed.read()).toEqual(stale);
@@ -277,54 +277,54 @@ describe("installation draft session", () => {
       expect(closed.read()).toBeNull();
     });
 
-    it(`keeps a restored draft that the refused value does not supersede (${access})`, async () => {
+    it(`keeps a restored draft that the refused value does not supersede (${kind})`, async () => {
       const quota = new QuotaStorage();
       vi.stubGlobal("sessionStorage", quota);
-      const identity = access === "account" ? accountTaskDraft : taskDraft;
+      const identity = kind === "session" ? accountTaskDraft : taskDraft;
       const stale = { title: "A", body: "a", idempotencyKey: "k1", error: null };
-      openKnowledgeDraftStore(access, identity).write(stale);
+      openKnowledgeDraftStore(kind, identity).write(stale);
       quota.full = true;
       vi.resetModules();
       const reloaded = await import("./installation-draft-session");
       // An editor whose refused value carries another retry key saved another request.
-      const k2 = reloaded.openKnowledgeDraftStore(access, identity);
+      const k2 = reloaded.openKnowledgeDraftStore(kind, identity);
       expect(k2.read()).toEqual(stale);
       const changedKey = { ...stale, body: "ab", idempotencyKey: "k2" };
       k2.write(changedKey);
       k2.discardSaved(changedKey);
       expect(k2.read()).toEqual(stale);
       // An editor that never read or stored the entry knows nothing of it.
-      const blind = reloaded.openKnowledgeDraftStore(access, identity);
+      const blind = reloaded.openKnowledgeDraftStore(kind, identity);
       const sent = { ...stale, body: "ab" };
       blind.write(sent);
       blind.discardSaved(sent);
       expect(blind.read()).toEqual(stale);
     });
 
-    it(`keeps a restored draft when another store wrote the key after the read (${access})`, () => {
+    it(`keeps a restored draft when another store wrote the key after the read (${kind})`, () => {
       const quota = new QuotaStorage();
       vi.stubGlobal("sessionStorage", quota);
-      const identity = access === "account" ? accountTaskDraft : taskDraft;
+      const identity = kind === "session" ? accountTaskDraft : taskDraft;
       const stale = { title: "A", body: "a", idempotencyKey: "k1", error: null };
       const sent = { ...stale, body: "ab" };
-      openKnowledgeDraftStore(access, identity).write(stale);
-      const editor = openKnowledgeDraftStore(access, identity);
+      openKnowledgeDraftStore(kind, identity).write(stale);
+      const editor = openKnowledgeDraftStore(kind, identity);
       expect(editor.read()).toEqual(stale);
       // Another editor stores A again, byte for byte, under the same key.
-      openKnowledgeDraftStore(access, identity).write(stale);
+      openKnowledgeDraftStore(kind, identity).write(stale);
       quota.full = true;
       editor.write(sent);
       editor.discardSaved(sent);
       expect(editor.read()).toEqual(stale);
     });
 
-    it(`keeps a superseded draft without a nonempty retry key (${access})`, () => {
+    it(`keeps a superseded draft without a nonempty retry key (${kind})`, () => {
       const quota = new QuotaStorage();
       vi.stubGlobal("sessionStorage", quota);
-      const identity = access === "account" ? accountTaskDraft : taskDraft;
+      const identity = kind === "session" ? accountTaskDraft : taskDraft;
       for (const stale of [{ body: "a", idempotencyKey: "" }, { body: "a" }]) {
         quota.full = false;
-        const editor = openKnowledgeDraftStore(access, identity);
+        const editor = openKnowledgeDraftStore(kind, identity);
         editor.write(stale);
         quota.full = true;
         const sent = { ...stale, body: "ab" };
@@ -409,7 +409,7 @@ describe("installation draft session", () => {
     expect(() => store.discard()).not.toThrow();
     expect(() => store.discardSaved({ body: "in memory", idempotencyKey: "k1" })).not.toThrow();
     expect(store.live()).toBe(true);
-    const account = openKnowledgeDraftStore("account", accountTaskDraft);
+    const account = openKnowledgeDraftStore("session", accountTaskDraft);
     expect(() => account.write({ body: "in memory" })).not.toThrow();
     expect(account.read()).toBeNull();
     expect(() => endInstallationDraftSession()).not.toThrow();
@@ -465,23 +465,23 @@ describe("knowledge draft identity", () => {
   });
 
   it("separates creation from a record named `new`, and accounts and tuples, on the account path", () => {
-    const create = openKnowledgeDraftStore("account", knowledgeDraftIdentity(memory("ada", "a:b")));
+    const create = openKnowledgeDraftStore("session", knowledgeDraftIdentity(memory("ada", "a:b")));
     create.write({ body: "new memory", key: "m1" });
-    expect(openKnowledgeDraftStore("account", knowledgeDraftIdentity(memory("ada", "a", "b:new"))).read()).toBeNull();
-    expect(openKnowledgeDraftStore("account", knowledgeDraftIdentity(memory("ada", "a:b", "new"))).read()).toBeNull();
-    expect(openKnowledgeDraftStore("account", knowledgeDraftIdentity(memory("bob", "a:b"))).read()).toBeNull();
-    openKnowledgeDraftStore("account", knowledgeDraftIdentity(record("a:b", "c", "task"))).write({ body: "task", idempotencyKey: "t1" });
-    expect(openKnowledgeDraftStore("account", knowledgeDraftIdentity(record("a", "b:c", "task"))).read()).toBeNull();
-    expect(openKnowledgeDraftStore("account", knowledgeDraftIdentity(memory("ada", "a:b"))).read()).toEqual({ body: "new memory", key: "m1" });
+    expect(openKnowledgeDraftStore("session", knowledgeDraftIdentity(memory("ada", "a", "b:new"))).read()).toBeNull();
+    expect(openKnowledgeDraftStore("session", knowledgeDraftIdentity(memory("ada", "a:b", "new"))).read()).toBeNull();
+    expect(openKnowledgeDraftStore("session", knowledgeDraftIdentity(memory("bob", "a:b"))).read()).toBeNull();
+    openKnowledgeDraftStore("session", knowledgeDraftIdentity(record("a:b", "c", "task"))).write({ body: "task", idempotencyKey: "t1" });
+    expect(openKnowledgeDraftStore("session", knowledgeDraftIdentity(record("a", "b:c", "task"))).read()).toBeNull();
+    expect(openKnowledgeDraftStore("session", knowledgeDraftIdentity(memory("ada", "a:b"))).read()).toEqual({ body: "new memory", key: "m1" });
     expect(Array.from(storage.values.keys()).sort()).toEqual([`${ACCOUNT_PREFIX}memory:ada:a%3Ab:@none`, `${ACCOUNT_PREFIX}record:a%3Ab:c:task:@none`]);
   });
 
   it("never reads the earlier account keys and leaves them in place", () => {
     storage.setItem(LEGACY_ACCOUNT_TASK_KEY, JSON.stringify({ body: "old task", idempotencyKey: "old" }));
     storage.setItem(LEGACY_ACCOUNT_MEMORY_KEY, JSON.stringify({ body: "old memory", key: "old" }));
-    const task = openKnowledgeDraftStore("account", accountTaskDraft);
-    const created = openKnowledgeDraftStore("account", knowledgeDraftIdentity(memory("account-1", "p")));
-    const literal = openKnowledgeDraftStore("account", knowledgeDraftIdentity(memory("account-1", "p", "new")));
+    const task = openKnowledgeDraftStore("session", accountTaskDraft);
+    const created = openKnowledgeDraftStore("session", knowledgeDraftIdentity(memory("account-1", "p")));
+    const literal = openKnowledgeDraftStore("session", knowledgeDraftIdentity(memory("account-1", "p", "new")));
     expect([task.read(), created.read(), literal.read()]).toEqual([null, null, null]);
     task.write({ body: "task", idempotencyKey: "t1" });
     created.write({ body: "created", key: "m1" });

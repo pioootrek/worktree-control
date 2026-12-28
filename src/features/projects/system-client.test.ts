@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { isKeyedSystemMutation, isSystemMutationId, ProjectReadError, systemOperation, type ProjectReadCredential } from "./project-reads-client";
+import { type OperationCredential, OperationError } from "@/features/operations/operation-client";
+import { isKeyedSystemMutation, isSystemMutationId, systemOperation } from "./project-reads-client";
 
 // The system operations (D3-8a) on `/api/operations/<id>`: keys, single sending and the checked answer.
 const INSTALLATION_TOKEN = `wsi_${"0123abcd-".repeat(4)}_${"a".repeat(64)}`;
-const installation: ProjectReadCredential = { kind: "installation", token: INSTALLATION_TOKEN };
+const installation: OperationCredential = { kind: "installation", token: INSTALLATION_TOKEN };
 const WORKTREE = "/fixture/web";
 
 const json = (status: number, body: unknown) =>
@@ -22,8 +23,8 @@ const sent = (fetch: ReturnType<typeof stub>) => {
 };
 const failureOf = async (promise: Promise<unknown>) => {
   const error = await promise.then(() => null, (cause: unknown) => cause);
-  expect(error).toBeInstanceOf(ProjectReadError);
-  return error as ProjectReadError;
+  expect(error).toBeInstanceOf(OperationError);
+  return error as OperationError;
 };
 afterEach(() => vi.unstubAllGlobals());
 

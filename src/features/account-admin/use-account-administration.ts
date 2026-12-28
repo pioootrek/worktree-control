@@ -1,9 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type OperationCredential, OperationError } from "@/features/operations/operation-client";
 import {
-  accountOperations, isAbort, isAccountNotFound, isAccountsDisabled, isForbidden, isOperationError, isUnauthenticated,
-  type AccountAdminCredential, type AccountDetail, type AccountId, type AccountOperationError, type AccountOperations, type AccountSummary,
+  accountOperations, isAbort, isAccountNotFound, isAccountsDisabled, isForbidden, isUnauthenticated,
+  type AccountDetail, type AccountId, type AccountOperations, type AccountSummary,
 } from "./account-admin-client";
 
 /**
@@ -21,20 +22,20 @@ export interface AccountListView {
   items: AccountSummary[] | null;
   nextCursor: string | null;
   /** The failure of the latest read of this page; with `items` the rows shown are stale. */
-  error: AccountOperationError | null;
+  error: OperationError | null;
   /** Zero-based page index in this result set. */
   page: number;
   stale: boolean;
 }
 
 /** Handles this credential's loss for one read only, in place of the surface's `onUnauthenticated`. */
-type LostHandler = (cause: AccountOperationError) => void;
+type LostHandler = (cause: OperationError) => void;
 
 export interface AccountDetailView {
   accountId: AccountId;
   phase: "loading" | "ready" | "failed" | "missing";
   account: AccountDetail | null;
-  error: AccountOperationError | null;
+  error: OperationError | null;
 }
 
 /**
@@ -47,17 +48,16 @@ export interface AccountDetailView {
  */
 export type AccountMutationResult<T> =
   | { outcome: "done"; value: T }
-  | { outcome: "refused"; error: AccountOperationError | null }
+  | { outcome: "refused"; error: OperationError | null }
   | { outcome: "discarded" }
-  | { outcome: "failed"; error: AccountOperationError | null }
-  | { outcome: "intercepted"; error: AccountOperationError | null };
+  | { outcome: "failed"; error: OperationError | null }
+  | { outcome: "intercepted"; error: OperationError | null };
 
-const unexpected = (cause: unknown): AccountOperationError | null => (isOperationError(cause) ? cause : null);
+const unexpected = (cause: unknown): OperationError | null => (cause instanceof OperationError ? cause : null);
 
 /**
  * Session-scoped state of one administration surface. Mount it under a key
- * of the credential's identity (the account session generation or the
- * installation token): a new identity remounts it, which aborts every
+ * of the session's identity: a new session remounts it, which aborts every
  * request and drops every row. A newer read of the same kind aborts the older
  * one, and an `epoch` discards any answer that arrives after a refusal, a
  * reset or unmount. A refusal from any request, including a late read that
@@ -67,9 +67,9 @@ const unexpected = (cause: unknown): AccountOperationError | null => (isOperatio
  * actions only.
  */
 export function useAccountAdministration({ credential, onUnauthenticated, onAuthorityReset }: {
-  credential: AccountAdminCredential;
+  credential: OperationCredential;
   /** The credential was refused as invalid. Called once per epoch; the surface decides what that means for its session. */
-  onUnauthenticated?: (cause: AccountOperationError) => void;
+  onUnauthenticated?: (cause: OperationError) => void;
   /**
    * Every earlier answer stopped proving authority: a refusal arrived or the
    * user restarted after one. Called synchronously before the next render, so
@@ -80,7 +80,7 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
 }) {
   const operations = useMemo<AccountOperations>(() => accountOperations(credential), [credential]);
   const [access, setAccess] = useState<AdminAccess>("pending");
-  const [refusal, setRefusal] = useState<AccountOperationError | null>(null);
+  const [refusal, setRefusal] = useState<OperationError | null>(null);
   const [list, setList] = useState<AccountListView>({ phase: "loading", items: null, nextCursor: null, error: null, page: 0, stale: false });
   const [detail, setDetail] = useState<AccountDetailView | null>(null);
   /** Cursors of the pages before the current one; `cursors[i]` opens page i. Page 0 has no cursor. */
@@ -134,12 +134,12 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
     allowedRef.current = false;
     authorityReset.current?.();
     setAccess(next);
-    setRefusal(cause as AccountOperationError);
+    setRefusal(cause as OperationError);
     setList({ phase: "failed", items: null, nextCursor: null, error: null, page: 0, stale: false });
     setDetail(null);
     if (next === "unauthenticated" && !lostReported.current) {
       lostReported.current = true;
-      (onLost ?? unauthenticated.current)?.(cause as AccountOperationError);
+      (onLost ?? unauthenticated.current)?.(cause as OperationError);
     }
     return true;
   }, [endEpoch]);

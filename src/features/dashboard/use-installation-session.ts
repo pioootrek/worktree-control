@@ -2,14 +2,15 @@
 
 import { beginTabCoordination, endTabCoordination } from "@/features/coordination/tab-coordination";
 import { endInstallationDraftSession } from "@/features/knowledge/installation-draft-session";
-import { describeSession, ProjectReadError, type SessionDescription } from "@/features/projects/project-reads-client";
+import { installationCredential, OperationError, type OperationCredential } from "@/features/operations/operation-client";
+import { describeSession, type SessionDescription } from "@/features/projects/project-reads-client";
 import { START_RETRY_MS } from "@/lib/retry";
 import { readStoredValue, removeStoredValue, writeStoredValue } from "@/lib/browser-storage";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { installationCredential, OPEN_ACCESS } from "./installation-session";
 import type { SessionEnd, WorkspaceSession } from "./workspace-session";
 
 const ACCESS_TOKEN_KEY = "token";
+const OPEN: OperationCredential = Object.freeze({ kind: "open" });
 /**
  * The separate Knowledge and export schedule credentials of earlier versions, with the retry record of the latter. Both
  * families now use the session's own credential, so the values are never read or sent; they are only removed, on
@@ -26,8 +27,6 @@ function discardObsoleteCredentials(): void {
 
 interface InstallationSessionState {
   session: WorkspaceSession | null;
-  /** The session's own token, or the open-mode marker; empty without a session. */
-  token: string;
   /**
    * Grows whenever a session starts, ends or is refused, even when the next one uses the same token. The dashboard keys
    * and guards the dialogs of one session with it.
@@ -45,7 +44,7 @@ interface InstallationSessionState {
  * of another kind than the installation bearer is refused here and never sent.
  */
 export function useInstallationSession() {
-  const [state, setState] = useState<InstallationSessionState>({ session: null, token: "", generation: 0, accessRequired: null });
+  const [state, setState] = useState<InstallationSessionState>({ session: null, generation: 0, accessRequired: null });
   const live = useRef<WorkspaceSession | null>(null);
   const generation = useRef(0);
   /**
@@ -76,47 +75,45 @@ export function useInstallationSession() {
     live.current = null;
     generation.current += 1;
     removeStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);
-    setState({ session: null, token: "", generation: generation.current, accessRequired });
+    setState({ session: null, generation: generation.current, accessRequired });
   }, []);
 
-  /** Starts a session for one token, or for the open-mode marker. */
-  const start = useCallback(function begin(token: string, persist: boolean, described: SessionDescription | null = null): void {
-    const credential = installationCredential(token);
+  /** Starts a session with an installation token, which a reload of the tab continues, or in open mode. */
+  const start = useCallback(function begin(credential: OperationCredential | null, described: SessionDescription | null = null): void {
     if (!credential) {
       ask("invalid");
       return;
     }
-    if (persist) writeStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY, token);
+    if (credential.kind === "installation") writeStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY, credential.token);
     generation.current += 1;
-    const kind = credential.kind === "open" ? "open" : "installation";
+    const open = credential.kind === "open";
     const session: WorkspaceSession = {
-      kind, key: `installation:${generation.current}`, credential, described,
-      coordination: () => beginTabCoordination(kind === "open" ? "open" : "token"),
+      key: `installation:${generation.current}`, credential, accountId: null, described,
+      coordination: () => beginTabCoordination(open ? "open" : "token"),
       end(reason: SessionEnd) {
         if (live.current !== session) return;
         // The Knowledge drafts are not offered to whoever signs in next.
         discardKept(reason === "signOut" ? { close: true } : undefined);
         // A rotated or mistyped token cannot recover by retrying; ask for the current one.
-        ask(reason === "signOut" || kind === "open" ? "missing" : "invalid");
+        ask(reason === "signOut" || open ? "missing" : "invalid");
         // The refused token is discarded, and the new session sends no credential.
-        if (reason === "openMode" && kind !== "open") begin(OPEN_ACCESS, false);
+        if (reason === "openMode" && !open) begin(OPEN);
       },
     };
     live.current = session;
-    setState({ session, token, generation: generation.current, accessRequired: null });
+    setState({ session, generation: generation.current, accessRequired: null });
   }, [ask, discardKept]);
 
   /**
-   * Signs in with a typed installation token. The open-mode marker is not a
-   * token. An explicit sign-in ends the previous installation session (its
-   * Knowledge drafts); restoring the stored
+   * Signs in with a typed installation token. An explicit sign-in ends the
+   * previous installation session (its Knowledge drafts); restoring the stored
    * token on reload does not.
    */
   const signIn = useCallback((value: string) => {
     const token = value.trim();
     if (!token) return;
     discardKept();
-    start(token === OPEN_ACCESS ? "" : token, true);
+    start(installationCredential(token));
   }, [discardKept, start]);
 
   const signOut = useCallback(() => live.current?.end("signOut"), []);
@@ -129,14 +126,14 @@ export function useInstallationSession() {
       const started = generation.current;
       // An obsolete probe decides nothing: an unmount replaced it, or a token was typed meanwhile.
       const obsolete = () => probe.signal.aborted || generation.current !== started;
-      void describeSession({ kind: "open" }, probe.signal).then((described) => {
+      void describeSession(OPEN, probe.signal).then((described) => {
         // The open-mode session of this tab continues.
-        if (!obsolete()) start(OPEN_ACCESS, false, described);
+        if (!obsolete()) start(OPEN, described);
       }).catch((cause: unknown) => {
         if (obsolete()) return;
         // A current 401: the installation asks for a credential, so the session this tab kept has ended.
         // Any other failure keeps drafts and stored credentials; the sign-in form does not offer them.
-        const refused = cause instanceof ProjectReadError && cause.status === 401;
+        const refused = cause instanceof OperationError && cause.status === 401;
         if (refused) discardKept();
         setState(current => ({ ...current, accessRequired: refused ? "missing" : "unavailable" }));
         if (!refused) timer = window.setTimeout(() => { if (!obsolete()) look(); }, START_RETRY_MS);
@@ -156,13 +153,12 @@ export function useInstallationSession() {
         removeStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);
       }
       if (accessToken) {
-        // A linked or stored value is external input like a typed one: the open-mode marker is not a token,
-        // so it is refused locally, never persisted and never sent.
-        const external = accessToken.trim();
-        const token = external === OPEN_ACCESS ? "" : external;
+        // A linked or stored value is external input like a typed one: anything but an installation token is refused
+        // locally, never persisted and never sent.
+        const credential = installationCredential(accessToken.trim());
         // A stored token restored on reload continues its session; a stored value the dashboard may not use ends it.
-        if (linkedToken === null && !installationCredential(token)) discardKept();
-        start(token, true);
+        if (linkedToken === null && !credential) discardKept();
+        start(credential);
         return;
       }
       look();

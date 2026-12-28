@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
-import { ProjectReadError } from "@/features/projects/project-reads-client";
+import { OperationError } from "@/features/operations/operation-client";
 import type { RefreshReadOptions } from "@/features/projects/read-outcome";
 import type { DiscoveredWorktree, RegistrationWorktrees } from "@/shared/contracts/operations";
 import { keepPermitted, MAX_SHOWN_WORKTREES, readDetails, readStorage, readWorktrees } from "./registration-reads";
@@ -24,20 +24,20 @@ vi.mock("@/features/projects/project-reads-client", async importOriginal => ({
 
 const options: RefreshReadOptions = {
   credential: { kind: "open" }, tab: {} as TabCoordination, signal: new AbortController().signal,
-  fatal: cause => cause instanceof ProjectReadError && cause.status === 401,
+  fatal: cause => cause instanceof OperationError && cause.status === 401,
 };
 const trees = (from: number, count: number) => Array.from({ length: count }, (_, index) => ({ path: `/w/${from + index}`, dirty: false }) as DiscoveredWorktree);
 const page = (answer: Page): RegistrationWorktrees => ({ registrationId: "web", discovery: "complete", worktrees: [], worktreesTruncated: false, ...answer }) as RegistrationWorktrees;
-const changed = new ProjectReadError(409, "resource_changed", "conflict");
+const changed = new OperationError(409, "resource_changed", "conflict");
 
 /** Answers page by page and returns the trees each page was asked to continue after. */
-function answerPages(...pages: Array<RegistrationWorktrees | ProjectReadError>) {
+function answerPages(...pages: Array<RegistrationWorktrees | OperationError>) {
   const asked: Array<string | undefined> = [];
   mocked.worktrees = (_id, after) => {
     asked.push(after);
     const next = pages.shift();
     if (next === undefined) throw new Error("No further page.");
-    if (next instanceof ProjectReadError) throw next;
+    if (next instanceof OperationError) throw next;
     return next;
   };
   return asked;
@@ -82,7 +82,7 @@ describe("readWorktrees", () => {
   });
 
   it("rejects for a refused credential", async () => {
-    const refused = new ProjectReadError(401, "invalid_credential", "unauthenticated");
+    const refused = new OperationError(401, "invalid_credential", "unauthenticated");
     answerPages(refused);
     await expect(readWorktrees("web", options)).rejects.toBe(refused);
   });
@@ -95,7 +95,7 @@ describe("readDetails", () => {
       peak = Math.max(peak, ++active);
       await new Promise(resolve => setTimeout(resolve, 0));
       active -= 1;
-      if (projectId === "k2") throw new ProjectReadError(403, "permission_denied", "forbidden");
+      if (projectId === "k2") throw new OperationError(403, "permission_denied", "forbidden");
       return { projectId };
     };
     const projects = Array.from({ length: 9 }, (_, index) => `k${index}`);

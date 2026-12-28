@@ -1,5 +1,6 @@
 "use client";
 
+import type { SessionLostNotice } from "@/features/account/session-lost-notice";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import type { ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import { configure, readConfigurations } from "@/features/configuration/configuration-reads";
@@ -7,9 +8,9 @@ import { subscribeEvents } from "@/features/events/event-stream";
 import { createChangeFeed, EVERYTHING_CHANGED } from "@/features/events/live-changes";
 import { everyProjectChanged, NO_KNOWLEDGE_CHANGE, projectsChanged } from "@/features/knowledge/knowledge-change";
 import type { McpDiagnosticsRead } from "@/features/mcp/session-summary";
+import { type OperationCredential, OperationError } from "@/features/operations/operation-client";
 import {
-  describeSession, listAllProjects, ProjectReadError, runtimeMetrics, systemOperation,
-  type ProjectId, type ProjectListItem, type ProjectReadCredential, type SessionDescription,
+  describeSession, listAllProjects, runtimeMetrics, systemOperation, type ProjectId, type ProjectListItem, type SessionDescription,
 } from "@/features/projects/project-reads-client";
 import { eachBounded, readOutcome, type RefreshReadOptions } from "@/features/projects/read-outcome";
 import { hasPlacement, livePhase, registrationSnapshot, withGodotWeb, withStorage, withWorktrees } from "@/features/projects/registration-snapshot";
@@ -37,8 +38,8 @@ import type { WorkspaceSession } from "./workspace-session";
 const NO_PARENTS: ReadonlyMap<string, ProjectId | null> = new Map();
 const NO_REGISTRATIONS: ReadonlySet<string> = new Set();
 const NO_PROJECTS: readonly ListedProject[] = Object.freeze([]);
-/** An account's rights and projects change without an event: they are read again on this timer, which scans nothing. */
-const ACCOUNT_REFRESH_MS = 60_000;
+/** Rights that roles give, and the projects they show, change without an event: they are read again on this timer, which scans nothing. */
+const RIGHTS_REFRESH_MS = 60_000;
 const NO_DIAGNOSTICS: McpDiagnosticsRead = Object.freeze({ body: null, receivedAt: 0, loading: false, error: null });
 /** What the dashboard shows, composed from its operations; never a literal value, a command or an output. */
 export interface DashboardData {
@@ -56,9 +57,9 @@ const NO_SCAN: { worktrees: ReadonlySet<string>; presets: ReadonlySet<string> } 
 
 const isAbort = (cause: unknown) => cause instanceof DOMException && cause.name === "AbortError";
 /** A registry answer that is not a transport failure: a refusal, or an answer the client could not trust. */
-const isRegistryRefusal = (cause: unknown): cause is ProjectReadError => cause instanceof ProjectReadError && cause.reason !== "transport_failed";
+const isRegistryRefusal = (cause: unknown): cause is OperationError => cause instanceof OperationError && cause.reason !== "transport_failed";
 /** The controller refused the credential itself (401), or it is not one this dashboard may send. */
-const refusesCredential = (cause: unknown) => cause instanceof ProjectReadError
+const refusesCredential = (cause: unknown) => cause instanceof OperationError
   && (cause.status === 401 || (cause.status === 0 && cause.reason === "invalid_credential"));
 
 /**
@@ -82,7 +83,7 @@ export type RefreshFailure = "refused" | "unavailable" | "untrusted" | "notLoade
 const HIDING_FAILURES: ReadonlySet<RefreshFailure> = new Set(["refused", "unavailable", "untrusted", "notLoaded"]);
 /** True when the failure left no project data on screen; false when the last successful read is still shown. */
 export const refreshFailureHidesProjects = (failure: RefreshFailure) => HIDING_FAILURES.has(failure);
-function registryFailure(cause: ProjectReadError): RefreshFailure {
+function registryFailure(cause: OperationError): RefreshFailure {
   if (cause.status >= 500 || cause.status === 429 || cause.retry === "retry") return "unavailable";
   return cause.category === null ? "untrusted" : "refused";
 }
@@ -90,20 +91,21 @@ function registryFailure(cause: ProjectReadError): RefreshFailure {
  * The controller cannot use its data for now and says that it will: nothing about the session or its projects was
  * refused, so what is shown stays, as it does when the controller does not answer.
  */
-const waitsForData = (cause: ProjectReadError) => cause.reason === "database_unavailable" && cause.retry === "retry";
+const waitsForData = (cause: OperationError) => cause.reason === "database_unavailable" && cause.retry === "retry";
 /** A failure that hides projects keeps its explanation until a listing succeeds; a weaker one does not replace it. */
 const keepHiding = (current: RefreshFailure | null, next: RefreshFailure | null) =>
   current !== null && HIDING_FAILURES.has(current) && (next === null || !HIDING_FAILURES.has(next) || next === "notLoaded") ? current : next;
 
 /**
  * What the Knowledge view and project management of one session receive: the session's own credential, the tab's
- * coordination handle that this session began (never a second one), its mode and the loss report bound to
- * that session.
+ * coordination handle that this session began (never a second one), the mode it was described in and the loss report
+ * bound to that session.
  */
 export interface KnowledgeBinding {
-  readonly credential: ProjectReadCredential;
+  readonly credential: OperationCredential;
   readonly coordination: TabCoordination;
-  readonly access: WorkspaceSession["kind"];
+  /** For wording and commands that differ by mode; never what the session may do. */
+  readonly mode: SessionDescription["mode"];
   readonly onSessionLost: () => void;
 }
 
@@ -114,7 +116,7 @@ function newestResources(current: RuntimeResourceMetrics, incoming: RuntimeResou
 }
 
 /**
- * The workspace of one session, whatever its kind (`WorkspaceSession`): the registry, what the open view shows of it,
+ * The workspace of one session, whoever signed in (`WorkspaceSession`): the registry, what the open view shows of it,
  * the tab's one event stream and the polls. `view` says what is on screen; nothing else is read (`refresh-plan.ts`),
  * and nothing is asked for that the session's own description denies (`session-access.ts`).
  */
@@ -271,7 +273,7 @@ export function useWorkspace(session: WorkspaceSession | null, view: Pick<Demand
     if (refusesCredential(cause)) {
       // Nothing of this session is asked for again, not even before the page shows the next one.
       resetRequests();
-      owner.end(cause instanceof ProjectReadError && cause.reason === "credential_in_open_mode" ? "openMode" : "refused");
+      owner.end(cause instanceof OperationError && cause.reason === "credential_in_open_mode" ? "openMode" : "refused");
       return;
     }
     // Without a trustworthy registry answer nothing is known about the projects: show none, and not as an empty installation.
@@ -608,14 +610,14 @@ export function useWorkspace(session: WorkspaceSession | null, view: Pick<Demand
   }, [readSizes, scan, settleFailure, settleOwed, update, updateRegistration]);
 
   /**
-   * A request of the session was refused with 401. An account's cookie is gone, so its session ends at once. After a
+   * The session is gone, as a request refused with 401 says. An account's cookie is gone, so its session ends at once. After a
    * rotation or mode change of the installation the next listing tells which sign-in it needs.
    */
-  const loseSession = useCallback((owner: WorkspaceSession) => {
+  const loseSession = useCallback((owner: WorkspaceSession, notice?: SessionLostNotice) => {
     if (live.current !== owner) return;
-    if (owner.kind !== "account") { reconcile(owner, { list: true }); return; }
+    if (owner.accountId === null) { reconcile(owner, { list: true }); return; }
     resetRequests();
-    owner.end("refused");
+    owner.end("refused", notice);
   }, [reconcile, resetRequests]);
 
   // One session starts and ends here. The layout effect leaves no moment in which an answer of the old session reaches
@@ -639,18 +641,19 @@ export function useWorkspace(session: WorkspaceSession | null, view: Pick<Demand
 
   // The focus, timer and stream callbacks belong to the session of the render that set them up:
   // one that fires after the session was replaced, before React removes it, does nothing.
+  const fullAuthority = describedAs?.fullAuthority === true;
   useEffect(() => {
     if (!session) return;
     const refocus = () => reconcile(session, ON_FOCUS);
     window.addEventListener("focus", refocus);
-    const timer = session.kind === "account"
-      ? window.setInterval(() => { if (!document.hidden) reconcile(session, { list: true }); }, ACCOUNT_REFRESH_MS)
+    const timer = !fullAuthority
+      ? window.setInterval(() => { if (!document.hidden) reconcile(session, { list: true }); }, RIGHTS_REFRESH_MS)
       : undefined;
     return () => {
       window.removeEventListener("focus", refocus);
       window.clearInterval(timer);
     };
-  }, [reconcile, session]);
+  }, [fullAuthority, reconcile, session]);
 
   /** What the tab's event stream reports, for the panels that read their own data. */
   const [changes] = useState(createChangeFeed);
@@ -725,10 +728,13 @@ export function useWorkspace(session: WorkspaceSession | null, view: Pick<Demand
   const refreshTests = useCallback(() => refresh({ runs: "all", queue: true }), [refresh]);
   const refreshSystem = useCallback((operation: SystemMutationId, registrationId: string | null) => refresh(planAfter(operation, registrationId)), [refresh]);
   // Stable for the session: a routine refresh, a stream event or a metrics poll changes no Knowledge prop.
-  const knowledge = useMemo<KnowledgeBinding | null>(() => session && coordination ? {
-    credential: session.credential, coordination, access: session.kind, onSessionLost: () => loseSession(session),
-  } : null, [coordination, loseSession, session]);
-  const access = useMemo(() => sessionAccess(describedAs, registryParents), [describedAs, registryParents]);
+  const mode = describedAs?.mode ?? null;
+  const knowledge = useMemo<KnowledgeBinding | null>(() => session && coordination && mode ? {
+    credential: session.credential, coordination, mode, onSessionLost: () => loseSession(session),
+  } : null, [coordination, loseSession, mode, session]);
+  /** A view of this session saw it end; the notice says on an account's sign-in screen why. */
+  const reportLoss = useCallback((notice?: SessionLostNotice) => { if (session) loseSession(session, notice); }, [loseSession, session]);
+  const access = useMemo(() => sessionAccess(describedAs, registryParents, session?.accountId ?? null), [describedAs, registryParents, session]);
   const mayDiagnose = access.installation("diagnostics:read") !== "denied";
   const mayMeasure = access.any("project:read") !== "denied";
   // A view that reads the shown lists by itself has an unread one on its way, and keeps one that may have changed until
@@ -765,25 +771,24 @@ export function useWorkspace(session: WorkspaceSession | null, view: Pick<Demand
     let metricsPolling = false;
     let diagnosticsPolling = false;
     const pollDiagnostics = async () => {
-      // An account never reads unbound, and its rights are known only with the handle.
-      if (session.kind === "account" && !coordination) return;
-      if (!sessionsActive || diagnosticsPolling || deniedDiagnostics.current === session || cancelled || document.hidden) return;
+      // What the session may read is known only with the handle, and an account never reads without it.
+      if (!coordination || !sessionsActive || diagnosticsPolling || deniedDiagnostics.current === session || cancelled || document.hidden) return;
       diagnosticsPolling = true;
       setMcpDiagnostics(current => ({ ...current, loading: true }));
       try {
         const body = await systemOperation(session.credential, "diagnostics.mcp", {}, {
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]), ...(coordination ? { tab: coordination } : {}),
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]), tab: coordination,
         });
         if (cancelled) return;
         setMcpDiagnostics({ body, receivedAt: Date.now(), loading: false, error: null });
         update(current => ({ ...current, mcp: body.server, listen: body.listen }));
       } catch (cause) {
         if (cancelled) return;
-        if (cause instanceof ProjectReadError && (cause.status === 401 || cause.status === 403)) {
+        if (cause instanceof OperationError && (cause.status === 401 || cause.status === 403)) {
           // The same session stays denied across tab and runtime changes.
           deniedDiagnostics.current = session;
           setMcpDiagnostics({ ...NO_DIAGNOSTICS, error: cause.status === 401 ? "unauthorized" : "forbidden" });
-          if (session.kind === "account" && cause.status === 401) loseSession(session);
+          if (cause.status === 401) loseSession(session);
         } else {
           setMcpDiagnostics(current => ({ ...current, loading: false, error: "failed" }));
         }
@@ -836,7 +841,7 @@ export function useWorkspace(session: WorkspaceSession | null, view: Pick<Demand
   return {
     data: shownData, access, changes, observedAt, knowledge, knowledgeChange, mcpDiagnostics, refreshMcpDiagnostics: () => refreshDiagnostics.current?.(),
     projectsListed, refreshProjects, refreshList, refreshRegistration, refreshConfiguration, refreshWorktrees, refreshTests, refreshSystem,
-    loading, projectsUnavailable, incompleteProjects, registryParents, registryProjects, registryViews, refreshFailure, error, notice, notify, dismissNotice: () => setNotice(null),
+    loading, loseSession: reportLoss, projectsUnavailable, incompleteProjects, registryParents, registryProjects, registryViews, refreshFailure, error, notice, notify, dismissNotice: () => setNotice(null),
     setError: reportError, runningCount,
   };
 }

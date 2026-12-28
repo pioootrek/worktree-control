@@ -3,7 +3,8 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
-import { configurationOperation, type ProjectReadCredential } from "@/features/projects/project-reads-client";
+import type { OperationCredential } from "@/features/operations/operation-client";
+import { configurationOperation } from "@/features/projects/project-reads-client";
 import { classifyMutationFailure, classifyReadFailure, IntentKeys, type ReadFailure } from "@/features/projects/project-management-model";
 import { readFailureText, writeFailureText, type ConfigurationAccess } from "@/features/configuration/configuration-model";
 import { useI18n } from "@/i18n/provider";
@@ -53,7 +54,7 @@ export interface ConfigurationSession {
 }
 
 export interface ConfigurationSessionOptions {
-  credential: ProjectReadCredential | null;
+  credential: OperationCredential | null;
   tab: TabCoordination | null;
   notify: (message: string) => void;
   /** Configuration changed (or may have): read it again. Never restarts anything. */
@@ -61,7 +62,7 @@ export interface ConfigurationSessionOptions {
   onSessionLost: () => void;
 }
 
-interface Scope { credential: ProjectReadCredential; tab: TabCoordination; keys: IntentKeys }
+interface Scope { credential: OperationCredential; tab: TabCoordination; keys: IntentKeys }
 
 export function useConfigurationSession({ credential, tab, notify, onChanged, onSessionLost }: ConfigurationSessionOptions): ConfigurationSession | null {
   const { t } = useI18n();

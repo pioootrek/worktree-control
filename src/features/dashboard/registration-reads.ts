@@ -1,7 +1,6 @@
 import type { ConfiguredSnapshot } from "@/features/configuration/configuration-model";
-import {
-  ProjectReadError, projectRegistrations, registrationWorktrees, systemOperation, type ProjectStatusResult,
-} from "@/features/projects/project-reads-client";
+import { OperationError } from "@/features/operations/operation-client";
+import { projectRegistrations, registrationWorktrees, systemOperation, type ProjectStatusResult } from "@/features/projects/project-reads-client";
 import { eachBounded, readOutcome, type Outcome, type RefreshReadOptions } from "@/features/projects/read-outcome";
 import { NO_TEST_ACTIVITY } from "@/features/verification/test-activity";
 import type { DiscoveredWorktree, RegistrationWorktrees } from "@/shared/contracts/operations";
@@ -28,7 +27,7 @@ export async function readDetails(projectIds: Iterable<string>, options: Refresh
 /** Most trees one registration shows; the rest is only said to exist. */
 export const MAX_SHOWN_WORKTREES = 512;
 
-const treeVanished = (cause: unknown) => cause instanceof ProjectReadError && cause.status === 409 && cause.reason === "resource_changed";
+const treeVanished = (cause: unknown) => cause instanceof OperationError && cause.status === 409 && cause.reason === "resource_changed";
 
 /** Every page of one registration's worktrees with their insights, up to `MAX_SHOWN_WORKTREES`. */
 async function listWorktrees(registrationId: string, { credential, tab, signal }: RefreshReadOptions): Promise<RegistrationWorktrees> {

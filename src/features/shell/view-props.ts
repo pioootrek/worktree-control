@@ -1,31 +1,12 @@
 import type { ConfiguredSnapshot } from "@/features/configuration/configuration-model";
-import type { SessionLostNotice } from "@/features/account/session-lost-notice";
 import type { WorkspaceSession } from "@/features/dashboard/workspace-session";
 import type { OpenProjectDialog } from "./use-project-dialog";
 import type { OpenView } from "./use-view-address";
 import type { useWorkspaceActions, Workspace } from "./use-workspace-actions";
 
-/** What only the installation's own way of signing in has; an account session has none of it. */
-export interface InstallationExtras {
-  /** The session's token, or the open-mode marker. */
-  token: string;
-}
-
-/** What only a signed-in account has. */
-export interface AccountExtras {
-  /** The signed-in account's own ID. */
-  id: string;
-  /** The session is gone; the notice says on the sign-in screen what ended it. */
-  onSessionLost: (notice?: SessionLostNotice) => void;
-  /** Signs out, so that the user can sign in again for a fresh login. */
-  onReauthenticate: () => void;
-}
-
 /** What the shell gives every view. */
 export interface ViewProps {
   session: WorkspaceSession;
-  installation: InstallationExtras | null;
-  account: AccountExtras | null;
   workspace: Workspace;
   actions: ReturnType<typeof useWorkspaceActions>;
   /** "All projects" is chosen. */

@@ -100,7 +100,7 @@ function Steps({ steps, worker, project, mode, agents, places }: { steps: readon
       <Text>{mode === "token" ? t("workers.setup.tokenInstallation") : t("workers.setup.tokenAccount", { account })}</Text>
       {mode === "token" && <Warning text={t("workers.setup.tokenPower")} name="power" />}
       {agent?.token === false && <Warning text={t("workers.setup.tokenMissing", { account: agent.accountId })} name="none" />}
-      {mode === "account" && places.accounts && <Button type="button" variant="outline" size="sm" className={cn(WRAPS_SMALL, "w-fit")} onClick={places.accounts}><Users aria-hidden />{t("workers.openAccounts")}</Button>}
+      {mode === "better-auth" && places.accounts && <Button type="button" variant="outline" size="sm" className={cn(WRAPS_SMALL, "w-fit")} onClick={places.accounts}><Users aria-hidden />{t("workers.openAccounts")}</Button>}
     </>
   );
   const repository = (

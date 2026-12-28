@@ -10,10 +10,11 @@ import { Label } from "@/components/ui/label";
 import { useI18n } from "@/i18n/provider";
 import type { TranslationKey } from "@/i18n/messages";
 import { AlertTriangle, Eye, KeyRound, LoaderCircle, UserCheck } from "lucide-react";
+import type { OperationError } from "@/features/operations/operation-client";
 import {
   ENROLLMENT_TEXT_MAX, PASSWORD_MAX, PASSWORD_MIN, emailProblem, enrollmentEmail, enrollmentName, isForbidden, isLoginStale, isRequestInProgress,
   isResourceHidden, isUnauthenticated, mayHaveTakenEffect, nameProblem, newIntentKey, passwordProblem, providerRefusal, tookEffect,
-  type AccountDetail, type AccountEnrollInput, type AccountId, type AccountOperationError, type AccountProviderReceipt, type AccountRecoverInput,
+  type AccountDetail, type AccountEnrollInput, type AccountId, type AccountProviderReceipt, type AccountRecoverInput,
   type EnrollmentTextProblem, type PasswordProblem, type ProviderRefusal, type RecoveryFactors,
 } from "./account-admin-client";
 import { AttemptError } from "./account-admin-views";
@@ -262,7 +263,7 @@ export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onC
   const [checked, setChecked] = useState(false);
   const [key, setKey] = useState(newIntentKey);
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState<AccountOperationError | null>(null);
+  const [error, setError] = useState<OperationError | null>(null);
   const [attempted, setAttempted] = useState(false);
   /**
    * The exact request last sent under `key`; `uncertain` when it may have

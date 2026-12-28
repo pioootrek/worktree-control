@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { ProjectReadError, type ProjectId, type ProjectListItem, type RegistrationId, type SessionDescription } from "./project-reads-client";
+import { OperationError } from "@/features/operations/operation-client";
+import { type ProjectId, type ProjectListItem, type RegistrationId, type SessionDescription } from "./project-reads-client";
 import { parseProjectMutation } from "@/shared/contracts/project-mutations";
 import {
   IntentKeys, classifyMutationFailure, combineHints, confirmBlockers, confirmRequest, createHint, initialView, locateRegistration, manageHint,
@@ -253,7 +254,7 @@ describe("idempotency keys", () => {
     const keys = new IntentKeys(() => `k${++counter}`);
     const input = { name: "Notes" };
     const key = keys.keyFor("project.create", input);
-    keys.failed("project.create", input, classifyMutationFailure(new ProjectReadError(503, "coordination_lost", "unavailable", null, "committed")));
+    keys.failed("project.create", input, classifyMutationFailure(new OperationError(503, "coordination_lost", "unavailable", null, "committed")));
     expect(keys.keyFor("project.create", input)).toBe(key);
     keys.clear();
     expect(keys.held("project.create", input)).toBe(false);
@@ -266,8 +267,8 @@ describe("idempotency keys", () => {
 });
 
 describe("mutation failures", () => {
-  const error = (status: number, reason: string, category: ConstructorParameters<typeof ProjectReadError>[2], effect: ConstructorParameters<typeof ProjectReadError>[4]) =>
-    new ProjectReadError(status, reason, category, null, effect);
+  const error = (status: number, reason: string, category: ConstructorParameters<typeof OperationError>[2], effect: ConstructorParameters<typeof OperationError>[4]) =>
+    new OperationError(status, reason, category, null, effect);
 
   it("ends the session on a 401 whatever the effect", () => {
     expect(classifyMutationFailure(error(401, "account_changed", "unauthenticated", "committed")).kind).toBe("session");

@@ -10,7 +10,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useI18n } from "@/i18n/provider";
 import type { KnowledgeMemory, KnowledgeSource } from "@/shared/contracts/knowledge-memory";
 import type { KnowledgeFailure } from "@/shared/contracts/knowledge";
-import { knowledgeRequest, type KnowledgeAccess, type KnowledgeCredential } from "./knowledge-client";
+import { knowledgeRequest, type KnowledgeCredential } from "./knowledge-client";
 import { knowledgeDraftIdentity, openKnowledgeDraftStore, type KnowledgeDraftStore } from "./installation-draft-session";
 import { ChoiceField } from "./choice-field";
 import { editorFailure, editorFailureMessage, unsentKeyRefusal } from "./knowledge-editor";
@@ -23,8 +23,8 @@ const SOURCE_KINDS = ["task", "thread", "reply", "memory", "external"] as const;
 const splitTags = (tags: string) => tags.split(",").map(tag => tag.trim()).filter(Boolean);
 type Draft = { title: string; body: string; category: KnowledgeMemory["category"]; tags: string; legacyId: string; sources: KnowledgeSource[]; revision: number; key: string; error: KnowledgeFailure | null };
 
-export function MemoryEditor({ token, access, principalId, projectId, record, onSaved, onClose, onConflict }: {
-  token: KnowledgeCredential; access: KnowledgeAccess; principalId: string; projectId: string; record?: KnowledgeMemory;
+export function MemoryEditor({ token, principalId, projectId, record, onSaved, onClose, onConflict }: {
+  token: KnowledgeCredential; principalId: string; projectId: string; record?: KnowledgeMemory;
   onSaved: (id: string) => void; onClose: () => void; onConflict: () => void;
 }) {
   const { t } = useI18n();
@@ -37,7 +37,7 @@ export function MemoryEditor({ token, access, principalId, projectId, record, on
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   useEffect(() => {
     // Installation drafts belong to one dashboard session; account drafts stay under the account principal.
-    const store = openKnowledgeDraftStore(access, identity);
+    const store = openKnowledgeDraftStore(token.kind, identity);
     storeRef.current = store;
     const timer = setTimeout(() => {
       const initial: Draft = { title: record?.title ?? "", body: record?.body ?? "", category: record?.category ?? "decision", tags: record?.tags.join(", ") ?? "", legacyId: record?.legacyId ?? "", sources: record?.sources ?? [{ kind: "task", id: "", revision: 1 }], revision: record?.revision ?? 1, key: knowledgeRetryKey(), error: null };
@@ -49,7 +49,7 @@ export function MemoryEditor({ token, access, principalId, projectId, record, on
     return () => clearTimeout(timer);
     // Live revisions must not replace a user's pending draft.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [access, identity]);
+  }, [token.kind, identity]);
   const persist = (value: Draft) => { setDraft(value); storeRef.current?.write(value); };
   if (!draft) return <p role="status">{t("knowledge.loading")}</p>;
   const edit = (patch: Partial<Draft>) => persist({ ...draft, ...patch });

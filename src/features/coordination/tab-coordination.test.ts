@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 type Tabs = typeof import("./tab-coordination");
-type Reads = typeof import("@/features/projects/project-reads-client");
-type Credential = import("@/features/projects/project-reads-client").ProjectReadCredential;
+type Operations = typeof import("@/features/operations/operation-client");
+type Reads = typeof import("@/features/projects/project-reads-client") & Pick<Operations, "OperationError">;
+type Credential = import("@/features/operations/operation-client").OperationCredential;
 
 const KEY = "worktree-control.coordination.v1";
 const LOCK_PREFIX = "worktree-control.coordination.v1.";
@@ -181,7 +182,8 @@ async function setup({ mode, storage = memoryStorage(), locks = fakeLocks(), nav
   vi.spyOn(performance, "getEntriesByType").mockReturnValue([{ type: navigation }] as unknown as PerformanceEntryList);
   vi.resetModules();
   const tabs: Tabs = await import("./tab-coordination");
-  const reads: Reads = await import("@/features/projects/project-reads-client");
+  const { OperationError } = await import("@/features/operations/operation-client");
+  const reads: Reads = { ...await import("@/features/projects/project-reads-client"), OperationError };
   return { server, storage, locks, tabs, reads };
 }
 
@@ -189,8 +191,8 @@ const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve()
 
 async function failure(reads: Reads, promise: Promise<unknown>) {
   try { await promise; } catch (error) {
-    expect(error).toBeInstanceOf(reads.ProjectReadError);
-    return error as InstanceType<Reads["ProjectReadError"]>;
+    expect(error).toBeInstanceOf(reads.OperationError);
+    return error as InstanceType<Reads["OperationError"]>;
   }
   throw new Error("Expected the read to fail.");
 }

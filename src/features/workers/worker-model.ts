@@ -1,11 +1,12 @@
 import type { VerdictTone } from "@/components/verdict";
 import type { ReadFailure } from "@/features/projects/project-management-model";
+import type { SessionDescription } from "@/features/projects/project-reads-client";
 import { remoteIdentifier } from "@/shared/contracts/remote-verification";
 import { WORKER_MAX_PRESETS, type RemoteInput } from "@/shared/contracts/remote-operations";
 import type { ProjectWorker } from "@/shared/contracts/remote-results";
 
 /** The authentication mode, which decides whom a worker acts as. */
-export type WorkerMode = "open" | "token" | "account";
+export type WorkerMode = SessionDescription["mode"];
 export type RegisterInput = RemoteInput<"worker.register">;
 
 // The state of a worker ----------------------------------------------------------
@@ -24,7 +25,7 @@ export function standingOf({ ready, connected, lastContactAt, accountId }: Proje
   if (archived) return "archived";
   if (ready) return connected ? "working" : lastContactAt === null ? "waiting" : "silent";
   if (accountId === undefined) return "blocked";
-  return mode === "account" && accountId !== null ? "role" : "register";
+  return mode === "better-auth" && accountId !== null ? "role" : "register";
 }
 
 export interface WorkersVerdict { tone: VerdictTone; text: "one" | "all" | "some" | "none"; working: number }
@@ -72,7 +73,7 @@ export interface WorkerDraft {
 export const newWorker = (suffix = randomSuffix()): WorkerDraft => ({ name: "", workerId: "", ownId: false, suffix, presetIds: [], accountId: null });
 
 export const draftOf = ({ name, workerId, presetIds, accountId }: ProjectWorker, mode: WorkerMode): WorkerDraft =>
-  ({ name, workerId, ownId: true, suffix: "", presetIds: [...presetIds], accountId: mode === "account" ? accountId ?? null : null });
+  ({ name, workerId, ownId: true, suffix: "", presetIds: [...presetIds], accountId: mode === "better-auth" ? accountId ?? null : null });
 
 const LETTERS: Readonly<Record<string, string>> = { ł: "l", đ: "d", ø: "o", ß: "ss", æ: "ae", œ: "oe" };
 const SUGGESTED_LENGTH = 48;
@@ -109,21 +110,21 @@ export function draftProblems({ name, workerId, presetIds, accountId }: WorkerDr
   else if (taken.has(workerId)) problems.push("idTaken");
   if (presetIds.length === 0) problems.push("presets");
   else if (presetIds.length > WORKER_MAX_PRESETS) problems.push("presetsMany");
-  if (mode === "account" && (accountId === null || !validAccount(accountId))) problems.push("account");
+  if (mode === "better-auth" && (accountId === null || !validAccount(accountId))) problems.push("account");
   return problems;
 }
 
 export const draftInput = ({ name, workerId, presetIds, accountId }: WorkerDraft, projectId: string, mode: WorkerMode, replaceExecutor = false): RegisterInput => ({
   projectId, workerId, name: name.trim(), presetIds: [...presetIds],
-  ...(mode === "account" && accountId !== null ? { accountId } : {}), ...(replaceExecutor ? { replaceExecutor: true } : {}),
+  ...(mode === "better-auth" && accountId !== null ? { accountId } : {}), ...(replaceExecutor ? { replaceExecutor: true } : {}),
 });
 
 /** Ends the worker's work for the project. A mode without accounts confirms the change of whom it acts as along with it. */
 export const withdrawalInput = (worker: ProjectWorker, projectId: string, mode: WorkerMode): RegisterInput =>
-  ({ ...draftInput(draftOf(worker, mode), projectId, mode, mode !== "account" && typeof worker.accountId === "string"), presetIds: [] });
+  ({ ...draftInput(draftOf(worker, mode), projectId, mode, mode !== "better-auth" && typeof worker.accountId === "string"), presetIds: [] });
 
 /** An account mode can only withdraw what an account does: the operation has to name one. */
-export const withdrawable = ({ accountId }: ProjectWorker, mode: WorkerMode): boolean => mode !== "account" || typeof accountId === "string";
+export const withdrawable = ({ accountId }: ProjectWorker, mode: WorkerMode): boolean => mode !== "better-auth" || typeof accountId === "string";
 
 const samePresets = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every(id => b.includes(id));
 /** Whom the worker will act as differs from whom it is registered for, as far as the session is told. */

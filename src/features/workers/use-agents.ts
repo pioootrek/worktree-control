@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { accountOperations, isAbort, isUnauthenticated, toProjectId } from "@/features/account-admin/account-admin-client";
+import type { OperationCredential } from "@/features/operations/operation-client";
 import { liveTokens, tokenState } from "@/features/account-admin/account-admin-model";
 
 export interface Agent {
@@ -33,7 +34,7 @@ const MAX_PAGES = 25;
 const NONE: Agents = Object.freeze({ state: "loading", items: [], more: false });
 
 /** The agent accounts a worker of the project can sign in with; only for a signed-in administrator. Read again for every `moment`, not for null. */
-export function useAgents(projectId: string, onSessionLost: () => void, moment: "list" | "form" | "setup" | null): Agents {
+export function useAgents(credential: OperationCredential, projectId: string, onSessionLost: () => void, moment: "list" | "form" | "setup" | null): Agents {
   const [agents, setAgents] = useState<Agents>(NONE);
   const lost = useRef(onSessionLost);
   useEffect(() => { lost.current = onSessionLost; }, [onSessionLost]);
@@ -44,7 +45,7 @@ export function useAgents(projectId: string, onSessionLost: () => void, moment: 
     if (moment === null) return;
     const controller = new AbortController();
     const { signal } = controller;
-    const operations = accountOperations({ kind: "session" });
+    const operations = accountOperations(credential);
     const roles = async (): Promise<Set<string> | null> => {
       const project = toProjectId(projectId);
       if (project === null) return null;
@@ -88,7 +89,7 @@ export function useAgents(projectId: string, onSessionLost: () => void, moment: 
       if (isUnauthenticated(cause)) lost.current(); else setAgents({ state: "failed", items: [], more: false });
     });
     return () => controller.abort();
-  }, [moment, projectId]);
+  }, [credential, moment, projectId]);
 
   return agents;
 }

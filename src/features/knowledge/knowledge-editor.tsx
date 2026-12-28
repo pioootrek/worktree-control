@@ -8,7 +8,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useI18n } from "@/i18n/provider";
 import type { KnowledgeFailure, KnowledgeTask, KnowledgeTaskPriority, KnowledgeTaskStatus, KnowledgeThread } from "@/shared/contracts/knowledge";
-import { KnowledgeClientError, KnowledgeWriteOutcomeError, knowledgeRequest, type KnowledgeAccess, type KnowledgeCredential } from "./knowledge-client";
+import { KnowledgeClientError, KnowledgeWriteOutcomeError, knowledgeRequest, type KnowledgeCredential } from "./knowledge-client";
 import { knowledgeDraftIdentity, openKnowledgeDraftStore, type KnowledgeDraftStore } from "./installation-draft-session";
 import { ChoiceField } from "./choice-field";
 import { RecordConflict, type ConflictVersion } from "./record-conflict";
@@ -49,8 +49,8 @@ const PRIORITIES = ["now", "next", "later"] as const;
 const STATUSES = ["open", "in_progress", "blocked", "done", "archived"] as const;
 interface Draft { title: string; body: string; priority: KnowledgeTaskPriority; status: KnowledgeTaskStatus; expectedRevision: number; idempotencyKey: string; error: KnowledgeFailure | null }
 
-export function KnowledgeEditor({ token, access, principalId, projectId, mode, record, onSaved, onCancel, onConflict }: {
-  token: KnowledgeCredential; access: KnowledgeAccess; principalId: string; projectId: string; mode: EditorMode;
+export function KnowledgeEditor({ token, principalId, projectId, mode, record, onSaved, onCancel, onConflict }: {
+  token: KnowledgeCredential; principalId: string; projectId: string; mode: EditorMode;
   record?: KnowledgeTask | KnowledgeThread;
   onSaved: (recordId?: string, tab?: "backlog" | "discussions") => void;
   onCancel: () => void; onConflict: () => void;
@@ -65,7 +65,7 @@ export function KnowledgeEditor({ token, access, principalId, projectId, mode, r
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   useEffect(() => {
     // Installation drafts belong to one dashboard session; account drafts stay under the account principal.
-    const store = openKnowledgeDraftStore(access, identity);
+    const store = openKnowledgeDraftStore(token.kind, identity);
     storeRef.current = store;
     const timer = setTimeout(() => {
       const initial: Draft = { title: record?.title ?? "", body: record ? ("description" in record ? record.description : mode === "from_thread" ? record.body : "") : "", priority: record && "priority" in record ? record.priority : "later", status: record && "status" in record ? record.status : "open", expectedRevision: record?.revision ?? 1, idempotencyKey: retryKey(), error: null };
@@ -78,7 +78,7 @@ export function KnowledgeEditor({ token, access, principalId, projectId, mode, r
     return () => clearTimeout(timer);
     // Only a different editor identity initializes the draft. Live records do not replace local edits.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [access, identity]);
+  }, [token.kind, identity]);
 
   const persist = (value: Draft) => {
     setDraft(value);

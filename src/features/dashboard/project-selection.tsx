@@ -3,7 +3,6 @@
 import { useCallback, useState } from "react";
 
 import { readStoredValue, removeStoredValue, writeStoredValue } from "@/lib/browser-storage";
-import type { WorkspaceSession } from "./workspace-session";
 
 const STORAGE_NAME = "project-selection";
 const STORAGE_VERSION = 1;
@@ -25,11 +24,11 @@ function readSelection(value: string | null): string | null {
 
 /**
  * The registration (or `ALL_PROJECTS`) a session works in when the address names none, null before the first choice. It
- * may not be listed any more. The installation starts from the choice this browser remembers; an account's choice ends
- * with its session, because the next one in this browser may belong to somebody else. For the browser only.
+ * may not be listed any more. The installation starts from the choice this browser remembers (`remembered`); an
+ * account's choice ends with its session, because the next one in this browser may belong to somebody else. For the
+ * browser only.
  */
-export function useProjectSelection(kind: WorkspaceSession["kind"]) {
-  const remembered = kind !== "account";
+export function useProjectSelection(remembered: boolean) {
   const [choice, setChoice] = useState(() => (remembered ? readSelection(readStoredValue(window.localStorage, STORAGE_NAME)) : null));
   const choose = useCallback((projectId: string) => {
     setChoice(projectId);

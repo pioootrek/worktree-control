@@ -5,7 +5,8 @@ import { useCallback, useEffect, useMemo, useRef } from "react";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import type { LargeRequestPriority } from "@/features/projects/large-request-gate";
 import { classifyMutationFailure, classifyReadFailure, IntentKeys, type ReadFailure } from "@/features/projects/project-management-model";
-import { ProjectReadError, userBackupOperation, type ProjectReadCredential, type UserBackupReadId } from "@/features/projects/project-reads-client";
+import { type OperationCredential, OperationError } from "@/features/operations/operation-client";
+import { userBackupOperation, type UserBackupReadId } from "@/features/projects/project-reads-client";
 import { useI18n } from "@/i18n/provider";
 import type { UserBackupInput, UserBackupMutationId } from "@/shared/contracts/user-backup-operations";
 import type { UserBackupResult } from "@/shared/contracts/user-backup-results";
@@ -42,10 +43,10 @@ export interface ExportsSession {
   write<N extends UserBackupMutationId>(operation: N, input: UserBackupInput<N>): Promise<UserBackupResult<N>>;
 }
 
-interface Scope { credential: ProjectReadCredential; tab: TabCoordination; keys: IntentKeys }
+interface Scope { credential: OperationCredential; tab: TabCoordination; keys: IntentKeys }
 
 export function useExportsSession({ credential, tab, onSessionLost }: {
-  credential: ProjectReadCredential;
+  credential: OperationCredential;
   tab: TabCoordination;
   onSessionLost: () => void;
 }): ExportsSession {
@@ -76,7 +77,7 @@ export function useExportsSession({ credential, tab, onSessionLost }: {
         const read = classifyReadFailure(error);
         const over = ended(scope, read);
         if (over || read === "session") throw over;
-        const reason = error instanceof ProjectReadError ? error.reason : null;
+        const reason = error instanceof OperationError ? error.reason : null;
         throw new ExportsFailure(readFailureText(read, reason, latest.current.t), { reason, read });
       }
     },

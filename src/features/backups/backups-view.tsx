@@ -12,7 +12,7 @@ import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import { useFocusPlace } from "@/features/exports/use-focus-place";
 import { useNow } from "@/features/exports/when";
 import { useUnsavedChanges, type LeaveQuestion } from "@/features/navigation/unsaved-changes";
-import type { ProjectReadCredential } from "@/features/projects/project-reads-client";
+import type { OperationCredential } from "@/features/operations/operation-client";
 import { useI18n } from "@/i18n/provider";
 import { Activity } from "./activity";
 import { backupVerdict, goodCopies, lastGoodCopy, needs, offHostCopies, restoreEnded, working, type BackupEntry, type CopyFilter, type SessionMode } from "./backup-model";
@@ -37,7 +37,7 @@ const COPY_AT_FAULT: ReadonlySet<string | null> = new Set(["backup_invalid", "ba
 const TABS = ["copies", "requests", "offHost", "rules"] as const satisfies readonly BackupTab[];
 
 interface SignedIn {
-  credential: ProjectReadCredential;
+  credential: OperationCredential;
   coordination: TabCoordination;
   onSessionLost: () => void;
   /** How people sign in to this installation, which decides how it is opened again after a restore. */
@@ -51,9 +51,9 @@ interface SignedIn {
 }
 
 /** The restore this tab asked for, and what the shell is told of it. */
-function useRestoration({ credential, coordination, onSessionLost, mode, accountId, onRestoring }: SignedIn) {
+function useRestoration({ credential, coordination, onSessionLost, accountId, onRestoring }: Omit<SignedIn, "mode">) {
   const session = useBackupsSession({ credential, tab: coordination, onSessionLost });
-  const owner = mode === "better-auth" ? `account:${accountId ?? ""}` : "installation";
+  const owner = accountId === null ? "installation" : `account:${accountId}`;
   const restoration = useTracked(session, "restore", owner);
   const restore = restoration.tracked;
   const underway = restore?.phase === "accepted" && !restoreEnded(restore.job) ? restore : null;
@@ -72,7 +72,7 @@ function useRestoration({ credential, coordination, onSessionLost, mode, account
  * of its end.
  * It is part of this file because the controller that would serve another one is about to stop.
  */
-export function RestoreWatch(signedIn: SignedIn) {
+export function RestoreWatch(signedIn: Omit<SignedIn, "mode">) {
   useRestoration(signedIn);
   return null;
 }

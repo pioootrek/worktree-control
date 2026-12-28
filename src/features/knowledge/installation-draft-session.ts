@@ -1,4 +1,4 @@
-import type { KnowledgeAccess } from "./knowledge-client";
+import type { KnowledgeCredential } from "./knowledge-client";
 
 /**
  * Knowledge editor drafts of the installation dashboard (open and
@@ -78,8 +78,8 @@ function createScope(store: Storage): string | null {
  * discarded, editors opened during it can no longer write storage or deliver
  * late results, and the next editor starts a new scope. Call it on a refused
  * credential, on an explicit sign-in (including a sign-in link) and on sign-out.
- * Entries of any access mode under the session prefix are removed, including
- * ones no current mode writes.
+ * Entries of any kind of credential under the session prefix are removed,
+ * including ones no current kind writes.
  */
 export function endInstallationDraftSession(): void {
   epoch += 1;
@@ -117,7 +117,7 @@ function recordSegment(recordId: string | undefined): string {
 
 /**
  * The identity of one editor's draft: its editor key and, under a prefix
- * of the access mode, its storage key. Every value is percent-encoded and
+ * of the credential's kind, its storage key. Every value is percent-encoded and
  * the kind fixes the number of segments, so distinct targets never share an
  * identity, whatever `:` or `%` their values contain. Installation entries
  * whose earlier key named a record other than `new` keep that key.
@@ -234,14 +234,14 @@ function slot(resolve: (create: boolean) => { store: Storage; key: string } | nu
 }
 
 /**
- * The draft slot of one Knowledge editor. Account access stores under the
- * account prefix and `identity`. Every other access uses the current
- * installation draft session, keyed by the access mode and `identity`; the
+ * The draft slot of one Knowledge editor, by its session's kind of credential.
+ * An account session stores under the account prefix and `identity`. Every other
+ * uses the current installation draft session, keyed by that kind and `identity`; the
  * session scope is created on the first write only, and a store never adopts a
  * scope other than the first one it used.
  */
-export function openKnowledgeDraftStore(access: KnowledgeAccess, identity: KnowledgeDraftIdentity): KnowledgeDraftStore {
-  if (access === "account") {
+export function openKnowledgeDraftStore(kind: KnowledgeCredential["kind"], identity: KnowledgeDraftIdentity): KnowledgeDraftStore {
+  if (kind === "session") {
     return slot(() => {
       const store = storage();
       return store ? { store, key: `${ACCOUNT_PREFIX}${identity}` } : null;
@@ -251,7 +251,7 @@ export function openKnowledgeDraftStore(access: KnowledgeAccess, identity: Knowl
   let pinned: string | null = null;
   let ended = false;
   const live = () => !ended && opened === epoch;
-  const suffix = `${encodeURIComponent(access)}:${identity}`;
+  const suffix = `${encodeURIComponent(kind ?? "")}:${identity}`;
   return slot(create => {
     if (!live()) return null;
     const store = storage();

@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { RemoteInput } from "@/shared/contracts/remote-operations";
-import { projectStatus, projectWorkers, ProjectReadError, registerWorker, type ProjectReadCredential } from "./project-reads-client";
+import { type OperationCredential, OperationError } from "@/features/operations/operation-client";
+import { projectStatus, projectWorkers, registerWorker } from "./project-reads-client";
 
 // The workers of a project (D3-12) on `/api/operations/<id>`: what `project.status` names, and one registration under its key. Every text is synthetic.
-const installation: ProjectReadCredential = { kind: "installation", token: `wsi_${"0123abcd-".repeat(4)}_${"a".repeat(64)}` };
+const installation: OperationCredential = { kind: "installation", token: `wsi_${"0123abcd-".repeat(4)}_${"a".repeat(64)}` };
 const AT = "2026-12-26T10:00:00.000Z", PROJECT = "p-web";
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json; charset=utf-8" } });
@@ -19,8 +20,8 @@ function stub(...answers: unknown[]) {
 }
 const failureOf = async (promise: Promise<unknown>) => {
   const error = await promise.then(() => null, (cause: unknown) => cause);
-  expect(error).toBeInstanceOf(ProjectReadError);
-  return error as ProjectReadError;
+  expect(error).toBeInstanceOf(OperationError);
+  return error as OperationError;
 };
 const bodyOf = (fetch: ReturnType<typeof stub>, call = 0): unknown => JSON.parse(String(fetch.mock.calls[call]![1].body));
 afterEach(() => vi.unstubAllGlobals());

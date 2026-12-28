@@ -1,4 +1,5 @@
 import type { VerdictTone } from "@/components/verdict";
+import type { SessionDescription } from "@/features/projects/project-reads-client";
 import type { Locale } from "@/i18n/messages";
 import type { BackupCopyDto, BackupJobDto, BackupResult, RestoreJobDto } from "@/shared/contracts/backup-results";
 import { isMaintenanceBackupId, type BackupLimit } from "@/shared/contracts/backups";
@@ -203,7 +204,7 @@ export function nextReadIn(overview: BackupOverview, remote: RemoteStatus | null
 // The operator's side ---------------------------------------------------------------------
 
 export type WayBackStep = { id: "stop" | "inspect" | "resume" | "upgradeInspect" | "upgrade" | "token" | "accounts" | "account" | "admin" | "recover" | "start"; command: string };
-export type SessionMode = "token" | "open" | "better-auth";
+export type SessionMode = SessionDescription["mode"];
 
 /**
  * The commands that bring the controller back after a restore, in the order of the README. What the operator reads from a

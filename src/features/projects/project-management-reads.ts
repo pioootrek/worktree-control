@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
-import {
-  describeSession, listAllProjects, projectRegistrations,
-  type ProjectId, type ProjectReadCredential, type ProjectStatusResult,
-} from "@/features/projects/project-reads-client";
+import type { OperationCredential } from "@/features/operations/operation-client";
+import { describeSession, listAllProjects, projectRegistrations, type ProjectId, type ProjectStatusResult } from "@/features/projects/project-reads-client";
 import { classifyReadFailure, type ManagementSnapshot, type ReadFailure } from "@/features/projects/project-management-model";
 
 /**
@@ -31,7 +29,7 @@ export interface ManagementReads {
   loading: boolean;
 }
 
-export function useManagementReads(credential: ProjectReadCredential, coordination: TabCoordination, onSessionLost: () => void) {
+export function useManagementReads(credential: OperationCredential, coordination: TabCoordination, onSessionLost: () => void) {
   const [state, setState] = useState<ManagementReads>({ snapshot: null, failure: null, loading: true });
   const last = useRef<ManagementSnapshot | null>(null);
   const generation = useRef(0);

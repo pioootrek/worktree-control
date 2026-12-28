@@ -9,7 +9,7 @@ import { ViewEmpty, ViewFailed, ViewLoading, ViewStale } from "@/components/view
 import { useCommands, type Command } from "@/features/commands";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import { useFocusPlace } from "@/features/exports/use-focus-place";
-import type { ProjectReadCredential } from "@/features/projects/project-reads-client";
+import type { OperationCredential } from "@/features/operations/operation-client";
 import { useI18n } from "@/i18n/provider";
 import { PROJECT_MAX_WORKERS } from "@/shared/contracts/remote-operations";
 import type { ProjectWorker } from "@/shared/contracts/remote-results";
@@ -31,7 +31,7 @@ const NO_WORKERS: ProjectWorker[] = [];
  * registration, up to the first contact of the other machine. A token is neither shown nor asked for here.
  */
 export function WorkersView({ credential, coordination, onSessionLost, owner, mode, project, manage, presets, places, notify }: {
-  credential: ProjectReadCredential;
+  credential: OperationCredential;
   coordination: TabCoordination;
   onSessionLost: () => void;
   /** Whose drafts the tab keeps. */
@@ -66,7 +66,7 @@ export function WorkersView({ credential, coordination, onSessionLost, owner, mo
   const shown = editable ? step : null;
   const connecting = shown?.kind === "setup" ? shown.workerId : null;
   useEffect(() => { awaited.current = connecting; }, [connecting]);
-  const agents = useAgents(projectId, onSessionLost, !editable || mode !== "account" ? null : shown !== null ? shown.kind : workers.some(({ accountId }) => typeof accountId === "string") ? "list" : null);
+  const agents = useAgents(credential, projectId, onSessionLost, !editable || mode !== "better-auth" ? null : shown !== null ? shown.kind : workers.some(({ accountId }) => typeof accountId === "string") ? "list" : null);
 
   const full = workers.length >= PROJECT_MAX_WORKERS;
   const blocked = full ? t("workers.full", { most: PROJECT_MAX_WORKERS }) : null;

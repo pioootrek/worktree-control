@@ -3,9 +3,8 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
-import {
-  isKeyedSystemMutation, ProjectReadError, systemOperation, type ProjectReadCredential, type SystemReadId,
-} from "@/features/projects/project-reads-client";
+import { type OperationCredential, OperationError } from "@/features/operations/operation-client";
+import { isKeyedSystemMutation, systemOperation, type SystemReadId } from "@/features/projects/project-reads-client";
 import { classifyMutationFailure, classifyReadFailure, IntentKeys, type ReadFailure } from "@/features/projects/project-management-model";
 import { useI18n } from "@/i18n/provider";
 import type { SystemMutationId } from "@/shared/contracts/system-operations";
@@ -48,7 +47,7 @@ export interface SystemSession {
 export type Notice<N extends SystemMutationId> = string | ((result: SystemResult<N>) => string);
 
 export interface SystemSessionOptions {
-  credential: ProjectReadCredential | null;
+  credential: OperationCredential | null;
   tab: TabCoordination | null;
   notify: (message: string) => void;
   /** The operation changed state (or may have): read it again. `registrationId` is null for the server limit. */
@@ -56,7 +55,7 @@ export interface SystemSessionOptions {
   onSessionLost: () => void;
 }
 
-interface Scope { credential: ProjectReadCredential; tab: TabCoordination; keys: IntentKeys }
+interface Scope { credential: OperationCredential; tab: TabCoordination; keys: IntentKeys }
 
 const registrationOf = (input: object): string | null => "registrationId" in input && typeof input.registrationId === "string" ? input.registrationId : null;
 
@@ -86,7 +85,7 @@ export function useSystemSession({ credential, tab, notify, onChanged, onSession
         latest.current.onSessionLost();
         throw new SystemFailure(latest.current.t("account.sessionLost"), false);
       }
-      const reason = error instanceof ProjectReadError ? error.reason : null;
+      const reason = error instanceof OperationError ? error.reason : null;
       throw new SystemFailure(systemReadFailureText(failure, reason, latest.current.t), failure === "access", failure);
     }
   }, [replaced]);
