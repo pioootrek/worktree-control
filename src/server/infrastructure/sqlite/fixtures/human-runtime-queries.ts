@@ -4,7 +4,6 @@ import type { HumanRuntimeAuthority } from "@/server/modules/identity";
 import { HUMAN_RUNTIME_LIMITS } from "@/server/modules/runtime";
 import { ReservationError } from "@/server/state-store";
 import type { Reservation } from "@/shared/contracts";
-import { CLAIM_CUTOVER_VERSION } from "../claim-cutover-migration";
 import { mapReservation, type ReservationRow } from "../reservation-mapping";
 
 export interface HumanRuntimeLease {
@@ -28,9 +27,13 @@ export class ScopedRuntimeError extends Error {
   }
 }
 
-/** Step 61 released every reservation and closed their table to new claims: a test must not write what no installation can hold. */
+/**
+ * Step 61 released every reservation and closed their table to new claims: a
+ * test must not write what no installation can hold. The number is written out
+ * because only the files that schema-entry-points.test.ts lists may import a step.
+ */
 export function assertBeforeClaimCutover(database: Database.Database): void {
-  if (database.prepare("SELECT 1 FROM schema_migrations WHERE version>=?").get(CLAIM_CUTOVER_VERSION)) throw new Error("A reservation of an earlier release cannot be written at schema 61 or above.");
+  if (database.prepare("SELECT 1 FROM schema_migrations WHERE version>=61").get()) throw new Error("A reservation of an earlier release cannot be written at schema 61 or above.");
 }
 
 /**
