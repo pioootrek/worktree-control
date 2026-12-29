@@ -662,8 +662,8 @@ binary rather than removing evidence to roll back.
 
 Retention runs only after a successful scheduled backup. Budget for the next
 full snapshot as well as retained copies, including recognized protected manual
-and maintenance copies (`pre-migration-`, `pre-establishment-` and
-`pre-upgrade-v<n>-<UUID>`). The configured count governs scheduled copies, not
+and maintenance copies (`pre-migration-`, `pre-establishment-`,
+`pre-project-id-repair-` and `pre-upgrade-v<n>-<UUID>`). The configured count governs scheduled copies, not
 all catalog entries. Maintenance copies are always protected and never
 retention candidates, even when a ledger record names one; the operator removes
 them. A failed preflight never deletes old recovery points or relaxes the
@@ -1098,6 +1098,9 @@ worktree-control auth fence resume --expect <preflight> --mode open|token|better
 worktree-control upgrade inspect [--decisions <file>]
 worktree-control upgrade apply --expect <plan hash> --backup-dir <dir>
 worktree-control project-ids inspect [--offset <n> --expect <preflight>]
+worktree-control project-ids inspect --mapping <file>
+worktree-control project-ids apply --expect <plan hash> --backup-dir <dir>
+worktree-control project-ids imports [--offset <n> --expect <preflight>]
 worktree-control config path
 worktree-control config mcp
 worktree-control projects create --name <name> [--repository <path> [--port <port>] [--preset auto|node|django|none|godot-web]]
@@ -2104,8 +2107,9 @@ derivation needs the former ID. Step 64 adds the table for it,
 `knowledge_import_origins`, with `project_id`, `source_id` and
 `derivation_project_id`, keyed by project and source. It is provisional until
 the release candidate. The step creates the table empty, on a new, upgraded,
-established or resumed database alike, and reads no import. No command writes a
-repaired origin yet; on an installation, rows arrive only with a format 2
+established or resumed database alike, and reads no import. Rows come from the
+upgrade act after an [offline project ID repair](#offline-project-id-repair) and
+from a format 2
 [project transfer](#knowledge-project-transfer-and-local-authorship).
 
 An origin is metadata. It grants nothing, gives the former ID no meaning for
@@ -2494,7 +2498,7 @@ into `<directory>/pre-upgrade-v<source schema>-<UUID>` with the installation's
 Knowledge attachments. Its name follows the `pre-migration-v…` copies that
 released versions take at start; this build takes none at start.
 `src/server/bootstrap/maintenance-backup.ts` holds this one backup
-composition, which establishment with a backup shares. The run's target is
+composition, which establishment with a backup and the project ID repair share. The run's target is
 the backup's schema ceiling (`createControllerBackup`'s optional
 `schemaCeiling`), so the backup recognises exactly the schemas the run
 recognises; a test run at a lower target cannot back up a newer source.
@@ -2547,16 +2551,41 @@ invalid IDs is complete and independent of the 1000-project listing limit, which
 the result only flags. Operator steps are in
 [authentication](authentication.md#knowledge-project-ids-that-stop-the-upgrade).
 
-Repair is not implemented, and no command or upgrade act fills
-[import origins](#knowledge-import-origins-schema-step-64-integration-branch-only).
-The owner decided that it takes an explicit complete
-mapping, a prior backup and one transaction, is one-way, keeps completed Hub
-import replay and forbids new imports from the same source into a repaired
-project. Replay stays subject to the existing same-author and batch identity
-checks, so the operator cannot replay another author's batch, such as one made
-on `0.2.0`. The origin table, the verified reads, the import guard and the
-origin transfer exist. The other prerequisites for enabling repair, such as the
-reference checks and recovery evidence, are not built.
+### Offline project ID repair
+
+This section describes `integration/auth-unification`, not a release. Operator
+steps are in [authentication](authentication.md#repair-the-project-ids).
+
+`project-id-repair-maintenance.ts` runs `project-ids inspect --mapping`, `apply`
+and `imports` under the same locks and inspection-only ownership as the upgrade
+(`maintenance-ownership.ts`). It is not a registry operation. The plan has its
+own directory, kind and format, so neither command family executes the other's
+plan. It is bound to the database path, installation, preflight and schema, and
+holds the mappings with a review of the references, evidence capacity and export
+schedule files. The bootstrap passes the schedule reader from the backups
+module; that reader and SQLite do not import each other.
+
+The accepted sources are the released 49 and the supported schema with a pending
+marker. The repair keeps the schema: no step runs and the marker is not written.
+`apply` follows the upgrade protocol: recomputed review, bound backup,
+rehearsal, a second comparison, pending witness, verified reopen, one
+transaction and confirmed witness. The transaction rewrites a
+classified inventory of every table and column at both schemas; an unknown or
+missing column refuses. The source scan that forbids renaming, deleting or
+recreating a project (`sqlite-resolver.test.ts`) allows exactly this one ID
+update, which runs before admission.
+
+The last write is the evidence: a bounded receipt in `controller_settings`,
+which the fence covers, and audit events with the mappings, source IDs and
+result digests, bound to the receipt by their ID range and digest. A replay
+rests on this evidence, never on the plan or witness alone. Evidence that is
+partial or contradicts the current rows is refused and is not treated as absent.
+Bounds are 50 000 mappings, 100 000 sources and 100 000 results.
+
+The repair writes no import origin. The upgrade's `record_import_origins` act,
+from target 64, names the evidence by run, digest and counts, so its plan holds
+no old ID, and inserts the missing origins. A completed upgrade requires all of
+them. Origins recorded by a transfer stay, and a contradicting one refuses.
 
 ### Legacy authentication conversion
 

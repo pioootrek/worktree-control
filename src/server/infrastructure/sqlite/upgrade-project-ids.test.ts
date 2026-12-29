@@ -63,6 +63,7 @@ describe("inspectProjectIds", () => {
     expect(report.truncated).toBe(false);
     expect(report.projects).toEqual(expected);
     expect(report.notice).toBe(projectIdNotice(outside.length));
+    expect(report.notice).toContain("project-ids inspect --mapping and project-ids apply");
     // Text that looks like an instruction is data in a JSON string; it never reaches the notice.
     expect(report.notice).not.toMatch(/[\u0000-\u001f\u007f-\u009f]|red|quo|slash/);
   });

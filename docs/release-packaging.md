@@ -341,7 +341,9 @@ settled; each is described in the
 - Knowledge project IDs outside the contract grammar: the hand migration,
   prevention in create and import, and the agreed repair procedure. The
   integration build [refuses to upgrade](authentication.md#knowledge-project-ids-that-stop-the-upgrade)
-  such an installation and lists the IDs, but cannot repair them.
+  such an installation until the operator runs the unreleased
+  [offline repair](authentication.md#repair-the-project-ids). Its rollback with a
+  pre-repair backup still needs a trial against released package bytes.
 
 For `0.2.0`:
 

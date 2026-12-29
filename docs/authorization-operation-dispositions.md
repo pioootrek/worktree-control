@@ -1255,8 +1255,11 @@ bypass.
 The integration branch's offline maintenance commands `upgrade inspect`,
 `upgrade apply` and
 [`project-ids inspect`](authentication.md#list-the-invalid-project-ids) are not
-registry operations and have no row or count here. `project-ids inspect` is
-read-only, runs under both controller locks and has no HTTP or MCP form.
+registry operations and have no row or count here. The same holds for
+[`project-ids apply` and `project-ids imports`](authentication.md#repair-the-project-ids).
+All run under both controller locks and have no HTTP or MCP form.
+`project-ids inspect` and `imports` change no data; `inspect --mapping` writes
+only the private repair plan, and `apply` changes the database.
 
 ## 6. Counts and reconciliation
 
