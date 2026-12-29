@@ -1,9 +1,11 @@
 import type Database from "better-sqlite3";
 import {
   assertAttachmentCapacity, KnowledgeError, MAX_TRANSFER_DATA_BYTES, ProjectTransferError, transferDataTooLarge,
-  type KnowledgeProjectSnapshot, type ProjectImportCounts, type ProjectImportScope, type ProjectRecordCounts,
+  type KnowledgeImportOrigin, type KnowledgeProjectSnapshot, type ProjectImportCounts, type ProjectImportScope, type ProjectRecordCounts,
 } from "@/server/modules/knowledge";
+import { isKnowledgeProjectId } from "@/server/modules/identity";
 import { PROJECT_CREATION_PROJECT_LIMIT } from "./project-creation-queries";
+import { readsBack } from "./stored-text";
 
 type Row = Record<string, unknown>;
 type RecordKey = keyof ProjectRecordCounts;
@@ -27,6 +29,9 @@ const RECORDS: ReadonlyArray<{ key: RecordKey; kind: string | null; table: strin
 ];
 const PROJECT_COLUMNS = ["id", "name", "status", "revision", "created_at", "updated_at"] as const;
 const HISTORY_COLUMNS = ["project_id", "record_kind", "record_id", "operation", "previous_json", "principal_id", "authentication_method", "revision", "created_at"] as const;
+/** The schema step that creates `knowledge_import_origins`. At or above it the table is read as it is, so a damaged schema is never taken for an older one. */
+const IMPORT_ORIGINS_SCHEMA = 64;
+const ORIGIN_COLUMNS = ["project_id", "source_id", "derivation_project_id"] as const;
 /** The text columns that decide how large an export is. */
 const TEXT_COLUMNS = {
   knowledge_threads: ["body"], knowledge_replies: ["body"], knowledge_tasks: ["description", "current_state_json"], knowledge_memories: ["body", "sources_json"],
@@ -38,6 +43,21 @@ const BATCH_ROWS = 100;
 function* batches<T>(rows: readonly T[]): Generator<readonly T[]> { for (let start = 0; start < rows.length; start += BATCH_ROWS) yield rows.slice(start, start + BATCH_ROWS); }
 const marks = (size: number) => Array.from({ length: size }, () => "?").join(",");
 const tupleMarks = (size: number, columns: number) => Array.from({ length: size }, () => `(${marks(columns)})`).join(",");
+
+/** What makes `origins` of the project no set of import origins, or null. A historical ID is any 1 to 160 UTF-16 units: white space at its ends, U+FEFF and U+0000 are part of it, and IDs compare exactly. */
+function originProblem(projectId: string, origins: readonly KnowledgeImportOrigin[]): string | null {
+  const historical = (value: unknown) => typeof value === "string" && value.length >= 1 && value.length <= 160 && Buffer.from(value, "utf8").toString("utf8") === value;
+  const shape = [...ORIGIN_COLUMNS].sort().join("\0"), sources = new Set<string>();
+  for (const origin of origins) {
+    if (Object.keys(origin).sort().join("\0") !== shape || !historical(origin.source_id) || !historical(origin.derivation_project_id)) return "is not readable";
+    if (isKnowledgeProjectId(origin.derivation_project_id)) return "names a former project ID inside the project ID grammar";
+    if (origin.project_id !== projectId) return "names another project";
+    if (sources.has(origin.source_id)) return "repeats a source";
+    if (origin.derivation_project_id !== origins[0]!.derivation_project_id) return "names a second former project ID";
+    sources.add(origin.source_id);
+  }
+  return null;
+}
 
 const conflict = (message: string) => new ProjectTransferError("bundle_record_conflict", message);
 
@@ -52,6 +72,10 @@ const conflict = (message: string) => new ProjectTransferError("bundle_record_co
  * previous state counts the history rows the import wrote directly before it
  * (`import.historyRows`). An approval among those rows was given in another
  * installation, so `collectTaskStateFacts` never reads it as the owner's here.
+ *
+ * An import origin (step 64) travels with its project as metadata. It creates
+ * no batch, grant or mapping, and it never changes how a source record the
+ * installation already holds is read ({@link originsToAdd}).
  */
 export class ProjectTransferQueries {
   constructor(private readonly database: Database.Database) {}
@@ -80,7 +104,9 @@ export class ProjectTransferQueries {
       const approval = JSON.parse(row.approval_json) as { principalId?: unknown };
       if (typeof approval.principalId === "string") required.add(approval.principalId);
     }
-    return { project, threads, replies, tasks, memories, relations, history, attachments, importSources, requiredPrincipals: [...required].sort() };
+    const importOrigins = this.storedOrigins(projectId);
+    if (importOrigins.length) this.assertExactSourceIds(projectId);
+    return { project, threads, replies, tasks, memories, relations, history, attachments, importSources, ...(importOrigins.length ? { importOrigins } : {}), requiredPrincipals: [...required].sort() };
   }
 
   /**
@@ -101,16 +127,17 @@ export class ProjectTransferQueries {
   /** The same check, then every row, in one immediate transaction. */
   write(snapshot: KnowledgeProjectSnapshot, scope: ProjectImportScope): ProjectImportCounts {
     return this.database.transaction((): ProjectImportCounts => {
-      const { added, stored } = this.plan(snapshot, scope);
+      const { added, origins, stored } = this.plan(snapshot, scope);
       const counts = (count: (key: RecordKey) => number) => Object.fromEntries(RECORDS.map(({ key }) => [key, count(key)])) as ProjectRecordCounts;
       const result = { added: counts(key => added[key].length), present: counts(key => snapshot[key].length - added[key].length) };
       const projectId = snapshot.project.id as string;
-      if (stored && RECORDS.every(({ key }) => added[key].length === 0)) return result;
+      if (stored && origins.length === 0 && RECORDS.every(({ key }) => added[key].length === 0)) return result;
       // The project's row is the first protected one, new or changed, and it is written after the bulk. From that row until COMMIT ends,
       // a killed process can leave an installation that needs `auth fence resume`, which revokes every credential.
       // SQLite ends the deferral with the outermost transaction, so this must never run inside another one.
       if (!stored) this.database.pragma("defer_foreign_keys = ON");
       for (const { key, table, columns } of RECORDS) this.insert(table, columns, added[key]);
+      this.insert("knowledge_import_origins", ORIGIN_COLUMNS, origins);
       const written = new Set(RECORDS.flatMap(({ key, kind }) => kind ? added[key].map(row => `${kind}:${String(row.id)}`) : []));
       const history = stored ? snapshot.history.filter(entry => written.has(`${String(entry.record_kind)}:${String(entry.record_id)}`)) : snapshot.history;
       this.insert("knowledge_history", HISTORY_COLUMNS, history);
@@ -181,7 +208,61 @@ export class ProjectTransferQueries {
       const used = this.database.prepare("SELECT coalesce(sum(size),0) AS bytes, count(*) AS files FROM knowledge_attachments WHERE project_id = ?").get(projectId) as { bytes: number; files: number };
       assertAttachmentCapacity(limits, used, { bytes: added.attachments.reduce((sum, row) => sum + Number(row.size), 0), files: added.attachments.length });
     }
-    return { added, stored };
+    return { added, origins: this.originsToAdd(projectId, snapshot.importOrigins, added.importSources), stored };
+  }
+
+  /**
+   * The bundle's import origins that the project lacks, after refusing what
+   * contradicts the stored ones. The stored and the incoming origins decide
+   * alone: neither side needs a source record or a batch for a conflict.
+   *
+   * - One former project ID covers all origins of a project, stored and new.
+   * - A bundle adds no record to a source with a stored origin unless it
+   *   carries the same origin. Records the project already holds are present.
+   * - A new origin is refused when the project already holds a record of that
+   *   source: it would change how that record is read, or attribute it.
+   *
+   * A local batch of the source that left no record is no contradiction. It
+   * stays as it is, and the origin blocks it as any new import of the source.
+   */
+  private originsToAdd(projectId: string, incoming: KnowledgeImportOrigin[] | undefined, sources: readonly Row[]): KnowledgeImportOrigin[] {
+    if (incoming && this.schemaVersion() < IMPORT_ORIGINS_SCHEMA) throw new ProjectTransferError("bundle_unsupported", "This installation's schema has no import origins.");
+    if (incoming) {
+      const problem = incoming.length === 0 ? "is missing from a declared list" : originProblem(projectId, incoming);
+      if (problem) throw new KnowledgeError("invalid_request", `An import origin of the export ${problem}.`);
+    }
+    const origins = incoming ?? [], stored = this.storedOrigins(projectId);
+    if (origins.length && stored.length && origins[0]!.derivation_project_id !== stored[0]!.derivation_project_id) throw conflict("The project's import origins name another former project ID.");
+    const held = new Set<unknown>(stored.map(origin => origin.source_id)), carried = new Set<unknown>(origins.map(origin => origin.source_id));
+    if (sources.some(row => held.has(row.source_id) && !carried.has(row.source_id))) throw conflict("The export adds records to an import source without its stored origin.");
+    const missing = origins.filter(origin => !held.has(origin.source_id));
+    const recorded = this.batched(size => `SELECT 1 FROM knowledge_import_sources WHERE project_id = ? AND source_id IN (${marks(size)}) LIMIT 1`);
+    for (const batch of batches(missing)) {
+      if (recorded(batch.length).get(projectId, ...batch.map(origin => origin.source_id))) throw conflict("The project holds records of an import source without the origin the export names.");
+    }
+    return missing;
+  }
+
+  private schemaVersion(): number {
+    return (this.database.prepare("SELECT max(version) AS version FROM schema_migrations").get() as { version: number }).version;
+  }
+
+  /** The project's stored import origins; none below step 64. Refuses rows whose bytes do not read back or that break the rules of a set. */
+  private storedOrigins(projectId: string): KnowledgeImportOrigin[] {
+    if (this.schemaVersion() < IMPORT_ORIGINS_SCHEMA) return [];
+    const rows = this.database.prepare(`SELECT project_id,source_id,derivation_project_id,CAST(source_id AS BLOB) AS source_bytes,CAST(derivation_project_id AS BLOB) AS derivation_bytes
+      FROM knowledge_import_origins WHERE project_id = ? ORDER BY source_id`).all(projectId) as Array<KnowledgeImportOrigin & { source_bytes: unknown; derivation_bytes: unknown }>;
+    const exact = rows.every(row => readsBack(row.source_id, row.source_bytes) && readsBack(row.derivation_project_id, row.derivation_bytes));
+    const origins = rows.map(({ project_id, source_id, derivation_project_id }) => ({ project_id, source_id, derivation_project_id }));
+    const problem = exact ? originProblem(projectId, origins) : "is not valid UTF-8 text";
+    if (problem) throw new KnowledgeError("invalid_request", `A stored import origin of the project ${problem}.`);
+    return origins;
+  }
+
+  /** Refuses a source ID whose bytes do not read back: an export would give the record another source's ID, and with it that source's origin. */
+  private assertExactSourceIds(projectId: string): void {
+    const rows = this.database.prepare("SELECT DISTINCT source_id,CAST(source_id AS BLOB) AS bytes FROM knowledge_import_sources WHERE project_id = ?").iterate(projectId) as Iterable<{ source_id: unknown; bytes: unknown }>;
+    for (const row of rows) if (!readsBack(row.source_id, row.bytes)) throw new KnowledgeError("invalid_request", "An import source ID of the project is not valid UTF-8 text.");
   }
 
   /** The stored project an import adds to; null once a new project of that ID may be created. */

@@ -10,7 +10,7 @@ import { KnowledgeError } from "./knowledge-error";
 import { publishKnowledgeAttachment } from "./durable-attachments";
 import { ProjectTransferError } from "./project-transfer-error";
 import { assertAbsent, assertOnlyDeclaredEntries, bundleRoot, exportPlace, pacer, readRegularFile, writePrivateFile, type Pause } from "./project-transfer-files";
-import { isKnowledgeExportFormatVersion, KNOWLEDGE_EXPORT_FORMAT_MINIMUM_SCHEMA, parseKnowledgeProjectExportManifest, parseKnowledgeProjectSnapshot, type KnowledgeExportFormatVersion, type ParsedKnowledgeProjectExportManifest } from "./project-transfer-schema";
+import { isKnowledgeExportFormatVersion, isKnowledgeImportOrigin, KNOWLEDGE_EXPORT_FORMAT_MINIMUM_SCHEMA, KNOWLEDGE_IMPORT_ORIGINS_MINIMUM_SCHEMA, parseKnowledgeProjectExportManifest, parseKnowledgeProjectSnapshot, type KnowledgeExportFormatVersion, type ParsedKnowledgeProjectExportManifest } from "./project-transfer-schema";
 import { KNOWLEDGE_PROVENANCE_METHODS, OPERATOR_PRINCIPAL_ID, OPERATOR_PROVENANCE_METHODS, operatorProvenanceConsistent } from "@/shared/contracts/operator-provenance";
 import { taskCurrentStateSchema } from "@/shared/contracts/knowledge-task-state";
 
@@ -67,6 +67,24 @@ function validateRelations(snapshot: KnowledgeProjectSnapshot): void {
   for(const entry of snapshot.history) if(typeof entry.principal_id==="string") required.add(entry.principal_id);
   for(const memory of snapshot.memories) if(memory.approval_json){const approval=JSON.parse(String(memory.approval_json)) as {principalId:string}; required.add(approval.principalId);}
   if(canonical([...required].sort())!==canonical([...new Set(snapshot.requiredPrincipals)].sort())) throw new KnowledgeError("invalid_request","Required principals do not match project authorship.");
+}
+
+/**
+ * The rules of a snapshot's import origins, checked by the export before it
+ * writes anything and by the import before any attachment or data effect:
+ * each names this project, a source has one, and all name one old project ID.
+ * An origin without any record of its source is valid: it still blocks a new
+ * import of that source. A source record that its origin does not verify is
+ * valid too and stays unverified: the readers check each record against it.
+ */
+function validateImportOrigins({ project, importOrigins }: KnowledgeProjectSnapshot): void {
+  if (importOrigins === undefined) return;
+  const invalid = (problem: string) => new KnowledgeError("invalid_request", `Knowledge export import origins ${problem}.`);
+  if (importOrigins.length === 0) throw invalid("are declared but empty");
+  if (!importOrigins.every(isKnowledgeImportOrigin)) throw invalid("are not readable");
+  if (importOrigins.some(origin => origin.project_id !== project.id)) throw invalid("name another project");
+  if (new Set(importOrigins.map(origin => origin.source_id)).size !== importOrigins.length) throw invalid("repeat a source");
+  if (importOrigins.some(origin => origin.derivation_project_id !== importOrigins[0]!.derivation_project_id)) throw invalid("name more than one former project ID");
 }
 
 const isLocalMethod = (method: unknown) => (OPERATOR_PROVENANCE_METHODS as readonly unknown[]).includes(method);
@@ -334,14 +352,18 @@ function validateExportedProvenance(snapshot: KnowledgeProjectSnapshot): void {
   }
 }
 
-/** The format an export of `snapshot` created at `createdAt` takes, after refusing what the importer of that format would refuse. */
-function exportFormat(snapshot: KnowledgeProjectSnapshot, createdAt: string): KnowledgeExportFormatVersion {
+/** The format an export of `snapshot`, read at `schemaVersion` and created at `createdAt`, takes, after refusing what the importer of that format would refuse. */
+function exportFormat(snapshot: KnowledgeProjectSnapshot, schemaVersion: number, createdAt: string): KnowledgeExportFormatVersion {
   validateExportedProvenance(snapshot);
-  const scan = scanProvenance(snapshot), version = scan.namesOperator ? 2 : 1;
+  validateImportOrigins(snapshot);
+  if (snapshot.importOrigins && schemaVersion < KNOWLEDGE_IMPORT_ORIGINS_MINIMUM_SCHEMA) throw originsUnsupported();
+  const scan = scanProvenance(snapshot), version = scan.namesOperator || snapshot.importOrigins ? 2 : 1;
   validateProvenance(scan, version);
   validateOperatorApprovals(snapshot, () => latestEvidence(createdAt));
   return version;
 }
+
+const originsUnsupported = () => new ProjectTransferError("bundle_unsupported", `Knowledge import origins require source schema ${KNOWLEDGE_IMPORT_ORIGINS_MINIMUM_SCHEMA} or later.`);
 
 /** The latest moment approval evidence may carry: no later than any of `moments`. */
 function latestEvidence(...moments: string[]): number {
@@ -390,10 +412,10 @@ export async function prepareProjectExport(store: ProjectExportStore, projectId:
   const { parent, target, name } = await exportPlace(destination, [attachmentDirectory, ...(options.closedDirectories ?? [])]);
   const [snapshot, schemaVersion] = await (options.admit ?? atOnce)(() => [store.exportKnowledgeProject(projectId), store.schemaVersion()] as const);
   if (!snapshot) throw new KnowledgeError("not_found", "Knowledge project not found.");
-  // Version 2 only when the project names the reserved operator author. Every other export stays format 1, which a build
+  // Version 2 only when the project names the reserved operator author or has import origins. Every other export stays format 1, which a build
   // from before schema 56 reads as long as the manifest's source schema is within that build's own ceiling.
   const createdAt = (options.clock ?? now)();
-  const formatVersion = exportFormat(snapshot, createdAt);
+  const formatVersion = exportFormat(snapshot, schemaVersion, createdAt);
   checkAttachments(snapshot, limits);
   const sizes = new Map<string, number>();
   for (const row of snapshot.attachments) {
@@ -417,7 +439,7 @@ export async function prepareProjectExport(store: ProjectExportStore, projectId:
       attachments.push({ file, size, sha256 });
       await pause();
     }
-    const counts = Object.fromEntries(ARRAYS.map(key => [key, snapshot[key].length]));
+    const counts = { ...Object.fromEntries(ARRAYS.map(key => [key, snapshot[key].length])), ...(snapshot.importOrigins ? { importOrigins: snapshot.importOrigins.length } : {}) };
     const manifest: KnowledgeProjectExportManifest = { formatVersion, applicationVersion: options.applicationVersion, schemaVersion, createdAt, projectId, data, attachments, counts };
     await writePrivateFile(join(staging, "manifest.json"), [JSON.stringify(manifest, null, 2)], MAX_MANIFEST_BYTES,
       () => new KnowledgeError("limit_exceeded", "Knowledge project manifest exceeds 4 MiB transfer limit."));
@@ -452,12 +474,17 @@ export async function exportKnowledgeProject(store: ProjectExportStore, projectI
 /** The snapshot parser over a few rows at a time: the same schemas, without one long step. */
 async function parseSnapshotRows(value: unknown, version: KnowledgeExportFormatVersion, pause: Pause): Promise<KnowledgeProjectSnapshot> {
   const raw = value as Record<string, unknown>, rows = Object.fromEntries(ARRAYS.filter(key => Array.isArray(raw[key])).map(key => [key, raw[key] as unknown[]]));
-  const empty: Record<string, unknown> = { ...raw, ...Object.fromEntries(Object.keys(rows).map(key => [key, []])) };
+  const origins = Array.isArray(raw.importOrigins) ? raw.importOrigins as unknown[] : [];
+  const empty: Record<string, unknown> = { ...raw, ...Object.fromEntries(Object.keys(rows).map(key => [key, []])), ...(Array.isArray(raw.importOrigins) ? { importOrigins: [] } : {}) };
   const snapshot = parseKnowledgeProjectSnapshot(empty, version);
   // Read once above, not again with every piece.
   empty.requiredPrincipals = [];
   for (const key of ARRAYS) for (let start = 0; start < (rows[key]?.length ?? 0); start += PIECE_ROWS) {
     snapshot[key].push(...parseKnowledgeProjectSnapshot({ ...empty, [key]: rows[key]!.slice(start, start + PIECE_ROWS) }, version)[key]);
+    await pause();
+  }
+  for (let start = 0; start < origins.length; start += PIECE_ROWS) {
+    snapshot.importOrigins!.push(...parseKnowledgeProjectSnapshot({ ...empty, importOrigins: origins.slice(start, start + PIECE_ROWS) }, version).importOrigins!);
     await pause();
   }
   return snapshot;
@@ -490,6 +517,11 @@ export async function prepareProjectImport(store: ProjectImportStore, source: st
   if (!isKnowledgeExportFormatVersion(formatVersion) || manifest.schemaVersion > await admit(() => store.schemaVersion())) throw unsupported("Unsupported knowledge export version.");
   const minimumSchema = KNOWLEDGE_EXPORT_FORMAT_MINIMUM_SCHEMA[formatVersion];
   if (manifest.schemaVersion < minimumSchema) throw unsupported(`Knowledge export format ${formatVersion} requires source schema ${minimumSchema} or later.`);
+  if (manifest.counts.importOrigins !== undefined) {
+    // Format 1 is frozen: its manifest never had this count.
+    if (formatVersion === 1) throw new KnowledgeError("invalid_request", "Invalid knowledge export manifest.");
+    if (manifest.schemaVersion < KNOWLEDGE_IMPORT_ORIGINS_MINIMUM_SCHEMA) throw originsUnsupported();
+  }
   if (!isKnowledgeProjectId(manifest.projectId)) throw new KnowledgeError("invalid_request", "The export's project ID is outside the project ID grammar.");
   if (destination && destination.projectId !== manifest.projectId) throw new ProjectTransferError("bundle_project_mismatch", "The export belongs to another project.");
   if (manifest.data.size > MAX_TRANSFER_DATA_BYTES) throw transferDataTooLarge();
@@ -510,6 +542,8 @@ export async function prepareProjectImport(store: ProjectImportStore, source: st
   if (snapshot.project.id !== manifest.projectId) throw new KnowledgeError("invalid_request", "Manifest project ID does not match the snapshot.");
   if (snapshot.project.status !== "active") throw new ProjectTransferError("project_archived", "Archived knowledge projects cannot be imported.");
   for (const key of ARRAYS) if (snapshot[key].length !== (manifest.counts[key] ?? 0)) throw new KnowledgeError("invalid_request", `Knowledge export count mismatch: ${key}`);
+  if (snapshot.importOrigins?.length !== manifest.counts.importOrigins) throw new KnowledgeError("invalid_request", "Knowledge export count mismatch: importOrigins");
+  validateImportOrigins(snapshot);
   validateRelations(snapshot);
   await pause();
   const scan = scanProvenance(snapshot);
