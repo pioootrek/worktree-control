@@ -56,8 +56,8 @@ let commits = 0;
 function batch(database: Database.Database, target: unknown, status: string, source: unknown = "hub"): void {
   const commit = String(++commits).padStart(40, "0");
   database.prepare(`INSERT INTO knowledge_import_batches(id,plan_id,plan_hash,source_id,source_repository,source_commit,target_project_id,target_project_name,actor_principal_id,
-    authentication_method,status,cursor,total_items,created_at,updated_at) VALUES(?,?,?,?,'/hub',?,?,'Name','installation','none',?,0,0,?,?)`)
-    .run(`batch-${commits}`, `hub:${commit}`, "b".repeat(64), source, commit, target, status, AT, AT);
+    authentication_method,status,cursor,total_items,created_at,updated_at,published_at) VALUES(?,?,?,?,'/hub',?,?,'Name','installation','none',?,0,0,?,?,?)`)
+    .run(`batch-${commits}`, `hub:${commit}`, "b".repeat(64), source, commit, target, status, AT, AT, status === "published" ? AT : null);
 }
 
 /** One project outside the grammar and one inside. */
