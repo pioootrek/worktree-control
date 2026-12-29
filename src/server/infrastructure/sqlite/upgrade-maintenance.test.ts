@@ -1934,7 +1934,7 @@ describe("explicit offline upgrade: Knowledge project IDs outside the grammar", 
         const stepsDone = source === "PRAGMA foreign_key_check" && prepare.call(this, "SELECT max(version) FROM schema_migrations").pluck().get() === SUPPORTED_SCHEMA_VERSION;
         if (!stored && (duringActs ? act : stepsDone)) {
           stored = true;
-          prepare.call(this, "INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES('not valid','Fixture','archived',1,?,?)").run(PAST, PAST);
+          prepare.call(this, "INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES('not valid','Fixture','archived',1,@at,@at)").run({ at: PAST });
         }
         acted ||= act;
       }
