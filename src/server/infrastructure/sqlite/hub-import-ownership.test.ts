@@ -296,6 +296,37 @@ describe("a derived ID that names a record of another project or source", () => 
   });
 });
 
+describe("a completion of a task stored by an earlier import", () => {
+  const EARLIER = "docs/backlog/feature/one.json";
+  const completion = () => plan([mapping("docs/backlog/done/one.json", "done", "task_completion", { id: "DONE-one", item_id: "one", title: "One", summary: "Shipped" })], "hub", V2);
+
+  /** Stores tasks "one" and "two", stages a completion that names only "one", then changes the stored rows. */
+  function publishRefused(path: string, change: (db: ReturnType<typeof ownedFixtureDatabase>) => number): void {
+    const f = fixture();
+    run(f, plan([{ ...task("one", "One"), sourcePath: path }, task("two", "Two")]), "mine");
+    const complete = stageAll(f, completion(), "mine");
+    expect(change(ownedFixtureDatabase(f.store))).toBe(1);
+    refused(f, NOT_OWNED, () => f.store.publishHubImport(complete.id, NOW));
+    expect(f.store.getHubImport(complete.id)).toEqual(complete);
+  }
+
+  it.each<[string, string]>([
+    // The other task has the recorded revision, so only the derived ID tells them apart.
+    ["names another task at a matching revision", "UPDATE knowledge_import_sources SET (target_id,target_revision)=(SELECT target_id,target_revision FROM knowledge_import_sources WHERE legacy_id='two') WHERE legacy_id='one'"],
+    ["has an ID that its source path does not derive", "UPDATE knowledge_import_sources SET id='historical' WHERE legacy_id='one'"],
+    ["has a source path that its ID does not derive from", "UPDATE knowledge_import_sources SET source_path=source_path||'x' WHERE legacy_id='one'"],
+    ["is one of two task rows with that legacy ID", "UPDATE knowledge_import_sources SET legacy_id='one' WHERE legacy_id='two'"],
+  ])("is refused at publication when the stored row %s", (_label, sql) => {
+    publishRefused(EARLIER, db => db.prepare(sql).run().changes);
+  });
+
+  it("is refused at publication when the stored source path is not valid UTF-8", () => {
+    // The byte FF reads back as U+FFFD, so the row's IDs still match the decoded path.
+    const bytes = Buffer.concat([Buffer.from("docs/backlog/feature/"), Buffer.from([0xff]), Buffer.from(".json")]);
+    publishRefused("docs/backlog/feature/\ufffd.json", db => db.prepare("UPDATE knowledge_import_sources SET source_path=CAST(? AS TEXT) WHERE legacy_id='one'").run(bytes).changes);
+  });
+});
+
 describe("a U+0000 that gives two sources the same derived IDs", () => {
   /**
    * The records that the old project "a\0b" imported from "c", after its ID
