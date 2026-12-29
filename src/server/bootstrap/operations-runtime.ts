@@ -17,7 +17,7 @@ import { StatusWaitPool } from "../modules/status";
 import { authenticationModes, type AuthenticationMode, type ListenerKind, type PublicOperationError } from "../../shared/contracts/operations";
 import type { McpCoordinationDiagnostics } from "../../shared/contracts/mcp-diagnostics";
 import { projectCoordinationDiagnostics } from "../coordination-diagnostics";
-import { CONTROLLER_OPERATION_SESSION_POLICY, ControllerOperationSessionResolutionError, type ControllerOperationSessionAuthority, type ProviderSessionEligibility, type createControllerOperationEligibility } from "./authentication-provider-lifetime";
+import { abortExplains, CONTROLLER_OPERATION_SESSION_POLICY, ControllerOperationSessionResolutionError, type ControllerOperationSessionAuthority, type ProviderSessionEligibility, type createControllerOperationEligibility } from "./authentication-provider-lifetime";
 import type { AuthenticationRequestBudget } from "./authentication-request-budget";
 import { claimOperations, claimSlotResolution } from "./claims";
 import { configurationPorts, type ConfigurationOptions } from "./configuration";
@@ -224,10 +224,10 @@ const refused = (reason: string): MintResult => Object.freeze({ ok: false, error
 const MINT_PURPOSE: Readonly<Record<CoordinationKind, CoordinationPurpose | undefined>> = Object.freeze({ open: "open", active: undefined, close: "close" });
 const accountOf = (actor: Actor): string | null => actor.kind === "human" || actor.kind === "agent" ? actor.accountId : null;
 
-/** A failure of `activity`: an `OperationError` in every case. */
+/** A failure of `activity`: an `OperationError` in every case. An abort never hides a storage fault that lasts or an uncertain write. */
 function activityFailure(error: unknown, signal: AbortSignal | undefined): OperationError {
   if (admissionFailureOf(error) || databaseUnavailable(error)) {
-    return signal?.aborted ? new OperationError("unavailable", "request_cancelled", { retry: "retry" }) : classify(error, null);
+    return abortExplains(error, signal) ? new OperationError("unavailable", "request_cancelled", { retry: "retry" }) : classify(error, null);
   }
   if (error instanceof OperationError) return error;
   // The store's refusal of a row that is no longer exactly live (closed, expired, changed or a reversed clock). Matched by
@@ -290,7 +290,7 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
         return new OperationError("unavailable", "provider_session_unavailable", { retry: "retry" });
       }
       if (!admissionFailureOf(error) && !databaseUnavailable(error)) return error;
-      return requestOptions?.signal?.aborted ? new OperationError("unavailable", "request_cancelled", { retry: "retry" })
+      return abortExplains(error, requestOptions?.signal) ? new OperationError("unavailable", "request_cancelled", { retry: "retry" })
         : classify(error, null);
     };
     try {

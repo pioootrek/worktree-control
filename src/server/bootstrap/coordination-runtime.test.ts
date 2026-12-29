@@ -11,8 +11,9 @@ import {
   COORDINATION_RETRY_AFTER_LIMIT, createCoordinationRevocation, initializeRefusal, operatorBindingOf, presentationKind, retryAfterSeconds,
 } from "@/server/bootstrap/coordination-runtime";
 import { buildOperationsRuntime, COORDINATION_DIAGNOSTICS_ADMISSION_MS, type CoordinationLease, type OperationsRuntimeOptions } from "@/server/bootstrap/operations-runtime";
+import { SecurityFenceError } from "@/server/infrastructure/sqlite/security-fence";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite/sqlite-state-store";
-import { ProviderSessionVerifier, type AuthenticationContext, type CoordinationRow, type MutationReleaseOptions, type PresentedCredentials } from "@/server/modules/operations";
+import { OperationError, ProviderSessionVerifier, type AuthenticationContext, type CoordinationRow, type MutationReleaseOptions, type PresentedCredentials } from "@/server/modules/operations";
 import { hash, iso, none, presentedBearer, token, NOW } from "@/server/modules/operations/adapters/credential-verifier-fixture";
 import { resolveAppPaths } from "@/server/paths";
 import type { McpCoordinationDiagnostics } from "@/shared/contracts/mcp-diagnostics";
@@ -82,7 +83,7 @@ async function fixture() {
    * activity's own clock sample.
    */
   const real = store.coordinationSessions();
-  const hooks: { afterRead: (() => void) | null } = { afterRead: null };
+  const hooks: { afterRead: (() => void) | null; use: (() => never) | null } = { afterRead: null, use: null };
   const expired: Array<{ id: string; now: number }> = [];
   vi.spyOn(store, "coordinationSessions").mockImplementation(() => ({ ...real,
     read: (id: string) => {
@@ -91,6 +92,11 @@ async function fixture() {
       hooks.afterRead = null;
       hook?.();
       return row;
+    },
+    use: (row: Parameters<typeof real.use>[0], now: number) => {
+      const fault = hooks.use;
+      hooks.use = null;
+      return fault ? fault() : real.use(row, now);
     },
     expire: (row: Parameters<typeof real.expire>[0], now: number) => { expired.push({ id: row.id, now }); real.expire(row, now); },
   }));
@@ -122,6 +128,9 @@ async function fixture() {
     hooks.afterRead = () => { time.read = () => at; };
     return { restore() { hooks.afterRead = null; time.read = () => clock.now; } };
   };
+
+  /** The next stored use runs `fault` in place of its write. */
+  const failUse = (fault: () => never) => { hooks.use = fault; };
 
   /** One `mutationRelease` on a minted context; answers what was written. */
   const release = async (operationId: string, context: AuthenticationContext) => {
@@ -156,7 +165,7 @@ async function fixture() {
     if (!rebuilt.supported) throw new Error("expected a supported runtime");
     return { store: next, built: rebuilt };
   };
-  return { store, clock, time, state, agent, options, built, op, row, policy, release, open, trap, expired, restart };
+  return { store, clock, time, state, agent, options, built, op, row, policy, release, open, trap, failUse, expired, restart };
 }
 
 const refusal = (reason: string, category = "unauthenticated") => ({ ok: false, error: expect.objectContaining({ category, reason }) });
@@ -338,6 +347,61 @@ describe("presented mint and its lease under real admission", () => {
     await expect((minted as { coordination: CoordinationLease }).coordination.activity(controller.signal))
       .rejects.toMatchObject({ category: "unavailable", reason: "request_cancelled" });
     expect(await f.row(opened!.sessionId)).toMatchObject({ firstUsedAt: null });
+  });
+
+  it("cancels an activity still queued behind a provider, with a retry, and records nothing", async () => {
+    const f = await fixture(), a = await f.agent("agent-a");
+    const { opened } = await f.open(a.presented);
+    const minted = await f.built.mint("api", a.presented, null, {}, { kind: "active", secret: opened!.secret });
+    const lease = (minted as { coordination: CoordinationLease }).coordination, controller = new AbortController();
+    let enter!: () => void, free!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; }), freed = new Promise<void>(resolve => { free = resolve; });
+    const borrowing = f.store.authenticationProviderStorage().borrow(async () => { enter(); await freed; });
+    try {
+      await entered;
+      const answer = lease.activity(controller.signal).then(() => null, (error: unknown) => error);
+      expect(f.store.admissionSnapshot().queuedCore).toBe(1);
+      controller.abort();
+      expect(await answer).toMatchObject({ category: "unavailable", reason: "request_cancelled", retry: "retry" });
+    } finally { free(); await borrowing; }
+    expect(await f.row(opened!.sessionId)).toMatchObject({ firstUsedAt: null });
+    lease.release();
+  });
+
+  it("keeps an uncertain or lasting storage fault of the activity write over a coincident abort", async () => {
+    const f = await fixture(), a = await f.agent("agent-a");
+    const { opened } = await f.open(a.presented);
+    const minted = await f.built.mint("api", a.presented, null, {}, { kind: "active", secret: opened!.secret });
+    const lease = (minted as { coordination: CoordinationLease }).coordination;
+    const cause = new Error("COMMIT failed at /private/state/control.sqlite");
+    const refusalOf = async (fault: Error, abort: boolean) => {
+      const controller = new AbortController();
+      f.failUse(() => { if (abort) controller.abort(); throw fault; });
+      const error = await lease.activity(controller.signal).then(() => null, (thrown: unknown) => thrown);
+      if (!(error instanceof OperationError)) throw new Error("expected an operation error");
+      expect(error.message).not.toContain("private");
+      return error.toPublic();
+    };
+    const answer = (reason: string, retry: string) => ({ category: "unavailable", status: 503, reason, retry, effect: null });
+    for (const fault of [
+      new SecurityFenceError("security_fence_pending", undefined, { phase: "commit", reason: "commit_unknown", commit: "unknown" }, cause),
+      new SecurityFenceError("security_fence_pending", true, { phase: "confirm", reason: "publication", commit: "committed" }, cause),
+      new SecurityFenceError("security_fence_recovery_required"),
+      Object.assign(new Error("damaged at /private/state/control.sqlite"), { code: "SQLITE_CORRUPT" }),
+    ]) {
+      expect(await refusalOf(fault, true)).toStrictEqual(answer("database_unavailable", "none"));
+      expect(await refusalOf(fault, false)).toStrictEqual(answer("database_unavailable", "none"));
+    }
+    // The refusal of a request that wrote nothing: a cancelled caller may repeat it, and so may one that stayed.
+    for (const fault of [new SecurityFenceError("security_fence_pending"),
+      new SecurityFenceError("security_fence_pending", undefined, { phase: "prepare", reason: "publication", commit: "not_committed" }, cause)]) {
+      expect(await refusalOf(fault, true)).toStrictEqual(answer("request_cancelled", "retry"));
+      expect(await refusalOf(fault, false)).toStrictEqual(answer("database_unavailable", "retry"));
+    }
+    // The lease outlives each refusal.
+    await lease.activity();
+    expect(await f.row(opened!.sessionId)).toMatchObject({ firstUsedAt: NOW, lastActivityAt: NOW });
+    lease.release();
   });
 
   it("refuses activity once the context no longer authenticates, without writing", async () => {

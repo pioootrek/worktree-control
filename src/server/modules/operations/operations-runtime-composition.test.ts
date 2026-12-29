@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { FileProviderConfiguration } from "@/server/authentication-provider-configuration";
 import { buildOperationsRuntime, type ConfiguredProjectMutationOptions, type OperationsRuntimeOptions } from "@/server/bootstrap/operations-runtime";
 import { createControllerOperationEligibility, CONTROLLER_OPERATION_SESSION_POLICY } from "@/server/bootstrap/authentication-provider-lifetime";
+import { SecurityFenceError } from "@/server/infrastructure/sqlite/security-fence";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite/sqlite-state-store";
 import { resolveAppPaths } from "@/server/paths";
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
@@ -192,6 +193,39 @@ describe("real operations composition under strict admission", () => {
     expect(normal).toEqual({ ok: false, error: { category: "unavailable", status: 503, reason: "request_cancelled", retry: "retry", effect: null } });
     expect(await f.composition!.mint("api", presented, null, { signal: controller.signal })).toEqual(normal);
     expect(await f.composition!.mintOffline(() => true, { signal: controller.signal })).toEqual(normal);
+  });
+
+  it.each(["at once", "after a wait"] as const)("keeps an uncertain or lasting storage fault of the session's entry check over a coincident abort: %s", async entry => {
+    const f = await fixture("better-auth", true);
+    const cause = new Error("COMMIT failed at /private/state/control.sqlite");
+    const refusalOf = async (fault: Error, abort: boolean) => {
+      const controller = new AbortController(), resolveRequest = vi.fn(f.options.provider!.resolveRequest);
+      const composition = f.build({ provider: { ...f.options.provider!, resolveRequest,
+        isSessionAuthorityEligible: () => { if (abort) controller.abort(); throw fault; } } });
+      const admission = f.store.admission;
+      const busy = entry === "at once" ? null : [vi.spyOn(f.store, "admission", "get").mockReturnValue(admission),
+        vi.spyOn(admission, "tryRun").mockReturnValueOnce({ ran: false })];
+      try {
+        const resolution = composition.resolveSession(new Headers(), { signal: controller.signal });
+        const error = await resolution.result.then(() => null, (thrown: unknown) => thrown);
+        await resolution.settled;
+        expect(resolveRequest).not.toHaveBeenCalled();
+        if (!(error instanceof OperationError)) throw new Error("expected an operation error");
+        expect(error.message).not.toContain("private");
+        return error.toPublic();
+      } finally { for (const spy of busy ?? []) spy.mockRestore(); }
+    };
+    const answer = (reason: string, retry: string) => ({ category: "unavailable", status: 503, reason, retry, effect: null });
+    for (const fault of [
+      new SecurityFenceError("security_fence_pending", undefined, { phase: "commit", reason: "commit_unknown", commit: "unknown" }, cause),
+      new SecurityFenceError("security_fence_recovery_required"),
+      Object.assign(new Error("damaged at /private/state/control.sqlite"), { code: "SQLITE_NOTADB" }),
+    ]) {
+      for (const abort of [true, false]) expect(await refusalOf(fault, abort)).toStrictEqual(answer("database_unavailable", "none"));
+    }
+    const later = new SecurityFenceError("security_fence_pending");
+    expect(await refusalOf(later, true)).toStrictEqual(answer("request_cancelled", "retry"));
+    expect(await refusalOf(later, false)).toStrictEqual(answer("database_unavailable", "retry"));
   });
 
   it("reports an unexpected clock throw inside admitted mint as a sanitized internal error", async () => {
