@@ -13,7 +13,7 @@ import { createControllerBackup, restoreControllerBackup } from "../../controlle
 import { maintainSecurityFence } from "../../bootstrap/security-maintenance";
 import { AuthenticationService } from "../../modules/authentication";
 import { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } from "../../modules/backups";
-import { openStoreAt49, RELEASED_SCHEMA_VERSION } from "./fixtures/released-schema";
+import { createFencedDatabase, openStoreAt49, RELEASED_SCHEMA_VERSION } from "./fixtures/released-schema";
 import { orderedRows } from "./fixtures/exact-rows";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { OwnedSqliteDatabase, ReopenedDatabaseChangedError } from "./owned-database";
@@ -30,11 +30,13 @@ import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup, type Upgr
 import { takeBoundBackup } from "./backup-binding";
 import { REHEARSAL_MARKER, rehearsalMarker, rehearsalRoot } from "./maintenance-scratch";
 import { UpgradeError } from "./upgrade-contract";
+import { projectIdNotice } from "./upgrade-project-ids";
 import {
   canonicalJson, describeUpgradeActs, executeUpgradeActs, normaliseUpgradeDecisions, parseUpgradePlan, proposeUpgrade, readUpgradePlan, structuralSteps,
   UPGRADE_ACT_DOMAINS, UPGRADE_PLAN_LIMITS, upgradePlanHash, upgradePlanPath, upgradePlanRoot, validateUpgradeProposal, writeUpgradePlan,
   type UpgradeActDomain, type UpgradePlan,
 } from "./upgrade-plan";
+import { addRegistration } from "../../../../tests/support/stored-state";
 
 vi.mock("node:fs", async original => ({ ...await original<typeof import("node:fs")>() }));
 
@@ -1754,109 +1756,199 @@ describe("inspection-only owner: a refused reopen of a rollback-journal database
   }, 30_000);
 });
 
-describe("explicit offline upgrade: Knowledge project ID diagnostics", () => {
+describe("explicit offline upgrade: Knowledge project IDs outside the grammar", () => {
   const PAST = "2025-03-01T10:00:00.000Z";
   type Entry = readonly [id: string, status: "active" | "archived"];
   const CONFORMING: Entry[] = [["plain", "active"], ["a.b:c-d", "archived"], ["a".repeat(160), "active"]];
   const NON_CONFORMING: Entry[] = [
     ["has space", "active"], ["with/slash", "archived"], [".leading-dot", "active"], ["-leading-hyphen", "archived"], [`${"x".repeat(159)}!`, "active"],
-    ["line\nbreak", "archived"], ["\u001b[31mred", "active"], ['quo"te', "archived"],
+    ["line\nbreak", "archived"], ["\u001b[31mred", "active"], ['quo"te', "archived"], ["nul\u0000suffix", "active"],
   ];
+  const PLAN_FIELDS = ["plan", "planHash", "decisions", "acts", "review"];
+  const REFUSAL = { name: "UpgradeError", code: "upgrade_project_ids_invalid", nextStep: "project-ids inspect", committed: false, state: "upgrade_needed" };
   /** The IDs outside the grammar as `inspect` must list them: ascending byte order. */
   const listed = (entries: readonly Entry[]) => [...entries].sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b))).map(([id, status]) => ({ id, status }));
-  /** Projects written through the store of a schema-49 installation, as Knowledge's own import paths store any ID. */
+  const report = (entries: readonly Entry[]) => ({ grammar: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$", count: entries.length, limit: 100, truncated: entries.length > 100,
+    projects: listed(entries).slice(0, 100), notice: projectIdNotice(entries.length) });
+  /** Projects written through the store of a schema-49 installation, as Knowledge's own import paths stored any ID. */
   function seed(paths: AppPaths, entries: readonly Entry[]) {
     const store = openStoreAt49(paths.databasePath);
     try { entries.forEach(([id, status], index) => store.saveKnowledgeProject({ id, name: `Fixture ${index}`, status, revision: 1, createdAt: PAST, updatedAt: PAST }, "fixture")); } finally { store.close(); }
     return paths;
   }
+  const insertProject = (db: Database.Database, [id, status]: Entry) =>
+    db.prepare("INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES(?,'Fixture',?,1,?,?)").run(id, status, PAST, PAST);
+  /** Writes outside any owner, for schemas and rows the store at 49 cannot produce, then confirms the witness over the result. */
+  function tamper(paths: AppPaths, operation: (db: Database.Database) => void) {
+    const db = unmanagedFixtureDatabase(paths.databasePath);
+    try { operation(db); SecurityFence.attach(canonical(paths), db, true); } finally { db.close(); }
+    return paths;
+  }
   const projects = (paths: AppPaths) => read(paths, db => db.prepare("SELECT * FROM knowledge_projects ORDER BY rowid").all());
-  const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+  const version = (paths: AppPaths) => read(paths, db => db.prepare("SELECT max(version) FROM schema_migrations").pluck().get());
+  const supported = {
+    inspect: (paths: AppPaths) => inspectSqliteUpgrade(paths),
+    apply: (paths: AppPaths, expect: string, calls: string[] = []) => applySqliteUpgrade(paths, { expect }, backups(paths, calls)),
+  };
 
-  it("reports nothing and adds no line when every ID conforms; the plan is exactly the plan it was", () => {
-    const paths = seed(installation(true), CONFORMING);
+  it("adds only an empty report when every ID conforms: the plan is exactly the plan it was, and apply leaves the projects alone", async () => {
+    const paths = seed(installation(true), CONFORMING), before = projects(paths);
     const status = inspect(paths);
+    expect(status).toMatchObject({ state: "upgrade_needed", nextStep: "upgrade apply" });
     expect(status.projectIds).toEqual({ grammar: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$", count: 0, limit: 100, truncated: false, projects: [] });
     expect(status.acts).toEqual([]);
     // The report is beside the plan: the plan keeps its fields and its hash is the hash of exactly those.
     expect(Object.keys(status.plan!).sort()).toEqual(["acts", "base", "binding", "decisions", "format", "installation", "kind", "review", "source", "steps", "target"]);
     expect(status.planHash).toBe(sha(canonicalJson(status.plan)));
     expect(readFileSync(planFile(paths), "utf8")).not.toContain("projectIds");
+    const previous = recovery(paths);
+    assertUpgraded(paths, await apply(paths, status.planHash!), previous);
+    expect(projects(paths)).toEqual(before);
   });
 
-  it("lists active and archived IDs outside the grammar, with their status, in a stable order; the line names none and the plan holds none", () => {
-    const paths = seed(installation(true), [...CONFORMING, ...NON_CONFORMING]);
+  it.each<[string, () => AppPaths, readonly Entry[], object]>([
+    ["schema 49, active and archived", () => seed(installation(true), [...CONFORMING, ...NON_CONFORMING]), NON_CONFORMING, { schemaVersion: 49, marker: "absent" }],
+    ["schema 49, one archived project only", () => seed(installation(), [["old project", "archived"]]), [["old project", "archived"]], { schemaVersion: 49, marker: "absent" }],
+    ["step 50 pending", () => tamper(pending50(), db => { for (const entry of NON_CONFORMING) insertProject(db, entry); }), NON_CONFORMING, { schemaVersion: 50, marker: "pending" }],
+  ])("inspect reports them and proposes nothing, and apply refuses: %s", async (_name, build, invalid, expected) => {
+    const paths = build(), before = files(paths), rows = projects(paths), schema = version(paths);
     const status = inspect(paths);
-    expect(status.state).toBe("upgrade_needed");
-    expect(status.projectIds).toMatchObject({ count: NON_CONFORMING.length, limit: 100, truncated: false, projects: listed(NON_CONFORMING) });
-    // One fixed line (the count and fixed text); no raw control character and no copy of any listed ID.
-    expect(status.acts).toEqual([status.projectIds!.notice]);
-    expect(status.acts![0]).toBe(`${NON_CONFORMING.length} Knowledge project ID(s) do not match the contract grammar (listed in projectIds, active and archived alike): these projects will not be reachable through the new authorization until their IDs conform; there is no supported rename yet, and the release is blocked on it.`);
-    for (const line of status.acts!) {
-      expect(line).not.toMatch(CONTROL);
-      for (const [id] of NON_CONFORMING) expect(line).not.toContain(id);
-    }
-    // The structured list is JSON: it parses back to the exact IDs.
-    expect(JSON.parse(JSON.stringify(status.projectIds)).projects).toEqual(listed(NON_CONFORMING));
-    // The same plan hash rule as without them: the plan holds none of it.
-    const stored = readFileSync(planFile(paths), "utf8");
-    expect(stored).not.toContain("projectIds");
-    for (const [id] of NON_CONFORMING) expect(stored).not.toContain(JSON.stringify(id));
-    expect(status.planHash).toBe(sha(canonicalJson(status.plan)));
-    expect(inspect(paths).planHash).toBe(status.planHash);
+    // Exactly the status and the report: no plan, hash, acts, review or decisions.
+    expect(status).toEqual({ state: "upgrade_needed", nextStep: "project-ids inspect", target: TARGET, preflight: expect.stringMatching(/^[0-9a-f]{64}$/), appliedPlan: null,
+      ...expected, projectIds: report(invalid) });
+    for (const field of PLAN_FIELDS) expect(status).not.toHaveProperty(field);
+    // The one operator line names no ID and carries no control character.
+    expect(status.projectIds!.notice).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+    for (const [id] of invalid) expect(status.projectIds!.notice).not.toContain(id);
+    expect(inspect(paths)).toEqual(status);
+    const calls: string[] = [];
+    // No plan exists, so the refusal does not come from one.
+    expect(await failure(() => apply(paths, "a".repeat(64), backups(paths, calls)))).toEqual(REFUSAL);
+    expect(calls).toEqual([]);
+    expect(files(paths)).toEqual(before);
+    expect(before.plan).toBe("missing");
+    expect(projects(paths)).toEqual(rows);
+    expect(version(paths)).toBe(schema);
   });
 
   it("bounds the list at 100 with the complete count and the truncated flag", () => {
     const many: Entry[] = Array.from({ length: 130 }, (_, index) => [`bad id ${String(index).padStart(3, "0")}`, index % 2 ? "archived" : "active"]);
-    const paths = seed(installation(), [...many, ...CONFORMING]);
-    const status = inspect(paths);
-    expect(status.projectIds).toMatchObject({ count: 130, limit: 100, truncated: true, projects: listed(many).slice(0, 100) });
-    expect(status.acts).toEqual([status.projectIds!.notice]);
-    expect(status.projectIds!.notice).toContain("130 Knowledge project ID(s)");
+    const status = inspect(seed(installation(), [...many, ...CONFORMING]));
+    expect(status.projectIds).toEqual(report(many));
+    expect(status.projectIds).toMatchObject({ count: 130, truncated: true });
+    expect(status.projectIds!.projects).toHaveLength(100);
   });
 
-  it("reports them also when the database is current, and in no other state", () => {
-    const paths = fresh50();
-    const db = unmanagedFixtureDatabase(paths.databasePath);
-    try {
-      const insert = db.prepare("INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES(?,?,?,1,?,?)");
-      for (const [id, status] of [...CONFORMING, ...NON_CONFORMING]) insert.run(id, "Fixture", status, PAST, PAST);
-      SecurityFence.attach(canonical(paths), db, true);
-    } finally { db.close(); }
+  it("refuses a stale plan before reading it, whatever the plan file holds, and leaves the file as it was; without the ID the upgrade works", async () => {
+    const paths = seed(installation(true), CONFORMING);
+    const clean = inspect(paths), stale = files(paths).plan;
+    seed(paths, [["added later", "archived"]]);
     const status = inspect(paths);
-    expect(status).toMatchObject({ state: "current", nextStep: "none", projectIds: { count: NON_CONFORMING.length, truncated: false, projects: listed(NON_CONFORMING) } });
-    expect(status.plan).toBeUndefined(); expect(status.acts).toBeUndefined();
+    expect(status).toMatchObject({ nextStep: "project-ids inspect", projectIds: { count: 1 } });
+    for (const field of PLAN_FIELDS) expect(status).not.toHaveProperty(field);
+    expect(files(paths).plan).toBe(stale);
+    // A plan rebound to the present database would otherwise apply: its base, steps, acts and hash are all right.
+    const rebound = { ...clean.plan!, base: status.preflight }, reboundHash = upgradePlanHash(rebound);
+    const held: Array<[expect: string, text: string]> = [
+      [clean.planHash!, stale], [reboundHash, JSON.stringify({ payload: rebound, sha256: reboundHash })], ["a".repeat(64), "not a plan"],
+    ];
+    for (const [hash, text] of held) {
+      writeFileSync(planFile(paths), text, { mode: 0o600 });
+      const before = files(paths), calls: string[] = [];
+      expect(await failure(() => apply(paths, hash, backups(paths, calls)))).toEqual(REFUSAL);
+      expect(calls).toEqual([]);
+      expect(files(paths)).toEqual(before);
+      // An inspection neither replaces nor removes it.
+      expect(inspect(paths)).toEqual(status);
+      expect(files(paths)).toEqual(before);
+    }
+    tamper(paths, db => { db.prepare("DELETE FROM knowledge_projects WHERE id='added later'").run(); });
+    const previous = recovery(paths);
+    assertUpgraded(paths, await apply(paths, inspect(paths).planHash!), previous);
+  });
+
+  it("stays a diagnostic when the database is current, and reports nothing in a pre-fence or fenced database", async () => {
+    const paths = tamper(fresh50(), db => { for (const entry of [...CONFORMING, ...NON_CONFORMING]) insertProject(db, entry); });
+    const status = inspect(paths);
+    expect(status).toMatchObject({ state: "current", nextStep: "none", projectIds: report(NON_CONFORMING) });
+    for (const field of PLAN_FIELDS) expect(status).not.toHaveProperty(field);
     expect(existsSync(planFile(paths))).toBe(false);
     expect(inspect(fresh50()).projectIds).toMatchObject({ count: 0, projects: [] });
-    // A database that is not trusted or not at the explicit upgrade's schema reports no list.
-    expect(inspect(preFence()).projectIds).toBeUndefined();
-    const fenced = installation(); rmSync(witnessPath(fenced));
-    expect(inspect(fenced)).toMatchObject({ state: "fenced" });
-    expect(inspect(fenced).projectIds).toBeUndefined();
+
+    const before = preFence(), db = unmanagedFixtureDatabase(before.databasePath);
+    try { insertProject(db, NON_CONFORMING[0]!); } finally { db.close(); }
+    const fenced = seed(installation(), NON_CONFORMING); rmSync(witnessPath(fenced));
+    for (const [untrusted, expected] of [[before, { state: "pre_fence", nextStep: "auth fence establish" }], [fenced, { state: "fenced", nextStep: "auth fence resume" }]] as const) {
+      const reported = inspect(untrusted), calls: string[] = [];
+      expect(reported).toMatchObject(expected);
+      expect(reported).not.toHaveProperty("projectIds");
+      expect(await failure(() => apply(untrusted, "a".repeat(64), backups(untrusted, calls)))).toEqual({ name: "UpgradeError", code: "upgrade_wrong_state", committed: false, ...expected });
+      expect(calls).toEqual([]);
+    }
   });
 
-  it("does not change apply: it succeeds as on a database without them, writes the same things and leaves every ID as it was; a later inspect still lists them", async () => {
-    const without = seed(installation(true), NON_CONFORMING.map(([, status], index): Entry => [`project-${index}`, status]));
-    const withIds = seed(installation(true), NON_CONFORMING);
-    const tables = (paths: AppPaths) => read(paths, db => all(db).rows);
-    const changed = (before: ReturnType<typeof tables>, after: ReturnType<typeof tables>) => Object.keys({ ...before, ...after }).filter(name => JSON.stringify(before[name]) !== JSON.stringify(after[name])).sort();
-    const cleanStatus = inspect(without), status = inspect(withIds);
-    expect(cleanStatus.projectIds!.count).toBe(0);
-    expect(status.projectIds!.count).toBe(NON_CONFORMING.length);
-    // The plan is the same for both: the same steps, decisions, acts and review.
-    for (const key of ["source", "target", "steps", "decisions", "acts", "review"] as const) expect(status.plan![key]).toEqual(cleanStatus.plan![key]);
-    const previous = recovery(withIds), beforeWith = tables(withIds), beforeWithout = tables(without), idsBefore = projects(withIds);
-    expect(idsBefore.map(row => (row as { id: string }).id).sort()).toEqual(NON_CONFORMING.map(([id]) => id).sort());
-    const cleanResult = await apply(without, cleanStatus.planHash!), result = await apply(withIds, status.planHash!);
-    assertUpgraded(withIds, result, previous);
-    expect({ ...result, planHash: null, receipt: null, backup: null }).toEqual({ ...cleanResult, planHash: null, receipt: null, backup: null });
-    // The same tables change, and the Knowledge projects are not among them.
-    const changedWith = changed(beforeWith, tables(withIds));
-    expect(changedWith).toEqual(changed(beforeWithout, tables(without)));
-    expect(changedWith).not.toContain("knowledge_projects");
-    expect(projects(withIds)).toEqual(idsBefore);
-    // After the upgrade they are still named, and the plan file is gone.
-    expect(inspect(withIds)).toMatchObject({ state: "current", projectIds: { count: NON_CONFORMING.length, projects: listed(NON_CONFORMING) } });
-    expect(inspect(without)).toMatchObject({ state: "current", projectIds: { count: 0, projects: [] } });
+  it.each<[string, () => AppPaths, string, { code: string; nextStep: string }]>([
+    ["a reserved operator ID collision", () => installation(true), "INSERT INTO remote_principals(id,kind,status) VALUES('operator','agent','active')", { code: "upgrade_operator_collision", nextStep: "resolve the operator ID collision" }],
+    ["an unsupported account ID", () => installation(true), "INSERT INTO remote_principals(id,kind,status) VALUES('human 2','human','active')", { code: "upgrade_account_id_unsupported", nextStep: "resolve the unsupported account IDs" }],
+    ["a completed intermediate schema", () => {
+      const paths = resolveAppPaths(join(temporary("upgrade-intermediate-"), "data"));
+      createFencedDatabase(paths.databasePath, 55);
+      return paths;
+    }, "", { code: "upgrade_intermediate_schema", nextStep: "none" }],
+  ])("%s keeps its earlier refusal, at inspect and at apply", async (_name, build, sql, expected) => {
+    const paths = tamper(build(), db => { insertProject(db, ["has space", "active"]); db.exec(sql); });
+    const before = files(paths), calls: string[] = [], refusal = { name: "UpgradeError", committed: false, state: "upgrade_needed", ...expected };
+    expect(await failure(() => supported.inspect(paths))).toEqual(refusal);
+    expect(await failure(() => supported.apply(paths, "a".repeat(64), calls))).toEqual(refusal);
+    expect(calls).toEqual([]);
+    expect(files(paths)).toEqual(before);
   });
+
+  it("comes before the proposal: a legacy mode asks for its confirmation only once every ID conforms", async () => {
+    const paths = tamper(installation(), db => {
+      insertProject(db, ["has space", "active"]);
+      db.prepare("UPDATE controller_settings SET value_json=? WHERE key='authentication'").run(JSON.stringify({ mode: "legacy", token: null, generation: 1 }));
+    });
+    expect(supported.inspect(paths)).toMatchObject({ state: "upgrade_needed", nextStep: "project-ids inspect", projectIds: { count: 1 } });
+    expect(existsSync(planFile(paths))).toBe(false);
+    tamper(paths, db => { db.prepare("DELETE FROM knowledge_projects").run(); });
+    expect(await failure(() => supported.inspect(paths))).toMatchObject({ code: "upgrade_legacy_confirmation_required" });
+  });
+
+  /**
+   * The assertions inside the live transaction. The base check already refuses
+   * every ID stored before it, so a fault stores one on the source's own
+   * connection: after the structural steps, or once the mapping acts have begun.
+   */
+  it.each([["after the steps, before the first mapping act", false], ["during the acts, before the marker", true]] as const)("rolls the live transaction back when an ID appears %s", async (_name, duringActs) => {
+    const paths = installation(true), store = openStoreAt49(paths.databasePath);
+    try { addRegistration(store, { name: "app", repositoryPath: "/code/app", port: 4999, executable: "node", args: [] }); } finally { store.close(); }
+    const inspection = supported.inspect(paths), rows = projects(paths), calls: string[] = [];
+    expect(inspection.plan!.acts.map(act => act.kind)).toEqual(expect.arrayContaining(["create_project", "attach_registration"]));
+    const prepare = Database.prototype.prepare;
+    let stored = false, acted = false;
+    vi.spyOn(Database.prototype, "prepare").mockImplementation(function (this: Database.Database, source: string) {
+      if (!this.memory && this.inTransaction && identity(this.name) === identity(paths.databasePath)) {
+        const act = source.startsWith("SELECT 1 FROM knowledge_projects WHERE id=? UNION ALL");
+        // `initializeSchema` checks the foreign keys once between the last step and the acts.
+        const stepsDone = source === "PRAGMA foreign_key_check" && prepare.call(this, "SELECT max(version) FROM schema_migrations").pluck().get() === SUPPORTED_SCHEMA_VERSION;
+        if (!stored && (duringActs ? act : stepsDone)) {
+          stored = true;
+          prepare.call(this, "INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES('not valid','Fixture','archived',1,?,?)").run(PAST, PAST);
+        }
+        acted ||= act;
+      }
+      return prepare.call(this, source);
+    } as typeof prepare);
+    let thrown: unknown;
+    try { await supported.apply(paths, inspection.planHash!, calls); } catch (error) { thrown = error; } finally { vi.restoreAllMocks(); }
+    expect({ stored, acted }).toEqual({ stored: true, acted: duringActs });
+    expect(thrown).toMatchObject({ code: "upgrade_outcome_uncertain", committed: false, nextStep: "auth fence resume" });
+    expect((thrown as UpgradeError).details!.findings[0]).toMatchObject({ table: "upgrade", id: "upgrade_project_ids_invalid" });
+    // Nothing committed: still 49, without a mapping journal or a marker, and the projects as they were.
+    expect(version(paths)).toBe(49);
+    expect(read(paths, db => db.prepare("SELECT name FROM sqlite_master WHERE name IN ('project_mapping_journal','upgrade_marker')").all())).toEqual([]);
+    expect(projects(paths)).toEqual(rows);
+    expect(calls).toHaveLength(1);
+  }, 30_000);
 });
