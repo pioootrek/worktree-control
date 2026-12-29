@@ -70,7 +70,7 @@ async function mountThree(page: Page, { view, clock = false }: { view?: string; 
     beforeGoto: async () => {
       if (clock) await page.clock.install();
       // A link straight to another view.
-      if (view) await page.addInitScript(id => { window.history.replaceState(null, "", `/?view=${id}${window.location.hash}`); }, view);
+      if (view) await page.addInitScript(id => { window.history.replaceState(null, "", `/?view=${id}`); }, view);
     },
   });
   return { ...fixture, data, reads };

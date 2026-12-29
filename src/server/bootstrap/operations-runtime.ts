@@ -314,7 +314,7 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
       return { result, settled: Promise.resolve() };
     }
   };
-  // In particular, legacy boot must not construct a boundary or verifier.
+  // In particular, an unsupported mode must not construct a boundary or verifier.
   if (!supported) {
     return Object.freeze({ supported: false as const, eligible: () => false, providerSessionEligible, providerSessionEligibility, awaitProviderSessionEligibility, resolveSession, requestBudget: options.requestBudget,
       mint: async (): Promise<MintResult> => refused("unknown_mode"),

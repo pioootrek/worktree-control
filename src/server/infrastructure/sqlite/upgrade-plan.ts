@@ -24,6 +24,7 @@ import { MAPPING_ACT_DOMAIN } from "./mapping-upgrade-acts";
 import { AUTHORITY_ACT_DOMAIN } from "./authority-upgrade-acts";
 import { OPERATOR_ACT_DOMAIN } from "./operator-upgrade-acts";
 import { ACCOUNT_ACT_DOMAIN } from "./account-upgrade-acts";
+import { AUTHENTICATION_ACT_DOMAIN } from "./authentication-upgrade-acts";
 import {
   canonicalJson, FindingList, UPGRADE_PLAN_LIMITS, UpgradeError,
   type UpgradeAct, type UpgradeActContext, type UpgradeActDomain, type UpgradeActKind, type UpgradeProposalContext,
@@ -100,10 +101,12 @@ export function structuralSteps(source: number, target: number): UpgradeStep[] {
  * then the authority reset and the first grant (from 52), whose acts run after
  * every mapping act, then the reserved operator author (from 56), then the
  * conversion of owner accounts (from 57), after the authority domain's admin
- * decision, which it binds and checks.
+ * decision, which it binds and checks, then the conversion of a legacy
+ * authentication mode (from 63), which depends on none of them.
  */
 export const UPGRADE_ACT_DOMAINS: ReadonlyArray<UpgradeActDomain> = Object.freeze([MAPPING_ACT_DOMAIN as unknown as UpgradeActDomain, AUTHORITY_ACT_DOMAIN as unknown as UpgradeActDomain,
-  OPERATOR_ACT_DOMAIN as unknown as UpgradeActDomain, ACCOUNT_ACT_DOMAIN as unknown as UpgradeActDomain]);
+  OPERATOR_ACT_DOMAIN as unknown as UpgradeActDomain, ACCOUNT_ACT_DOMAIN as unknown as UpgradeActDomain,
+  AUTHENTICATION_ACT_DOMAIN as unknown as UpgradeActDomain]);
 /** The domains a plan of this target carries. */
 export function upgradeDomains(target: number, domains: ReadonlyArray<UpgradeActDomain> = UPGRADE_ACT_DOMAINS): UpgradeActDomain[] {
   return domains.filter(domain => target >= domain.minimumTarget);

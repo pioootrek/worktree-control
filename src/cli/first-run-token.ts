@@ -30,10 +30,15 @@ export class FirstRunTokenRefusedError extends Error {
 /**
  * Issues the installation token of a new token-mode installation through the same command as
  * `auth token generate` and shows it once. Refuses instead of issuing when the token could land
- * in a log: service mode or a terminal that is not interactive.
+ * in a log: service mode or a terminal that is not interactive. An installation that the upgrade
+ * converted to token mode is never issued one here, not even on an interactive terminal: its
+ * operator runs `auth token generate` offline before the first start.
  */
 export function bootstrapInstallationToken(authentication: AuthenticationService, options: FirstRunTokenOptions): boolean {
   const status = authentication.status();
+  if (status.requiresTokenGeneration) {
+    throw new FirstRunTokenRefusedError(translate(options.locale, "cli.firstRunToken.generationRequired"));
+  }
   if (status.mode !== "token" || status.token) return false;
   if (options.serviceMode || options.terminal.isTTY !== true) {
     throw new FirstRunTokenRefusedError(translate(options.locale, "cli.firstRunToken.terminalRequired"));

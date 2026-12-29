@@ -18,6 +18,7 @@ import { ControlService } from "@/server/control-service";
 import { acquireControllerLock } from "@/server/controller-lock";
 import { createControllerServer } from "@/server/http-server";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import { nullLogWriter } from "@/server/log-writer";
 import { createMcpControllerServer } from "@/server/mcp-http-server";
 import { AuthenticationService, type AuthenticationStatus } from "@/server/modules/authentication";
@@ -54,7 +55,7 @@ async function cli(paths: AppPaths, args: string[]): Promise<AuthenticationStatu
   await runAuthCommand(args, paths, { write: line => output.push(line) });
   return JSON.parse(output[0]!);
 }
-async function fixture(mode: "token" | "open" | "legacy", withToken = true) {
+async function fixture(mode: "token" | "open", withToken = true) {
   const root = mkdtempSync(join(tmpdir(), "mode-boot-")); roots.push(root);
   const paths = resolveAppPaths(join(root, "data"), join(root, "state"));
   const lock = acquireControllerLock(paths.controllerLockPath), store = new SqliteStateStore(paths.databasePath);
@@ -62,8 +63,7 @@ async function fixture(mode: "token" | "open" | "legacy", withToken = true) {
   try {
     const config = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
     if (withToken) token = config.generateToken("fixture").token;
-    if (mode === "legacy") store.saveAuthenticationPolicy({ ...store.getAuthenticationPolicy(), mode }, "fixture", "fixture");
-    else if (mode !== "token") config.setMode(mode, "fixture");
+    if (mode !== "token") config.setMode(mode, "fixture");
   } finally { store.close(); lock.release(); }
   return { root, paths, token };
 }
@@ -89,7 +89,7 @@ async function boot(root: string, paths: AppPaths) {
   const mcp = createMcpControllerServer({ port: 0, operations });
   const disconnect = vi.spyOn(events, "disconnectAll"), closeSessions = vi.spyOn(mcp, "closeSessions");
   const publish = vi.fn(() => writeServiceAccess(paths.serviceAccessPath, { pid: process.pid, startedAt: new Date().toISOString(), version: "fixture",
-    dashboardEndpoint: "http://localhost", mcpEndpoint: "http://localhost/mcp/operations", accessUrl: authentication.mode() === "legacy" ? "http://localhost/#token=legacy-pairing" : "http://localhost", logDirectory: root, authenticationMode: authentication.mode() }));
+    dashboardEndpoint: "http://localhost", mcpEndpoint: "http://localhost/mcp/operations", accessUrl: "http://localhost", logDirectory: root, authenticationMode: authentication.mode() }));
   publish();
   const adminHandler = authenticationAdminHandler({ authentication, maintenance: () => maintenance,
     closeMcpSessions: () => store.admission.idle(() => mcp.closeSessions()), disconnectEvents: () => events.disconnectAll(), onPolicyChanged: publish });
@@ -106,24 +106,20 @@ async function boot(root: string, paths: AppPaths) {
 }
 
 describe("restart-only CLI mode selection across real private/public listeners", () => {
-  it.each(["token", "open", "legacy"] as const)("keeps %s authority until owning shutdown and a new boot", async mode => {
+  it.each(["token", "open"] as const)("keeps %s authority until owning shutdown and a new boot", async mode => {
     const f = await fixture(mode), live = await boot(f.root, f.paths);
     const credential = mode === "token" ? f.token : undefined;
     const next = mode === "token" ? "open" : "token";
-    // Legacy mode serves no operation, so it opens no MCP session.
-    const init = await live.initialize(credential); expect(init.status).toBe(mode === "legacy" ? 401 : 200); expect(typeof init.session).toBe(mode === "legacy" ? "undefined" : "string");
+    const init = await live.initialize(credential); expect(init.status).toBe(200); expect(typeof init.session).toBe("string");
     const access = readFileSync(f.paths.serviceAccessPath, "utf8");
     try {
       const status = await cli(f.paths, ["mode", "set", next]);
       expect(status).toMatchObject({ mode, activeMode: mode, configuredMode: next, restartRequired: true, generation: 1 });
-      expect((await live.rpc(credential, "tools/list", {}, init.session)).status).toBe(mode === "legacy" ? 401 : 200);
+      expect((await live.rpc(credential, "tools/list", {}, init.session)).status).toBe(200);
       expect(live.disconnect).not.toHaveBeenCalled(); expect(live.closeSessions).not.toHaveBeenCalled(); expect(live.publish).toHaveBeenCalledOnce();
       expect(readFileSync(f.paths.serviceAccessPath, "utf8")).toBe(access);
-      for (const dependencies of [{ processExists: () => false }, {}]) {
-        const configured = mcpConfigToken(f.paths, { environment: {}, locale: "en", ...dependencies });
-        if (mode === "legacy") await expect(configured).rejects.toThrow("No MCP endpoint serves legacy mode");
-        else expect(await configured).toBe(mode === "open" ? null : INSTALLATION_TOKEN_PLACEHOLDER);
-      }
+      // The running controller names its active mode over its socket, not the selected one.
+      expect(await mcpConfigToken(f.paths, { locale: "en" })).toBe(mode === "open" ? null : INSTALLATION_TOKEN_PLACEHOLDER);
       expect(await describeStatus(live.httpPath)).toBe(mode === "open" ? 200 : 401);
       expect(() => new SqliteStateStore(f.paths.databasePath)).toThrow();
     } finally { await live.shutdown(); }
@@ -239,6 +235,37 @@ describe("restart-only CLI mode selection across real private/public listeners",
 
 
 describe("restart startup fence", () => {
+  const files = (f: { root: string; paths: AppPaths }) => [f.paths.adminSocketPath, join(f.root, "http.sock"), join(f.root, "mcp.sock"), f.paths.controllerLockPath, `${f.paths.databasePath}.owner.lock`];
+  it("opens no listener for a stored legacy mode and leaves it as stored", async () => {
+    const f = await fixture("token"), lock = acquireControllerLock(f.paths.controllerLockPath), store = new SqliteStateStore(f.paths.databasePath);
+    // No current writer stores the retired mode: the row is changed on the owner's fenced connection.
+    try { ownedFixtureDatabase(store).prepare("UPDATE controller_settings SET value_json=json_set(value_json,'$.mode','legacy') WHERE key='authentication'").run(); }
+    finally { store.close(); lock.release(); }
+    await expect(boot(f.root, f.paths)).rejects.toThrow();
+    for (const args of [["status"], ["mode", "set", "open"], ["token", "rotate"]]) await expect(cli(f.paths, args), args.join(" ")).rejects.toThrow();
+    for (const path of files(f)) expect(existsSync(path), path).toBe(false);
+    const database = unmanagedFixtureDatabase(f.paths.databasePath, { readonly: true });
+    try { expect(database.prepare("SELECT json_extract(value_json,'$.mode') FROM controller_settings WHERE key='authentication'").pluck().get()).toBe("legacy"); }
+    finally { database.close(); }
+  });
+
+  it("opens a converted installation only after the operator's offline token", async () => {
+    const f = await fixture("token", false), lock = acquireControllerLock(f.paths.controllerLockPath), store = new SqliteStateStore(f.paths.databasePath);
+    try { store.saveAuthenticationPolicy({ mode: "token", token: null, generation: 1, requiresTokenGeneration: true }, "fixture", "fixture"); }
+    finally { store.close(); lock.release(); }
+    await expect(boot(f.root, f.paths)).rejects.toThrow("auth token generate");
+    for (const path of files(f)) expect(existsSync(path), path).toBe(false);
+    for (const mode of ["open", "token", "better-auth"]) await expect(cli(f.paths, ["mode", "set", mode]), mode).rejects.toThrow("auth token generate");
+    expect(await cli(f.paths, ["status"])).toMatchObject({ mode: "token", token: null, generation: 1, requiresTokenGeneration: true });
+    const output: string[] = []; await runAuthCommand(["token", "generate"], f.paths, { write: line => output.push(line) });
+    const issued = JSON.parse(output[0]!) as { token: string; status: AuthenticationStatus };
+    expect(issued.status).toMatchObject({ mode: "token", generation: 2 }); expect(issued.status).not.toHaveProperty("requiresTokenGeneration");
+    const live = await boot(f.root, f.paths);
+    try {
+      expect(await describeStatus(live.httpPath)).toBe(401); expect(await describeStatus(live.httpPath, issued.token)).toBe(200);
+    } finally { await live.shutdown(); }
+  });
+
   it.each(["missing-token", "malformed-token", "unavailable"])("opens no listener and retains selected configuration for %s", async invalid => {
     const f = await fixture("token", invalid !== "missing-token");
     const lock = acquireControllerLock(f.paths.controllerLockPath), store = new SqliteStateStore(f.paths.databasePath);
@@ -248,7 +275,7 @@ describe("restart startup fence", () => {
       if (invalid === "malformed-token") store.saveAuthenticationPolicy({ ...policy, token: { ...policy.token!, prefix: "invalid" } }, "fixture", "fixture");
     } finally { store.close(); lock.release(); }
     await expect(boot(f.root, f.paths)).rejects.toThrow();
-    for (const path of [f.paths.adminSocketPath, join(f.root, "http.sock"), join(f.root, "mcp.sock"), f.paths.controllerLockPath, `${f.paths.databasePath}.owner.lock`]) expect(existsSync(path)).toBe(false);
+    for (const path of files(f)) expect(existsSync(path), path).toBe(false);
     const reopened = new SqliteStateStore(f.paths.databasePath);
     try { expect(reopened.getAuthenticationPolicy().mode).toBe(invalid === "unavailable" ? "better-auth" : "token"); }
     finally { reopened.close(); }

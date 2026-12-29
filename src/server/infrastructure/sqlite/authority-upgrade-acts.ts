@@ -44,8 +44,9 @@ import {
  *    when exactly one principal of kind `owner` exists and it is active;
  *    otherwise there is no such act and no account holds `admin` afterwards.
  *
- * Kept: the installation token and the authentication mode
- * (`controller_settings`), accounts, passwords, factors and every table of
+ * Not touched here: the installation token and the authentication mode
+ * (`controller_settings`; from target 63 `authentication-upgrade-acts.ts`
+ * keeps or converts them and states which), accounts, passwords, factors and every table of
  * the authentication provider, and history. No Vault ciphertext is read. From
  * target 57 the account domain (`account-upgrade-acts.ts`) converts every
  * owner principal to a human account after these acts, so the operator's lines
@@ -447,6 +448,11 @@ export const AUTHORITY_KEPT = "Kept unchanged: the installation token, the authe
  */
 export const AUTHORITY_KEPT_CONVERTED_OWNERS = "Kept unchanged: the installation token, the authentication mode, passwords, factors and history. "
   + "Accounts keep their IDs and statuses; the only change to an account is the conversion of owner principals to human accounts stated in the account lines.";
+/** The first target whose authentication domain states what happens to the mode and the installation token. Written out, as {@link AUTHORITY_ROLE_GRANTS_TARGET}. */
+export const AUTHORITY_AUTHENTICATION_TARGET = 63;
+/** {@link AUTHORITY_KEPT_CONVERTED_OWNERS} from {@link AUTHORITY_AUTHENTICATION_TARGET}: it no longer promises the mode or the token. */
+export const AUTHORITY_KEPT_AUTHENTICATION_STATED = "Kept unchanged: passwords, factors and history. The authentication lines state the authentication mode and the installation token. "
+  + "Accounts keep their IDs and statuses; the only change to an account is the conversion of owner principals to human accounts stated in the account lines.";
 /**
  * Without an admin grant, at target 57: no operation of that release grants
  * admin, so the line promises no first admin and names no command.
@@ -524,7 +530,7 @@ export function describeAuthority(acts: readonly UpgradeAct[], review: Authority
     lines.push(`No account will hold admin after the upgrade: ${REASONS[review.admin.reason]}. ${next}`);
   }
   lines.push("Rights must be granted again: no old grant, role binding, delegation, membership or worker binding is carried over or rebuilt.");
-  lines.push(converts ? AUTHORITY_KEPT_CONVERTED_OWNERS : AUTHORITY_KEPT);
+  lines.push(target >= AUTHORITY_AUTHENTICATION_TARGET ? AUTHORITY_KEPT_AUTHENTICATION_STATED : converts ? AUTHORITY_KEPT_CONVERTED_OWNERS : AUTHORITY_KEPT);
   return lines;
 }
 

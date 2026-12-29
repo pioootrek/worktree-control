@@ -40,8 +40,8 @@ interface InstallationSessionState {
 }
 
 /**
- * The installation's way into the workspace: the token of the link, of the tab's storage or typed, or open mode. A token
- * of another kind than the installation bearer is refused here and never sent.
+ * The installation's way into the workspace: the token typed or in the tab's storage, or open mode. The address never
+ * carries one. A token of another kind than the installation bearer is refused here and never sent.
  */
 export function useInstallationSession() {
   const [state, setState] = useState<InstallationSessionState>({ session: null, generation: 0, accessRequired: null });
@@ -52,9 +52,9 @@ export function useInstallationSession() {
    * installation credential: its Knowledge drafts, so none is offered to the
    * next session. The obsolete separate credentials are removed with them.
    * Called on sign-out, on a refused
-   * credential (including a switch to open mode), on an explicit sign-in (typed
-   * or from a link) and when the reload probe finds that the installation now
-   * asks for a credential. A transient failure, an obsolete probe or a reload
+   * credential (including a switch to open mode), on an explicit sign-in and
+   * when the reload probe finds that the installation now asks for a
+   * credential. A transient failure, an obsolete probe or a reload
    * that continues the session does not call it. The
    * credential-bound retry record `backup-request` is kept: it is replayed only
    * when its credential is presented again.
@@ -140,24 +140,15 @@ export function useInstallationSession() {
       });
     };
     const bootstrap = window.setTimeout(() => {
-      const fragment = new URLSearchParams(window.location.hash.slice(1));
-      const linkedToken = fragment.get("token");
-      const accessToken = linkedToken ?? readStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);
-      if (window.location.hash) window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+      const accessToken = readStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);
       // No session, continued or new, gets an obsolete credential back.
       discardObsoleteCredentials();
-      // A token in the link is an explicit sign-in, like a typed one, even when it is empty or not a token:
-      // the previous session ends before anything of it is restored, its stored installation token included.
-      if (linkedToken !== null) {
-        discardKept();
-        removeStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);
-      }
       if (accessToken) {
-        // A linked or stored value is external input like a typed one: anything but an installation token is refused
-        // locally, never persisted and never sent.
+        // A stored value is external input like a typed one: anything but an installation token, such as the pairing
+        // token an earlier version kept, is refused locally, removed and never sent.
         const credential = installationCredential(accessToken.trim());
         // A stored token restored on reload continues its session; a stored value the dashboard may not use ends it.
-        if (linkedToken === null && !credential) discardKept();
+        if (!credential) discardKept();
         start(credential);
         return;
       }

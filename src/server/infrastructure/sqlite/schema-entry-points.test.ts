@@ -85,6 +85,7 @@ const STORE = `${SQLITE}/sqlite-state-store.ts`;
 const FENCE_EPOCH_STEP = `${SQLITE}/fence-epoch-migration.ts`, IDEMPOTENCY_FENCE_STEP = `${SQLITE}/idempotency-fence-migration.ts`;
 const OPERATOR_STEP = `${SQLITE}/operator-principal-migration.ts`, OPERATOR_ACTS = `${SQLITE}/operator-upgrade-acts.ts`;
 const OWNER_STEP = `${SQLITE}/owner-continuity-migration.ts`, ACCOUNT_ACTS = `${SQLITE}/account-upgrade-acts.ts`;
+const AUTHENTICATION_ACTS = `${SQLITE}/authentication-upgrade-acts.ts`;
 const ROLE_STEP = `${SQLITE}/role-revision-migration.ts`, ROLE_ADMIN = `${SQLITE}/role-administration-queries.ts`;
 const SESSION_STEP = `${SQLITE}/coordination-session-migration.ts`, SESSION_PORT = `${SQLITE}/coordination-session-queries.ts`;
 const ORIGIN_STEP = `${SQLITE}/test-run-origin-migration.ts`;
@@ -93,7 +94,7 @@ const CUTOVER_STEP = `${SQLITE}/claim-cutover-migration.ts`;
 const CLAIM_STEP = `${SQLITE}/registration-claim-slot-migration.ts`, CLAIM_PORT = `${SQLITE}/claim-slot-queries.ts`;
 const AUTHORITY_RESET = `${SQLITE}/authority-reset.ts`, RECOVERY_PREDICTION = `${SQLITE}/test-run-recovery-prediction.ts`, STORED_TEXT = `${SQLITE}/stored-text.ts`;
 const STEP_MODULES = Object.freeze([MARKER_STEP, COVERAGE, MAPPING_STEP, DIRECTORY, MAPPING_ACTS, GRANTS_STEP, GRANTS_READER, AUTHORITY_ACTS, AUTHORITY_RESET, RECOVERY_PREDICTION,
-  STORED_TEXT, FENCE_EPOCH_STEP, IDEMPOTENCY_FENCE_STEP, OPERATOR_STEP, OPERATOR_ACTS, OWNER_STEP, ACCOUNT_ACTS, ACCOUNT_ADMIN, ROLE_STEP, ROLE_ADMIN,
+  STORED_TEXT, FENCE_EPOCH_STEP, IDEMPOTENCY_FENCE_STEP, OPERATOR_STEP, OPERATOR_ACTS, OWNER_STEP, ACCOUNT_ACTS, AUTHENTICATION_ACTS, ACCOUNT_ADMIN, ROLE_STEP, ROLE_ADMIN,
   SESSION_STEP, SESSION_PORT, CLAIM_STEP, CUTOVER_STEP, ORIGIN_STEP, REGISTRATION_STEP, CLAIM_PORT]);
 /** Store ports on the owned connection. The catalog and transition queries also use the slot reader. */
 const STORE_PORTS = Object.freeze([DIRECTORY, GRANTS_READER, ACCOUNT_ADMIN, ROLE_ADMIN, SESSION_PORT, CLAIM_PORT]);
@@ -158,6 +159,7 @@ const STEP_IMPORTS: Readonly<Record<string, Readonly<Record<string, string>>>> =
     [OPERATOR_ACTS]: "registers the step-56 operator act domain in the upgrade's registry, after the authority domain",
     [OWNER_STEP]: "names step 57 and its checksum among the structural steps",
     [ACCOUNT_ACTS]: "registers the step-57 account act domain in the upgrade's registry, after the operator domain",
+    [AUTHENTICATION_ACTS]: "registers the authentication act domain (from target 63) in the upgrade's registry, after the account domain",
     [ROLE_STEP]: "names step 58 and its checksum among the structural steps",
     [SESSION_STEP]: "names step 59 and its checksum among the structural steps",
     [ORIGIN_STEP]: "names step 62 and its checksum among the structural steps",
@@ -257,7 +259,7 @@ const COORDINATION_SESSIONS_TEXT_FILES: Readonly<Record<string, string>> = Objec
   [`${SQLITE}/fixtures/schema-rewind.ts`]: "rewinds synthetic step-59 test fixtures",
   [SESSION_PORT]: "creates, reads, renews, uses, closes, activates and sweeps the sessions through the store's structural port",
   // Saving the authentication policy invalidates, in the same transaction, every session bound to another generation.
-  [`${SQLITE}/authentication-queries.ts`]: "deletes every coordination session bound to another authentication generation when it saves the policy",
+  [`${SQLITE}/authentication-queries.ts`]: "deletes every coordination session bound to another authentication generation when it saves the policy, the upgrade's conversion included",
 });
 const CLAIM_SLOTS_TEXTS = ["registration_claim_observations", "registration_claim_slots", "registration_claim_floor"] as const;
 /** The only non-test files that may contain the text `registration_claim_slots` or `registration_claim_floor`, each with its reason. */

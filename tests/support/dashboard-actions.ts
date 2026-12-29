@@ -1,7 +1,17 @@
 import { expect, type Page } from "@playwright/test";
 import { openView } from "../ui/shell-actions";
+import type { ControllerFixture } from "./controller-fixture";
 
 export { openView };
+
+/** Opens the fixture's dashboard and signs in with its installation token, typed into the form. */
+export async function signInToDashboard(page: Page, fixture: Pick<ControllerFixture, "accessUrl" | "installationToken">) {
+  await page.goto(fixture.accessUrl);
+  const token = page.locator("#access-token");
+  await token.fill(fixture.installationToken);
+  await token.press("Enter");
+  await expect(token).toBeHidden();
+}
 
 /** Chooses the project in the header; the open view stays and shows it. */
 export async function selectDashboardProject(page: Page, projectName: string) {

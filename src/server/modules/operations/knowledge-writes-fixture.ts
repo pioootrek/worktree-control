@@ -29,8 +29,8 @@ import { humanAccounts, storedCredentials } from "../../../../tests/support/stor
  * importer list.
  */
 export type Mode = "open" | "token" | "better-auth";
-/** `legacy`: a stored mode outside the contract; the composition builds no registry for it. */
-export type StoredMode = Mode | "legacy";
+/** `legacy`: an active mode outside the contract; the composition builds no registry for it, and no store holds it. */
+export type ActiveMode = Mode | "legacy";
 export interface Written { kind: "commit" | "refuse"; value: unknown; admitted: number }
 
 /**
@@ -43,7 +43,7 @@ export interface GrantRows {
   remove(database: Database.Database, account: string, role?: string): void;
 }
 
-export async function knowledgeFixture(mode: StoredMode, setup: { retention?: boolean; humans?: boolean; grants?: GrantRows } = {}) {
+export async function knowledgeFixture(mode: ActiveMode, setup: { retention?: boolean; humans?: boolean; grants?: GrantRows } = {}) {
   const root = mkdtempSync(join(tmpdir(), "knowledge-writes-"));
   const paths: AppPaths = resolveAppPaths(join(root, "data"), join(root, "state"));
   const clock = { now: NOW };
@@ -90,7 +90,7 @@ export async function knowledgeFixture(mode: StoredMode, setup: { retention?: bo
   await admitted(() => {
     const { store } = current;
     const policy = store.getAuthenticationPolicy();
-    store.saveAuthenticationPolicy({ ...policy, mode,
+    store.saveAuthenticationPolicy({ ...policy, mode: mode === "legacy" ? "token" : mode,
       token: { id: installationSecret.slice(4, 40), prefix: installationSecret.slice(0, 40), verifierHash: hash(installationSecret), createdAt: iso(NOW) } }, "fixture", "fixture");
     for (const id of ["project-a", "project-b"]) store.saveKnowledgeProject({ id, name: id, status: "active", revision: 1, createdAt: iso(NOW), updatedAt: iso(NOW) }, "fixture");
   });

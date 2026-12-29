@@ -2,14 +2,16 @@ import { expect, test, type Locator, type Page, type Route } from "@playwright/t
 import { SIGN_OUT_ATTEMPT_TIMEOUT_MS, SIGN_OUT_UNCONFIRMED_KEY } from "../../src/features/account/use-account-session";
 import { mockWebAuthn, mountAccount, type AccountFixture, type FixtureRawAnswer } from "./account-fixture";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
+import { storageKey } from "../../src/lib/browser-storage";
 import { accountOperationsFixture, answerAccountOperation, LONG_LABEL, publicError, SELF_ID, tokenIdOf, type AccountOperationsFixture } from "./account-operations-fixture";
-import { isCoordinationOperation } from "./coordination-fixture";
+import { isCoordinationOperation, secretPlacement } from "./coordination-fixture";
 import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
 import { mainNavigation, openView, selectLanguage } from "./shell-actions";
 import {
   administrator, en, expectOnlyTabBinding, expectSignInNotice, LIST_READ, openSecurity, signInNotice, signOut, STATUS_READ, unauthenticatedRead, workspace, WORKTREES_READ,
 } from "./account-support";
 import { refreshList, settle } from "./account-projects-support";
+import { accessibilityFaults, keptByBrowser } from "./view-checks";
 
 /** An input held across the change that removes or empties it. */
 type HeldNode = Awaited<ReturnType<Locator["elementHandle"]>>;
@@ -224,14 +226,14 @@ test("registers a passkey in two steps and returns to sign-in", async ({ page })
   await expect(page.getByText("The passkey was registered. Sign in again.")).toBeVisible();
 });
 
-test("open and token modes keep the legacy dashboard untouched", async ({ page }) => {
+test("an installation without accounts opens its own dashboard", async ({ page }) => {
   await mountAccount(page, { loginAvailable: false });
-  // The legacy surface asks for the installation token; no account form renders.
+  // It asks for the installation token; no account form renders.
   await expect(page.getByRole("heading", { name: "Sign in to Worktree Control" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
 });
 
-test("a failed mode probe shows a retriable error instead of the legacy dashboard", async ({ page }) => {
+test("a failed mode probe shows a retriable error instead of a sign-in form", async ({ page }) => {
   const fixture = await mountAccount(page, { authStatusFails: true });
   // A probe error is not a definitive answer: neither surface renders.
   await expect(page.getByText("Could not determine the sign-in mode")).toBeVisible();
@@ -245,20 +247,201 @@ test("a failed mode probe shows a retriable error instead of the legacy dashboar
 
 for (const [name, answer] of [
   ["a dropped connection", "network"],
+  ["a 503", { status: 503, json: { code: "service_unavailable" } }],
+  ["a 503 without a usable body", { status: 503, json: {} }],
+  ["a 500 with the code of an unavailable mode", { status: 500, json: { code: "auth_mode_unavailable" } }],
   ["a 200 without a usable body", { json: {} }],
   ["a 200 with an unknown mode", { json: { mode: "kerberos", loginAvailable: false } }],
   ["a 200 claiming a token mode with a login surface", { json: { mode: "token", loginAvailable: true } }],
+  ["a 200 naming the pairing mode alone", { json: { mode: "legacy" } }],
 ] as const) {
-  test(`${name} from the mode probe never selects the legacy token dashboard`, async ({ page }) => {
+  test(`${name} from the mode probe opens no sign-in form`, async ({ page }) => {
     await mountAccount(page, { authStatusAnswer: answer });
-    await expect(page.getByText("Could not determine the sign-in mode")).toBeVisible();
+    // An answer that says nothing usable is told apart from a controller that does not answer.
+    const answered = answer !== "network" && !("status" in answer);
+    await expect(page.getByText(en(answered ? "account.modeUnrecognized" : "account.modeProbeFailed"), { exact: true })).toBeVisible();
+    await expect(page.getByText(en(answered ? "account.modeProbeFailed" : "account.modeUnrecognized"), { exact: true })).toHaveCount(0);
     await expect(page.getByRole("heading", { name: "Sign in to Worktree Control" })).toHaveCount(0);
     await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Try again" })).toBeVisible();
   });
 }
 
-test("account mode with an unavailable provider shows a retriable notice, not the legacy dashboard", async ({ page }) => {
+for (const locale of ["pl", "en"] as const) {
+  test(`a controller in the retired pairing mode is explained, never signed in to, and opens once it is upgraded (${locale})`, async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.addInitScript(([key, value]) => localStorage.setItem(key!, value!), [storageKey("locale"), locale]);
+    const t = (key: TranslationKey) => translate(locale, key);
+    const secret = "ui-fixture-token";
+    const answer: { json: unknown } = { json: { mode: "legacy", loginAvailable: false } };
+    const fixture = await mountAccount(page, { authStatusAnswer: answer, search: `#token=${secret}` });
+    const failure = page.getByRole("alert").filter({ hasText: t("account.modeRetired") });
+    await expect(failure).toContainText(t("account.modeRetiredHelp"));
+    await expect(page.locator("form")).toHaveCount(0);
+    expect(await accessibilityFaults(page.locator("main"))).toEqual([]);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    // The pairing link is not used either: its secret is gone, and the page asked for the mode alone.
+    expect((await secretPlacement(page, secret)).holders).toEqual([]);
+    expect([...new Set(fixture.requests.map(request => request.path))]).toEqual(["/api/auth/status"]);
+
+    // Asking again changes nothing while the controller answers the same.
+    await failure.getByRole("button", { name: t("account.retry"), exact: true }).click();
+    await expect(failure).toBeVisible();
+    // The operator stops the controller for the upgrade: that is another state, which the page finds by itself.
+    fixture.authStatusFails = true;
+    await expect(page.getByText(t("account.modeProbeFailed"), { exact: true })).toBeVisible({ timeout: 15_000 });
+    await expect(failure).toHaveCount(0);
+    answer.json = { mode: "token", loginAvailable: false };
+    fixture.authStatusFails = false;
+    await page.getByRole("button", { name: t("account.retry"), exact: true }).click();
+    await expect(page.getByRole("heading", { name: t("access.title"), exact: true })).toBeVisible();
+    await expect(page.getByText(t("access.retiredLink"), { exact: true })).toBeVisible();
+    expect(fixture.errors).toEqual([]);
+  });
+}
+
+for (const locale of ["pl", "en"] as const) {
+  test(`a controller that refuses to name its mode is told apart from one that cannot answer, and opens once it names one (${locale})`, async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.addInitScript(([key, value]) => localStorage.setItem(key!, value!), [storageKey("locale"), locale]);
+    const t = (key: TranslationKey) => translate(locale, key);
+    const secret = "ui-fixture-token";
+    const detail = "ui-fixture-refusal-detail";
+    const answer: { status: number; json: unknown } = { status: 503, json: { code: "auth_mode_unavailable", error: detail } };
+    const fixture = await mountAccount(page, { authStatusAnswer: answer, search: `#token=${secret}` });
+    const probes = () => fixture.requests.filter(request => request.path === "/api/auth/status").length;
+    const failure = page.getByRole("alert").filter({ hasText: t("account.modeUnrecognized") });
+    await expect(failure).toContainText(t("account.modeUnrecognizedHelp"));
+    await expect(page.getByText(t("account.modeProbeFailed"), { exact: true })).toHaveCount(0);
+    // No surface of any mode opens in its place.
+    await expect(page.locator("form")).toHaveCount(0);
+    await expect(mainNavigation(page, locale)).toHaveCount(0);
+    expect(await accessibilityFaults(page.locator("main"))).toEqual([]);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    // Neither the secret of the link nor the text of the refusal is shown, and the page asked for the mode alone.
+    expect((await secretPlacement(page, secret)).holders).toEqual([]);
+    const content = await page.content();
+    expect([secret, detail].filter(text => content.includes(text))).toEqual([]);
+    expect(JSON.stringify(fixture.requests)).not.toContain(secret);
+    expect([...new Set(fixture.requests.map(request => request.path))]).toEqual(["/api/auth/status"]);
+
+    // The retry asks again, and the same refusal says the same.
+    const asked = probes();
+    await failure.getByRole("button", { name: t("account.retry"), exact: true }).click();
+    await expect.poll(probes).toBeGreaterThan(asked);
+    await expect(failure).toBeVisible();
+    // Another 503 is a fault of the controller, not of its mode. The page finds it by itself.
+    answer.json = { code: "service_unavailable" };
+    await expect(page.getByText(t("account.modeProbeFailed"), { exact: true })).toBeVisible({ timeout: 15_000 });
+    await expect(failure).toHaveCount(0);
+    await expect(page.locator("form")).toHaveCount(0);
+    answer.status = 200;
+    answer.json = { mode: "token", loginAvailable: false };
+    await page.getByRole("button", { name: t("account.retry"), exact: true }).click();
+    await expect(page.getByRole("heading", { name: t("access.title"), exact: true })).toBeVisible();
+    expect(fixture.errors).toEqual([]);
+  });
+}
+
+test("an old sign-in link opens no account session, and its notice ends with the next one", async ({ page }) => {
+  const secret = "ui-fixture-token";
+  const fixture = await mountAccount(page, { search: `#token=${secret}` });
+  await expect(page.getByRole("heading", { name: en("account.title"), exact: true })).toBeVisible();
+  await expectSignInNotice(page, en("account.retiredLink"), "neutral");
+  expect((await secretPlacement(page, secret)).holders).toEqual([]);
+  expect(await page.content()).not.toContain(secret);
+  expect(JSON.stringify(fixture.requests)).not.toContain(secret);
+
+  await page.getByLabel("Email address").fill("user@example.com");
+  await page.getByLabel("Password", { exact: true }).fill("fixture-password");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(workspace(page)).toBeVisible();
+  await signOut(page);
+  await expect(page.getByRole("heading", { name: en("account.title"), exact: true })).toBeVisible();
+  await expect(signInNotice(page)).toHaveCount(0);
+  expect(fixture.errors).toEqual([]);
+});
+
+/** The query and the fragment on screen, as written. */
+const addressEnd = (page: Page) => page.evaluate(() => window.location.search + window.location.hash);
+const entryNote = (page: Page) => page.evaluate(() => (window.history.state as { note?: string } | null)?.note);
+/** What the page's API requests carried: address, headers and body. The document's own request never carries a fragment. */
+function apiTraffic(page: Page): string[] {
+  const sent: string[] = [];
+  page.on("request", request => { if (new URL(request.url()).pathname.startsWith("/api/")) sent.push(JSON.stringify([request.url(), request.headers(), request.postData()])); });
+  return sent;
+}
+
+test("an old sign-in link among other parts of the first address loses its secrets alone", async ({ page }) => {
+  const secret = "ui-fixture-token";
+  await page.addInitScript(() => window.history.replaceState({ note: "kept" }, ""));
+  const sent = apiTraffic(page);
+  const fixture = await mountAccount(page, { search: `?keep=a%20b#section=a%20b&token=${secret}&token=&%74oken=${secret}&token` });
+  await expect(page.getByRole("heading", { name: en("account.title"), exact: true })).toBeVisible();
+  await expectSignInNotice(page, en("account.retiredLink"), "neutral");
+  await settle();
+  expect(await addressEnd(page)).toBe("?keep=a%20b#section=a%20b&token");
+  expect(await entryNote(page)).toBe("kept");
+  await expect(page.getByRole("heading", { name: en("account.title"), exact: true })).toBeVisible();
+  expect(await keptByBrowser(page)).not.toContain(secret);
+  expect(await page.content()).not.toContain(secret);
+  expect(sent.filter(request => request.includes(secret))).toEqual([]);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("an old sign-in link among other parts loses its secrets alone in a loaded page and in its history", async ({ page }) => {
+  const secret = "ui-fixture-token";
+  const sent = apiTraffic(page);
+  const fixture = await mountAccount(page, { search: "?keep=a%20b#token" });
+  await expect(page.getByRole("heading", { name: en("account.title"), exact: true })).toBeVisible();
+  await expect.poll(() => addressEnd(page)).toBe("?keep=a%20b#token");
+  await expect(signInNotice(page)).toHaveCount(0);
+  // An entry with a state of its own, met again through the history. Its state carries the router's mark, so the router leaves it as written.
+  await page.evaluate(value => {
+    window.history.pushState({ ...window.history.state, note: "kept" }, "", `#token=${value}&section=3`);
+    window.history.pushState({ ...window.history.state, note: "after" }, "", "#after");
+  }, secret);
+  await page.goBack();
+  await expect.poll(() => addressEnd(page)).toBe("?keep=a%20b#section=3");
+  expect(await entryNote(page)).toBe("kept");
+  await expectSignInNotice(page, en("account.retiredLink"), "neutral");
+  await page.goForward();
+  await expect.poll(() => addressEnd(page)).toBe("?keep=a%20b#after");
+  await page.goBack();
+  await expect.poll(() => addressEnd(page)).toBe("?keep=a%20b#section=3");
+  // The same document: only the fragment changes, as when a link is pasted into this tab's address.
+  for (const [fragment, kept] of [
+    [`section=a%20b&token=${secret}`, "#section=a%20b"],
+    [`token=${secret}&section=2`, "#section=2"],
+    [`token&token=${secret}&&%74oken=${secret}&a=%2F&token=`, "#token&&a=%2F"],
+  ] as const) {
+    await page.evaluate(value => { window.location.hash = value; }, fragment);
+    await expect.poll(() => addressEnd(page)).toBe(`?keep=a%20b${kept}`);
+    // The router has taken the entry over; coming back to one it does not know would load the page again.
+    await expect.poll(() => page.evaluate(() => Boolean(window.history.state?.__NA))).toBe(true);
+  }
+  await page.goBack();
+  await expect.poll(() => addressEnd(page)).toBe("?keep=a%20b#section=2");
+  // What the router writes later brings no secret back.
+  await settle();
+  expect(await addressEnd(page)).toBe("?keep=a%20b#section=2");
+  await expect(page.getByRole("heading", { name: en("account.title"), exact: true })).toBeVisible();
+  expect(await keptByBrowser(page)).not.toContain(secret);
+  expect(await page.content()).not.toContain(secret);
+  expect(sent.filter(request => request.includes(secret))).toEqual([]);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("an old sign-in link leaves a signed-in account where it is", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?project=web&keep=value#section=2&token=ui-fixture-token" });
+  await expect(workspace(page)).toBeVisible();
+  expect(new URL(page.url()).hash).toBe("#section=2");
+  expect(new URL(page.url()).searchParams.get("project")).toBe("web");
+  expect(new URL(page.url()).searchParams.get("keep")).toBe("value");
+  expect(fixture.errors).toEqual([]);
+});
+
+test("account mode with an unavailable provider shows a retriable notice, not a token form", async ({ page }) => {
   await mountAccount(page, { authStatusAnswer: { json: { mode: "better-auth", loginAvailable: false } } });
   await expect(page.getByText("Account sign-in is temporarily unavailable")).toBeVisible();
   await expect(page.getByRole("heading", { name: "Sign in to Worktree Control" })).toHaveCount(0);
@@ -1297,7 +1480,7 @@ test("installation dashboard: open mode sends no credential, not even the open-m
   expect(open.shell.errors).toEqual([]);
 });
 
-test("installation dashboard: a legacy token is refused at sign-in, never stored, and never reaches an operation", async ({ page }) => {
+test("installation dashboard: a pairing token the tab still keeps is refused, removed, and never reaches an operation", async ({ page }) => {
   const LEGACY_TOKEN = "ui-fixture-token";
   const legacy = await mountInstallationAccounts(page, { accessToken: LEGACY_TOKEN }, { awaitShell: false });
   // Not the installation bearer: the shell refuses it locally and asks for one.
@@ -1311,7 +1494,7 @@ test("installation dashboard: a legacy token is refused at sign-in, never stored
   expect(legacy.reads).toEqual([]);
   expect(legacy.shell.coordination.calls).toEqual([]);
   expect(JSON.stringify(legacy.shell.requests)).not.toContain(LEGACY_TOKEN);
-  // The link's token is neither kept in the address nor stored.
+  // The tab keeps it no longer.
   expect(await page.evaluate(() => JSON.stringify([location.href, Object.entries(sessionStorage), Object.entries(localStorage)]))).not.toContain(LEGACY_TOKEN);
   expect(legacy.shell.errors).toEqual([]);
 });

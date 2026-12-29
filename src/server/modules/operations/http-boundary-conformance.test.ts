@@ -13,7 +13,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { Server as McpSdkServer } from "@modelcontextprotocol/sdk/server/index.js";
 import { createMcpControllerServer } from "@/server/mcp-http-server";
 import { createOperationsMcp, OPERATIONS_MCP_TOOLS } from "@/server/transports/operations-mcp";
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { DEFAULT_ATTACHMENT_LIMITS } from "@/server/modules/knowledge";
 import { createRemoteVerificationServer } from "@/server/transports/remote-verification-http";
@@ -36,9 +36,9 @@ import { createControllerOperationEligibility } from "@/server/bootstrap/authent
 import { createControllerShutdown } from "@/server/bootstrap/controller-shutdown";
 import { createControllerServer } from "@/server/http-server";
 import type { McpCoordinationDiagnostics } from "@/shared/contracts/mcp-diagnostics";
-import { listenerKinds } from "@/shared/contracts/operations";
+import { authenticationModes, listenerKinds, type AuthenticationMode } from "@/shared/contracts/operations";
 import { SqliteStateStore } from "@/server/sqlite-store";
-import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import { resolveAppPaths } from "@/server/paths";
 import { createOperationsHttp, operationsFailure, OPERATIONS_HTTP_LIMITS } from "@/server/transports/operations-http";
 import { parseOperationsPath } from "@/server/transports/operations-path";
@@ -70,7 +70,7 @@ import { UNKNOWN_API_PATH } from "@/shared/contracts/unknown-api-path";
  * :952 listener close/drain        | shutdown retains the real open SQLite handle and lock record; half-open and reset protocol clients
  * Unix (9 rows):
  * :32 directory/socket privacy     | keeps real admin directory/socket permissions private
- * :56 POST /auth                   | keeps legacy paths working in legacy mode (unix executor stubbed); preserves legacy h2c status and bodies
+ * :56 POST /auth                   | keeps the socket commands and the page under an unsupported mode (unix executor stubbed); preserves legacy h2c status and bodies
  * :35 work/closing/32              | shares the real unix ceiling and drain with a stubbed /auth executor; shutdown retains the real open SQLite handle
  * :65 body/project command         | %s enforces production byte ceilings; keeps one body ceiling for the retired project command
  * :59 body deadline                | uses the socket's real ten second deadline; revalidates deadline between mint and actual write (real runtime clock)
@@ -87,6 +87,9 @@ vi.mock("node:https", async original => ({ ...await original<typeof import("node
 const cleanups: (() => unknown | Promise<unknown>)[] = [];
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
 const route = operationRoute;
+const supportedMode = (mode: string): mode is AuthenticationMode => (authenticationModes as readonly string[]).includes(mode);
+const storeLegacyMode = (database: ReturnType<typeof ownedFixtureDatabase>) =>
+  database.prepare("UPDATE controller_settings SET value_json=json_set(value_json,'$.mode','legacy') WHERE key='authentication'").run();
 const pause = () => { let done!: () => void; const promise = new Promise<void>(r => { done = r; }); return { promise, done }; };
 
 /**
@@ -145,7 +148,8 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
   const unknownMachine = token("wts");
   await store.admission.run(() => {
     const policy = store.getAuthenticationPolicy();
-    store.saveAuthenticationPolicy({ ...policy, mode: mode as "open", token: { id: installation.slice(4, 40), prefix: installation.slice(0, 40), verifierHash: hash(installation), createdAt: iso(NOW) } }, "fixture", "fixture");
+    // An active mode outside the contract (`legacy`) is the listener's alone: the store holds a supported one.
+    store.saveAuthenticationPolicy({ ...policy, mode: supportedMode(mode) ? mode : "token", token: { id: installation.slice(4, 40), prefix: installation.slice(0, 40), verifierHash: hash(installation), createdAt: iso(NOW) } }, "fixture", "fixture");
     store.savePrincipal({ id: "agent", kind: "agent", status: "active" }, "fixture");
     storedCredentials(store).saveCredential({ id: credentialId, principalId: "agent", kind: "agent_token", label: "fixture", tokenPrefix: agent.slice(0, 40), verifierHash: hash(agent), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
     for (const row of storedLegacy) {
@@ -191,7 +195,7 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
     hooks.beforeMint?.(args[3].signal);
     const result = built.supported ? await built.mint(...args) : await built.mint(); if (result.ok) await hooks.afterMint?.(); return result;
   } };
-  const authentication = await store.admission.run(() => new AuthenticationService(store));
+  const authentication = supportedMode(mode) ? await store.admission.run(() => new AuthenticationService(store)) : { mode: () => mode };
   // Real unix HTTP/parser/capacity/close; execute and its maintenance gate are
   // stubbed. The CLI command dispatcher is not exported independently of startup.
   const legacy = vi.fn((body: unknown) => { if (state.maintenance) throw new Error("Controller is in maintenance."); return hooks.legacy ? hooks.legacy(body) : { echo: body }; });
@@ -741,7 +745,7 @@ describe("real API and unix acceptance", () => {
     } finally { process.off("uncaughtExceptionMonitor", unhandled); }
   });
 
-  it("keeps the remaining legacy paths working in legacy mode (unix executor stubbed)", async () => {
+  it("keeps the socket commands and the page under an unsupported mode, and refuses the browser status (unix executor stubbed)", async () => {
     const f = await fixture("legacy");
     f.legacy.mockClear();
     const supported = ["status", "auth-provider"];
@@ -762,7 +766,7 @@ describe("real API and unix acceptance", () => {
       const reply = await new Promise<number>((resolve, reject) => {
         const call = request({ hostname: "127.0.0.1", port: (f.controller.server.address() as AddressInfo).port, path }, res => { res.resume(); res.on("end", () => resolve(res.statusCode!)); }); call.on("error", reject); call.end();
       });
-      expect(reply).toBe(path === "/" || path === "/index.html" || path === "/api/auth/status" ? 200 : 404);
+      expect(reply).toBe(path === "/" || path === "/index.html" ? 200 : path === "/api/auth/status" ? 503 : 404);
     }
   });
 });
@@ -3156,9 +3160,9 @@ it("mounted responses and diagnostic sinks never disclose stored session or cred
   const offlineSuccess = await cli(); responses.push(offlineSuccess);
   expect(offlineSuccess.code).toBe(0); expect(JSON.parse(offlineSuccess.stdout).listener).toBe("offline"); expect(offlineSuccess.stderr).toBe("");
   const offlineStore = new SqliteStateStore(paths.databasePath);
-  offlineStore.saveAuthenticationPolicy({ ...offlineStore.getAuthenticationPolicy(), mode: "legacy" }, "fixture", "fixture"); await offlineStore.closeAfterDrain();
+  await offlineStore.admission.run(() => storeLegacyMode(ownedFixtureDatabase(offlineStore))); await offlineStore.closeAfterDrain();
   const offlineRefused = await cli(); responses.push(offlineRefused);
-  expect(offlineRefused.code).toBe(1); expect(offlineRefused.stdout).toBe(""); expect(JSON.parse(offlineRefused.stderr)).toEqual(refusal("unknown_mode"));
+  expect(offlineRefused.code).toBe(1); expect(offlineRefused.stdout).toBe(""); expect(offlineRefused.stderr).toContain("upgrade_authentication_unsupported");
   responses.push(snapshot);
   for (const id of [f.credentialId, f.session.sessionId]) {
     expect(disclosureStrings(responses).join("\n")).not.toContain(id);
@@ -3200,78 +3204,47 @@ it("negative control: diagnostic string collector detects an Error leak hidden b
   expect(disclosureStrings(new Headers({ [leak]: "header-value" }))).toEqual([leak, "header-value"]);
 });
 
-// Source entry point, real controller startup and real CLI; only the initial
-// synthetic policy is seeded through the store's fenced write API.
-it("real legacy startup refuses all mounted operations and CLI with a consistent fence", async () => {
+// Source entry point, real controller startup and real CLI. No current writer stores the retired mode, so the
+// fixture changes the stored row on the owner's fenced connection.
+it("a stored legacy mode stops the real start before any listener and refuses the CLI, and stays as stored", async () => {
   const root = mkdtempSync(join(tmpdir(), "operations-legacy-start-"));
   const paths = resolveAppPaths(join(root, "data"), join(root, "state"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const seed = new SqliteStateStore(paths.databasePath);
-  seed.saveAuthenticationPolicy({ ...seed.getAuthenticationPolicy(), mode: "legacy" }, "fixture", "fixture");
+  // With a token stored, only the mode can stop the start.
+  await seed.admission.run(() => { new AuthenticationService(seed).generateToken("fixture"); storeLegacyMode(ownedFixtureDatabase(seed)); });
   await seed.closeAfterDrain();
+  const stored = () => {
+    const database = unmanagedFixtureDatabase(paths.databasePath, { readonly: true });
+    try { return database.prepare("SELECT value_json FROM controller_settings WHERE key='authentication'").pluck().get() as string; } finally { database.close(); }
+  };
+  const before = stored(); expect(JSON.parse(before)).toMatchObject({ mode: "legacy" });
   const repository = fileURLToPath(new URL("../../../../", import.meta.url));
   const entry = ["--import", "tsx", join(repository, "src/cli/index.ts")];
   const directoryArgs = ["--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory];
   const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: root, NODE_ENV: "test", LANG: "C.UTF-8" };
-  const cli = () => new Promise<{ code: number; stdout: string; stderr: string }>((resolve, reject) => {
-    execFile(process.execPath, [...entry, "session", "describe", ...directoryArgs], { cwd: repository, env, timeout: 15_000 }, (error, stdout, stderr) => {
+  const run = (args: string[]) => new Promise<{ code: number; stdout: string; stderr: string }>((resolve, reject) => {
+    execFile(process.execPath, [...entry, ...args, ...directoryArgs], { cwd: repository, env, timeout: 15_000 }, (error, stdout, stderr) => {
       if (error && typeof error.code !== "number") reject(error);
       else resolve({ code: typeof error?.code === "number" ? error.code : 0, stdout, stderr });
     });
   });
-  const cliRefuses = async () => {
-    const reply = await cli(); expect(reply.code).toBe(1); expect(reply.stdout).toBe("");
-    expect(JSON.parse(reply.stderr)).toEqual(refusal("unknown_mode"));
-  };
+  const cliRefuses = async () => { const reply = await run(["session", "describe"]); expect(reply.code).toBe(1); expect(reply.stdout).toBe(""); expect(reply.stderr).toContain("upgrade_authentication_unsupported"); };
   await cliRefuses();
   const port = async () => {
     const server = netServer(); await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
     const value = (server.address() as AddressInfo).port;
     await new Promise<void>((done, reject) => server.close(error => error ? reject(error) : done())); return value;
   };
-  const apiPort = await port(), mcpPort = await port(), workerPort = await port();
+  const apiPort = await port(), mcpPort = await port();
   const webRoot = join(root, "out"); mkdirSync(webRoot); writeFileSync(join(webRoot, "index.html"), "fixture");
-  const key = join(root, "worker.key"), cert = join(root, "worker.crt"), config = join(root, "worker.json");
-  execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", key, "-out", cert,
-    "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"], { stdio: "ignore", timeout: 15_000 });
-  writeFileSync(config, JSON.stringify({ version: 1, listener: { host: "127.0.0.1", port: workerPort, keyFile: key, certFile: cert } }));
-  const child = spawn(process.execPath, [...entry, "start", ...directoryArgs, "--service-mode", "--host", "127.0.0.1", "--port", String(apiPort),
-    "--mcp-port", String(mcpPort), "--remote-verification-config", config, "--web-root", webRoot, "--no-open"], { cwd: repository, env, stdio: ["ignore", "pipe", "pipe"] });
-  let output = ""; for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => { output = (output + chunk).slice(-8192); });
-  const ended = new Promise<number | null>((done, reject) => { child.once("error", reject); child.once("exit", done); });
-  const stop = async () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
-    const timer = setTimeout(() => child.kill("SIGKILL"), 10_000);
-    try { expect(await ended, output).toBe(0); } finally { clearTimeout(timer); }
-  };
-  try {
-    await vi.waitFor(() => {
-      expect(child.exitCode, output).toBe(null);
-      expect(JSON.parse(readFileSync(paths.serviceAccessPath, "utf8"))).toMatchObject({ pid: child.pid, authenticationMode: "legacy" });
-    }, { timeout: 15_000, interval: 50 });
-    const api = await fetch(`http://127.0.0.1:${apiPort}/api/operations/session.describe`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-    expect(api.status).toBe(401); expect(await api.json()).toEqual(refusal("unknown_mode"));
-    const rpc = await fetch(`http://127.0.0.1:${mcpPort}/mcp/operations`, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
-    expect(rpc.status).toBe(401); expect(await rpc.json()).toEqual(refusal("unknown_mode"));
-    for (const listener of ["unix", "worker"] as const) {
-      const reply = await new Promise<{ status: number | undefined; body: unknown }>((done, reject) => {
-        const call = (listener === "unix" ? request : nodeHttps.request)({ ...(listener === "unix" ? { socketPath: paths.adminSocketPath } : { hostname: "127.0.0.1", port: workerPort, ca: readFileSync(cert) }),
-          path: "/api/operations/session.describe", method: "POST", headers: { "Content-Type": "application/json" } }, response => {
-          const chunks: Buffer[] = []; response.on("data", chunk => chunks.push(chunk)); response.once("error", reject);
-          response.once("end", () => { try { done({ status: response.statusCode, body: JSON.parse(Buffer.concat(chunks).toString()) }); } catch (error) { reject(error); } });
-        });
-        call.on("error", reject); call.setTimeout(5000, () => call.destroy(new Error("legacy fixture deadline"))); call.end("{}");
-      });
-      expect(reply.status).toBe(401); expect(reply.body).toEqual(refusal("unknown_mode"));
-    }
-    await cliRefuses();
-  } finally { await stop(); }
+  // A start that did not refuse would keep running until the time limit and fail there.
+  const started = await run(["start", "--service-mode", "--host", "127.0.0.1", "--port", String(apiPort), "--mcp-port", String(mcpPort), "--web-root", webRoot, "--no-open"]);
+  expect(started.code, started.stdout).toBe(1); expect(started.stderr).toContain("upgrade_authentication_unsupported");
+  for (const path of [paths.serviceAccessPath, paths.adminSocketPath, paths.controllerLockPath]) expect(existsSync(path), path).toBe(false);
   await cliRefuses();
-  // Reopen verifies witness/database consistency after both shutdown and offline use.
-  const reopened = new SqliteStateStore(paths.databasePath);
-  try { expect(reopened.getAuthenticationPolicy().mode).toBe("legacy"); } finally { await reopened.closeAfterDrain(); }
-}, 40_000);
+  expect(stored()).toBe(before);
+}, 60_000);
 
 const createThreadRoute = "/api/operations/knowledge.create_thread";
 const threadInput = JSON.stringify({ projectId: "project-a", title: "Cookie thread", body: "Written in a browser session." });

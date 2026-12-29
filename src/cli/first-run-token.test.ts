@@ -174,6 +174,55 @@ describe("first-run installation token", () => {
   });
 });
 
+describe("an installation the upgrade converted to token mode", () => {
+  /** The policy the conversion leaves: token mode, no token, and the marker only `auth token generate` clears. */
+  function converted() {
+    const appPaths = paths();
+    withStore(appPaths.databasePath, (_, store) => {
+      const { generation } = store.getAuthenticationPolicy();
+      store.saveAuthenticationPolicy({ mode: "token", generation: generation + 1, token: null, requiresTokenGeneration: true }, "fixture", "fixture");
+    });
+    return appPaths;
+  }
+
+  it("is refused a token by start and service install, on an interactive terminal too, until the operator generates one offline", async () => {
+    const appPaths = converted();
+    const state = () => ({ status: withStore(appPaths.databasePath, (authentication) => authentication.status()), audit: persisted(appPaths.databasePath).audit });
+    const before = state();
+    expect(before.status).toMatchObject({ mode: "token", token: null, requiresTokenGeneration: true });
+    for (const [locale, text] of [["en", "The upgrade moved this installation to token mode"], ["pl", "Aktualizacja przełączyła tę instalację na tryb token"]] as const) {
+      for (const isTTY of [true, false]) {
+        const tty = terminal(isTTY);
+        const refusals = [
+          () => withStore(appPaths.databasePath, (authentication) => bootstrapInstallationToken(authentication, { terminal: tty, locale })),
+          () => withStore(appPaths.databasePath, (authentication) => bootstrapInstallationToken(authentication, { terminal: tty, locale, serviceMode: true })),
+          () => bootstrapServiceInstallationToken(appPaths, { terminal: tty, locale }),
+        ];
+        for (const refused of refusals) {
+          expect(refused).toThrow(FirstRunTokenRefusedError);
+          expect(refused).toThrow(text);
+          expect(refused).toThrow("worktree-control auth token generate");
+        }
+        expect(tty.output).toEqual([]);
+      }
+    }
+    // Nothing was issued, and the lock is free for the offline command.
+    expect(state()).toEqual(before);
+
+    const output: string[] = [];
+    await runAuthCommand(["token", "generate"], appPaths, { write: (line) => output.push(line) });
+    const { token } = JSON.parse(output[0]!) as { token: string };
+    const tty = terminal(true);
+    expect(bootstrapServiceInstallationToken(appPaths, { terminal: tty, locale: "en" })).toBe(false);
+    withStore(appPaths.databasePath, (authentication, store) => {
+      expect(bootstrapInstallationToken(authentication, { terminal: tty, locale: "en" })).toBe(false);
+      expect(authentication.assertStartupPolicy()).not.toHaveProperty("requiresTokenGeneration");
+      expect(holdsInstallationToken(store, token)).toBe(true);
+    });
+    expect(tty.output).toEqual([]);
+  });
+});
+
 describe("service install first-run token", () => {
   it("issues the token offline before installation and only once", () => {
     const appPaths = paths();

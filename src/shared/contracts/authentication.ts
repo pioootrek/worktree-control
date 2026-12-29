@@ -1,7 +1,8 @@
 import { z } from "zod";
+import type { AuthenticationMode } from "./authentication-modes";
 
 /** Public browser DTOs. Private CLI status and provider-native records stay server-only. */
-export interface BrowserAuthenticationStatus { mode: "legacy" | "open" | "token" | "better-auth"; loginAvailable: boolean }
+export interface BrowserAuthenticationStatus { mode: AuthenticationMode; loginAvailable: boolean }
 export type BrowserSession = { authenticated: false } | {
   authenticated: true;
   /** Only an enrolled human holds a browser session; owner sessions are retired. */

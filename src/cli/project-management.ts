@@ -7,8 +7,7 @@ import { type Locale, translate } from "../i18n/messages";
 import { ControllerAlreadyRunningError, type ControllerLock } from "../server/controller-lock";
 import type { AppPaths } from "../server/paths";
 import { acquireCommandLock } from "./command-lock";
-import { projectRead, releaseOffline, replyDecoder, requestLockOwner, SessionDescribeError, withOfflineRuntime, type ProjectReadResults } from "./session-describe";
-import { controllerAccessToken, localDashboardEndpoint, readServiceAccess, type ServiceAccessRecord } from "./service-access";
+import { projectRead, releaseOffline, requestLockOwner, SessionDescribeError, withOfflineRuntime, type ProjectReadResults } from "./session-describe";
 
 const execFileAsync = promisify(execFile);
 const READ_TIMEOUT_MS = 15_000;
@@ -20,29 +19,17 @@ interface ProjectReads {
 }
 
 /**
- * Runs `work` over the project reads: a token or open mode controller through its API, an
- * account mode controller through its owner-only socket, which needs no user account, and
- * a stopped one through the offline runner under the held lock.
+ * Runs `work` over the project reads, lock-first like every operator command: a running
+ * controller through its owner-only socket, in every mode and without a credential, and a
+ * stopped one through the offline runner under the held lock. The lock alone selects the path.
  */
 async function withProjectReads<T>(paths: AppPaths, locale: Locale, work: (reads: ProjectReads) => Promise<T>): Promise<T> {
-  const access = readServiceAccess(paths.serviceAccessPath);
-  if (access && processExists(access.pid)) {
-    const token = controllerAccessToken(access);
-    if (!token && access.authenticationMode === "token") throw new Error(translate(locale, "cli.project.installationTokenRequired"));
-    // An open-mode controller authenticates nobody and refuses a credential.
-    if (access.authenticationMode === "open") return work(controllerReads(localDashboardEndpoint(access), null, locale));
-    if (!token || access.authenticationMode === "better-auth") return work(socketReads(paths, access, locale));
-    return work(controllerReads(localDashboardEndpoint(access), token, locale));
-  }
-
   let lock: ControllerLock;
   try {
     lock = await acquireCommandLock(paths);
   } catch (error) {
-    if (error instanceof ControllerAlreadyRunningError) {
-      throw new Error(translate(locale, "cli.project.controllerUnavailable"));
-    }
-    throw error;
+    if (!(error instanceof ControllerAlreadyRunningError)) throw error;
+    return work(socketReads(paths, error.pid, locale));
   }
   return withOfflineRuntime(lock, paths, (runtime) => work({
     mode: "offline",
@@ -54,51 +41,23 @@ async function withProjectReads<T>(paths: AppPaths, locale: Locale, work: (reads
   }));
 }
 
-function socketReads(paths: AppPaths, access: ServiceAccessRecord, locale: Locale): ProjectReads {
+function socketReads(paths: AppPaths, pid: number, locale: Locale): ProjectReads {
   return {
     mode: "controller",
     async read<O extends keyof ProjectReadResults>(operation: O, input: Record<string, unknown>) {
       try {
         return await requestLockOwner(projectRead(operation, input), paths, READ_TIMEOUT_MS) as ProjectReadResults[O];
       } catch (error) {
-        if (error instanceof SessionDescribeError && ["admin_socket_missing", "admin_socket_refused"].includes(error.error.reason)) {
-          throw new Error(translate(locale, "cli.project.adminSocketUnavailable", { pid: access.pid, path: paths.adminSocketPath }));
+        const reason = error instanceof SessionDescribeError ? error.error.reason : null;
+        if (reason === "admin_socket_missing" || reason === "admin_socket_refused") {
+          throw new Error(translate(locale, "cli.project.adminSocketUnavailable", { pid, path: paths.adminSocketPath }));
+        }
+        // A controller from before these operations answers with its own 404, which is no released refusal.
+        if (reason !== null && ["admin_invalid_response", "operation_not_found", "operation_not_registered"].includes(reason)) {
+          throw new Error(translate(locale, "cli.project.controllerUnsupported", { pid }));
         }
         throw error;
       }
-    },
-  };
-}
-
-function controllerReads(recordedEndpoint: string, token: string | null, locale: Locale): ProjectReads {
-  const endpoints = controllerEndpoints(recordedEndpoint);
-  return {
-    mode: "controller",
-    async read<O extends keyof ProjectReadResults>(operation: O, input: Record<string, unknown>) {
-      const { path, success } = projectRead(operation, input);
-      const failures: string[] = [];
-      for (const endpoint of endpoints) {
-        let response: Response;
-        try {
-          response = await fetch(`${endpoint}${path}`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-            body: JSON.stringify(input),
-            signal: AbortSignal.timeout(READ_TIMEOUT_MS),
-          });
-        } catch (error) {
-          failures.push(`${endpoint}: ${messageWithCause(error)}`);
-          continue;
-        }
-        let body: unknown;
-        try {
-          body = await response.json();
-        } catch {
-          throw new Error(translate(locale, "cli.project.controllerInvalidResponse", { endpoint, status: response.status }));
-        }
-        return replyDecoder(success)(response.status, body) as ProjectReadResults[O];
-      }
-      throw new Error(translate(locale, "cli.project.controllerRequestFailed", { endpoint: endpoints.join(", "), error: failures.join("; ") }));
     },
   };
 }
@@ -169,7 +128,8 @@ export async function runDoctorCommand(
       }
     } catch (error) {
       healthy = false;
-      write(translate(locale, "cli.doctor.stateFailed", { error: messageFrom(error) }));
+      const unsupported = error instanceof SessionDescribeError && error.error.reason === "unknown_mode";
+      write(translate(locale, "cli.doctor.stateFailed", { error: unsupported ? translate(locale, "cli.unsupportedMode") : messageFrom(error) }));
     }
 
     write(translate(locale, healthy ? "cli.doctor.healthy" : "cli.doctor.unhealthy"));
@@ -192,14 +152,6 @@ export async function findAvailablePort(
   throw new Error("No free project port was found between 3000 and 3999.");
 }
 
-function controllerEndpoints(endpoint: string): string[] {
-  const recorded = new URL(endpoint);
-  recorded.pathname = recorded.pathname.replace(/\/$/, "");
-  const loopback = new URL(recorded);
-  loopback.hostname = "127.0.0.1";
-  return [...new Set([loopback.toString().replace(/\/$/, ""), recorded.toString().replace(/\/$/, "")])];
-}
-
 function isPortAvailable(port: number): Promise<boolean> {
   return new Promise((resolveAvailable) => {
     const server = createServer();
@@ -209,22 +161,6 @@ function isPortAvailable(port: number): Promise<boolean> {
   });
 }
 
-function processExists(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
 function messageFrom(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function messageWithCause(error: unknown): string {
-  const message = messageFrom(error);
-  if (!(error instanceof Error) || !("cause" in error) || !error.cause) return message;
-  const cause = error.cause as NodeJS.ErrnoException;
-  return `${message}${cause.code ? ` (${cause.code})` : ""}${cause.message ? `: ${cause.message}` : ""}`;
 }

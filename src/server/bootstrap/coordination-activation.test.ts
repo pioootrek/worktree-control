@@ -122,23 +122,13 @@ describe("coordination activation at controller start", () => {
     expect(asToken.store.coordinationSessions().counts(T0)).toEqual({ mcp: 0, other: 0 });
   });
 
-  it("deletes every session on a legacy activation, and a later activation revives none", async () => {
-    // The product reaches an activated legacy mode only from a database stored in legacy mode, which no
-    // current command selects; the activation is called with that mode directly on the real store.
-    const { store, authentication } = await tokenInstallation();
-    const row = create(store, "token");
-    await activateCoordinationSessions(store, "legacy", clock);
-    expect(read(store, row)).toBeNull();
-    await activateCoordinationSessions(store, authentication.mode(), clock);
-    expect(read(store, row)).toBeNull();
-    expect(store.coordinationSessions().counts(T0)).toEqual({ mcp: 0, other: 0 });
-  });
-
   it("rejects with the store's refusal and deletes nothing when the activation is refused", async () => {
     const { store } = await tokenInstallation();
     const row = create(store, "token");
-    await expect(activateCoordinationSessions(store, "unknown" as AuthenticationMode, clock)).rejects.toThrow(TypeError);
-    expect(read(store, row)).toEqual(row);
+    for (const mode of ["legacy", "unknown"]) {
+      await expect(activateCoordinationSessions(store, mode as AuthenticationMode, clock), mode).rejects.toThrow(TypeError);
+      expect(read(store, row)).toEqual(row);
+    }
     // A clock answer that is no time is refused the same way, before any deletion, even of an expired row.
     for (const bad of [Number.NaN, -1, 1.5, Number.MAX_SAFE_INTEGER]) {
       await expect(activateCoordinationSessions(store, "token", () => bad), String(bad)).rejects.toThrow(TypeError);

@@ -1,6 +1,6 @@
 ---
 audience: "people running Worktree Control and choosing how callers authenticate"
-last_reviewed: "2026-12-27"
+last_reviewed: "2026-12-28"
 source_of_truth: "authentication modes, identities, optional account mode and protected recovery for the 0.2.0 release candidate"
 status: "active"
 ---
@@ -30,6 +30,9 @@ For browser and CLI changes, see
 and [Knowledge content](#use-knowledge-content-integration-branch).
 If an MCP client is configured with `/mcp`, start with
 [Move MCP clients from `/mcp`](#move-mcp-clients-from-mcp-integration-branch).
+The integration branch also has no `legacy` mode. Before upgrading an
+installation that still uses it, read
+[Convert a legacy installation](#convert-a-legacy-installation-integration-branch).
 
 ## Describe local authority (integration branch)
 
@@ -51,8 +54,9 @@ worktree-control session describe --data-dir /tmp/wtc-example/data --state-dir /
 Use directories of an existing synthetic installation, or substitute your own
 installation directories. The lock selects the path; there is no path-selection
 flag. A taken lock with an unavailable socket fails with exit 1 and never opens
-the database offline. All three supported modes report operator authority;
-legacy installations refuse `unknown_mode`. Success exits 0. Operations
+the database offline. All three supported modes report operator authority.
+An installation still stored in [`legacy` mode](#convert-a-legacy-installation-integration-branch)
+is refused until it is upgraded. Success exits 0. Operations
 failures print public category, reason and retry fields as JSON on stderr.
 Offline output is committed to the process's stdout stream inside the admitted
 phase and drains asynchronously; the socket path writes after validating the reply.
@@ -1027,9 +1031,12 @@ expires after an hour of inactivity or eight hours from opening,
 whichever comes first.
 
 The dashboard accepts an installation token in token mode and starts
-without one in open mode. A legacy pairing link cannot open it. On an installation still in `legacy` mode, the local
-operator must select a supported mode and restart the controller before
-using the new reads. If the controller explicitly reports
+without one in open mode. No address signs it in. A link from an earlier
+version that carries a token is not used, and the dashboard removes the token
+from the address and says so. A controller does not start over an installation
+still stored in `legacy` mode.
+[Convert it first](#convert-a-legacy-installation-integration-branch).
+If the controller explicitly reports
 `credential_in_open_mode`, the dashboard discards the stored token and
 starts a new session without credentials.
 
@@ -1702,7 +1709,7 @@ for the current mode. The credential depends on the mode.
 | `token` | The installation token. A scoped `wts_` agent token is refused with `credential_not_accepted_here`. |
 | `better-auth` | The agent's own [account token](#manage-agent-tokens-integration-branch). Grant the agent a [project role](#manage-roles-integration-branch). |
 | `open` | Nothing. Remove the `Authorization` header, or the request is refused with `credential_in_open_mode`. |
-| `legacy` | No MCP endpoint serves this mode. Select another mode with `auth mode set`, after `auth token generate` for `token`, and restart. |
+| `legacy` | The integration build does not run this mode. [Convert the installation](#convert-a-legacy-installation-integration-branch) to `token` with the explicit upgrade. |
 
 The [explicit upgrade](#the-explicit-upgrade-unreleased-integration-build)
 revokes earlier agent tokens and releases claims. In `better-auth`, issue new
@@ -1714,8 +1721,10 @@ Tool names differ on the new address. See the replacements for
 [test runs](#run-tests-integration-branch) and
 [storage, capacity and logs](#storage-capacity-logs-and-godot-web-integration-branch).
 
-The controller no longer creates, reads or prints the `mcp-token` file. An
-existing file stays in the data directory and opens nothing.
+The controller no longer creates, reads, prints or deletes the `mcp-token`
+file. An existing file stays in the data directory and opens nothing.
+[Remove it yourself](#what-the-integration-build-no-longer-accepts) when you no
+longer need the previous version.
 
 ### Installed services and old MCP options
 
@@ -1737,6 +1746,10 @@ effect.
 A [test sandbox](test-sandbox.md) suite also has to follow the new descriptor.
 
 ## What this release provides
+
+This section and the next describe `0.2.0`. The integration build has no
+[`legacy` mode](#convert-a-legacy-installation-integration-branch) and none of
+the [retired owner sessions](#retire-owner-sessions-integration-branch).
 
 Implemented in `0.2.0`:
 
@@ -1776,7 +1789,8 @@ In `0.2.0`, scoped agent tokens from `identity` commands work in `legacy`,
 `token` and `better-auth` modes. Owner sessions work in `legacy` and `token`
 modes; in account mode they authorize only protected local administration over
 the private socket. `legacy` is upgrade compatibility only and cannot be
-selected again. On the integration branch, `legacy` mode has no MCP endpoint.
+selected again. The integration branch
+[removes it](#convert-a-legacy-installation-integration-branch).
 
 ### How a mode is selected
 
@@ -1847,6 +1861,10 @@ and keep it out of issues, logs and shared shell history.
 
 There is no command to return to `legacy`.
 
+On the integration branch, `auth mode set` and `auth token rotate` also refuse
+while a converted installation
+[waits for its token](#convert-a-legacy-installation-integration-branch).
+
 ## Use token mode
 
 A new installation starts in `token` mode without a token. The first
@@ -1863,16 +1881,21 @@ and `service install` refuse and ask you to run `auth token generate` first.
 Run it in a terminal, save the token, then repeat the command.
 
 - **Browser:** the dashboard asks for the token and keeps it for the browser
-  tab's session. **Sign out** forgets it. `service open` and `service url` open
-  the dashboard without a secret.
-- **CLI against a running controller:** export `WORKTREE_CONTROL_TOKEN`.
-  Offline `project` and `auth` commands need no token.
+  tab's session. **Sign out** forgets it. `service open` opens the dashboard in
+  a browser and `service url` prints its address, both without a secret.
+- **CLI against a running controller (`0.2.0`):** export
+  `WORKTREE_CONTROL_TOKEN`. Offline `project` and `auth` commands need no token.
+  On the integration branch, the local operator commands, `doctor` and
+  `config mcp` among them, use the private socket or the lock and read no token.
 - **Knowledge and identity administration (`0.2.0`):** `identity`, `knowledge` and
   `backup` project commands accept `WORKTREE_CONTROL_TOKEN` when no owner or
   knowledge token is set. The installation token retains compatibility administration authority.
   New runtime delegation/credential commands require a real owner session.
-- **MCP:** send `Authorization: Bearer <token>`. `config mcp` prints a
-  placeholder, or the real token when `WORKTREE_CONTROL_TOKEN` is set.
+- **MCP:** send `Authorization: Bearer <token>`. In `0.2.0`, `config mcp`
+  prints a placeholder, or the real token when `WORKTREE_CONTROL_TOKEN` is set.
+  On the integration branch it prints a placeholder in `token` and
+  `better-auth` modes and no `Authorization` header in `open` mode. Put the
+  credential into the client's private configuration yourself.
 
 On the integration branch, [Knowledge content commands](#use-knowledge-content-integration-branch)
 use local operator authority even when a token is set. [Hub import](#import-a-hub-plan-locally)
@@ -1925,6 +1948,10 @@ credential, and scoped agent tokens keep their grants.
 
 ## Move a legacy installation to token mode
 
+These steps run on `0.2.0`, while the controller still supports `legacy`. The
+integration build cannot run them. It
+[converts the mode during the upgrade](#convert-a-legacy-installation-integration-branch).
+
 1. Stop the controller and take a backup:
    `worktree-control service stop`, then
    `worktree-control backup create <directory>`, then
@@ -1950,8 +1977,8 @@ prefix. Rotate the token if it may have leaked.
 
 ## Upgrade notes and breaking changes
 
-These notes describe the move from installations created before modes existed
-(schema 25). For `0.1.1` to `0.2.0`, follow
+These notes describe `0.2.0` and the move from installations created before
+modes existed (schema 25). For `0.1.1` to `0.2.0`, follow
 [Upgrade from 0.1.1 to 0.2.0](package-trial.md#upgrade-from-011-to-020). The
 unreleased integration build's explicit upgrade to schema 63 is described in
 [The explicit upgrade (unreleased integration build)](#the-explicit-upgrade-unreleased-integration-build).
@@ -1976,8 +2003,8 @@ New installations differ from earlier releases:
 - The first interactive `start` or `service install` creates the installation
   token and prints it once. Without an interactive terminal, both refuse until
   `auth token generate` creates it.
-- The controller prints no pairing link. `service open` and `service url` show
-  the sign-in page.
+- The controller prints no pairing link. `service open` opens the sign-in page
+  and `service url` prints its address.
 - `config mcp` prints a token placeholder unless `WORKTREE_CONTROL_TOKEN` is
   set.
 - Online CLI commands need `WORKTREE_CONTROL_TOKEN`.
@@ -2006,7 +2033,7 @@ curl --fail-with-body --unix-socket "$WTC_ADMIN_SOCKET" \
 
 The API accepts a provider cookie in better-auth mode with the configured public
 origin and cookie boundary. A cookie combined with a bearer is refused. The unix,
-worker and MCP listeners refuse provider cookies in every mode. In `legacy` mode it answers `unauthenticated` / `unknown_mode`.
+worker and MCP listeners refuse provider cookies in every mode.
 Existing routes retain their authentication. Responses describe authority as
 an informational hint; every later operation must authorize again.
 
@@ -2043,6 +2070,80 @@ integration build completed at schema 50 through 62 is upgrade needed, but
 `upgrade inspect` and `upgrade apply` refuse it as `upgrade_intermediate_schema`
 before any plan or backup: such a database is disposable.
 
+### Convert a legacy installation (integration branch)
+
+The integration build runs `open`, `token` and `better-auth`. An installation
+created before authentication modes can still be stored as `legacy`. No start,
+restart or ordinary upgrade changes that by itself. The only way out in this
+build is the explicit upgrade, only to `token`, and only when you confirm it.
+
+Add the key `convertLegacyTo` to your JSON decisions file. If the upgrade needs
+no other decision, the whole file is:
+
+```json
+{"convertLegacyTo":"token"}
+```
+
+With the controller stopped, run these commands in this order. Use the same
+`--data-dir` and `--state-dir` on each, if you use custom directories.
+
+```bash
+worktree-control upgrade inspect --decisions decisions.json
+worktree-control upgrade apply --expect PLAN_HASH --backup-dir <dir>
+worktree-control auth token generate
+```
+
+Then start the controller, or refresh and start the user service with
+`worktree-control service install --refresh`. A `0.1.1` installation has to
+[establish its fence](#the-explicit-upgrade-unreleased-integration-build)
+before the inspection.
+
+The conversion stores `token` mode without a token. A token that was stored but
+unused in `legacy` mode is cleared and never becomes valid. `upgrade inspect`
+says whether there was one, without showing it.
+
+`auth token generate` runs offline and prints the new token once. Save it in a
+password manager, then give it to your browser and MCP clients. Until you run
+it, `start` and `service install` refuse, also in an interactive terminal, and
+so do `auth mode set` and `auth token rotate`. `auth status` reports
+`requiresTokenGeneration`.
+
+An installation in `open`, `token` or `better-auth` mode needs no
+`convertLegacyTo` decision, and the upgrade keeps its mode and installation
+token. It may still need other [upgrade decisions](#upgrade-decisions), such as
+project mappings.
+
+The upgrade refuses these cases without converting anything.
+
+| Code | Cause and what to do |
+| --- | --- |
+| `upgrade_legacy_confirmation_required` | The mode is `legacy` and the decision is missing. Add it and inspect again. |
+| `upgrade_decisions_invalid` | The value is not `"token"`, or the stored mode is not `legacy`. Correct or remove the key. |
+| `upgrade_authentication_malformed` | The stored policy is damaged, or its generation cannot advance. Keep the database, its witness and backups. |
+| `upgrade_authentication_unsupported` | An unreleased integration build left a completed database in `legacy` mode. That database is disposable. |
+
+[A protected resume](#protected-operator-workflow) is a different path. It sets
+the mode you give to `auth fence resume --mode` and removes the installation
+token, so remove `convertLegacyTo` from the decisions file afterwards. A new
+installation needs no conversion either.
+
+#### What the integration build no longer accepts
+
+- **Browser pairing.** Neither the controller nor the CLI prints a pairing link.
+  A bookmarked link with a token signs nobody in, and the dashboard removes the
+  token from the address without using it. `service open` opens a browser and
+  `service url` prints the address. For a supported mode, both use only the
+  origin from the access record, even when an earlier version left a pairing
+  link there. Both refuse a record with a missing or unsupported mode, such as
+  an old `legacy` record.
+- **The `mcp-token` file.** It is never read or deleted for you. Once you no
+  longer need the previous version, delete `mcp-token` from your data directory
+  yourself. Keep its content out of logs and issues.
+- **Token variables for local diagnostics.** `doctor` and `config mcp` need
+  no token and ignore `WORKTREE_CONTROL_TOKEN`. `config mcp` never prints a
+  credential. It prints no `Authorization` header in `open` mode and only a
+  placeholder in `token` or `better-auth` mode.
+
 ### Upgrade an installation from 0.2.0
 
 This is the whole path from a `0.2.0` user service (schema 49) to the
@@ -2073,7 +2174,10 @@ moves the MCP endpoint. Plan the change with the people whose agents connect.
 
 2. **Let the agents finish** on `0.2.0` and stop them. The upgrade releases
    every claim that is still active, also an expired one. In `legacy` mode,
-   [move to token mode](#move-a-legacy-installation-to-token-mode) now.
+   either [move to token mode](#move-a-legacy-installation-to-token-mode) now
+   with `0.2.0`, or keep the mode and
+   [confirm the conversion](#convert-a-legacy-installation-integration-branch)
+   in steps 5 and 6.
 
 3. **Stop the service and back up** with `0.2.0`. Stop a foreground controller
    with `Ctrl-C` instead. The parent of the new backup directory must be private
@@ -2101,6 +2205,9 @@ moves the MCP endpoint. Plan the change with the people whose agents connect.
    worktree-control upgrade inspect
    ```
 
+   For a `legacy` installation, add `--decisions <file>` with
+   [`convertLegacyTo`](#convert-a-legacy-installation-integration-branch).
+
    It must report `state: "upgrade_needed"`. Read `planHash`,
    [`review.accounts`](#owner-accounts-at-upgrade) and
    `review.authority.reservations`, which counts the claims that the upgrade
@@ -2116,6 +2223,9 @@ moves the MCP endpoint. Plan the change with the people whose agents connect.
    It reports `state: "current"` and `schemaVersion: 63`, after writing its own
    `pre-upgrade-v49-<UUID>` backup into that directory and
    [rehearsing](#rehearsal-before-the-database-is-fenced) the upgrade on a copy.
+
+   After a conversion, run `worktree-control auth token generate` now. Steps 8
+   and 10 then use the new token.
 
 7. **Account mode only: replace the provider.** The `0.2.0` provider cannot
    enroll or recover accounts in this build. Run step 1 of
@@ -2144,12 +2254,14 @@ moves the MCP endpoint. Plan the change with the people whose agents connect.
    worktree-control config mcp
    ```
 
-   The service is active, the mode is the one you had, your projects are
-   listed and the MCP address ends in `/mcp/operations`.
+   The service is active, the mode is the one you had (`token` after a
+   conversion), your projects are listed and the MCP address ends in
+   `/mcp/operations`.
 
 10. **Move the MCP clients.** Change each address to `/mcp/operations` and give
     each client the [credential for the mode](#change-the-client). The upgrade
-    keeps the installation token. It revokes the agent tokens, so in
+    keeps the installation token, except after a conversion from `legacy`, where
+    you use the one from step 6. It revokes the agent tokens, so in
     `better-auth` issue new ones and grant roles, as in step 9 of
     [Turn on account mode](#turn-on-account-mode). `token` mode accepts no
     agent token, only the installation token.

@@ -23,7 +23,8 @@ const pl = {
   "dashboard.navExports": "Eksporty",
 
   "access.title": "Zaloguj się do Worktree Control",
-  "access.help": "Wklej token instalacji wyświetlony przy pierwszym uruchomieniu albo przez worktree-control auth token generate, albo otwórz pełny link wyświetlony przez kontroler.",
+  "access.help": "Wklej token instalacji wyświetlony przy pierwszym uruchomieniu albo przez worktree-control auth token generate.",
+  "access.retiredLink": "Linki logowania z tokenem już nie działają. Token z tego linku nie został użyty i zniknął z adresu. Wklej token instalacji poniżej.",
   "access.token": "Token dostępu",
   "access.invalid": "Token jest nieprawidłowy albo został wymieniony. Wklej aktualny token.",
   "access.unavailable": "Kontroler nie odpowiada albo nie może teraz korzystać ze swoich danych, na przykład dlatego, że na jego dysku brakuje miejsca. Ta strona sama ponawia próbę co kilka sekund. Na razie nie musisz się logować.",
@@ -133,7 +134,8 @@ const en: Record<keyof typeof pl, string> = {
   "dashboard.navExports": "Exports",
 
   "access.title": "Sign in to Worktree Control",
-  "access.help": "Paste the installation token printed on the first start or by worktree-control auth token generate, or open the full URL printed by the controller.",
+  "access.help": "Paste the installation token printed on the first start or by worktree-control auth token generate.",
+  "access.retiredLink": "Sign-in links with a token no longer work. The token of this link was not used and is gone from the address. Paste the installation token below.",
   "access.token": "Access token",
   "access.invalid": "The token is invalid or has been rotated. Paste the current token.",
   "access.unavailable": "The controller does not answer or cannot use its data right now, for example because its disk is full. This page tries again by itself every few seconds. You do not have to sign in for now.",

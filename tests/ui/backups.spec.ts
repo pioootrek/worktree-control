@@ -102,7 +102,7 @@ test.describe("who has the view", () => {
     expect(fixture.backups.calls).toEqual([]);
   });
 
-  test("a legacy pairing credential is refused before it is sent: sign-in, and no view or request", async ({ page }) => {
+  test("a pairing credential the tab still keeps is refused before it is sent: sign-in, and no view or request", async ({ page }) => {
     const legacy = "ui-fixture-token";
     const requested: string[] = [], carried: string[] = [];
     page.on("request", request => {

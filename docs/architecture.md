@@ -44,7 +44,7 @@ operations decide who may call. The class decides for every run whether the
 stored owner may still export, inside an admitted phase, from the grants of that
 phase.
 
-Outside `legacy` mode, the controller migrates a format 1 or 2 ledger when it starts, after copying it
+The controller migrates a format 1 or 2 ledger when it starts, after copying it
 to `user-schedules.format-<n>.json`. Runs share the backup executor. A run's
 file is named only after the owner check is repeated. The recovery journal
 `user-export-recovery.json` keeps its format.
@@ -866,7 +866,9 @@ This describes the release candidate. The integration branch writes
 takes no token.
 
 New databases default to `token` and cannot
-start until a token has been generated. Existing databases migrate to `legacy`;
+start until a token has been generated. Migration 25 stores `legacy` for existing
+databases. `0.2.0` runs it. The integration branch refuses it and
+[converts it only during the explicit upgrade](#legacy-authentication-conversion).
 `open` is explicit and `better-auth` requires the configured optional provider. Installation
 tokens are stored as verifiers, and rotation invalidates active sessions.
 Local administration uses an owner-only Unix socket while running or the
@@ -1101,14 +1103,14 @@ candidate used `project list [--json]` for its dashboard snapshot.
 
 The `projects` commands run the shared operations over the controller's
 owner-only admin socket in every mode, and publish the same events as the API.
-`doctor` reads `project.list` and then `project.worktrees` for each registration,
-and reports each repository that Git cannot read. With a running user service it uses
-the owner-only access record and the HTTP API: token mode requires
-`WORKTREE_CONTROL_TOKEN`; open mode does not. Account mode issues no CLI
-credential, so `doctor` uses the socket there.
-When no controller owns the state, the CLI acquires the same
-singleton lock before opening SQLite. A foreground controller without a safe
-access record causes a clear refusal instead of concurrent database access.
+On the integration branch, `doctor` reads `project.list` and then
+`project.worktrees` for each registration, and reports each repository that Git
+cannot read. It tries the singleton lock first. When no controller owns the
+state, it reads through the offline runner while it holds that lock. When a
+running controller owns it, as a service or in the foreground, `doctor` uses the
+owner-only admin socket in every mode. It reads no token or access record and
+has no HTTP fallback. An unavailable socket is reported as a failed state check,
+and the CLI does not open the database beside the lock owner.
 
 Until the package is published, source-checkout commands use the built entry
 point:
@@ -1142,7 +1144,7 @@ directories. The service starts with the user's platform session. Both
 platform definitions throttle failure retries to five seconds; systemd also
 caps the restart burst.
 
-The service never stores pairing URLs or bearer tokens in its definition or
+The service never stores sign-in secrets or bearer tokens in its definition or
 manager logs. Once listeners are ready, the controller writes the current
 browser URL to an owner-only state file. `service open` reads it without
 printing it; `service url` prints it only after an explicit request.
@@ -2448,11 +2450,32 @@ arguments starting with `upgrade` and the package version, and prints
 offline only and do not pass the ordinary admission check: they are how a
 database becomes current. The decisions file is read before any lock: a regular
 file (no symbolic link), at most 8 MiB (the plan's own bound), UTF-8 JSON without
-duplicate keys, with the mapping keys `links`, `bindings` and `isolate`;
-anything else is `upgrade_invalid_input`. Inspect prints the status, the plan
+duplicate keys, with the mapping keys `links`, `bindings` and `isolate` and the
+authentication key `convertLegacyTo`. A file that fails these read or JSON
+checks is `upgrade_invalid_input`. Parsed decisions with an unknown key or an
+invalid value, such as another `convertLegacyTo`, are
+`upgrade_decisions_invalid`. Inspect prints the status, the plan
 hash, the normalised decisions, the operator's lines and the review, never the
 plan itself. Only the runner imports the composition (and a test fixture), and
 only the CLI entry imports the runner (`schema-entry-points.test.ts`).
+
+### Legacy authentication conversion
+
+This section describes `integration/auth-unification`, not a release. The
+authentication domain (`authentication-upgrade-acts.ts`) applies from target 63
+and adds no schema step. Its only decision is `convertLegacyTo` with the value
+`"token"`. A stored `legacy` policy without it, the decision on any other mode,
+and a malformed policy are refused before a plan, backup or witness. The act
+stores `token` mode without a token, the next generation and
+`requiresTokenGeneration`. A dormant token is cleared. Other modes keep their
+mode, token and generation.
+
+The marker is private to the server. While it is set, startup, mode selection
+and account preparation refuse, and no credential is accepted. Only the offline
+`auth token generate` clears it, in the same save that stores the new token. A
+completed target-63 database that still holds `legacy` is refused as
+`upgrade_authentication_unsupported`. Operator steps are in
+[authentication](authentication.md#convert-a-legacy-installation-integration-branch).
 
 ### Ordinary admission
 
@@ -2958,8 +2981,9 @@ as `upgrade_decisions_invalid`. Its acts, in this order:
    In `better-auth`, the local operator can explicitly assign the first
    admin grant with [`admin-role grant`](authentication.md#appoint-an-installation-administrator).
 
-Kept: the installation token and the authentication mode in
-`controller_settings`, accounts, passwords, factors, every table of the
+Not touched by these acts are the installation token and the authentication mode
+in `controller_settings` (see the
+[legacy conversion](#legacy-authentication-conversion)). Also kept are accounts, passwords, factors, every table of the
 authentication provider, and history. No Vault ciphertext is read or written.
 
 The quarantine of `auth fence resume` and these acts share one implementation

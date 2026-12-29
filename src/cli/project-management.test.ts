@@ -1,9 +1,9 @@
 // test-tier: heavy (network listeners)
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -57,8 +57,11 @@ async function controller(answer: Answer, listen: (server: Server, ready: () => 
   return { requests, server };
 }
 const overHttp = (answer: Answer) => controller(answer, (server, ready) => server.listen(0, "127.0.0.1", ready));
+/** The controller lock, held until the test ends. */
+const locked = (paths: AppPaths) => { const lock = acquireControllerLock(paths.controllerLockPath); cleanups.push(() => lock.release()); };
+/** A running controller: it holds the lock and answers on its private socket. */
 const overSocket = (paths: AppPaths, answer: Answer) => {
-  mkdirSync(dirname(paths.adminSocketPath), { recursive: true, mode: 0o700 });
+  locked(paths);
   return controller(answer, (server, ready) => server.listen(paths.adminSocketPath, ready));
 };
 const endpointOf = (server: Server) => `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -99,11 +102,11 @@ describe("doctor", () => {
     expect(lines.at(-1)).toBe("Worktree Control needs the reported problems fixed.");
   });
 
-  it("reads every registration of a running controller over HTTP with its token, past both pages", async () => {
+  it("reads every registration of a running controller over its private socket, past both pages", async () => {
     const paths = fixture();
     const first = Array.from({ length: 16 }, (_, index) => registration(`r-${index + 10}`));
     const refusal = { error: { category: "unavailable", status: 503, reason: "query_timed_out", retry: "retry", effect: null } };
-    const { requests, server } = await overHttp((operation, input) => {
+    const { requests } = await overSocket(paths, (operation, input) => {
       if (operation === "project.list") {
         return input.cursor === undefined ? { items: [project("project-a", first, true)], nextCursor: "next" } : { items: [parentless("s-1"), parentless("s-2")], nextCursor: null };
       }
@@ -112,10 +115,6 @@ describe("doctor", () => {
       }
       return input.registrationId === "s-2" ? refusal : discovered(input.registrationId, input.registrationId === "r-90" ? "unavailable" : input.registrationId === "s-1" ? "partial" : "complete");
     });
-    recordAccess(paths, `http://192.0.2.1:${(server.address() as AddressInfo).port}`, {
-      localDashboardEndpoint: endpointOf(server), publicDashboardEndpoint: "https://switcher.example.test", authenticationMode: "token",
-    });
-    vi.stubEnv("WORKTREE_CONTROL_TOKEN", "wsi_fixture");
     const { healthy, lines } = await doctor(paths);
     expect(healthy).toBe(false);
     expect(lines).toContain("OK  Application state (controller); registered projects: 19");
@@ -125,85 +124,81 @@ describe("doctor", () => {
       "FAIL  app s-2: unavailable: query_timed_out (retry)",
     ]);
     expect(requests.slice(0, 3)).toEqual([
-      { operation: "project.list", input: {}, authorization: "Bearer wsi_fixture" },
-      { operation: "project.status", input: { projectId: "project-a", compact: true, afterRegistrationId: "r-25" }, authorization: "Bearer wsi_fixture" },
-      { operation: "project.list", input: { cursor: "next" }, authorization: "Bearer wsi_fixture" },
+      { operation: "project.list", input: {}, authorization: undefined },
+      { operation: "project.status", input: { projectId: "project-a", compact: true, afterRegistrationId: "r-25" }, authorization: undefined },
+      { operation: "project.list", input: { cursor: "next" }, authorization: undefined },
     ]);
     expect(requests.slice(3).map(({ operation, input }) => [operation, input])).toEqual(
       [...first.map((entry) => entry.registrationId), "r-90", "s-1", "s-2"].map((registrationId) => ["project.worktrees", { registrationId }]));
-    expect(lines.join("\n")).not.toContain("wsi_fixture");
   });
 
-  it("reports an unreachable controller, a refusal and an unreadable answer as unreadable state", async () => {
+  it.each(["open", "token", "better-auth", undefined])("needs no token and never uses the recorded endpoint or access URL (record mode %s)", async (authenticationMode) => {
     const paths = fixture();
-    const closed = await overHttp(empty), endpoint = endpointOf(closed.server);
-    await new Promise<void>((resolve) => closed.server.close(() => resolve()));
-    recordAccess(paths, endpoint, { authenticationMode: "open" });
-    const unreachable = await doctor(paths);
-    expect(unreachable.healthy).toBe(false);
-    const line = unreachable.lines.find((entry) => entry.startsWith("FAIL"));
-    expect(line).toContain(`Could not connect to the controller at ${endpoint}`);
-    expect(line).toContain("ECONNREFUSED");
-
-    const refusal = { error: { category: "unauthenticated", status: 401, reason: "credential_required", retry: "reauthenticate", effect: null } };
-    for (const [answer, message] of [[refusal, "unauthenticated: credential_required (reauthenticate)"], [{ projects: [] }, "unavailable: admin_invalid_response"]] as const) {
-      const { server } = await overHttp(() => answer);
-      recordAccess(paths, endpointOf(server), { authenticationMode: "open" });
-      const { healthy, lines } = await doctor(paths);
-      expect(healthy).toBe(false);
-      expect(lines.find((entry) => entry.startsWith("FAIL"))).toContain(message);
-    }
-  });
-
-  it("sends an open-mode controller no credential, even when one is set", async () => {
-    const paths = fixture();
-    const { requests, server } = await overHttp(empty);
-    recordAccess(paths, endpointOf(server), { authenticationMode: "open" });
-    vi.stubEnv("WORKTREE_CONTROL_TOKEN", "wsi_fixture");
-    expect((await doctor(paths)).healthy).toBe(true);
-    expect(requests).toEqual([{ operation: "project.list", input: {}, authorization: undefined }]);
-  });
-
-  it("directs agents to MCP when the token-mode controller requires a credential", async () => {
-    const paths = fixture();
-    recordAccess(paths, "http://127.0.0.1:1", { authenticationMode: "token" });
-    await expect(doctor(paths)).rejects.toThrow(/Set WORKTREE_CONTROL_TOKEN.*worktree-control MCP server.*Never ask the user/);
-  });
-
-  it("reads an account-mode controller through its owner-only socket, without any account", async () => {
-    const paths = fixture();
+    const http = await overHttp(empty);
     const { requests } = await overSocket(paths, (operation, input) =>
       operation === "project.list" ? { items: [parentless("s-1")], nextCursor: null } : discovered(input.registrationId));
-    recordAccess(paths, "http://127.0.0.1:1", { authenticationMode: "better-auth" });
-    // An account's token in the environment is not presented either.
-    vi.stubEnv("WORKTREE_CONTROL_TOKEN", "wts_fixture");
-    const { healthy, lines } = await doctor(paths);
-    expect(healthy).toBe(true);
-    expect(lines).toContain("OK  Application state (controller); registered projects: 1");
-    expect(requests).toEqual([
+    const endpoint = endpointOf(http.server);
+    recordAccess(paths, endpoint, { accessUrl: `${endpoint}/?session=s#token=pairing-secret`, ...(authenticationMode ? { authenticationMode } : {}) });
+    const plain = await doctor(paths);
+    // The credentials of either name are neither read nor announced as deprecated.
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      vi.stubEnv("WORKTREE_CONTROL_TOKEN", "wsi_fixture");
+      expect(await doctor(paths)).toEqual(plain);
+      vi.stubEnv("WORKTREE_CONTROL_TOKEN", undefined);
+      vi.stubEnv("WORKTREE_SWITCHER_TOKEN", "wsi_fixture");
+      expect(await doctor(paths)).toEqual(plain);
+      expect(stderr).not.toHaveBeenCalled();
+    } finally { stderr.mockRestore(); }
+    expect(plain.healthy).toBe(true);
+    expect(plain.lines).toContain("OK  Application state (controller); registered projects: 1");
+    expect(plain.lines.join("\n")).not.toContain("pairing-secret");
+    expect(requests.slice(0, 2)).toEqual([
       { operation: "project.list", input: {}, authorization: undefined },
       { operation: "project.worktrees", input: { registrationId: "s-1" }, authorization: undefined },
     ]);
+    expect(requests.every(({ authorization }) => authorization === undefined)).toBe(true);
+    expect(http.requests).toEqual([]);
   });
 
-  it("explains a missing admin socket instead of an invalid access record", async () => {
+  it("reads offline when only an access record is left, whatever process its PID names now", async () => {
     const paths = fixture();
-    recordAccess(paths, "http://127.0.0.1:1", { authenticationMode: "better-auth" });
+    recordAccess(paths, "http://127.0.0.1:1", { authenticationMode: "legacy", accessUrl: "http://127.0.0.1:1/#token=pairing-secret" });
+    const record = readFileSync(paths.serviceAccessPath, "utf8");
     const { healthy, lines } = await doctor(paths);
-    expect(healthy).toBe(false);
-    const line = lines.find((entry) => entry.startsWith("FAIL"));
-    expect(line).toContain(`without an admin socket at ${paths.adminSocketPath}`);
-    expect(line).not.toContain("access record");
+    expect(healthy).toBe(true);
+    expect(lines).toContain("OK  Application state (offline); registered projects: 0");
+    expect(readFileSync(paths.serviceAccessPath, "utf8")).toBe(record);
   });
 
-  it("refuses offline database access through a typed live-controller lock", async () => {
-    const paths = fixture();
-    const lock = acquireControllerLock(paths.controllerLockPath);
-    try {
-      await expect(doctor(paths, "pl")).rejects.toThrow("brakuje prawidłowego rekordu dostępu");
-    } finally {
-      lock.release();
+  it("reports a refusal, a controller without these reads and an unsupported mode as unreadable state", async () => {
+    const refusal = (category: string, status: number, reason: string, retry: string) => ({ error: { category, status, reason, retry, effect: null } });
+    for (const [answer, message] of [
+      [refusal("unavailable", 503, "query_timed_out", "retry"), "unavailable: query_timed_out (retry)"],
+      [{ projects: [] }, "does not serve the project reads of this version"],
+      [refusal("not_found", 404, "operation_not_found", "none"), "does not serve the project reads of this version"],
+      [refusal("unauthenticated", 401, "unknown_mode", "reauthenticate"), "worktree-control upgrade inspect"],
+    ] as const) {
+      const paths = fixture();
+      await overSocket(paths, () => answer);
+      const { healthy, lines } = await doctor(paths);
+      expect(healthy).toBe(false);
+      expect(lines.filter((line) => line.startsWith("FAIL"))).toEqual([expect.stringContaining(message)]);
+      expect(lines.at(-1)).toBe("Worktree Control needs the reported problems fixed.");
     }
+  });
+
+  it("explains a missing admin socket in both languages and never opens the database of a running controller", async () => {
+    const paths = fixture();
+    locked(paths);
+    for (const [locale, text] of [["en", "without an admin socket at"], ["pl", "bez gniazda administracyjnego"]] as const) {
+      const { healthy, lines } = await doctor(paths, locale);
+      expect(healthy).toBe(false);
+      const line = lines.find((entry) => entry.includes(paths.adminSocketPath));
+      expect(line).toContain(`${text} ${paths.adminSocketPath}`);
+      expect(line).toContain(`PID ${process.pid}`);
+    }
+    expect(existsSync(paths.databasePath)).toBe(false);
   });
 });
 

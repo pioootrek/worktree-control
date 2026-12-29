@@ -1,7 +1,7 @@
 import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
-import { readProductEnvironment } from "../server/product-environment";
+import { authenticationModes } from "../shared/contracts/authentication-modes";
 
 export interface ServiceAccessRecord {
   pid: number;
@@ -11,6 +11,7 @@ export interface ServiceAccessRecord {
   localDashboardEndpoint?: string;
   publicDashboardEndpoint?: string;
   mcpEndpoint: string | null;
+  /** The sign-in page. Records of earlier versions can carry a pairing secret here, so no command reads it back. */
   accessUrl: string;
   logDirectory: string;
   /** Absent in records written before authentication modes existed, which were legacy. */
@@ -46,30 +47,20 @@ export function readServiceAccess(path: string): ServiceAccessRecord | null {
   }
 }
 
-/**
- * Token for CLI calls to the running controller: WORKTREE_CONTROL_TOKEN (the installation token
- * in token mode) or, in legacy mode, the pairing token embedded in the access URL.
- */
-export function controllerAccessToken(
-  record: ServiceAccessRecord,
-  environment: Readonly<Record<string, string | undefined>> = process.env,
-): string | null {
-  const supplied = readProductEnvironment(environment, "WORKTREE_CONTROL_TOKEN");
-  if (supplied) return supplied;
-  try {
-    return new URLSearchParams(new URL(record.accessUrl).hash.slice(1)).get("token");
-  } catch {
-    return null;
-  }
-}
-
-export function localDashboardEndpoint(record: ServiceAccessRecord): string {
-  if (record.localDashboardEndpoint) return record.localDashboardEndpoint;
-  return record.dashboardEndpoint;
-}
-
 export function publicDashboardEndpoint(record: ServiceAccessRecord): string {
   return record.publicDashboardEndpoint ?? record.dashboardEndpoint;
+}
+
+const SIGN_IN_MODES: ReadonlySet<unknown> = new Set(authenticationModes);
+
+/**
+ * The sign-in page of a running service, or null when its record names no mode this version
+ * supports. Built from the recorded origin alone, so the secret in an old record's access URL is
+ * neither printed nor opened.
+ */
+export function serviceSignInUrl(record: ServiceAccessRecord): string | null {
+  if (!SIGN_IN_MODES.has(record.authenticationMode)) return null;
+  return `${new URL(publicDashboardEndpoint(record)).origin}/`;
 }
 
 export function removeServiceAccess(path: string, pid = process.pid): void {

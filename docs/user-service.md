@@ -1,6 +1,6 @@
 ---
 audience: "people running Worktree Control on a development machine"
-last_reviewed: "2026-12-27"
+last_reviewed: "2026-12-28"
 source_of_truth: "user-service installation, operation, logs, and removal"
 status: "active"
 ---
@@ -37,6 +37,10 @@ Save it in a password manager; it is not shown again, and
 `worktree-control auth token rotate` replaces a lost token. The token is never
 written to the service definition or its logs. Without an interactive terminal,
 `service install` refuses; run `worktree-control auth token generate` first.
+After the integration branch
+[converts a legacy installation](authentication.md#convert-a-legacy-installation-integration-branch),
+`service install` refuses until you generate the token, also in a terminal. It
+stops before changing the service definition.
 See [authentication modes](authentication.md).
 
 The examples below use the executable installed into a user-owned npm prefix.
@@ -315,9 +319,11 @@ and open it on an allowed device:
 worktree-control service url
 ```
 
-In `token` and `open` modes the address contains no secret. In `legacy` mode
-`service url` prints a pairing credential; do not paste it into logs, issues,
-source files, or a shared shell transcript. The underlying access record is stored
+In `token` and `open` modes the address contains no secret. In `0.2.0`, a
+`legacy` installation's `service url` prints a pairing credential. Do not paste
+it into logs, issues, source files, or a shared shell transcript. The
+integration branch never prints one, and refuses `service url` when the record
+names a mode it does not support. The underlying access record is stored
 with owner-only permissions and is removed during a clean stop.
 
 ## Start, stop, and restart
@@ -479,7 +485,8 @@ definition, and reloads the service manager where needed. It also removes a
 remaining pre-rename `worktree-switcher` service definition. It preserves:
 
 - the SQLite database
-- the `legacy` MCP token, if present
+- the `mcp-token` file of an earlier version, if present
+  ([remove it yourself](authentication.md#what-the-integration-build-no-longer-accepts))
 - project and controller logs
 - project configuration and claims
 

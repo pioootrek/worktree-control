@@ -27,9 +27,10 @@ import { predictRecovery } from "./test-run-recovery-prediction";
 import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup, type UpgradeBackupSource } from "./upgrade-maintenance";
 import { canonicalJson, normaliseUpgradeDecisions, upgradePlanPath, validateUpgradeProposal, type UpgradeAct, type UpgradePlan } from "./upgrade-plan";
 import { ROLE_REVISION_VERSION } from "./role-revision-migration";
+import { AUTHENTICATION_CONVERSION_TARGET } from "./authentication-policy-record";
 import { ACCOUNT_FIRST_ADMIN_BY_OPERATOR, ACCOUNT_ROLE_GRANTS_TARGET } from "./account-upgrade-acts";
 import {
-  AUTHORITY_ACT_DOMAIN, AUTHORITY_FIRST_ADMIN_BY_OPERATOR, AUTHORITY_KEPT, AUTHORITY_KEPT_CONVERTED_OWNERS, AUTHORITY_NO_ADMIN_GRANT, AUTHORITY_OWNER_LIMIT, AUTHORITY_ROLE_GRANTS_TARGET,
+  AUTHORITY_ACT_DOMAIN, AUTHORITY_AUTHENTICATION_TARGET, AUTHORITY_FIRST_ADMIN_BY_OPERATOR, AUTHORITY_KEPT, AUTHORITY_KEPT_AUTHENTICATION_STATED, AUTHORITY_KEPT_CONVERTED_OWNERS, AUTHORITY_NO_ADMIN_GRANT, AUTHORITY_OWNER_LIMIT, AUTHORITY_ROLE_GRANTS_TARGET,
   AUTHORITY_STORED_COLUMNS, AUTHORITY_TEXT_COLUMNS, describeAuthority, GRANT_ADMIN,
   normaliseAuthorityDecisions, proposeAuthority, REISSUE_CREDENTIALS, REISSUE_CREDENTIALS_RETIRED_OWNER, RELEASE_RUNNING_WORK, RESET_PAYLOADS, REVOKE_CREDENTIALS, REVOKE_OLD_GRANTS, type AuthorityReview,
 } from "./authority-upgrade-acts";
@@ -52,6 +53,9 @@ const temporary = () => { const root = mkdtempSync(join(tmpdir(), "authority-act
 
 /** Historical time of every fixture write that takes a clock. */
 const PAST = "2025-03-01T10:00:00.000Z";
+/** A synthetic installation token record of the shape strict policy validation accepts. */
+const INSTALLATION_TOKEN_ID = "11111111-1111-4111-8111-111111111111";
+const INSTALLATION_TOKEN = { id: INSTALLATION_TOKEN_ID, prefix: `wsi_${INSTALLATION_TOKEN_ID}`, verifierHash: "9".repeat(64), createdAt: PAST };
 const EARLIER = "2025-02-01T09:00:00.000Z";
 const RECEIPT = "00000000-0000-4000-8000-000000000000";
 
@@ -286,7 +290,7 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
     providerLeases(store).claim({ ...humanSession(), membershipRevision: 1, permissions: ["projects:read"] as const },
       { projectId: registrationC, worktreePath: "/code/gamma", reason: "fixture", key: "claim-key", fingerprint: "3".repeat(64), ttlSeconds: 600 });
     // A real installation token and a mode other than the default.
-    store.saveAuthenticationPolicy({ mode: "open", token: { id: "installation-token", prefix: "wtc_fixture", verifierHash: "9".repeat(64), createdAt: PAST }, generation: 3 }, "authentication.fixture", "fixture");
+    store.saveAuthenticationPolicy({ mode: "open", token: INSTALLATION_TOKEN, generation: 3 }, "authentication.fixture", "fixture");
     // Runs the store writes with their summaries: requested history on A (agent and human requesters), on C a run whose
     // summary is not final (the recovery interrupts it) and a recent finished run whose summary is kept.
     const saved = (id: string, projectId: string, queuedAt: string, overrides: Partial<TestRun> = {}): TestRun => ({
@@ -475,7 +479,7 @@ describe("authority acts: apply at target 52 from schema 49", () => {
       expect(database.prepare("SELECT count(*) FROM human_runtime_leases").pluck().get()).toBe(1);
       // The installation token and the non-default mode are kept.
       expect(JSON.parse(database.prepare("SELECT value_json FROM controller_settings WHERE key='authentication'").pluck().get() as string))
-        .toEqual({ mode: "open", token: { id: "installation-token", prefix: "wtc_fixture", verifierHash: "9".repeat(64), createdAt: PAST }, generation: 3 });
+        .toEqual({ mode: "open", token: INSTALLATION_TOKEN, generation: 3 });
       expect(() => validateDatabase(database, TARGET)).not.toThrow();
       // Exactly one new grant: admin on the installation, for the owner, with the run's time.
       expect(grantsOf(database)).toEqual([{ account_id: ids.owner, role: "admin", scope_kind: "installation", project_id: null, granted_at: time }]);
@@ -781,6 +785,16 @@ describe("authority acts: the operator's lines by target", () => {
     expect(describeAuthority(GRANTED_ACTS, GRANTED, 58).join("\n")).not.toMatch(/admin-role|adminRevision|first admin/);
   });
 
+  it("from target 63 leaves the authentication mode and the installation token to the authentication lines, and changes no other line", () => {
+    const stated = "Kept unchanged: passwords, factors and history. The authentication lines state the authentication mode and the installation token. "
+      + "Accounts keep their IDs and statuses; the only change to an account is the conversion of owner principals to human accounts stated in the account lines.";
+    expect(AUTHORITY_KEPT_AUTHENTICATION_STATED).toBe(stated);
+    expect(AUTHORITY_AUTHENTICATION_TARGET).toBe(AUTHENTICATION_CONVERSION_TARGET);
+    expect(describeAuthority(GRANTED_ACTS, GRANTED, 62)).toEqual(GRANTED_CONVERTED);
+    expect(describeAuthority(GRANTED_ACTS, GRANTED, 63)).toEqual(GRANTED_CONVERTED.map(line => line === CONVERTED_KEPT ? stated : line));
+    expect(describeAuthority(resetActs, NONE, 63)).toEqual(describeAuthority(resetActs, NONE, 62).map(line => line === CONVERTED_KEPT ? stated : line));
+  });
+
   it("keeps the exported constants equal to the written-out lines and the role-grants target at step 58 in both domains", () => {
     expect([REISSUE_CREDENTIALS, AUTHORITY_KEPT, REISSUE_CREDENTIALS_RETIRED_OWNER, AUTHORITY_KEPT_CONVERTED_OWNERS, AUTHORITY_NO_ADMIN_GRANT, AUTHORITY_FIRST_ADMIN_BY_OPERATOR])
       .toEqual([HISTORICAL_REISSUE, HISTORICAL_KEPT, CONVERTED_REISSUE, CONVERTED_KEPT, NO_GRANT, FIRST_ADMIN]);
@@ -887,7 +901,7 @@ describe("authority acts: the same reset as the quarantine", () => {
       expect(both("SELECT generation,totp_selected FROM authentication_account_policies")).toEqual([[{ generation: 1, totp_selected: 1 }], [{ generation: 2, totp_selected: 0 }]]);
       const settings = both("SELECT value_json FROM controller_settings WHERE key='authentication'").map(rows => JSON.parse((rows[0] as { value_json: string }).value_json));
       expect(settings[1]).toMatchObject({ mode: "token", token: null, generation: settings[0].generation + 1 });
-      expect(settings[0]).toMatchObject({ mode: "open", token: { id: "installation-token" }, generation: 3 });
+      expect(settings[0]).toMatchObject({ mode: "open", token: { id: INSTALLATION_TOKEN.id }, generation: 3 });
       expect(both("SELECT count(*) AS n FROM controller_audit_events WHERE event_type='authentication.security_quarantined'")).toEqual([[{ n: 0 }], [{ n: 1 }]]);
       expect(both("SELECT count(*) AS n FROM projects WHERE mapping_version<>0")).toEqual([[{ n: 0 }], [{ n: 3 }]]);
       // The upgrade's acts left the provider tables, settings and mapping exactly as the source had them.

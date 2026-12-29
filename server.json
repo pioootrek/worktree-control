@@ -18,17 +18,17 @@
       "version": "0.2.0",
       "transport": {
         "type": "streamable-http",
-        "url": "http://127.0.0.1:{--mcp-port}/mcp",
+        "url": "http://127.0.0.1:{--mcp-port}/mcp/operations",
         "headers": [
           {
             "name": "Authorization",
-            "description": "Installation token or scoped agent token. Run `worktree-control auth token generate` before the first client-launched start; `worktree-control config mcp` prints the header. Open mode needs no header.",
+            "description": "Token mode (the default): the installation token. Run `worktree-control auth token generate` before the first client-launched start. Account mode (better-auth): the agent's own token from `worktree-control account token-issue`. `worktree-control config mcp` prints the endpoint and names the token to use. Open mode refuses a credential, so remove this header there.",
             "value": "Bearer {token}",
             "isRequired": true,
             "isSecret": true,
             "variables": {
               "token": {
-                "description": "Worktree Control installation token or scoped agent token",
+                "description": "Installation token in token mode, or the agent's own account token in account mode",
                 "isRequired": true,
                 "isSecret": true
               }

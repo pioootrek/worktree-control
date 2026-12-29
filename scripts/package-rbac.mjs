@@ -5015,6 +5015,8 @@ try {
       assert.deepEqual(await sourceFiles(), files, "A refused opening writes nothing.");
       assert.deepEqual((await readdir(maintenanceBackups)).sort(), copies, "A refused opening takes no backup.");
     });
+    const storedPolicy = () => observe(db => db.prepare("SELECT value_json FROM controller_settings WHERE key='authentication'").get().value_json);
+    const policyBefore = storedPolicy();
     const inspection = await step("upgrade-inspect-reviews-the-reset", async () => {
       const value = await json(currentCli, ["upgrade", "inspect", ...await decisionsArgs()]);
       assert.equal(value.state, "upgrade_needed"); assert.equal(value.nextStep, "upgrade apply"); assert.equal(value.marker, "pending");
@@ -5034,6 +5036,8 @@ try {
       assert.equal(grants.rows, before.grants.length); assert.equal(grants.revokes, before.grants.filter(row => row.revoked_at === null || row.revoked_at === undefined).length);
       assert(Array.isArray(value.acts) && value.acts.length > 0, "The review lists the operator's lines.");
       assertOperatorReview("public-0.1.1 upgrade", value, "create");
+      // F2: only a legacy installation is converted, on the operator's decision; an active token mode takes none and stays.
+      assert.deepEqual(value.review.authentication, { policy: "keep", mode: "token", tokenStored: true });
       return value;
     });
     await step("upgrade-required-offline-session-describe", async () => {
@@ -5051,6 +5055,7 @@ try {
       assert.deepEqual(marker(), { state: "complete", plan_hash: inspection.planHash });
       assertLinkedParents();
       assertReservedOperator("public-0.1.1 upgrade apply");
+      assert(storedPolicy() === policyBefore, "The upgrade keeps the authentication mode, the installation token and its generation.");
       planHash = inspection.planHash;
       // D3-1a: the owner is now a human account with its ID and status; the conversion is recorded once, with the plan.
       assert.deepEqual(accountRows().filter(row => row.kind === "owner"), [], "No principal keeps the retired owner kind.");

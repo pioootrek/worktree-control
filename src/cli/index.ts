@@ -34,7 +34,6 @@ import { ResticBackupTransport } from "../server/infrastructure/backups";
 import type { ControllerLock } from "../server/controller-lock";
 import { assertLocalKnowledgeCommand, parseKnowledgeCommandArgs, runKnowledgeCommand } from "./knowledge-management";
 import { isKnowledgeOperationsCommand, isKnowledgeOperationsMutation, runKnowledgeOperationCommand } from "./knowledge-operations";
-import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { homedir, networkInterfaces, tmpdir } from "node:os";
 import { extname, resolve } from "node:path";
@@ -60,10 +59,9 @@ import { bootstrapInstallationToken, bootstrapServiceInstallationToken } from ".
 import { parseSandboxArgs, runSandboxCommand } from "./sandbox";
 import { backupWrite, runBackupCommand } from "./backup-commands";
 import { runBackupMonitor } from "./backup-monitor";
-import { pairingUrl } from "./pairing-url";
 import { runDoctorCommand } from "./project-management";
 import { isProjectsMutation, runProjectsMutationCommand } from "./project-mutations";
-import { publicDashboardEndpoint, readServiceAccess, removeServiceAccess, writeServiceAccess } from "./service-access";
+import { publicDashboardEndpoint, readServiceAccess, removeServiceAccess, serviceSignInUrl, writeServiceAccess } from "./service-access";
 import { mcpClientConfiguration } from "./mcp-config";
 import { AdminRequestError, AdminSocketStartupError, listenAdminSocket, type AdminSocketServer } from "../server/admin-socket";
 import { buildServiceStartArguments } from "./service-install";
@@ -439,9 +437,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   }
   try {
     const restoreBoundary = controllerRestoreBoundary(paths.databasePath);
-    // An upgraded installation still in `legacy` mode has no operations to save a schedule with: its ledger stays as
-    // it is until a mode is chosen.
-    if (authentication.mode() !== "legacy") userSchedules = new UserSchedules(userBackupPolicy, backups, {
+    userSchedules = new UserSchedules(userBackupPolicy, backups, {
       restoreGeneration: () => restoreBoundary.generation,
       refusal: scheduleOwnerRefusal(store, () => authentication.mode()),
       exportDiscussions: (projectId, maxBytes) => store.exportUserDiscussions(projectId, maxBytes),
@@ -502,8 +498,6 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
       retainOwnership: () => retainAuthenticationOwnership({ store, controllerLock, shutdown }),
     }),
   });
-  const accessToken = randomBytes(32).toString("base64url");
-  const sessionId = randomBytes(8).toString("hex");
   const mcpEndpoint = `http://127.0.0.1:${mcpPort}/mcp/operations`;
   const mcp = process.argv.includes("--no-mcp") ? null : createMcpControllerServer({ port: mcpPort, logs });
   const readMcpDiagnostics = async () => ({
@@ -534,7 +528,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
       mcp: { diagnostics: readMcpDiagnostics, server: mcpStatus, listen: `${host}:${port}` },
       changed: events.publish }),
     vault: vaultPorts(store, devVault, events.publish),
-    userBackups: userSchedules && userBackupPorts(store, userSchedules),
+    userBackups: userBackupPorts(store, userSchedules),
     backups: { ports: backupPorts(backups, restores), launchRestore: operationId => restores.launch(operationId) },
     events,
     configuration: {
@@ -595,11 +589,9 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   const lanHost = wildcardHost ? findLanAddress() ?? browserHost : host;
   const localOrigin = directControllerOrigin(browserHost, port);
   const advertisedOrigin = publicOrigin ?? directControllerOrigin(lanHost, port);
-  // Outside legacy mode the pairing token grants nothing, so links open the sign-in screen instead.
   const authenticationMode = authentication.mode();
-  const accessLink = (origin: string, mode = authentication.mode()) => mode === "legacy"
-    ? pairingUrl(origin, accessToken, sessionId)
-    : new URL("/", origin).toString();
+  // Links open the sign-in screen and carry no credential.
+  const accessLink = (origin: string) => new URL("/", origin).toString();
   const advertisedAddress = accessLink(advertisedOrigin);
   const interactiveAddress = accessLink(interactiveControllerOrigin(localOrigin, publicOrigin));
   const startedAt = new Date().toISOString();
@@ -657,10 +649,8 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   writeCliLine(translate(locale, "cli.logs", { path: paths.logDirectory }));
   if (authenticationMode === "open") writeCliLine(translate(locale, "cli.openMode", { address: `${host}:${port}` }));
   else if (authenticationMode === "token") writeCliLine(translate(locale, "cli.tokenMode"));
-  else if (authenticationMode === "better-auth") writeCliLine(translate(locale, "cli.accountMode"));
-  else if (!serviceMode) writeCliLine(translate(locale, "cli.secret"));
-  if (mcp && authenticationMode === "legacy") writeCliLine(translate(locale, "cli.mcpLegacyMode"));
-  else if (mcp) {
+  else writeCliLine(translate(locale, "cli.accountMode"));
+  if (mcp) {
     writeCliLine(translate(locale, "cli.mcpListening", { url: mcpEndpoint }));
     writeCliLine(translate(locale, "cli.mcpConfig"));
   }
@@ -793,8 +783,10 @@ async function handleServiceCommand(args: string[], paths: ReturnType<typeof res
   } else if (action === "url" || action === "open") {
     const access = readServiceAccess(paths.serviceAccessPath);
     if (!access || !processExists(access.pid)) throw new Error("The service is not running or its access record is stale.");
-    if (action === "open") openBrowser(access.accessUrl);
-    else writeCliLine(access.accessUrl);
+    const url = serviceSignInUrl(access);
+    if (url === null) throw new Error(translate(systemLocale(process.env), "cli.unsupportedMode"));
+    if (action === "open") openBrowser(url);
+    else writeCliLine(url);
     return;
   } else {
     throw new Error("Available service commands: install, status, start, stop, restart, url, open, uninstall");

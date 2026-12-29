@@ -18,6 +18,7 @@ import { createControllerBackup, restoreControllerBackup } from "@/server/contro
 import { openControllerStore } from "@/server/controller-storage";
 import { acquireControllerLock } from "@/server/controller-lock";
 import { OwnedSqliteDatabase, SqliteStateStore, inspectSchema } from "./index";
+import { readStoredPolicy } from "./authentication-policy-record";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, {recursive:true,force:true}); });
@@ -161,7 +162,9 @@ describe("SQLite storage safety", () => {
   it("takes a verified pre-establishment snapshot before migrating and preserves its authentication and attachments", async () => {
     const f=fixture(); const target=join(f.root,"backups");
     const store=await openProtectedUpgradeFixture(f.paths.databasePath,options(f.paths.knowledgeAttachmentDirectory,target));
-    try { expect(store.schemaVersion()).toBe(49); expect(store.getProject("kept")?.name).toBe("Kept"); expect(store.getAuthenticationPolicy().mode).toBe("legacy"); } finally { store.close(); }
+    try { expect(store.schemaVersion()).toBe(49); expect(store.getProject("kept")?.name).toBe("Kept"); } finally { store.close(); }
+    const established=unmanagedFixtureDatabase(f.paths.databasePath,{readonly:true});
+    try { expect(readStoredPolicy(established).mode).toBe("legacy"); } finally { established.close(); }
     const [backup]=readdirSync(target);
     expect(backup).toMatch(/^pre-establishment-v24-/);
     const snapshot=unmanagedFixtureDatabase(join(target,backup,"state.sqlite3"),{readonly:true});

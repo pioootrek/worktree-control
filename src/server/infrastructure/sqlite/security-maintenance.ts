@@ -100,7 +100,8 @@ export function quarantineAuthority(database: Database.Database, receipt: string
   // other table refers to one, so its place among these statements does not matter.
   if (version >= COORDINATION_SESSION_VERSION) clearCoordinationSessions(database);
   // Mode is an explicit protected decision, never a restored selection or fallback.
-  // All shared and legacy verifier material is removed; first-run issuance is fresh.
+  // All shared and legacy verifier material is removed; first-run issuance is fresh, so a
+  // `requiresTokenGeneration` of a converted installation is dropped with it.
   database.prepare("UPDATE controller_settings SET value_json=?,updated_at=? WHERE key='authentication'")
     .run(JSON.stringify({mode,generation:old.generation+1,token:null}),now);
   // Its trimming deletes the requester rows of the runs it trims.

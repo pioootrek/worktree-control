@@ -5,15 +5,12 @@ import { AuthenticationService } from "../server/modules/authentication";
 import { SqliteStateStore } from "../server/sqlite-store";
 import { systemLocale, translate, type Locale } from "../i18n/messages";
 import { acquireCommandLock } from "./command-lock";
-import { readServiceAccess } from "./service-access";
-import { readProductEnvironment } from "../server/product-environment";
 
-export const INSTALLATION_TOKEN_PLACEHOLDER = "<installation token: worktree-control auth token rotate>";
+// Names no command: none fits every token state, and issuing a new token would invalidate the one already in use.
+export const INSTALLATION_TOKEN_PLACEHOLDER = "<installation token>";
 export const AGENT_TOKEN_PLACEHOLDER = "<the agent's own account token: worktree-control account token-issue AGENT_ACCOUNT_ID>";
 
 export interface McpConfigDependencies {
-  environment?: Readonly<Record<string, string | undefined>>;
-  processExists?: (pid: number) => boolean;
   /** Authentication status of a running controller; defaults to its admin socket. */
   requestStatus?: () => Promise<unknown>;
   locale?: Locale;
@@ -26,16 +23,11 @@ export interface McpClientConfiguration {
 }
 
 /**
- * Mode of a running service from its access record, of a foreground controller from its admin
- * socket, or of a stopped controller from its database. Never guesses: a wrong guess would print a
- * credential the controller rejects.
+ * Mode of a running controller from its admin socket or of a stopped one from its database; the
+ * controller lock alone selects which. Never guesses: a wrong guess would name a credential the
+ * controller rejects.
  */
-async function currentMode(paths: AppPaths, dependencies: McpConfigDependencies): Promise<string> {
-  const processExists = dependencies.processExists ?? ((pid: number) => {
-    try { process.kill(pid, 0); return true; } catch { return false; }
-  });
-  const access = readServiceAccess(paths.serviceAccessPath);
-  if (access && processExists(access.pid)) return access.authenticationMode ?? "legacy";
+async function currentMode(paths: AppPaths, dependencies: McpConfigDependencies, locale: Locale): Promise<string> {
   let lock;
   try {
     lock = await acquireCommandLock(paths);
@@ -44,7 +36,7 @@ async function currentMode(paths: AppPaths, dependencies: McpConfigDependencies)
     const requestStatus = dependencies.requestStatus ?? (() => requestAdminSocket(paths.adminSocketPath, { command: "status" }));
     const status = await requestStatus().catch(() => null) as { mode?: unknown } | null;
     if (typeof status?.mode === "string") return status.mode;
-    throw new Error(`The controller is running (PID ${error.pid}) without an access record or admin socket, so its MCP credential is unknown. Restart it with this version, or stop it and run config mcp again.`);
+    throw new Error(translate(locale, "cli.mcpStatusUnavailable", { pid: error.pid }));
   }
   try {
     const store = SqliteStateStore.open(paths.databasePath, lock);
@@ -55,22 +47,17 @@ async function currentMode(paths: AppPaths, dependencies: McpConfigDependencies)
 }
 
 /**
- * Bearer for `config mcp`, or null when open mode needs none. The raw installation token is never
- * stored, so token mode uses WORKTREE_CONTROL_TOKEN or prints a placeholder. With accounts, the
- * endpoint accepts only an agent's own token, so a supplied installation token is not printed there.
- * Legacy mode is refused: no credential opens an MCP endpoint in it.
+ * Placeholder of the bearer for `config mcp`, or null when open mode takes none. The command never
+ * prints a credential: the installation token is not stored, and no environment variable is read.
+ * Any other mode, the removed `legacy` included, is refused.
  */
 export async function mcpConfigToken(paths: AppPaths, dependencies: McpConfigDependencies = {}): Promise<string | null> {
-  const mode = await currentMode(paths, dependencies);
-  switch (mode) {
+  const locale = dependencies.locale ?? systemLocale(process.env);
+  switch (await currentMode(paths, dependencies, locale)) {
     case "open": return null;
-    case "token": {
-      const supplied = readProductEnvironment(dependencies.environment ?? process.env, "WORKTREE_CONTROL_TOKEN");
-      return supplied?.startsWith("wsi_") ? supplied : INSTALLATION_TOKEN_PLACEHOLDER;
-    }
+    case "token": return INSTALLATION_TOKEN_PLACEHOLDER;
     case "better-auth": return AGENT_TOKEN_PLACEHOLDER;
-    case "legacy": throw new Error(translate(dependencies.locale ?? systemLocale(process.env), "cli.mcpLegacyMode"));
-    default: throw new Error("The controller reports an authentication mode this version does not know, so its MCP credential is unknown. Run config mcp with the controller's own version.");
+    default: throw new Error(translate(locale, "cli.unsupportedMode"));
   }
 }
 

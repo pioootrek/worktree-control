@@ -1,5 +1,7 @@
-/** Installation-wide authentication policy selected by the local administrator. */
-export type AuthenticationMode = "legacy" | "open" | "token" | "better-auth";
+import type { AuthenticationMode } from "@/shared/contracts/authentication-modes";
+
+/** Installation-wide authentication policy selected by the local administrator. The retired `legacy` value exists only in historical readers. */
+export type { AuthenticationMode };
 
 /** Server-only verifier of the installation token. Never return this shape from a transport. */
 export interface InstallationTokenRecord {
@@ -14,6 +16,13 @@ export interface AuthenticationPolicy {
   token: InstallationTokenRecord | null;
   /** Increments on every token rotation so derived sessions can detect invalidation. */
   generation: number;
+  /**
+   * Written only by the explicit upgrade of a legacy-mode installation, with
+   * mode `token` and no token: the operator must run `auth token generate`
+   * offline before anything starts or selects a mode. Issuing that token
+   * removes it. A new or quarantined installation never carries it.
+   */
+  requiresTokenGeneration?: true;
 }
 
 /** Private CLI/admin status, never an unauthenticated public DTO. */
@@ -25,6 +34,8 @@ export interface AuthenticationStatus {
   restartRequired: boolean;
   token: Pick<InstallationTokenRecord, "id" | "prefix" | "createdAt"> | null;
   generation: number;
+  /** Present only while a converted installation waits for `auth token generate`. */
+  requiresTokenGeneration?: true;
 }
 
 export interface AuthenticationStore {

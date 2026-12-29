@@ -77,7 +77,7 @@ function createScope(store: Storage): string | null {
  * Ends the installation dashboard's draft session: drafts of the session are
  * discarded, editors opened during it can no longer write storage or deliver
  * late results, and the next editor starts a new scope. Call it on a refused
- * credential, on an explicit sign-in (including a sign-in link) and on sign-out.
+ * credential, on an explicit sign-in and on sign-out.
  * Entries of any kind of credential under the session prefix are removed,
  * including ones no current kind writes.
  */

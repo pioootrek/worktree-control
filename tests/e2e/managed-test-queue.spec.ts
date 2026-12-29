@@ -1,13 +1,13 @@
 import { expect, test } from "@playwright/test";
 
 import { startControllerFixture } from "../support/controller-fixture";
-import { openTestQueue, openView, selectDashboardProject } from "../support/dashboard-actions";
+import { openTestQueue, openView, selectDashboardProject, signInToDashboard } from "../support/dashboard-actions";
 
 test("the real dashboard configures, queues, cancels, and retains managed test results", async ({ page }) => {
   const fixture = await startControllerFixture(2);
   try {
     const [a] = fixture.projects;
-    await page.goto(fixture.accessUrl);
+    await signInToDashboard(page, fixture);
     await (await openTestQueue(page)).click();
     const settings = page.getByRole("dialog");
     await settings.getByLabel("Maximum parallel tests").fill("1");

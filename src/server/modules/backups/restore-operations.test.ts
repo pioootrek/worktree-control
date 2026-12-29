@@ -154,9 +154,12 @@ describe("the acceptance of a restore", () => {
     expect(commit).not.toHaveBeenCalled(); nothingRecorded(f);
     await f.restores.preview(f.backupId); await f.restores.accept(f.request(), commit); expect(commit).toHaveBeenCalledOnce();
   });
-  it("is refused in the retired mode, during maintenance and by a closed controller", async () => {
+  it("is refused in an unsupported mode, during maintenance and by a closed controller", async () => {
     const f = await fixture({ mode: "legacy" }), commit = vi.fn(noCommit);
-    await expect(f.restores.accept(f.request(INSTALLATION), commit)).rejects.toThrow("backup_forbidden");
+    for (const mode of ["legacy", "unknown", "", undefined]) {
+      f.state.mode = mode as string;
+      await expect(f.restores.accept(f.request(INSTALLATION), commit), String(mode)).rejects.toThrow("backup_forbidden");
+    }
     f.state.mode = "token"; f.state.maintenance = true;
     await expect(f.restores.accept(f.request(), commit)).rejects.toThrow("backup_busy");
     f.state.maintenance = false; await f.backups.close();
@@ -376,6 +379,20 @@ describe("the outcome of a restore", () => {
       const next = new AuthenticationService(restored);
       expect(next.assertStartupPolicy()).toMatchObject({ activeMode: "open", configuredMode: "open", restartRequired: false });
       for (const token of [f.newToken, f.oldToken]) { expect(holdsInstallationToken(restored, token)).toBe(false); }
+    } finally { restored.close(); }
+  });
+  it("restores a copy of a converted installation as a quarantined one: no token, no pending generation, a first token allowed", async () => {
+    const f = await fixture(), { generation } = f.store.getAuthenticationPolicy();
+    f.store.saveAuthenticationPolicy({ mode: "token", token: null, generation: generation + 1, requiresTokenGeneration: true }, "fixture", "fixture");
+    const converted = await f.make("converted");
+    const issued = new AuthenticationService(f.store, undefined, undefined, undefined, undefined, "offline").generateToken("fixture").token;
+    await f.restores.accept(f.request(undefined, "restore-converted", converted), noCommit); f.restores.launch(); await f.stop(); f.execute();
+    expect((await f.start()).recovered).not.toBeNull();
+    const restored = new SqliteStateStore(f.database);
+    try {
+      expect(restored.getAuthenticationPolicy()).toMatchObject({ mode: "token", token: null }); expect(restored.getAuthenticationPolicy()).not.toHaveProperty("requiresTokenGeneration");
+      expect(holdsInstallationToken(restored, issued)).toBe(false);
+      const next = new AuthenticationService(restored); next.generateToken("fixture"); expect(next.assertStartupPolicy().activeMode).toBe("token");
     } finally { restored.close(); }
   });
 });

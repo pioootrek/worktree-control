@@ -96,7 +96,9 @@ describe("the maintenance commands through the CLI entry", () => {
     const inspection = JSON.parse(inspected.stdout) as { state: string; nextStep: string; schemaVersion: number; target: number; planHash: string; review: Record<string, unknown> };
     expect(inspection).toMatchObject({ state: "upgrade_needed", nextStep: "upgrade apply", schemaVersion: 49, target: 63, marker: "absent" });
     expect(inspection.planHash).toMatch(/^[0-9a-f]{64}$/);
-    expect(Object.keys(inspection.review).sort()).toEqual(["accounts", "authority", "mapping", "operator"]);
+    expect(Object.keys(inspection.review).sort()).toEqual(["accounts", "authentication", "authority", "mapping", "operator"]);
+    // A fresh schema-49 installation is already in token mode: the policy is kept, without a conversion decision.
+    expect(inspection.review.authentication).toEqual({ policy: "keep", mode: "token", tokenStored: false });
     expect(inspection.review.operator).toEqual({ principal: "create" });
     // No owner: nothing to convert and no admin, and the continuity record is written with no identity.
     expect(inspection.review.accounts).toEqual({ conversion: "convert", owners: [], admin: { decision: "none", reason: "no_owner" }, ownerSessions: { active: 0, revoked: 0 } });
@@ -204,5 +206,9 @@ describe("the maintenance commands through the CLI entry", () => {
     expect(CLI_HELP).toContain("upgrade            Offline database upgrade (stop the controller first): inspect [--decisions FILE]; apply --expect PLAN_HASH --backup-dir DIR");
     expect(CLI_HELP).toContain("fence            Protected offline security fence: inspect; establish --expect HASH --backup-dir DIR; resume --expect HASH --mode open|token|better-auth");
     for (const key of ["links", "bindings", "isolate"]) expect(CLI_HELP).toContain(key);
+    expect(CLI_HELP).not.toContain("all keys optional");
+    expect(CLI_HELP).toContain('convertLegacyTo "token": confirms the conversion, required when the stored mode is legacy and refused otherwise');
+    expect(CLI_HELP).toContain("apply takes no --decisions: use the PLAN_HASH from the inspect that read the file");
+    expect(CLI_HELP).toContain("After converting legacy, run auth token generate offline and save the new token before the first start");
   });
 });

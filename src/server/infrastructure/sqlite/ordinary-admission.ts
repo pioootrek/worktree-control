@@ -2,6 +2,7 @@ import type Database from "better-sqlite3";
 import { schemaTarget } from "./migration-registry";
 import { SecurityFence } from "./security-fence";
 import { validateDatabase } from "./database-validation";
+import { refuseCompletedLegacyPolicy } from "./authentication-policy-record";
 import { UpgradeError } from "./upgrade-contract";
 import { readUpgradeMarker, upgradeState } from "./upgrade-state";
 
@@ -44,6 +45,9 @@ export interface OrdinaryAdmissionSource {
  *    on without a marker row is corrupt, not one that needs the upgrade: it gets
  *    `validateDatabase`'s own refusal, which ownership already gave when it
  *    opened the database.
+ * 3. Last, from target 63, a current database must not hold the retired
+ *    legacy authentication mode; otherwise `upgrade_authentication_unsupported`.
+ *    One that still needs the upgrade was refused as such by the step before.
  */
 export function assertOrdinaryAdmission(source: OrdinaryAdmissionSource, target?: number): void {
   const version = schemaTarget(target);
@@ -59,4 +63,5 @@ export function assertOrdinaryAdmission(source: OrdinaryAdmissionSource, target?
   if (upgradeState({ trusted: true, establishmentAllowed: false }, marker, inspection.version, version) !== "current") {
     throw new UpgradeError("upgrade_required", "upgrade inspect", false, "upgrade_needed");
   }
+  refuseCompletedLegacyPolicy(database, version);
 }

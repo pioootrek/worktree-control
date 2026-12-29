@@ -103,9 +103,10 @@ What a caller without a valid credential can learn on the new namespace:
 | CLI socket/offline | Local operator DTO through OS ownership | Same operator DTO | Same operator DTO |
 
 Unix still requires access to the private socket; offline requires the exclusive
-lock and ordinary store admission. Unsupported `legacy` answers `unknown_mode`
-on operations. Besides the browser's sign-in routes no other API path accepts a
-credential: `/api/auth/status` answers everybody, and an unknown path is
+lock and ordinary store admission. The retired `legacy` mode is not served. The
+controller does not start over it, and offline openings require the
+[explicit conversion](authentication.md#convert-a-legacy-installation-integration-branch).
+Besides the browser's sign-in routes no other API path accepts a credential: `/api/auth/status` answers everybody, and an unknown path is
 `not_found`, except where a fixed refusal comes first
 ("Retired callers" under [project reads](#project-reads-d2a)).
 
@@ -299,10 +300,13 @@ inventory as well as the operations importer guard.
 
 The mode matrix follows the shared acceptance table, without CLI mode branches:
 
-| Path | open | token | better-auth | legacy |
-| --- | --- | --- | --- | --- |
-| Lock acquired | operator, offline | operator, offline | operator, offline | unauthenticated / unknown_mode |
-| Lock taken, controller available | operator, unix | operator, unix | operator, unix | unauthenticated / unknown_mode |
+| Path | open | token | better-auth |
+| --- | --- | --- | --- |
+| Lock acquired | operator, offline | operator, offline | operator, offline |
+| Lock taken, controller available | operator, unix | operator, unix | operator, unix |
+
+A database stored in the retired `legacy` mode reaches neither path. It needs
+the [explicit conversion](authentication.md#convert-a-legacy-installation-integration-branch).
 
 Operator descriptions are full authority with freshLogin `exempt` and null
 accountId. API installation descriptions agree except for actor and listener;
@@ -1065,7 +1069,8 @@ MCP selects its strict legacy-header policy. Raw mixed/duplicate carriers remain
 visible to the same acceptance table. Unrecognized bearers `unrecognized_credential`, mixed/duplicate bearers
 `mixed_credentials`. A provider cookie is always `provider_cookie_not_supported`
 after the shared Origin check, without body, budget, provider or database work.
-Legacy mode is unsupported (`unknown_mode`). Session IDs alone never authenticate.
+The retired `legacy` mode cannot be a controller's mode. Session IDs alone never
+authenticate.
 
 The listener and the adapter each check the Origin. Neither imposes Host or peer
 validation, DNS-rebinding checks or a canonical Host requirement; production
@@ -1116,8 +1121,7 @@ and account modes an unauthenticated or wrongly authenticated caller receives
 only public boundary/protocol refusals, including credential classification,
 mode-specific reasons and pre-authentication Origin/path/method/content-type
 refusals. It receives no successful initialize/list/call payload or project data.
-A valid agent with no roles can describe its own empty authority. A caller in
-legacy mode learns only `unknown_mode`. These observations do not authorize live
+A valid agent with no roles can describe its own empty authority. These observations do not authorize live
 exposure.
 
 #### MCP neighbour checklist

@@ -572,19 +572,44 @@ test("an open reload keeps the session through a 503 and ends it on a 401, and a
   expect(f.errors).toEqual([]);
 });
 
-test("a fresh sign-in link ends the previous session's drafts and separate credentials", async ({ page }) => {
-  const f = await mountDashboard(page, undefined, { accessToken: INSTALLATION_TOKEN });
+test("an old sign-in link neither replaces nor ends the session its tab keeps", async ({ page }) => {
+  const f = await mountDashboard(page, undefined, { accessToken: INSTALLATION_TOKEN, acceptedTokens: [INSTALLATION_TOKEN, SECOND_TOKEN] });
   await expect(page.locator('[data-project-id="web"]')).toBeVisible();
   const seeded = { ...sessionMarkers("installation"), ...keptMarkers };
   const keys = Object.keys(seeded);
   await seedMarkers(page, seeded);
 
-  // The same token arrives in a new link, loaded as a new document of this tab.
+  // Another token the installation accepts arrives in a link, loaded as a new document of this tab.
   const origin = new URL(page.url()).origin;
   await page.goto("about:blank");
-  await page.goto(`${origin}/#token=${INSTALLATION_TOKEN}`);
+  await page.goto(`${origin}/#token=${SECOND_TOKEN}`);
   await expect(page.locator('[data-project-id="web"]')).toBeVisible();
-  await expect.poll(() => readMarkers(page, keys)).toEqual(endedMarkers("installation"));
+  await quiet(page);
+  // The session continues as after a reload: its drafts stay, and only the obsolete credentials go.
+  expect(await readMarkers(page, keys)).toEqual({ ...seeded, ...OBSOLETE_CREDENTIALS });
+  expect(await storedToken(page)).toBe(INSTALLATION_TOKEN);
+  expect(f.operations.every(call => call.authorization === `Bearer ${INSTALLATION_TOKEN}`)).toBe(true);
+  expect((await secretPlacement(page, SECOND_TOKEN)).holders).toEqual([]);
+  expect(f.errors).toEqual([]);
+});
+
+test("a typed sign-in ends what an earlier session of the tab left", async ({ page }) => {
+  const f = await mountDashboard(page, undefined, { accessToken: INSTALLATION_TOKEN });
+  await expect(page.locator('[data-project-id="web"]')).toBeVisible();
+  const seeded = { ...sessionMarkers("installation"), ...keptMarkers };
+  const keys = Object.keys(seeded);
+  await seedMarkers(page, seeded);
+  // The tab has no token any more, and the installation cannot say whether it asks for one: nothing has ended yet.
+  await page.evaluate(() => sessionStorage.removeItem("worktree-control-token"));
+  await page.route("**/api/operations/session.describe", route => route.request().headers().authorization ? route.fallback() : route.fulfill(unavailable()));
+  await page.reload();
+  await expect(page.getByText(translate("en", "access.unavailable"))).toBeVisible();
+  expect(await readMarkers(page, keys)).toEqual({ ...seeded, ...OBSOLETE_CREDENTIALS });
+
+  await page.getByLabel("Access token", { exact: true }).fill(INSTALLATION_TOKEN);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.locator('[data-project-id="web"]')).toBeVisible();
+  expect(await readMarkers(page, keys)).toEqual(endedMarkers("installation"));
   expect(await storedToken(page)).toBe(INSTALLATION_TOKEN);
   expect(f.errors).toEqual([]);
 });

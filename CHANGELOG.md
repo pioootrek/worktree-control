@@ -42,6 +42,16 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ### Changed
 
+- **Breaking: the authorization integration branch has no `legacy`
+  authentication mode.** The explicit upgrade converts such an installation
+  only to `token`, and only with `{"convertLegacyTo":"token"}` in the decisions
+  file. It issues no token and clears an unused one. Run
+  `worktree-control auth token generate` before the first start. Until then
+  `start` and `service install` refuse. Browser pairing and links with a token
+  no longer sign in, the `mcp-token` file is neither read nor deleted, and
+  `doctor` and `config mcp` need no token and print none. Other modes and their
+  installation tokens are kept. `0.2.0` is unchanged. See
+  [Convert a legacy installation](docs/authentication.md#convert-a-legacy-installation-integration-branch).
 - **`upgrade apply` and `auth fence establish` rehearse first on the
   authorization integration branch.** They run their database transaction on a
   private copy of their new backup before fencing the live database, so a
@@ -59,7 +69,7 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   credential, before authentication, with a JSON-RPC error that names the new
   address. Change the address in every client. It takes the installation token
   in `token` mode, the agent's own account token in `better-auth` and nothing
-  in `open`; `legacy` mode has no MCP endpoint. The seven `--mcp-*` session
+  in `open`. The seven `--mcp-*` session
   options have no effect: `start` warns about them, and `service install`
   refuses them typed and drops inherited ones. The `mcp-token` file is no
   longer created, read or printed. `diagnostics.mcp` has no session list and
@@ -99,9 +109,8 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 - **Breaking: installation backups are shared operations on the authorization
   integration branch.** Copies and restores need installation `backups:manage`,
   which the installation token, the local operator and `admin` accounts have.
-  **`open` mode now has this access over the API and MCP**; `legacy` mode has
-  none over any listener. `/api/operations/backup.*`, the MCP `backup_*` tools
-  and `worktree-control backup` replace `GET` and `POST /api/backups` and the
+  **`open` mode now has this access over the API and MCP.**
+  `/api/operations/backup.*`, the MCP `backup_*` tools and `worktree-control backup` replace `GET` and `POST /api/backups` and the
   `backup`, `backup-remote` and `backup-monitor` socket commands, and remote
   transfer can be read and retried over the network. Update scripts:
   `backup now` is `backup create`, `backup list` is `backup overview`,
@@ -217,7 +226,7 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   command `worktree-control session describe`, which asks a running controller
   through its private socket or, when no controller holds the lock, reads
   offline. Reads use current authorization inside admission, bounded JSON and
-  request lifetimes; `legacy` mode answers `unknown_mode`. Existing routes
+  request lifetimes. Existing routes
   retain their authentication. See
   [authentication](docs/authentication.md) and the
   [authorization contract](docs/authorization-contract.md).

@@ -3,7 +3,7 @@ import { validateHumanConfigurationHistory } from "./human-configuration-queries
 import { humanRuntimePermissionsSchema, runtimeMembershipSetSchema } from "@/shared/contracts/runtime-memberships";
 import type Database from "better-sqlite3";
 import { TestRunQueries } from "./test-run-queries";
-import { AuthenticationQueries } from "./authentication-queries";
+import { readStoredPolicy } from "./authentication-policy-record";
 import { projectMappingViolation } from "./mapping-structure-migration";
 import { accountGrantsViolation } from "./account-grants-migration";
 import { operatorPrincipalViolation } from "./operator-principal-migration";
@@ -178,7 +178,8 @@ export function validateDatabase(database: Database.Database, version: number): 
     WHERE r.project_id<>b.project_id OR r.actor<>b.session_owner OR c.principal_id<>b.principal_id
       OR c.kind<>'agent_token' OR p.kind<>'agent' LIMIT 1`).get()) fail("test requester binding");
   if (version >= 25) {
-    try { new AuthenticationQueries(database).getAuthenticationPolicy(); } catch { fail("authentication policy"); }
+    // The historical reader: a released database may hold the retired legacy mode, which only ordinary admission refuses.
+    try { readStoredPolicy(database); } catch { fail("authentication policy"); }
     if (!database.prepare("SELECT 1 FROM remote_principals WHERE id='installation' AND kind='installation' AND status='active'").get()) fail("installation principal");
   }
   if (version >= 19) {

@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { resolve, sep } from "node:path";
 
 import type { Page, Request, Route } from "@playwright/test";
+import { storageKey } from "../../src/lib/browser-storage";
 import { installationPermissions, projectPermissions } from "../../src/shared/contracts/operations";
 import { claimOperationIds, parseClaimInput, type ClaimOperationId } from "../../src/shared/contracts/claims";
 import { parseRuntimeInput, runtimeMutationIds, type RuntimeMutationId } from "../../src/shared/contracts/runtime-operations";
@@ -43,6 +44,9 @@ const now = "2026-01-01T12:00:00.000Z";
 
 /** The default installation bearer of the fixture, in the controller's exact 105-character grammar. */
 export const FIXTURE_INSTALLATION_TOKEN = `wsi_11111111-1111-4111-8111-111111111111_${"a".repeat(64)}`;
+
+/** A page of the fixture's origin without the dashboard, where a tab gets the token it keeps. */
+const SEED_PAGE = "/fixture-tab";
 
 /** A Knowledge project of the fixture registry; registrations of no project are parentless items. */
 export interface FixtureRegistryProject {
@@ -660,7 +664,10 @@ export async function mountDashboard(
   page: Page,
   data = dashboardFixture(),
   options: {
+    /** The token the tab keeps before the page opens, unless `openWithToken` is false: the page continues its session. */
     accessToken?: string; openWithToken?: boolean; openMode?: boolean;
+    /** The first address after the origin's "/", such as "#token=…"; empty by default. */
+    address?: string;
     readApi?: FixtureReadApi; origin?: string;
     /** Installation bearers the fixture accepts in token mode; the access token alone by default. */
     acceptedTokens?: string[];
@@ -982,7 +989,7 @@ export async function mountDashboard(
     if (url.origin !== origin) return route.abort();
     if (url.pathname.startsWith("/api/")) {
       const request = route.request();
-      // The public mode probe mirrors the real open/token server answer: legacy only on a definitive 200.
+      // The public mode probe answers as the server does in open and token mode.
       if (url.pathname === "/api/auth/status") {
         return route.fulfill({ json: { mode: openMode ? "open" : "token", loginAvailable: false } });
       }
@@ -1117,12 +1124,18 @@ export async function mountDashboard(
       }
       return route.fulfill({ status: 400, json: { error: "Unconfigured fixture mutation" } });
     }
+    if (url.pathname === SEED_PAGE) return route.fulfill({ contentType: "text/html", body: "<!doctype html><title>Fixture tab</title>" });
     const file = resolve(webRoot, "." + (url.pathname === "/" ? "/index.html" : decodeURIComponent(url.pathname)));
     if (!file.startsWith(webRoot + sep) || !existsSync(file)) return route.fulfill({ status: 404, body: "Missing static asset" });
     return route.fulfill({ path: file });
   });
+  if (options.openWithToken !== false) {
+    // Once, on a page without the dashboard: an init script would bring the token back on every reload.
+    await page.goto(`${origin}${SEED_PAGE}`);
+    await page.evaluate(([key, token]) => sessionStorage.setItem(key!, token!), [storageKey("token"), accessToken]);
+  }
   await options.beforeGoto?.();
-  await page.goto(options.openWithToken === false ? `${origin}/` : `${origin}/#token=${accessToken}`);
+  await page.goto(`${origin}/${options.address ?? ""}`);
   await quiet(page);
   return {
     requests, errors, operations, scans, metricsCalls, coordination, mutations, configuration, tests, system, vault, userBackups, backups, workers, requestHistory, events,

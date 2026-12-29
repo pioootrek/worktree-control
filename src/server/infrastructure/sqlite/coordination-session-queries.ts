@@ -172,8 +172,6 @@ const SWEEPABLE = "((closed_at IS NULL AND expires_at <= ?) OR (closed_at IS NOT
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const MODES = new Set(["open", "token", "better-auth"]);
-/** Activated modes the controller may start in; `legacy` keeps no coordination session. */
-const ACTIVATED_MODES = new Set(["legacy", ...MODES]);
 const LISTENERS = new Set(["api", "mcp", "unix"]);
 const ACTORS = new Set(["human", "agent", "installation", "operator"]);
 /** Each accepted path with its modes, listeners, actor, account and credential, as step 59's binding CHECK accepts them. */
@@ -397,7 +395,7 @@ export class CoordinationSessionQueries implements CoordinationSessionPort {
   /**
    * Startup activation at `now`, in one immediate transaction: durably
    * deletes every row the activated `mode` cannot use (another mode, another
-   * installation or another policy generation; all of them for `legacy`),
+   * installation or another policy generation),
    * then every expired row and elapsed close receipt. The controller's
    * activated mode, never a pending selection. Deleted rows never return, so
    * a change A→B→A, or a clock set back after the start, revives nothing.
@@ -405,7 +403,7 @@ export class CoordinationSessionQueries implements CoordinationSessionPort {
    */
   activate(mode: string, now: number): void {
     this.#outside();
-    const activated = member(ACTIVATED_MODES, mode, "activated mode"), at = time(now);
+    const activated = member(MODES, mode, "activated mode"), at = time(now);
     this.database.transaction(() => {
       const { installationId, policyGeneration } = this.policy();
       const incompatible = "mode<>? OR installation_id<>? OR policy_generation<>?";

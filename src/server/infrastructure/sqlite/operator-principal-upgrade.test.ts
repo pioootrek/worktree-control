@@ -352,8 +352,9 @@ describe("a pre-fence installation recorded below step 14, which has no principa
     expect(status).not.toHaveProperty("operatorCollision");
     expect(maintainSqliteSecurityFence(paths, { action: "establish", expect: status.preflight }, HANDOFF)).toMatchObject({ trusted: true, changed: true, schemaVersion: 63 });
     expect(markerState(paths)).toBe("pending");
-    const inspection = inspectSqliteUpgrade(paths);
-    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 63, target: 63, review: { operator: { principal: "create" } } });
+    // Step 25 wrote the legacy authentication mode, whose conversion the operator confirms.
+    const inspection = inspectSqliteUpgrade(paths, undefined, { convertLegacyTo: "token" });
+    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 63, target: 63, review: { operator: { principal: "create" }, authentication: { policy: "convert" } } });
     expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls))).toMatchObject({ state: "current", schemaVersion: 63 });
     expect(principals(paths).filter(row => (row as { id: string }).id === "operator")).toEqual([OPERATOR_ROW]);
   }, CYCLE);

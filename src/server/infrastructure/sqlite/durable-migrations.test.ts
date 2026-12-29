@@ -18,6 +18,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createControllerBackup } from "@/server/controller-backup";
 import { OwnedSqliteDatabase, SqliteStateStore } from "./index";
 import { assertDurability } from "./database-validation";
+import { readStoredPolicy } from "./authentication-policy-record";
 import { registryChecksum, registryMigration, SUPPORTED_SCHEMA_VERSION } from "./migration-registry";
 
 const roots: string[] = [];
@@ -113,7 +114,7 @@ describe("durable SQLite initialization and migration", () => {
     try {
       assertDurability(owned.database);
       expect(store.schemaVersion()).toBe(version ? 49 : 63);
-      expect(store.getAuthenticationPolicy().mode).toBe(version && version < 25 ? "legacy" : "token");
+      expect(readStoredPolicy(owned.database).mode).toBe(version && version < 25 ? "legacy" : "token");
       expect(owned.database.prepare("SELECT name,checksum FROM schema_migrations WHERE version<28").all()).toEqual(Array.from({length:27},()=>({name:null,checksum:null})));
       expect(owned.database.prepare("SELECT name,checksum FROM schema_migrations WHERE version=28").get()).toEqual({name:registryMigration.name,checksum:registryChecksum});
     } finally { store.close(); }

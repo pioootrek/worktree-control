@@ -1,9 +1,12 @@
-import { expect, test, type Route } from "@playwright/test";
-import { translate } from "../../src/i18n/messages";
+import { expect, test, type Page, type Route } from "@playwright/test";
+import { translate, type Locale } from "../../src/i18n/messages";
+import { storageKey } from "../../src/lib/browser-storage";
+import { secretPlacement } from "./coordination-fixture";
 import { dashboardFixture, emitChange, endStreams, FIXTURE_INSTALLATION_TOKEN, mountDashboard, openedStreams, openStreams, quiet } from "./dashboard-fixture";
 import { publicError } from "./account-operations-fixture";
 import { openPreferences, openView, selectLanguage, shellNotice } from "./shell-actions";
 import { en, lifecycleCalls, settle, refusal, extraSnapshot } from "./dashboard-support";
+import { accessibilityFaults, keptByBrowser } from "./view-checks";
 
 test("rapid changes keep one registry read in flight and one coalesced follow-up", async ({ page }) => {
   await mountDashboard(page);
@@ -129,7 +132,7 @@ for (const [label, token] of [
   ["an agent token", `wts_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}`],
   ["an overlong installation token", `${FIXTURE_INSTALLATION_TOKEN}0`],
 ] as const) {
-  test(`${label} is refused locally and never sent`, async ({ page }) => {
+  test(`${label} the tab keeps is refused locally and never sent`, async ({ page }) => {
     const sent: string[] = [];
     page.on("request", request => {
       const { pathname } = new URL(request.url());
@@ -150,14 +153,172 @@ for (const [label, token] of [
   });
 }
 
-test("a stored open-mode marker is refused locally like a linked one", async ({ page }) => {
-  await page.addInitScript(() => { if (!sessionStorage.getItem("fixture-seeded")) { sessionStorage.setItem("fixture-seeded", "1"); sessionStorage.setItem("worktree-control-token", "open-mode"); } });
-  const { operations, errors } = await mountDashboard(page, undefined, { openWithToken: false });
-  await expect(page.getByText("The token is invalid or has been rotated.", { exact: false })).toBeVisible();
-  expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBeNull();
-  expect(operations).toEqual([]);
+/** What the page's API requests carried: address, headers and body. The document's own request never carries a fragment. */
+function apiTraffic(page: Page): string[] {
+  const sent: string[] = [];
+  page.on("request", request => { if (new URL(request.url()).pathname.startsWith("/api/")) sent.push(JSON.stringify([request.url(), request.headers(), request.postData()])); });
+  return sent;
+}
+/** The secret of a link is nowhere: not in the address, the tab's storage, the page or a request. */
+async function expectUnused(page: Page, secret: string, sent: string[]) {
+  expect((await secretPlacement(page, secret)).holders).toEqual([]);
+  expect(await page.content()).not.toContain(secret);
+  expect(sent.filter(request => request.includes(secret))).toEqual([]);
+}
+const signInHeading = (page: Page, locale: Locale = "en") => page.getByRole("heading", { name: translate(locale, "access.title"), exact: true });
+const linkNotice = (page: Page) => page.locator("[data-retired-link]");
+/** The query and the fragment on screen, as written. */
+const addressEnd = (page: Page) => page.evaluate(() => window.location.search + window.location.hash);
+const entryNote = (page: Page) => page.evaluate(() => (window.history.state as { note?: string } | null)?.note);
+
+for (const [label, secret, locale] of [
+  ["a pairing token", "ui-fixture-token", "pl"],
+  ["the installation token itself", FIXTURE_INSTALLATION_TOKEN, "en"],
+] as const) {
+  test(`a sign-in link with ${label} signs nobody in, loses its secret and says what to do (${locale})`, async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.addInitScript(([key, value]) => localStorage.setItem(key!, value!), [storageKey("locale"), locale]);
+    const sent = apiTraffic(page);
+    const { operations, errors } = await mountDashboard(page, undefined, { openWithToken: false, address: `?session=earlier-run#token=${secret}` });
+    await expect(signInHeading(page, locale)).toBeVisible();
+    await expect(linkNotice(page)).toHaveText(translate(locale, "access.retiredLink"));
+    // The link was not tried, so nothing says that its token is wrong.
+    await expect(page.getByText(translate(locale, "access.invalid"))).toHaveCount(0);
+    // Only the fragment leaves the address.
+    expect(new URL(page.url()).search + new URL(page.url()).hash).toBe("?session=earlier-run");
+    // The one operation asks whether the installation is open, without any credential.
+    expect(operations.map(call => [call.operation, call.authorization, call.productToken])).toEqual([["session.describe", null, null]]);
+    expect(await openedStreams(page)).toBe(0);
+    await expectUnused(page, secret, sent);
+    // The notice describes the field that has the focus.
+    const field = page.getByLabel(translate(locale, "access.token"), { exact: true });
+    await expect(field).toBeFocused();
+    await expect(field).toHaveAccessibleDescription(translate(locale, "access.retiredLink"));
+    expect(await accessibilityFaults(page.locator("main"))).toEqual([]);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await field.fill(FIXTURE_INSTALLATION_TOKEN);
+    await page.getByRole("button", { name: translate(locale, "access.submit"), exact: true }).click();
+    await expect(page.locator('[data-project-id="web"]')).toBeVisible();
+    // The notice belonged to the link: a sign-out later does not repeat it.
+    await openPreferences(page, locale);
+    await page.getByRole("menuitem", { name: translate(locale, "access.signOut"), exact: true }).click();
+    await expect(signInHeading(page, locale)).toBeVisible();
+    await expect(linkNotice(page)).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
+}
+
+test("a sign-in link opened in the page already loaded is cleared too, before and during a session", async ({ page }) => {
+  const sent = apiTraffic(page);
+  const { errors } = await mountDashboard(page, undefined, { openWithToken: false });
+  await expect(signInHeading(page)).toBeVisible();
+  await expect(linkNotice(page)).toHaveCount(0);
+  // The same document: only the fragment changes, as when the link is pasted into this tab's address.
+  const follow = (secret: string) => page.evaluate(value => { window.location.hash = `token=${value}`; }, secret);
+  await follow("ui-fixture-token");
+  await expect(linkNotice(page)).toBeVisible();
+  await expect.poll(() => new URL(page.url()).hash).toBe("");
+  await expectUnused(page, "ui-fixture-token", sent);
+
+  await page.getByLabel(en("access.token"), { exact: true }).fill(FIXTURE_INSTALLATION_TOKEN);
+  await page.getByRole("button", { name: en("access.submit"), exact: true }).click();
+  const card = page.locator('[data-project-id="web"]');
+  await expect(card).toBeVisible();
+  await quiet(page);
+  // Another installation token: the session goes on with its own.
+  await follow(SECOND_INSTALLATION_TOKEN);
+  await expect.poll(() => new URL(page.url()).hash).toBe("");
+  await expect(card).toBeVisible();
+  expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBe(FIXTURE_INSTALLATION_TOKEN);
+  // Neither does the history bring the secret back.
+  await page.goBack();
+  await expect(card).toBeVisible();
+  await expectUnused(page, SECOND_INSTALLATION_TOKEN, sent);
   expect(errors).toEqual([]);
 });
+
+test("a sign-in link among other parts of the first address loses its secrets alone", async ({ page }) => {
+  await page.addInitScript(() => window.history.replaceState({ note: "kept" }, ""));
+  const sent = apiTraffic(page);
+  const { operations, errors } = await mountDashboard(page, undefined, {
+    openWithToken: false, address: `?keep=a%20b#section=a%20b&token=${FIXTURE_INSTALLATION_TOKEN}&token=&%74oken=${FIXTURE_INSTALLATION_TOKEN}&token`,
+  });
+  await expect(signInHeading(page)).toBeVisible();
+  await expect(linkNotice(page)).toBeVisible();
+  await settle();
+  expect(await addressEnd(page)).toBe("?keep=a%20b#section=a%20b&token");
+  expect(await entryNote(page)).toBe("kept");
+  await expect(page.getByLabel(en("access.token"), { exact: true })).toHaveValue("");
+  expect(operations.map(call => [call.operation, call.authorization, call.productToken])).toEqual([["session.describe", null, null]]);
+  await expectUnused(page, FIXTURE_INSTALLATION_TOKEN, sent);
+  expect(await keptByBrowser(page)).not.toContain(FIXTURE_INSTALLATION_TOKEN);
+  expect(errors).toEqual([]);
+});
+
+test("a sign-in link among other parts loses its secrets alone in a loaded page and in its history", async ({ page }) => {
+  const sent = apiTraffic(page);
+  const { operations, errors } = await mountDashboard(page, undefined, { openWithToken: false, address: "?keep=a%20b#token" });
+  await expect(signInHeading(page)).toBeVisible();
+  await expect.poll(() => addressEnd(page)).toBe("?keep=a%20b#token");
+  await expect(linkNotice(page)).toHaveCount(0);
+  // An entry with a state of its own, met again through the history. Its state carries the router's mark, so the router leaves it as written.
+  await page.evaluate(value => {
+    window.history.pushState({ ...window.history.state, note: "kept" }, "", `#token=${value}&section=3`);
+    window.history.pushState({ ...window.history.state, note: "after" }, "", "#after");
+  }, FIXTURE_INSTALLATION_TOKEN);
+  await page.goBack();
+  await expect.poll(() => addressEnd(page)).toBe("?keep=a%20b#section=3");
+  expect(await entryNote(page)).toBe("kept");
+  await expect(linkNotice(page)).toBeVisible();
+  await page.goForward();
+  await expect.poll(() => addressEnd(page)).toBe("?keep=a%20b#after");
+  await page.goBack();
+  await expect.poll(() => addressEnd(page)).toBe("?keep=a%20b#section=3");
+  // The same document: only the fragment changes, as when a link is pasted into this tab's address.
+  for (const [fragment, kept] of [
+    [`section=a%20b&token=${FIXTURE_INSTALLATION_TOKEN}`, "#section=a%20b"],
+    [`token=${FIXTURE_INSTALLATION_TOKEN}&section=2`, "#section=2"],
+    [`token&token=${FIXTURE_INSTALLATION_TOKEN}&&%74oken=${FIXTURE_INSTALLATION_TOKEN}&a=%2F&token=`, "#token&&a=%2F"],
+  ] as const) {
+    await page.evaluate(value => { window.location.hash = value; }, fragment);
+    await expect.poll(() => addressEnd(page)).toBe(`?keep=a%20b${kept}`);
+    // The router has taken the entry over; coming back to one it does not know would load the page again.
+    await expect.poll(() => page.evaluate(() => Boolean(window.history.state?.__NA))).toBe(true);
+  }
+  await page.goBack();
+  await expect.poll(() => addressEnd(page)).toBe("?keep=a%20b#section=2");
+  // What the router writes later brings no secret back.
+  await settle();
+  expect(await addressEnd(page)).toBe("?keep=a%20b#section=2");
+  await expect(signInHeading(page)).toBeVisible();
+  expect(operations.every(call => call.authorization === null && call.productToken === null)).toBe(true);
+  await expectUnused(page, FIXTURE_INSTALLATION_TOKEN, sent);
+  expect(await keptByBrowser(page)).not.toContain(FIXTURE_INSTALLATION_TOKEN);
+  expect(errors).toEqual([]);
+});
+
+test("an open installation opens from an old sign-in link without its secret", async ({ page }) => {
+  const sent = apiTraffic(page);
+  const { operations, errors } = await mountDashboard(page, undefined, { openMode: true, openWithToken: false, address: "?view=tests#token=ui-fixture-token" });
+  await expect(page.locator("[data-tests-dashboard]")).toBeVisible();
+  await expect(linkNotice(page)).toHaveCount(0);
+  expect(new URL(page.url()).searchParams.get("view")).toBe("tests");
+  expect(operations.every(call => call.authorization === null && call.productToken === null)).toBe(true);
+  await expectUnused(page, "ui-fixture-token", sent);
+  expect(errors).toEqual([]);
+});
+
+// The anchor of a heading "Token" looks almost like the fragment of a link.
+for (const hash of ["#overview", "#token"]) {
+  test(`the address keeps ${hash}, which is no sign-in link`, async ({ page }) => {
+    const { errors } = await mountDashboard(page, undefined, { address: `?view=tests${hash}` });
+    await expect(page.locator("[data-tests-dashboard]")).toBeVisible();
+    expect(new URL(page.url()).search + new URL(page.url()).hash).toContain(hash);
+    expect(errors).toEqual([]);
+  });
+}
 
 test("a credential refused by one read of a refresh ends the session without keeping its projects", async ({ page }) => {
   const { errors } = await mountDashboard(page);

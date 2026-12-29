@@ -14,7 +14,9 @@ import { bootstrapServiceInstallationToken } from "./first-run-token";
 import { IDENTITY_REMOVED, MCP_DIAGNOSTICS_REMOVED, REMOVED_PROJECT_ACTIONS } from "./help";
 import { legacyKnowledgeRefusal } from "./knowledge-operations";
 import { INSTALLATION_TOKEN_PLACEHOLDER } from "./mcp-config";
+import { writeServiceAccess } from "./service-access";
 import { SqliteStateStore } from "../server/sqlite-store";
+import { ownedFixtureDatabase } from "../server/unmanaged-sqlite-fixture";
 
 /**
  * The ordinary admission through the registered CLI (`src/cli/index.ts`, run
@@ -83,11 +85,11 @@ const refused = (port: number) => new Promise<boolean>(done => {
   socket.once("error", () => done(true));
 });
 /** Runs the CLI entry with an environment that points every default directory into the root. */
-async function cli(root: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+async function cli(root: string, args: string[], extra: Readonly<Record<string, string>> = {}): Promise<{ code: number; stdout: string; stderr: string }> {
   const home = join(root, "home");
   const environment: NodeJS.ProcessEnv = {
     NODE_ENV: "test", PATH: process.env.PATH ?? "", HOME: home,
-    XDG_DATA_HOME: join(home, ".local", "share"), XDG_STATE_HOME: join(home, ".local", "state"), XDG_CONFIG_HOME: join(home, ".config"),
+    XDG_DATA_HOME: join(home, ".local", "share"), XDG_STATE_HOME: join(home, ".local", "state"), XDG_CONFIG_HOME: join(home, ".config"), ...extra,
   };
   try {
     const { stdout, stderr } = await exec(process.execPath, ["--import", "tsx", join(repositoryRoot, "src/cli/index.ts"), ...args],
@@ -176,20 +178,51 @@ describe("the ordinary admission through the registered CLI", () => {
     expect(state(root, paths)).toEqual(before);
   }, 60_000);
 
-  it("prints a parseable config mcp in token mode and only an explanation on standard error in legacy mode", async () => {
+  it("prints a parseable config mcp without the token of the environment, and refuses a stored legacy mode in every local command", async () => {
     const root = mkdtempSync(join(tmpdir(), "cli-config-mcp-")); roots.push(root);
     mkdirSync(join(root, "home"));
     const paths = resolveAppPaths(join(root, "data"), join(root, "state"));
     const args = ["config", "mcp", "--mcp-port", "47999", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory];
-    const token = await cli(root, args);
+    const token = await cli(root, args, { WORKTREE_CONTROL_TOKEN: "wsi_supplied" });
     expect(token).toMatchObject({ code: 0, stderr: "" });
     expect(JSON.parse(token.stdout)).toEqual({ url: "http://127.0.0.1:47999/mcp/operations", headers: { Authorization: `Bearer ${INSTALLATION_TOKEN_PLACEHOLDER}` } });
+    expect(existsSync(join(paths.dataDirectory, "mcp-token"))).toBe(false);
+
+    // No current writer stores the retired mode: only a database of an unreleased build can hold it.
     const store = new SqliteStateStore(paths.databasePath);
-    try { store.saveAuthenticationPolicy({ ...store.getAuthenticationPolicy(), mode: "legacy" }, "fixture", "fixture"); } finally { store.close(); }
-    const legacy = await cli(root, args);
-    expect(legacy).toMatchObject({ code: 1, stdout: "" });
-    expect(legacy.stderr).toContain("worktree-control auth mode set <open|token|better-auth>");
-    expect(existsSync(paths.mcpTokenPath)).toBe(false);
+    try { ownedFixtureDatabase(store).prepare("UPDATE controller_settings SET value_json=json_set(value_json,'$.mode','legacy') WHERE key='authentication'").run(); } finally { store.close(); }
+    for (const command of [args, ["doctor", ...args.slice(4)]]) {
+      const refused = await cli(root, command);
+      expect(refused).toMatchObject({ code: 1, stdout: "" });
+      expect(JSON.parse(lastLine(refused.stderr))).toMatchObject({ code: "upgrade_authentication_unsupported" });
+    }
+    const written: string[] = [];
+    expect(() => bootstrapServiceInstallationToken(paths, { terminal: { isTTY: true, write: text => written.push(text) }, locale: "en" }))
+      .toThrowError(expect.objectContaining({ code: "upgrade_authentication_unsupported" }));
+    expect(written).toEqual([]);
+  }, 60_000);
+
+  it("prints the sign-in page of a running service without the secret of an old access record, and refuses a record of an unsupported mode", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cli-service-url-")); roots.push(root);
+    mkdirSync(join(root, "home"));
+    const paths = resolveAppPaths(join(root, "data"), join(root, "state"));
+    const directories = ["--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory];
+    const record = (authenticationMode?: string) => writeServiceAccess(paths.serviceAccessPath, {
+      pid: process.pid, startedAt: "2026-09-26T12:00:00.000Z", version: "0.0.1", dashboardEndpoint: "http://127.0.0.1:47831", mcpEndpoint: null,
+      accessUrl: "http://127.0.0.1:47831/?session=s#token=pairing-secret", logDirectory: paths.logDirectory, ...(authenticationMode ? { authenticationMode } : {}),
+    });
+    record("token");
+    expect(await cli(root, ["service", "url", ...directories])).toEqual({ code: 0, stdout: "http://127.0.0.1:47831/\n", stderr: "" });
+    for (const mode of [undefined, "legacy"]) {
+      record(mode);
+      // `open` is refused before any browser is launched.
+      for (const action of ["url", "open"]) {
+        const refused = await cli(root, ["service", action, ...directories]);
+        expect(refused).toMatchObject({ code: 1, stdout: "" });
+        expect(refused.stderr).toContain("worktree-control upgrade inspect");
+        expect(refused.stderr).not.toContain("pairing-secret");
+      }
+    }
   }, 60_000);
 
   it("refuses service install's pre-bootstrap before it issues a token", () => {

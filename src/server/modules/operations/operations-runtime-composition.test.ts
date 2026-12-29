@@ -105,7 +105,7 @@ async function fixture(mode = "better-auth", withProvider = false, admissionTime
   const installationSecret = token("wsi");
   await store.admission.run(() => {
     const policy = store.getAuthenticationPolicy();
-    store.saveAuthenticationPolicy({ ...policy, mode: mode === "legacy" ? "legacy" : mode as "open" | "token" | "better-auth",
+    store.saveAuthenticationPolicy({ ...policy, mode: mode === "legacy" ? "token" : mode as "open" | "token" | "better-auth",
       token: { id: installationSecret.slice(4, 40), prefix: installationSecret.slice(0, 40), verifierHash: hash(installationSecret), createdAt: iso(NOW) } }, "fixture", "fixture");
     project("project-a"); project("project-b", "archived"); project("invalid project id");
   });

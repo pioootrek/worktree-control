@@ -3,17 +3,19 @@
 import { useCallback, useEffect, useState } from "react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import type { TranslationKey } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";
 import { Dashboard } from "@/features/dashboard/dashboard";
 import { removeAccountSelection } from "@/features/dashboard/project-selection";
 import { forgetAddressedProject } from "@/features/shell/use-view-address";
 import { AlertTriangle, LoaderCircle } from "lucide-react";
 import { START_RETRY_MS } from "@/lib/retry";
-import type { BrowserAuthenticationStatus } from "@/shared/contracts/authentication";
-import { authStatus } from "./account-client";
+import { AccountApiError, authStatus } from "./account-client";
 import { AccountWorkspace } from "./account-workspace";
 import { LoginForm } from "./login-form";
+import { useRetiredLink } from "./retired-link";
 import type { SessionLostNotice } from "./session-lost-notice";
+import { signInModeOf, type SignInMode } from "./sign-in-mode";
 import { useAccountSession } from "./use-account-session";
 
 /**
@@ -21,26 +23,34 @@ import { useAccountSession } from "./use-account-session";
  * decides which surface the controller offers: closed account mode renders
  * the account flow, open/token modes render the dashboard of the installation.
  * Only a definitive, well-formed 200 answer selects a surface. Account mode
- * with an unavailable provider and every probe error or malformed answer
- * render a retriable state instead of a misleading token form; that state asks
- * again by itself every few seconds, so the page opens once the controller can answer.
+ * with an unavailable provider, the retired pairing mode, a mode that is not
+ * known and a controller that does not answer each render a retriable state that
+ * says which it is, instead of a misleading token form; that state asks again by
+ * itself every few seconds, so the page opens once the controller can answer.
  */
-type ProbeOutcome = "legacy" | "account" | "unavailable" | "error";
+type ProbeOutcome = SignInMode | "error";
 
-/** Classify one probe answer without trusting partial shapes; browser tests cover every branch. */
-function classifyAuthStatus(status: unknown): ProbeOutcome {
-  if (typeof status !== "object" || status === null) return "error";
-  const { mode, loginAvailable } = status as Partial<Record<keyof BrowserAuthenticationStatus, unknown>>;
-  if (typeof loginAvailable !== "boolean") return "error";
-  if (mode === "better-auth") return loginAvailable ? "account" : "unavailable";
-  if ((mode === "legacy" || mode === "open" || mode === "token") && !loginAvailable) return "legacy";
-  return "error";
+/** What the page says for each outcome that opens no surface. */
+const PROBE_FAILURES = {
+  unavailable: { title: "account.loginUnavailable", help: "account.loginUnavailableHelp" },
+  retired: { title: "account.modeRetired", help: "account.modeRetiredHelp" },
+  unrecognized: { title: "account.modeUnrecognized", help: "account.modeUnrecognizedHelp" },
+  error: { title: "account.modeProbeFailed", help: "account.modeProbeFailedHelp" },
+} as const satisfies Record<Exclude<ProbeOutcome, "installation" | "account">, { title: TranslationKey; help: TranslationKey }>;
+
+/**
+ * A controller that runs in no mode it supports says so with this one refusal. Every other failure, another 503
+ * included, says nothing about the mode.
+ */
+function outcomeOfFailure(cause: unknown): ProbeOutcome {
+  return cause instanceof AccountApiError && cause.status === 503 && cause.code === "auth_mode_unavailable" ? "unrecognized" : "error";
 }
 
 export function AccountRoot() {
   const { t } = useI18n();
   const [mode, setMode] = useState<"loading" | ProbeOutcome>("loading");
   const [attempt, setAttempt] = useState(0);
+  const link = useRetiredLink();
 
   useEffect(() => {
     const abort = new AbortController();
@@ -48,11 +58,11 @@ export function AccountRoot() {
     const settle = (outcome: ProbeOutcome) => {
       setMode(outcome);
       // The failure stays on screen while the next probe runs.
-      if (outcome === "error" || outcome === "unavailable") timer = window.setTimeout(() => setAttempt(current => current + 1), START_RETRY_MS);
+      if (outcome !== "installation" && outcome !== "account") timer = window.setTimeout(() => setAttempt(current => current + 1), START_RETRY_MS);
     };
     authStatus(abort.signal)
-      .then(status => { if (!abort.signal.aborted) settle(classifyAuthStatus(status)); })
-      .catch(() => { if (!abort.signal.aborted) settle("error"); });
+      .then(status => { if (!abort.signal.aborted) settle(signInModeOf(status)); })
+      .catch((cause: unknown) => { if (!abort.signal.aborted) settle(outcomeOfFailure(cause)); });
     return () => { abort.abort(); window.clearTimeout(timer); };
   }, [attempt]);
 
@@ -61,19 +71,10 @@ export function AccountRoot() {
       <span><LoaderCircle className="mr-2 inline size-4 animate-spin motion-reduce:animate-none" aria-hidden />{t("dashboard.connecting")}</span>
     </p>;
   }
-  if (mode === "error" || mode === "unavailable") {
-    const unavailable = mode === "unavailable";
-    return (
-      <RetriableFailure
-        title={t(unavailable ? "account.loginUnavailable" : "account.modeProbeFailed")}
-        help={t(unavailable ? "account.loginUnavailableHelp" : "account.modeProbeFailedHelp")}
-        retry={t("account.retry")}
-        onRetry={() => { setMode("loading"); setAttempt(current => current + 1); }}
-      />
-    );
-  }
-  if (mode === "legacy") return <Dashboard />;
-  return <AccountApp />;
+  if (mode === "installation") return <Dashboard {...link} />;
+  if (mode === "account") return <AccountApp {...link} />;
+  const { title, help } = PROBE_FAILURES[mode];
+  return <RetriableFailure title={t(title)} help={t(help)} retry={t("account.retry")} onRetry={() => { setMode("loading"); setAttempt(current => current + 1); }} />;
 }
 
 function RetriableFailure({ title, help, retry, onRetry }: { title: string; help: string; retry: string; onRetry: () => void }) {
@@ -89,7 +90,7 @@ function RetriableFailure({ title, help, retry, onRetry }: { title: string; help
   );
 }
 
-function AccountApp() {
+function AccountApp({ retiredLink, forgetRetiredLink }: ReturnType<typeof useRetiredLink>) {
   const { state, established, lost, end, returnToAccount, retry } = useAccountSession();
   const { t } = useI18n();
   const [notice, setNotice] = useState<string | null>(null);
@@ -106,6 +107,8 @@ function AccountApp() {
   useEffect(removeAccountSelection, []);
   const { phase } = state;
   useEffect(() => { if (phase === "signingOut") forgetAddressedProject(); }, [phase]);
+  // A session makes the notice about the link pointless, now and at its end.
+  useEffect(() => { if (retiredLink && phase === "authenticated") forgetRetiredLink(); }, [forgetRetiredLink, phase, retiredLink]);
   const authenticated = async () => {
     setNotice(null);
     await established();
@@ -138,7 +141,7 @@ function AccountApp() {
       </main>
     );
   }
-  if (state.phase === "anonymous") return <LoginForm notice={notice} onAuthenticated={authenticated} />;
+  if (state.phase === "anonymous") return <LoginForm notice={notice ?? (retiredLink ? "account.retiredLink" : null)} onAuthenticated={authenticated} />;
   return (
     <AccountWorkspace
       key={state.generation}

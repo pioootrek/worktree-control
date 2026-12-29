@@ -1,12 +1,14 @@
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveAppPaths, type AppPaths } from "../server/paths";
+import { unmanagedFixtureDatabase } from "../server/unmanaged-sqlite-fixture";
 import { createFencedAt49, openStoreAt49 } from "../server/infrastructure/sqlite/fixtures/released-schema";
-import { SecurityFenceBackupError, SecurityFenceError } from "../server/infrastructure/sqlite/security-fence";
+import { SecurityFence, SecurityFenceBackupError, SecurityFenceError } from "../server/infrastructure/sqlite/security-fence";
 import { boundedFindings, OWNER_CONTINUITY_OPENING_GUIDANCE, UpgradeError, UpgradeOwnerContinuityOpeningError } from "../server/infrastructure/sqlite/upgrade-contract";
 import { OwnerContinuityInvariantError } from "../server/infrastructure/sqlite/database-validation";
 import { rehearsalRoot } from "../server/infrastructure/sqlite/maintenance-scratch";
@@ -176,6 +178,35 @@ describe("upgrade CLI runner: through the composition", () => {
     expect(applied.body).toBeNull();
     expect(applyUpgrade).toHaveBeenCalledWith(paths, { expect: output.planHash }, { directory: backups, applicationVersion: "0.0.0-fixture" }, TARGET);
     expect(JSON.parse(applied.lines.join("\n"))).toMatchObject({ state: "current", alreadyApplied: false, planHash: output.planHash, backup: expect.stringContaining(join(backups, "pre-upgrade-v49-")) });
+  }, 30_000);
+
+  it("converts a legacy installation only with the decision in the file, and prints what follows without the dormant token", async () => {
+    const root = temporary(), paths = resolveAppPaths(join(root, "data"), join(root, "state")), file = join(root, "decisions.json"), backups = join(root, "backups");
+    createFencedAt49(paths.databasePath);
+    const id = randomUUID(), verifier = "7".repeat(64);
+    const database = unmanagedFixtureDatabase(paths.databasePath);
+    try {
+      database.prepare("UPDATE controller_settings SET value_json=? WHERE key='authentication'")
+        .run(JSON.stringify({ mode: "legacy", token: { id, prefix: `wsi_${id}`, verifierHash: verifier, createdAt: "2026-11-09T12:00:00.000Z" }, generation: 1 }));
+      SecurityFence.attach(realpathSync(paths.databasePath), database, true);
+    } finally { database.close(); }
+
+    const missing = await run(["upgrade", "inspect"], paths);
+    expect(missing).toMatchObject({ lines: [], body: { code: "upgrade_legacy_confirmation_required", nextStep: "upgrade inspect", error: expect.stringContaining("upgrade inspect --decisions FILE") } });
+    // The file is read strictly: a repeated key is no confirmation.
+    writeFileSync(file, '{"convertLegacyTo":"open","convertLegacyTo":"token"}', { mode: 0o600 });
+    expect((await run(["upgrade", "inspect", "--decisions", file], paths)).body).toEqual(INVALID);
+    writeFileSync(file, '{"convertLegacyTo":"token"}', { mode: 0o600 });
+    const inspected = await run(["upgrade", "inspect", "--decisions", file], paths);
+    expect(inspected.body).toBeNull();
+    const output = JSON.parse(inspected.lines.join("\n"));
+    expect(output).toMatchObject({ decisions: { authentication: { convertLegacyTo: "token" } }, review: { authentication: { policy: "convert", generation: 1, clearsToken: true } },
+      acts: expect.arrayContaining([expect.stringContaining("worktree-control auth token generate")]) });
+    const applied = await run(["upgrade", "apply", "--expect", output.planHash, "--backup-dir", backups], paths);
+    expect(applied.body).toBeNull();
+    expect(JSON.parse(applied.lines.join("\n"))).toMatchObject({ state: "current", schemaVersion: TARGET });
+    const printed = [JSON.stringify(missing.body), ...inspected.lines, ...applied.lines].join("\n");
+    for (const secret of [id, verifier]) expect(printed).not.toContain(secret);
   }, 30_000);
 
   it("prints the Knowledge project IDs outside the contract grammar as inert JSON strings, before and after the upgrade, and adds one fixed line", async () => {

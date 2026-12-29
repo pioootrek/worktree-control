@@ -153,7 +153,10 @@ start; follow [Upgrade from 0.1.1 to 0.2.0](docs/package-trial.md#upgrade-from-0
 Installations created before authentication modes keep legacy authentication
 until explicitly migrated; read the
 [upgrade notes](docs/authentication.md#upgrade-notes-and-breaking-changes)
-before changing modes or credentials.
+before changing modes or credentials. The unreleased integration branch has no
+`legacy` mode. Its explicit upgrade
+[converts such an installation to token mode](docs/authentication.md#convert-a-legacy-installation-integration-branch)
+only after you confirm it.
 
 ### Run it in the background
 
@@ -179,8 +182,9 @@ worktree-control config mcp
 ```
 
 In token mode, this prints a bearer-token placeholder. Supply the installation
-token privately in your client's configuration, or set `WORKTREE_CONTROL_TOKEN`
-before running the command to include it in the output. Do not commit that output.
+token privately in your client's configuration. In `0.2.0` you can instead set
+`WORKTREE_CONTROL_TOKEN` before running the command to include it in the output.
+Do not commit that output. The integration branch always prints a placeholder.
 
 On the **authorization integration branch**, MCP is served only at
 `/mcp/operations`; see
@@ -628,8 +632,9 @@ records cannot be written), `changed` (saved after the run was queued),
 ### Upgrading from an earlier version
 
 The first start after the explicit upgrade rewrites the schedule ledger to
-format 3. If the installation is still in `legacy` mode, that waits for the first
-start in another mode. Before the rewrite, the controller copies the old ledger to
+format 3. A `legacy` installation first needs the
+[conversion to token mode](docs/authentication.md#convert-a-legacy-installation-integration-branch).
+Before the rewrite, the controller copies the old ledger to
 `<database>.backup-operations/user-schedules.format-<n>.json` (`<n>` is 1 or 2;
 `worktree-control config path` prints `<database>`). Settings, versions, results,
 files and the owner, now the account with the same ID, are kept. The stored
@@ -645,8 +650,7 @@ administrator, who may export. The operator can resume that owner's schedules at
 once, and their files still belong to that account. Any other owner needs a role
 first, and roles can be granted only in `better-auth` mode. Without it, switch
 the schedule off and create a new one, which the installation owns. A schedule
-that an agent owned cannot be resumed. A controller in `legacy` mode runs no
-schedule.
+that an agent owned cannot be resumed.
 
 There is no downgrade in place. To read the old schedules with the previous
 version, set up a separate installation:
@@ -806,10 +810,6 @@ reaches backups in `better-auth` mode. In `open` mode everything that can reach
 the API or MCP port can read, preview and, where the option above allows,
 restore the installation. Released versions refused this in `open` mode.
 
-A controller in `legacy` mode serves no backup operation to anyone, the CLI
-included. The schedule still runs, and the commands for a stopped controller
-still work.
-
 The dashboard shows **Installation backups** (`g` `b`) to the installation token,
 in `open` mode and to an account with `backups:manage`. See
 [Installation backups](https://github.com/pioootrek/worktree-control/blob/main/docs/dashboard.md#installation-backups).
@@ -957,7 +957,9 @@ wait for `succeeded`. That copy is your way back.
    or `better-auth`, and you choose it now; the restore does not. A resume
    leaves the [explicit upgrade](docs/authentication.md#the-explicit-upgrade-unreleased-integration-build)
    pending, also for a copy that was up to date, so run it before you create any
-   credential. `auth token generate` is for `token` mode. In `better-auth` mode,
+   credential. The resume sets the mode, so give `upgrade inspect` no
+   `convertLegacyTo` decision, also when the copy was in `legacy` mode.
+   `auth token generate` is for `token` mode. In `better-auth` mode,
    [appoint an administrator](docs/authentication.md#appoint-an-installation-administrator)
    and [restore sign-in](docs/authentication.md#enroll-or-recover-a-human-account-integration-branch)
    instead. If systemd refuses to start the service because it was started too
@@ -1017,7 +1019,7 @@ same key resumes. A running controller answers `backup_offline_required`.
 | Reason | Meaning and what to do |
 | --- | --- |
 | `permission_denied` | The caller lacks `backups:manage` |
-| `unknown_mode` | The controller is in `legacy` mode |
+| `unknown_mode` | The stored authentication mode is not supported |
 | `invalid_backup_input` | A wrong or missing argument, such as `--confirm` |
 | `backup_path_not_permitted` | Only the local operator names a path |
 | `backup_policy` | Start the controller with the needed `--backup-ui-actions` |
@@ -1073,7 +1075,7 @@ notifications. Configure an external scheduler and notification delivery
 separately. Exit codes are `0` for healthy or disabled, `1` for warning, `2` for
 critical and `3` for unknown. An enabled probe reports unknown when the
 controller is absent, unreadable, incompatible or timed out, and also while a
-restore drains it or when it runs in `legacy` mode. A controller with both
+restore drains it. A controller with both
 service scheduling and remote transfer off produces no stale-backup alerts.
 Local-only scheduling produces no remote alerts; enabled remote transfer is
 monitored even when copies are created by hand and the schedule is off.

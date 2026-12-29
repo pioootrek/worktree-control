@@ -169,10 +169,8 @@ test("a reload continues the tab's binding with a renewal instead of a new open"
   const { coordination, errors } = await mountSecure(page);
   await expect(card(page)).toBeVisible();
   const { secret, sessionId } = coordination.sessions[0]!;
-  // Only a stored entry can be continued: it is written once the lock is held. The reload restores the stored
-  // token, not the link's, which would be an explicit sign-in that ends the binding.
+  // Only a stored entry can be continued: it is written once the lock is held. The reload restores the stored token.
   await expectKept(page, secret);
-  expect(await page.evaluate(() => location.hash)).toBe("");
   const mark = { reads: coordination.reads.length, calls: coordination.calls.length };
 
   await page.reload();
@@ -211,8 +209,7 @@ test("without Web Locks the binding stays in memory, bound across live reads, an
   expect((await secretPlacement(page, first.secret)).holders).toEqual([]);
   expect(Object.keys((await tabState(page)).session)).toEqual([TOKEN_KEY]);
 
-  // The reload restores the stored token, not the link's; with nothing to adopt it opens its own binding.
-  expect(await page.evaluate(() => location.hash)).toBe("");
+  // The reload restores the stored token; with nothing to adopt it opens its own binding.
   const mark = { reads: coordination.reads.length, calls: coordination.calls.length };
   await page.reload();
   await expect(card(page)).toBeVisible();

@@ -6,9 +6,11 @@ import { isInstallationTokenId, isInstant, isVerifierHash, noAnswer, settled } f
 
 /** Structural policy port on the store owner's admitted connection. No write or connection ownership. */
 export interface InstallationPolicy {
-  readonly mode: "legacy" | "open" | "token" | "better-auth";
+  readonly mode: AuthenticationMode;
   readonly generation: number;
   readonly token: { readonly id: string; readonly prefix: string; readonly verifierHash: string; readonly createdAt: string } | null;
+  /** An installation that waits for its operator's token (`auth token generate`) answers no caller. */
+  readonly requiresTokenGeneration?: true;
 }
 export interface InstallationPolicyReader { getAuthenticationPolicy(): InstallationPolicy }
 export interface InstallationVerifierOptions { mode: AuthenticationMode; reader: InstallationPolicyReader }
@@ -70,8 +72,9 @@ export class InstallationVerifier implements CredentialVerifier {
   #policy(): InstallationPolicy | null {
     const row = settled(this.#reader.getAuthenticationPolicy());
     if (typeof row !== "object" || row === null) return null;
-    const { mode, generation, token: rawToken } = row;
-    if (!["legacy", "open", "token", "better-auth"].includes(mode) || !Number.isSafeInteger(generation) || generation < 0) return null;
+    const { mode, generation, token: rawToken, requiresTokenGeneration } = row;
+    if (requiresTokenGeneration !== undefined) return null;
+    if (!authenticationModes.includes(mode) || !Number.isSafeInteger(generation) || generation < 0) return null;
     if (rawToken === null) return { mode, generation, token: null };
     const token = settled(rawToken);
     if (typeof token !== "object" || token === null) return null;
