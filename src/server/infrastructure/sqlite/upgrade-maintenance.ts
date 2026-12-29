@@ -436,7 +436,8 @@ async function applyUpgrade(paths: AppPaths, expect: string, backup: UpgradeBack
   // `attempted`: from the attempt to publish the pending witness on, a failure is
   // examined before it is reported. `verified`: the connection reopened for
   // writing is the inspected database, so commit evidence may be read from it.
-  let attempted = false, verified = false, committed = false, receipt: string | undefined;
+  // `backupFailed`: the refusal of the backup outlives a failed release.
+  let attempted = false, verified = false, committed = false, backupFailed = false, receipt: string | undefined;
   const source = owner.inspection.version, path = owner.canonicalPath;
   try {
     const status = recognize(path, owner.database, source, version);
@@ -464,6 +465,7 @@ async function applyUpgrade(paths: AppPaths, expect: string, backup: UpgradeBack
     validateUpgradeProposal(owner.database, plan, source);
     let bound: BoundBackup;
     try { bound = await bindMaintenanceBackup(owner, path, source, version, backup); } catch (error) {
+      backupFailed = true;
       throw new UpgradeError("upgrade_backup_failed", "upgrade apply", false, undefined, undefined, { category: maintenanceBackupCategory(error), cause: error });
     }
     // The same transaction on a disposable copy of that backup, with a receipt of its own:
@@ -523,5 +525,8 @@ async function applyUpgrade(paths: AppPaths, expect: string, backup: UpgradeBack
       if (!committed && receipt) { try { committed = upgradeCommitted(owner.database, receipt); } catch { /* As above. */ } }
     }
     throw new UpgradeError("upgrade_outcome_uncertain", "auth fence resume", committed, "fenced", refusalCause(error));
-  } finally { release(lock, owner); }
+  } finally {
+    if (backupFailed) { try { release(lock, owner); } catch { /* The backup's failure is reported; what could not be released stays held. */ } }
+    else release(lock, owner);
+  }
 }

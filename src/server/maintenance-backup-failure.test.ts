@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  afterCleanup, atBackupStage, backupStage, isMaintenanceBackupCategory, MAINTENANCE_BACKUP_CATEGORIES, maintenanceBackupCategory, withCleanup, type MaintenanceBackupStage,
+  afterCleanup, atBackupStage, backupFailureCode, backupStage, isMaintenanceBackupCategory, MAINTENANCE_BACKUP_CATEGORIES, maintenanceBackupCategory, withCleanup, type MaintenanceBackupStage,
 } from "./maintenance-backup-failure";
 
 const coded = (code: string, cause?: unknown) => Object.assign(new Error("fixture /home/operator/secret", cause === undefined ? undefined : { cause }), { code });
@@ -39,6 +39,20 @@ describe("maintenance backup categories", () => {
     expect(backupStage("validation", () => 7)).toBe(7);
   });
 
+  it("keeps the failure when it cannot be examined for its stage", () => {
+    const hostile = Object.defineProperty(new Error("first"), "code", { get() { throw new Error("getter"); } });
+    const examine = (error: unknown) => (error as { code?: unknown }).code === "ENOENT";
+    expect(thrown(() => backupStage("validation", () => { throw hostile; }, examine))).toBe(hostile);
+    expect(maintenanceBackupCategory(hostile)).toBe("unknown");
+    // The code is an own data property or nothing.
+    const getter = vi.fn(() => "ENOENT"), proxy = new Proxy({}, { getOwnPropertyDescriptor() { throw new Error("trap"); } });
+    expect(backupFailureCode(coded("ENOENT"))).toBe("ENOENT");
+    for (const value of [hostile, Object.defineProperty(new Error("x"), "code", { get: getter }), Object.create({ code: "ENOENT" }), proxy, "ENOENT", null, undefined]) {
+      expect(backupFailureCode(value)).toBeUndefined();
+    }
+    expect(getter).not.toHaveBeenCalled();
+  });
+
   it("reads no message, name, class, getter or inherited value, and survives hostile objects", () => {
     const getter = vi.fn(() => "ENOSPC");
     class CapacityError extends Error {}
@@ -63,11 +77,13 @@ describe("maintenance backup categories", () => {
   });
 
   it("keeps the first failure when the cleanup fails too, and lets only the first decide", () => {
-    const error = atBackupStage("validation", new Error("first")), cleanup = coded("ENOSPC");
+    const error = atBackupStage("validation", new Error("first /home/operator/secret")), cleanup = coded("ENOSPC");
     expect(afterCleanup(error, () => undefined)).toBe(error);
     const both = afterCleanup(error, () => { throw cleanup; });
     expect(both).toBeInstanceOf(AggregateError);
-    expect(both).toMatchObject({ cause: error, errors: [error, cleanup], message: "first (Its cleanup failed too.)" });
+    expect(both).toMatchObject({ cause: error, errors: [error, cleanup], message: "The backup failed, and its cleanup failed too." });
+    // Neither text is copied: not into the message, nor through the stack, which repeats it.
+    expect(`${(both as Error).message} ${(both as Error).stack}`).not.toContain("/home/operator/secret");
     expect(maintenanceBackupCategory(both)).toBe("validation");
     // Around a value: the cleanup always runs, and its own failure shows only when nothing failed before.
     const ran = vi.fn();

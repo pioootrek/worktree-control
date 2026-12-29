@@ -553,6 +553,51 @@ describe("explicit offline upgrade: apply refusals change nothing", () => {
     expect(await apply(paths, noted)).toMatchObject({ alreadyApplied: false, planHash: noted });
   });
 
+  it("reports the failed backup when the database cannot be closed after it, keeps both locks, and shows a close failure on its own", async () => {
+    const paths = installation(), noted = inspect(paths).planHash!, before = files(paths), locks = [paths.controllerLockPath, `${canonical(paths)}.owner.lock`];
+    const held = () => locks.map(file => readFileSync(file, "utf8")), closeFault = new Error("fixture close fault");
+    /** Runs `operation` while the owner's SQLite connection refuses to close, returns what it throws, then ends what it left held. */
+    async function unclosable(operation: () => Promise<unknown>, whileHeld: () => Promise<void> = async () => undefined) {
+      const owners: OwnedSqliteDatabase[] = [], close = OwnedSqliteDatabase.prototype.close;
+      vi.spyOn(OwnedSqliteDatabase.prototype, "close").mockImplementation(function (this: OwnedSqliteDatabase) {
+        owners.push(this);
+        vi.spyOn(this.database, "close").mockImplementation(() => { throw closeFault; });
+        close.call(this);
+      });
+      try {
+        const error = await operation().then(() => undefined, (thrown: unknown) => thrown);
+        vi.restoreAllMocks();
+        // One attempt, and the connection it could not close is still open.
+        expect(owners.map(owner => owner.database.open)).toEqual([true]);
+        await whileHeld();
+        return error;
+      } finally {
+        vi.restoreAllMocks();
+        // Closing releases the owner lock. The controller lock's object is out of reach, so its file goes, only in this fixture.
+        for (const owner of owners) owner.close();
+        rmSync(paths.controllerLockPath, { force: true });
+        expect(locks.filter(file => existsSync(file))).toEqual([]);
+      }
+    }
+    const fault = Object.assign(new Error("fixture backup fault"), { code: "SQLITE_FULL" });
+    let acquired: string[] | undefined;
+    const refusal = await unclosable(() => apply(paths, noted, async () => { acquired = held(); throw fault; }), async () => {
+      // The very locks of the run, by their tokens: neither released nor taken again.
+      expect(acquired).toHaveLength(2);
+      expect(held()).toEqual(acquired);
+      expect(await failure(() => apply(paths, noted))).toMatchObject({ code: "upgrade_owner_running" });
+      expect(held()).toEqual(acquired);
+    }) as UpgradeError;
+    expect(refusal).toBeInstanceOf(UpgradeError);
+    expect(refusal).toMatchObject({ code: "upgrade_backup_failed", nextStep: "upgrade apply", committed: false, backupCategory: "capacity" });
+    expect(refusal.cause).toBe(fault);
+    expect(files(paths)).toEqual(before);
+    // Nothing stays held: the same plan applies. With no failure before it, the close's own is thrown as it is.
+    expect(await apply(paths, noted)).toMatchObject({ alreadyApplied: false, planHash: noted });
+    expect(await unclosable(() => apply(paths, noted))).toBe(closeFault);
+    expect(await apply(paths, noted)).toMatchObject({ alreadyApplied: true, planHash: noted });
+  });
+
   /** A valid backup tree of an installation, written through ordinary ownership before the upgrade runs. */
   async function priorBackup(paths: AppPaths) {
     const owner = new OwnedSqliteDatabase(paths.databasePath), destination = join(paths.dataDirectory, "..", `prior-${randomUUID()}`);

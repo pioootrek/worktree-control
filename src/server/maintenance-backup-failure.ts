@@ -65,11 +65,20 @@ export function atBackupStage<T>(stage: MaintenanceBackupStage, error: T): T {
 }
 /** Runs one stage. Its failure is rethrown as it is, recorded unless `applies` says that it does not tell of the stage. */
 export function backupStage<T>(stage: MaintenanceBackupStage, run: () => T, applies: (error: unknown) => boolean = () => true): T {
-  try { return run(); } catch (error) { throw applies(error) ? atBackupStage(stage, error) : error; }
+  try { return run(); } catch (error) {
+    let recorded = false;
+    try { recorded = applies(error); } catch { /* A failure that cannot be examined proves no stage, and stays the one thrown. */ }
+    throw recorded ? atBackupStage(stage, error) : error;
+  }
+}
+
+/** The failure's own `code`, read as {@link maintenanceBackupCategory} reads it: undefined for a getter or an inherited value. Never throws. */
+export function backupFailureCode(error: unknown): unknown {
+  return typeof error === "object" && error !== null ? own(error, "code") : undefined;
 }
 
 /** An own data property; never a getter, an inherited value or a proxy's exception. */
-function own(value: object, key: "cause" | "code" | "message"): unknown {
+function own(value: object, key: "cause" | "code"): unknown {
   try { return Object.getOwnPropertyDescriptor(value, key)?.value; } catch { return undefined; }
 }
 
@@ -77,11 +86,11 @@ function own(value: object, key: "cause" | "code" | "message"): unknown {
  * What to throw after a failure and its cleanup: the failure itself, or, when
  * the cleanup fails too, both in one error whose `cause` is the first. The
  * cleanup's failure never replaces the first one nor decides its category.
+ * That error's message is fixed text; those of the two stay on them.
  */
 export function afterCleanup(error: unknown, cleanup: () => void): unknown {
   try { cleanup(); return error; } catch (cleanupError) {
-    const message = typeof error === "object" && error !== null ? own(error, "message") : undefined;
-    return new AggregateError([error, cleanupError], `${typeof message === "string" && message ? message : "The backup failed."} (Its cleanup failed too.)`, { cause: error });
+    return new AggregateError([error, cleanupError], "The backup failed, and its cleanup failed too.", { cause: error });
   }
 }
 /** Runs `run`, then `cleanup` in every case, and keeps the first failure as {@link afterCleanup} does. */

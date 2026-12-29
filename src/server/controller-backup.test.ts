@@ -295,7 +295,8 @@ describe("controller backup", () => {
       const thrown = await failed(destination, { backup: async () => { throw first; } });
       vi.restoreAllMocks();
       expect(thrown).toBeInstanceOf(AggregateError);
-      expect(thrown).toMatchObject({ cause: first, errors: [first, cleanup], message: expect.stringContaining(first.message) });
+      expect(thrown).toMatchObject({ cause: first, errors: [first, cleanup] });
+      expect((thrown as Error).message).not.toContain("fixture fault");
       expect(maintenanceBackupCategory(thrown)).toBe("capacity");
       // What stays is a hidden partial directory; the next backup is unaffected by it.
       expect(readdirSync(backups)).toEqual([expect.stringMatching(/^\.backup\.partial-/)]);
@@ -320,6 +321,13 @@ describe("controller backup", () => {
       vi.restoreAllMocks();
       expect(thrown).toBe(denied);
       expect(maintenanceBackupCategory(thrown)).toBe("io");
+      // A failure whose code cannot be read stays the one thrown.
+      const unreadable = Object.defineProperty(new Error("fixture fault"), "code", { get() { throw new Error("fixture getter"); } });
+      vi.spyOn(fs, "writeSync").mockImplementation(() => { throw unreadable; });
+      const first = await failed(destination);
+      vi.restoreAllMocks();
+      expect(first).toBe(unreadable);
+      expect(maintenanceBackupCategory(first)).toBe("unknown");
       expect(readdirSync(backups)).toEqual([]);
       expect(await backup(destination)).toMatchObject({ attachments: [{ sha256, size: data.length }] });
     }, 30_000);

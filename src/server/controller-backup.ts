@@ -1,5 +1,5 @@
 import { attachmentObjectPath, InvalidAttachmentObject, publishAttachmentObject } from "./attachment-objects";
-import { afterCleanup, backupStage, withCleanup } from "./maintenance-backup-failure";
+import { afterCleanup, backupFailureCode, backupStage, withCleanup } from "./maintenance-backup-failure";
 import { durableJson, privateDirectory, syncDirectory } from "./private-storage";
 import { randomUUID } from "node:crypto";
 import { chmodSync, closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, renameSync, rmSync } from "node:fs";
@@ -13,7 +13,7 @@ export type { ControllerBackupManifest } from "./infrastructure/sqlite";
 interface BackupSource { backup(destination: string, options?: { progress: () => number }): Promise<void>; schemaVersion?(): number }
 
 /** A stored object that is refused or missing; any other failure of its copy is left to its own code. */
-const objectRefused = (error: unknown) => error instanceof InvalidAttachmentObject || (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
+const objectRefused = (error: unknown) => error instanceof InvalidAttachmentObject || backupFailureCode(error) === "ENOENT";
 
 /**
  * Writes one private backup tree and publishes it by renaming its staging
