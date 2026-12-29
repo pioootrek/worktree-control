@@ -8,6 +8,8 @@ const KNOWN_CODES: ReadonlySet<string> = new Set([
   // The security fence (`SecurityFenceCode`).
   "security_fence_backup_failed", "security_fence_establishment_required", "security_fence_operator_collision", "security_fence_owner_running",
   "security_fence_pending", "security_fence_preflight_changed", "security_fence_recovery_required", "security_fence_rehearsal_failed",
+  // Provider cleanup that was not confirmed (`ProviderAdminError`, `AuthenticationProviderError`).
+  "disposal_unconfirmed",
   // The operating system, as Node names its errors.
   "EACCES", "EADDRINUSE", "EADDRNOTAVAIL", "EAGAIN", "EBADF", "EBUSY", "ECONNREFUSED", "ECONNRESET", "EDQUOT", "EEXIST", "EFBIG", "EINTR", "EINVAL", "EIO",
   "EISDIR", "ELOOP", "EMFILE", "ENAMETOOLONG", "ENFILE", "ENODEV", "ENOENT", "ENOMEM", "ENOSPC", "ENOTCONN", "ENOTDIR", "ENOTEMPTY", "ENOTSUP", "ENXIO",

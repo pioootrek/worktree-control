@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { SecurityFenceError } from "../infrastructure/sqlite/security-fence";
+import { ProviderAdminError } from "../modules/authentication";
 import { createControllerShutdown, shutdownFailureReport } from "./controller-shutdown";
 
 const PREFIX = "Controller shutdown did not complete cleanly.";
@@ -34,6 +35,13 @@ describe("the report of a failed shutdown", () => {
     // A later call answers the same failure and repeats no step.
     expect(await failure(shutdown)).toBe(error);
     expect(steps).not.toContain("lock"); expect(steps).toHaveLength(8);
+  });
+
+  it("names an unconfirmed provider disposal, and releases neither the service nor the lock", async () => {
+    // What `dispose` of the provider lifetime throws.
+    const { steps, shutdown } = owners({ provider: new ProviderAdminError("disposal_unconfirmed", undefined, false) });
+    expect(shutdownFailureReport(await failure(shutdown))).toBe(`${PREFIX} Known cause codes: disposal_unconfirmed. ${RETAINED}`);
+    expect(steps).toEqual(["schedules", "backups", "remote", "mcp", "controller", "admin", "provider"]);
   });
 
   it("names the failures of several listeners and leaves the database open", async () => {
