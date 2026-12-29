@@ -6,7 +6,7 @@ import { dashboardFixture, emitChange, endStreams, FIXTURE_INSTALLATION_TOKEN, m
 import { publicError } from "./account-operations-fixture";
 import { openPreferences, openView, selectLanguage, shellNotice } from "./shell-actions";
 import { en, lifecycleCalls, settle, refusal, extraSnapshot } from "./dashboard-support";
-import { accessibilityFaults } from "./view-checks";
+import { accessibilityFaults, keptByBrowser } from "./view-checks";
 
 test("rapid changes keep one registry read in flight and one coalesced follow-up", async ({ page }) => {
   await mountDashboard(page);
@@ -167,6 +167,9 @@ async function expectUnused(page: Page, secret: string, sent: string[]) {
 }
 const signInHeading = (page: Page, locale: Locale = "en") => page.getByRole("heading", { name: translate(locale, "access.title"), exact: true });
 const linkNotice = (page: Page) => page.locator("[data-retired-link]");
+/** The query and the fragment on screen, as written. */
+const addressEnd = (page: Page) => page.evaluate(() => window.location.search + window.location.hash);
+const entryNote = (page: Page) => page.evaluate(() => (window.history.state as { note?: string } | null)?.note);
 
 for (const [label, secret, locale] of [
   ["a pairing token", "ui-fixture-token", "pl"],
@@ -233,6 +236,66 @@ test("a sign-in link opened in the page already loaded is cleared too, before an
   await page.goBack();
   await expect(card).toBeVisible();
   await expectUnused(page, SECOND_INSTALLATION_TOKEN, sent);
+  expect(errors).toEqual([]);
+});
+
+test("a sign-in link among other parts of the first address loses its secrets alone", async ({ page }) => {
+  await page.addInitScript(() => window.history.replaceState({ note: "kept" }, ""));
+  const sent = apiTraffic(page);
+  const { operations, errors } = await mountDashboard(page, undefined, {
+    openWithToken: false, address: `?keep=a%20b#section=a%20b&token=${FIXTURE_INSTALLATION_TOKEN}&token=&%74oken=${FIXTURE_INSTALLATION_TOKEN}&token`,
+  });
+  await expect(signInHeading(page)).toBeVisible();
+  await expect(linkNotice(page)).toBeVisible();
+  await settle();
+  expect(await addressEnd(page)).toBe("?keep=a%20b#section=a%20b&token");
+  expect(await entryNote(page)).toBe("kept");
+  await expect(page.getByLabel(en("access.token"), { exact: true })).toHaveValue("");
+  expect(operations.map(call => [call.operation, call.authorization, call.productToken])).toEqual([["session.describe", null, null]]);
+  await expectUnused(page, FIXTURE_INSTALLATION_TOKEN, sent);
+  expect(await keptByBrowser(page)).not.toContain(FIXTURE_INSTALLATION_TOKEN);
+  expect(errors).toEqual([]);
+});
+
+test("a sign-in link among other parts loses its secrets alone in a loaded page and in its history", async ({ page }) => {
+  const sent = apiTraffic(page);
+  const { operations, errors } = await mountDashboard(page, undefined, { openWithToken: false, address: "?keep=a%20b#token" });
+  await expect(signInHeading(page)).toBeVisible();
+  await expect.poll(() => addressEnd(page)).toBe("?keep=a%20b#token");
+  await expect(linkNotice(page)).toHaveCount(0);
+  // An entry with a state of its own, met again through the history. Its state carries the router's mark, so the router leaves it as written.
+  await page.evaluate(value => {
+    window.history.pushState({ ...window.history.state, note: "kept" }, "", `#token=${value}&section=3`);
+    window.history.pushState({ ...window.history.state, note: "after" }, "", "#after");
+  }, FIXTURE_INSTALLATION_TOKEN);
+  await page.goBack();
+  await expect.poll(() => addressEnd(page)).toBe("?keep=a%20b#section=3");
+  expect(await entryNote(page)).toBe("kept");
+  await expect(linkNotice(page)).toBeVisible();
+  await page.goForward();
+  await expect.poll(() => addressEnd(page)).toBe("?keep=a%20b#after");
+  await page.goBack();
+  await expect.poll(() => addressEnd(page)).toBe("?keep=a%20b#section=3");
+  // The same document: only the fragment changes, as when a link is pasted into this tab's address.
+  for (const [fragment, kept] of [
+    [`section=a%20b&token=${FIXTURE_INSTALLATION_TOKEN}`, "#section=a%20b"],
+    [`token=${FIXTURE_INSTALLATION_TOKEN}&section=2`, "#section=2"],
+    [`token&token=${FIXTURE_INSTALLATION_TOKEN}&&%74oken=${FIXTURE_INSTALLATION_TOKEN}&a=%2F&token=`, "#token&&a=%2F"],
+  ] as const) {
+    await page.evaluate(value => { window.location.hash = value; }, fragment);
+    await expect.poll(() => addressEnd(page)).toBe(`?keep=a%20b${kept}`);
+    // The router has taken the entry over; coming back to one it does not know would load the page again.
+    await expect.poll(() => page.evaluate(() => Boolean(window.history.state?.__NA))).toBe(true);
+  }
+  await page.goBack();
+  await expect.poll(() => addressEnd(page)).toBe("?keep=a%20b#section=2");
+  // What the router writes later brings no secret back.
+  await settle();
+  expect(await addressEnd(page)).toBe("?keep=a%20b#section=2");
+  await expect(signInHeading(page)).toBeVisible();
+  expect(operations.every(call => call.authorization === null && call.productToken === null)).toBe(true);
+  await expectUnused(page, FIXTURE_INSTALLATION_TOKEN, sent);
+  expect(await keptByBrowser(page)).not.toContain(FIXTURE_INSTALLATION_TOKEN);
   expect(errors).toEqual([]);
 });
 

@@ -11,7 +11,7 @@ import {
   administrator, en, expectOnlyTabBinding, expectSignInNotice, LIST_READ, openSecurity, signInNotice, signOut, STATUS_READ, unauthenticatedRead, workspace, WORKTREES_READ,
 } from "./account-support";
 import { refreshList, settle } from "./account-projects-support";
-import { accessibilityFaults } from "./view-checks";
+import { accessibilityFaults, keptByBrowser } from "./view-checks";
 
 /** An input held across the change that removes or empties it. */
 type HeldNode = Awaited<ReturnType<Locator["elementHandle"]>>;
@@ -362,10 +362,80 @@ test("an old sign-in link opens no account session, and its notice ends with the
   expect(fixture.errors).toEqual([]);
 });
 
+/** The query and the fragment on screen, as written. */
+const addressEnd = (page: Page) => page.evaluate(() => window.location.search + window.location.hash);
+const entryNote = (page: Page) => page.evaluate(() => (window.history.state as { note?: string } | null)?.note);
+/** What the page's API requests carried: address, headers and body. The document's own request never carries a fragment. */
+function apiTraffic(page: Page): string[] {
+  const sent: string[] = [];
+  page.on("request", request => { if (new URL(request.url()).pathname.startsWith("/api/")) sent.push(JSON.stringify([request.url(), request.headers(), request.postData()])); });
+  return sent;
+}
+
+test("an old sign-in link among other parts of the first address loses its secrets alone", async ({ page }) => {
+  const secret = "ui-fixture-token";
+  await page.addInitScript(() => window.history.replaceState({ note: "kept" }, ""));
+  const sent = apiTraffic(page);
+  const fixture = await mountAccount(page, { search: `?keep=a%20b#section=a%20b&token=${secret}&token=&%74oken=${secret}&token` });
+  await expect(page.getByRole("heading", { name: en("account.title"), exact: true })).toBeVisible();
+  await expectSignInNotice(page, en("account.retiredLink"), "neutral");
+  await settle();
+  expect(await addressEnd(page)).toBe("?keep=a%20b#section=a%20b&token");
+  expect(await entryNote(page)).toBe("kept");
+  await expect(page.getByRole("heading", { name: en("account.title"), exact: true })).toBeVisible();
+  expect(await keptByBrowser(page)).not.toContain(secret);
+  expect(await page.content()).not.toContain(secret);
+  expect(sent.filter(request => request.includes(secret))).toEqual([]);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("an old sign-in link among other parts loses its secrets alone in a loaded page and in its history", async ({ page }) => {
+  const secret = "ui-fixture-token";
+  const sent = apiTraffic(page);
+  const fixture = await mountAccount(page, { search: "?keep=a%20b#token" });
+  await expect(page.getByRole("heading", { name: en("account.title"), exact: true })).toBeVisible();
+  await expect.poll(() => addressEnd(page)).toBe("?keep=a%20b#token");
+  await expect(signInNotice(page)).toHaveCount(0);
+  // An entry with a state of its own, met again through the history. Its state carries the router's mark, so the router leaves it as written.
+  await page.evaluate(value => {
+    window.history.pushState({ ...window.history.state, note: "kept" }, "", `#token=${value}&section=3`);
+    window.history.pushState({ ...window.history.state, note: "after" }, "", "#after");
+  }, secret);
+  await page.goBack();
+  await expect.poll(() => addressEnd(page)).toBe("?keep=a%20b#section=3");
+  expect(await entryNote(page)).toBe("kept");
+  await expectSignInNotice(page, en("account.retiredLink"), "neutral");
+  await page.goForward();
+  await expect.poll(() => addressEnd(page)).toBe("?keep=a%20b#after");
+  await page.goBack();
+  await expect.poll(() => addressEnd(page)).toBe("?keep=a%20b#section=3");
+  // The same document: only the fragment changes, as when a link is pasted into this tab's address.
+  for (const [fragment, kept] of [
+    [`section=a%20b&token=${secret}`, "#section=a%20b"],
+    [`token=${secret}&section=2`, "#section=2"],
+    [`token&token=${secret}&&%74oken=${secret}&a=%2F&token=`, "#token&&a=%2F"],
+  ] as const) {
+    await page.evaluate(value => { window.location.hash = value; }, fragment);
+    await expect.poll(() => addressEnd(page)).toBe(`?keep=a%20b${kept}`);
+    // The router has taken the entry over; coming back to one it does not know would load the page again.
+    await expect.poll(() => page.evaluate(() => Boolean(window.history.state?.__NA))).toBe(true);
+  }
+  await page.goBack();
+  await expect.poll(() => addressEnd(page)).toBe("?keep=a%20b#section=2");
+  // What the router writes later brings no secret back.
+  await settle();
+  expect(await addressEnd(page)).toBe("?keep=a%20b#section=2");
+  await expect(page.getByRole("heading", { name: en("account.title"), exact: true })).toBeVisible();
+  expect(await keptByBrowser(page)).not.toContain(secret);
+  expect(await page.content()).not.toContain(secret);
+  expect(sent.filter(request => request.includes(secret))).toEqual([]);
+  expect(fixture.errors).toEqual([]);
+});
+
 test("an old sign-in link leaves a signed-in account where it is", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?project=web&keep=value#token=ui-fixture-token" });
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?project=web&keep=value#section=2&token=ui-fixture-token" });
   await expect(workspace(page)).toBeVisible();
-  expect(new URL(page.url()).hash).toBe("");
+  expect(new URL(page.url()).hash).toBe("#section=2");
   expect(new URL(page.url()).searchParams.get("project")).toBe("web");
   expect(new URL(page.url()).searchParams.get("keep")).toBe("value");
   expect(fixture.errors).toEqual([]);
