@@ -494,10 +494,14 @@ describe("the owner's failures inside one outer transaction", () => {
       f.fence.observe((state, latch) => { told.push([state, latch]); });
       const run = (source: string) => f.fence.execute(() => f.raw.prepare(source).run(), false, { kind: "statement", source });
       run("BEGIN IMMEDIATE"); run(principal("tx-a"));
-      faultRun("ROLLBACK", () => { throw failure; });
+      // Not a spy: Vitest runs `instanceof` on what a spy threw, which fires the trap of the proxy and replaces the failure.
+      const prototype = Object.getPrototypeOf(f.raw.prepare("SELECT 1")) as { run: (...parameters: unknown[]) => unknown }, original = prototype.run;
+      prototype.run = function (this: Database.Statement, ...parameters: unknown[]) {
+        if (this.source === "ROLLBACK") throw failure;
+        return original.apply(this, parameters);
+      };
       let thrown: unknown;
-      try { run("ROLLBACK"); } catch (caught) { thrown = caught; }
-      vi.restoreAllMocks();
+      try { run("ROLLBACK"); } catch (caught) { thrown = caught; } finally { prototype.run = original; }
       // The caller still gets the failure itself.
       expect(thrown === failure, name).toBe(true);
       expect(() => f.fence.assert(), name).toThrowError(pending);
