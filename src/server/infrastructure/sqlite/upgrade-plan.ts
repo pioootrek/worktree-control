@@ -3,12 +3,11 @@ import { REMOTE_REGISTRATION_VERSION, remoteRegistrationChecksum, remoteRegistra
 import { TEST_RUN_ORIGIN_VERSION, testRunOriginMigration, testRunOriginChecksum } from "./test-run-origin-migration";
 import { CLAIM_CUTOVER_VERSION, claimCutoverChecksum, claimCutoverMigration } from "./claim-cutover-migration";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, opendirSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, unlinkSync } from "node:fs";
 import type Database from "better-sqlite3";
 import { z } from "zod";
-import { parseStrictProviderJson } from "../../modules/authentication";
-import { durableJson, privateDirectory, readPrivateBoundedFile, syncDirectory, validateSensitivePath } from "../../private-storage";
+import { syncDirectory } from "../../private-storage";
+import { assertPrivatePlanEntry, maintenancePlanPath, readMaintenancePlan, replaceMaintenancePlan } from "./maintenance-plan-file";
 import { schemaTarget, SECURITY_FENCE_SCHEMA_VERSION } from "./migration-registry";
 import { UPGRADE_MARKER_VERSION, upgradeMarkerChecksum, upgradeMarkerMigration } from "./upgrade-marker-migration";
 import { PROJECT_MAPPING_VERSION, projectMappingChecksum, projectMappingMigration } from "./mapping-structure-migration";
@@ -163,7 +162,6 @@ function planSchema(domains: ReadonlyArray<UpgradeActDomain>): z.ZodType<Upgrade
   planSchemas.set(domains, schema);
   return schema;
 }
-const envelopeSchema = z.object({ payload: z.unknown(), sha256: hex }).strict();
 
 /** SHA-256 (lowercase hex) of the UTF-8 bytes of the plan's canonical JSON. */
 export function upgradePlanHash(plan: UpgradePlan): string {
@@ -276,47 +274,24 @@ export function describeUpgradeActs(plan: UpgradePlan, domains: ReadonlyArray<Up
  * `.security` directory, whose publication refuses unknown entries.
  */
 export const upgradePlanRoot = (database: string) => `${database}.upgrade`;
-export const upgradePlanPath = (database: string) => join(upgradePlanRoot(database), "plan.json");
-const TEMPORARY = /^\.journal-[0-9a-f-]{36}$/;
+export const upgradePlanPath = (database: string) => maintenancePlanPath(upgradePlanRoot(database));
 
 function unsafePlanStorage(): never { throw new UpgradeError("upgrade_plan_storage", "upgrade inspect"); }
-/** A regular private file of this user, without aliases; never followed or repaired. */
-function assertPrivateEntry(path: string): void {
-  const stat = lstatSync(path);
-  if (!stat.isFile() || stat.nlink !== 1 || (process.getuid && stat.uid !== process.getuid()) || (stat.mode & 0o077)) unsafePlanStorage();
-}
+const PLAN_READ_REFUSALS = {
+  missing(): never { throw new UpgradeError("upgrade_plan_missing", "upgrade inspect"); },
+  invalid(): never { throw new UpgradeError("upgrade_plan_invalid", "upgrade inspect"); },
+};
 
 /**
- * Replaces the plan durably. Leftover temporaries of an interrupted write are
- * reaped (a bounded batch per call, as the witness publication does: the sole
- * database owner writes synchronously, so none can belong to a concurrent
- * write). Any other entry, a link or an entry that is not private refuses.
- * Returns the plan hash.
+ * Replaces the plan durably (see {@link replaceMaintenancePlan}). An unexpected
+ * entry, a link or an entry that is not private refuses. Returns the plan hash.
  */
 export function writeUpgradePlan(database: string, plan: UpgradePlan): string {
   const checked = parseUpgradePlan(plan);
   const hash = upgradePlanHash(checked);
   const envelope = { payload: JSON.parse(canonicalJson(checked)) as unknown, sha256: hash };
   if (Buffer.byteLength(JSON.stringify(envelope)) > UPGRADE_PLAN_LIMITS.bytes) throw new UpgradeError("upgrade_plan_invalid", "upgrade inspect");
-  const root = upgradePlanRoot(database), path = upgradePlanPath(database);
-  try {
-    validateSensitivePath(path, [], true);
-    privateDirectory(root);
-    validateSensitivePath(path, [], true);
-  } catch (error) { if (error instanceof UpgradeError) throw error; unsafePlanStorage(); }
-  const directory = opendirSync(root);
-  let removed = false;
-  try {
-    for (let count = 0; ; count++) {
-      const entry = directory.readSync();
-      if (!entry) break;
-      if (count >= UPGRADE_PLAN_LIMITS.temporaries || (entry.name !== "plan.json" && !TEMPORARY.test(entry.name))) unsafePlanStorage();
-      const target = join(root, entry.name);
-      assertPrivateEntry(target);
-      if (entry.name !== "plan.json") { unlinkSync(target); removed = true; }
-    }
-  } finally { try { directory.closeSync(); } finally { if (removed) syncDirectory(root); } }
-  durableJson(path, envelope);
+  replaceMaintenancePlan(upgradePlanRoot(database), envelope, unsafePlanStorage);
   return hash;
 }
 
@@ -325,25 +300,12 @@ export function writeUpgradePlan(database: string, plan: UpgradePlan): string {
  * through a link, with the envelope hash verified against the canonical payload.
  */
 export function readUpgradePlan(database: string, domains: ReadonlyArray<UpgradeActDomain> = UPGRADE_ACT_DOMAINS): { plan: UpgradePlan; hash: string } {
-  const path = upgradePlanPath(database);
-  let present: boolean;
-  try { lstatSync(path); present = true; } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new UpgradeError("upgrade_plan_invalid", "upgrade inspect");
-    present = false;
-  }
-  if (!present) throw new UpgradeError("upgrade_plan_missing", "upgrade inspect");
-  let value: unknown;
-  try {
-    const bytes = readPrivateBoundedFile(path, UPGRADE_PLAN_LIMITS.bytes);
-    value = parseStrictProviderJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes), { maxDepth: UPGRADE_PLAN_LIMITS.depth, maxFields: UPGRADE_PLAN_LIMITS.bytes });
-  } catch { throw new UpgradeError("upgrade_plan_invalid", "upgrade inspect"); }
-  const envelope = envelopeSchema.safeParse(value);
-  if (!envelope.success) throw new UpgradeError("upgrade_plan_invalid", "upgrade inspect");
-  const plan = parseUpgradePlan(envelope.data.payload, domains);
+  const envelope = readMaintenancePlan(upgradePlanRoot(database), PLAN_READ_REFUSALS);
+  const plan = parseUpgradePlan(envelope.payload, domains);
   const hash = upgradePlanHash(plan);
   // The stored payload must be exactly the canonical plan: no field the schema
   // would strip, and the recorded hash its own.
-  if (hash !== envelope.data.sha256 || canonicalJson(envelope.data.payload) !== canonicalJson(plan)) throw new UpgradeError("upgrade_plan_invalid", "upgrade inspect");
+  if (hash !== envelope.sha256 || canonicalJson(envelope.payload) !== canonicalJson(plan)) throw new UpgradeError("upgrade_plan_invalid", "upgrade inspect");
   return { plan, hash };
 }
 
@@ -352,7 +314,7 @@ export function removeUpgradePlan(database: string): boolean {
   const path = upgradePlanPath(database);
   try {
     if (!existsSync(path)) return true;
-    assertPrivateEntry(path);
+    assertPrivatePlanEntry(path, unsafePlanStorage);
     unlinkSync(path);
     syncDirectory(upgradePlanRoot(database));
     return true;
