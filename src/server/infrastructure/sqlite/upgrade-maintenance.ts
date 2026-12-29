@@ -18,9 +18,10 @@ import {
   UPGRADE_PLAN_FORMAT, UPGRADE_PLAN_KIND, UPGRADE_PLAN_LIMITS, UpgradeError, upgradePlanPath, upgradeTarget, validateUpgradeProposal, writeUpgradePlan,
   type UpgradeAct, type UpgradeNextStep, type UpgradePlan, type UpgradeState,
 } from "./upgrade-plan";
-import { boundedFindings, OWNER_CONTINUITY_NEXT_STEP, UpgradeOwnerContinuityOpeningError, type UpgradeFinding, type UpgradeFindings } from "./upgrade-contract";
+import { boundedFindings, OWNER_CONTINUITY_NEXT_STEP, PROJECT_IDS_NEXT_STEP, UpgradeOwnerContinuityOpeningError, type UpgradeFinding, type UpgradeFindings } from "./upgrade-contract";
 import { readUpgradeMarker, UPGRADE_NEXT_STEP, upgradeState, type UpgradeMarkerState } from "./upgrade-state";
-import { inspectProjectIds, type ProjectIdReport } from "./upgrade-project-ids";
+import { inspectProjectIds, refuseNonConformingProjectIds, scanProjectIds, type ProjectIdReport } from "./upgrade-project-ids";
+import { PROJECT_CREATION_PROJECT_LIMIT } from "./project-creation-queries";
 import { SECURITY_FENCE_SCHEMA_VERSION } from "./migration-registry";
 import { invalidateOperationIdempotency, OPERATION_IDEMPOTENCY_VERSION } from "./operation-idempotency-migration";
 import { OPERATOR_PRINCIPAL_VERSION, operatorCollision } from "./operator-principal-migration";
@@ -31,14 +32,15 @@ import { refuseCompletedLegacyPolicy } from "./authentication-policy-record";
 
 /**
  * The explicit offline upgrade: `upgrade inspect` writes the plan the operator
- * reads, `upgrade apply --expect <plan hash>` executes exactly that plan. Only
+ * reads, `upgrade apply --expect <plan hash>` executes exactly that plan, and
+ * `project-ids inspect` lists the project IDs that stop both. Only
  * the composition in `src/server/bootstrap/upgrade-maintenance.ts` calls it,
  * for those CLI commands. The protocol, its states and its failure table are
  * in `docs/architecture.md`. Every entry point refuses as unsupported before
  * any lock or file unless the schema target is at least 50 and at most the
  * supported version.
  *
- * Both commands take ownership inspection-only: an unfinished restore is
+ * All three commands take ownership inspection-only: an unfinished restore is
  * refused, never recovered, and no file mode is normalised. `apply` switches to
  * writing only after its pending witness, through
  * `OwnedSqliteDatabase.enableVerifiedWrites`.
@@ -58,7 +60,7 @@ export interface UpgradeStatus {
 }
 export interface UpgradeInspection extends UpgradeStatus {
   /**
-   * Present only in `upgrade_needed`: the plan written, its hash, the
+   * Present only in `upgrade_needed` when every Knowledge project ID conforms: the plan written, its hash, the
    * decisions as normalised and stored in it, the operator's lines for its
    * acts and review, and the review itself (by domain).
    */
@@ -69,10 +71,32 @@ export interface UpgradeInspection extends UpgradeStatus {
   review?: Record<string, unknown>;
   /**
    * Present in `upgrade_needed` and `current` only: the Knowledge project IDs
-   * outside the contract grammar, beside the plan and outside its hash (see
-   * `upgrade-project-ids.ts`). `apply` does not read it.
+   * outside the contract grammar, outside the plan and its hash (see
+   * `upgrade-project-ids.ts`). In `upgrade_needed` any such ID stops the
+   * proposal: there is no plan, and `nextStep` is `project-ids inspect`.
    */
   projectIds?: ProjectIdReport;
+}
+/** Which page of `project-ids inspect`: the first without both fields, otherwise `nextOffset` and `preflight` of an earlier page. */
+export interface ProjectIdInspectionRequest { offset?: number; expect?: string }
+/** One page of the Knowledge project IDs outside the contract grammar. */
+export interface ProjectIdInspection {
+  /** Only a trusted database is read. */
+  state: "current" | "upgrade_needed";
+  schemaVersion: number;
+  target: number;
+  /** As {@link UpgradeStatus.preflight}; pages with the same value describe the same bytes. */
+  preflight: string;
+  /** Every Knowledge project, active and archived, whatever its ID. */
+  totalProjects: number;
+  /** Whether there are more projects than the project listing returns; information only, nothing is refused for it here. */
+  listingLimitExceeded: boolean;
+  /** How many IDs outside the grammar come before this page. */
+  offset: number;
+  /** The `offset` of the next page; null on the last one. */
+  nextOffset: number | null;
+  /** This page's entries under the complete count; see {@link ProjectIdReport} and, for when an ID is safe to copy, its entries. */
+  projectIds: ProjectIdReport;
 }
 /** The upgrade's names for the shared maintenance backup (see `backup-binding.ts`). */
 export type UpgradeBackupSource = MaintenanceBackupSource;
@@ -99,6 +123,8 @@ export interface UpgradeApplyResult {
 }
 
 const applyCommandSchema = z.object({ expect: z.string().regex(/^[0-9a-f]{64}$/) }).strict();
+const projectIdRequestSchema = z.object({ offset: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(), expect: applyCommandSchema.shape.expect.optional() }).strict()
+  .refine(request => (request.offset === undefined) === (request.expect === undefined));
 
 /**
  * The four states, from the fence's own verdict, the marker and the schema
@@ -226,7 +252,9 @@ function reusableActs(path: string, header: Omit<UpgradePlan, "acts" | "review">
  * one) and returns it with its hash, its normalised decisions, the operator's
  * lines and the review. In every other state it writes nothing and reports the
  * operator's next step. In `upgrade_needed` and `current` it also reports the
- * Knowledge project IDs outside the contract grammar, beside the plan. SQLite's read-only open may still create an empty WAL
+ * Knowledge project IDs outside the contract grammar; in `upgrade_needed` one
+ * such ID means no proposal and no plan, and an earlier plan file stays as it
+ * was (`upgrade apply` refuses on its own before reading it). SQLite's read-only open may still create an empty WAL
  * and its shared-memory file beside a database that has none.
  *
  * `decisions` are the operator's (see `mapping-upgrade-acts.ts` and, for the
@@ -257,6 +285,9 @@ export function inspectSqliteUpgrade(paths: AppPaths, target?: number, decisions
     if (version >= OPERATOR_PRINCIPAL_VERSION) refuseOperatorCollision(owner.database, status.state);
     // Step 57: an account ID the account operations cannot use (an owner's included, which becomes a human account) stops the plan the same way.
     if (version >= OWNER_CONTINUITY_VERSION) refuseUnsupportedAccountIds(owner.database, status.state);
+    // After the refusals above and before anything is proposed, reused or written.
+    const projectIds = inspectProjectIds(owner.database);
+    if (projectIds.count > 0) return { ...status, nextStep: PROJECT_IDS_NEXT_STEP, projectIds };
     const header = {
       kind: UPGRADE_PLAN_KIND, format: UPGRADE_PLAN_FORMAT, binding: securityFenceBinding(path), installation: checkpoint(owner.database).installation,
       base: status.preflight, source, target: version, steps: structuralSteps(source, version), decisions: normalised,
@@ -267,26 +298,63 @@ export function inspectSqliteUpgrade(paths: AppPaths, target?: number, decisions
     if (Buffer.byteLength(canonicalJson(plan), "utf8") + 256 > UPGRADE_PLAN_LIMITS.bytes) {
       throw new UpgradeError("upgrade_plan_bounds", "upgrade inspect", false, undefined, { findings: [{ table: "plan", id: "bytes", problem: `the plan exceeds ${UPGRADE_PLAN_LIMITS.bytes} bytes` }], count: 1, truncated: false });
     }
-    // Read before the plan is written, so a failure leaves no plan. It is not part of the plan, so it cannot move the hash.
-    const projectIds = inspectProjectIds(owner.database);
     const planHash = writeUpgradePlan(path, plan);
-    return { ...status, plan, planHash, decisions: normalised, acts: [...describeUpgradeActs(plan), ...(projectIds.notice === undefined ? [] : [projectIds.notice])], review: proposal.review, projectIds };
+    return { ...status, plan, planHash, decisions: normalised, acts: describeUpgradeActs(plan), review: proposal.review, projectIds };
   } finally { release(lock, owner); }
 }
 
 /**
- * The schema transaction's acts: the whole plan validated again at the target
- * (after the structural steps, before the first act), the plan's data acts,
- * then the marker, then this run's commit evidence.
+ * Offline and read-only: one page of the Knowledge project IDs outside the
+ * contract grammar, under the same ownership as {@link inspectSqliteUpgrade}.
+ * It neither reads nor writes a plan. It reads a trusted database only
+ * (`upgrade_needed` or, for information, `current`), refuses a database
+ * completed at an unsupported schema as the upgrade does, and gives no
+ * verdict on the upgrade's other preconditions.
+ *
+ * A continuation names the preflight of the page before it and is refused when
+ * the database, its WAL or the witness changed since; the same comparison
+ * after the scan keeps one page from mixing two states. The request is checked
+ * before any lock or file; an offset with no entry left is refused.
+ */
+export function inspectSqliteProjectIds(paths: AppPaths, request: ProjectIdInspectionRequest, target?: number): ProjectIdInspection {
+  const version = upgradeTarget(target);
+  const parsed = projectIdRequestSchema.safeParse(request);
+  if (!parsed.success) throw new UpgradeError("upgrade_invalid_input", PROJECT_IDS_NEXT_STEP);
+  const { offset = 0, expect } = parsed.data;
+  const { lock, owner } = ownership(paths, version);
+  try {
+    const path = owner.canonicalPath, source = owner.inspection.version;
+    const status = recognize(path, owner.database, source, version), { state, preflight } = status;
+    if (state !== "current" && state !== "upgrade_needed") throw new UpgradeError("upgrade_wrong_state", status.nextStep, false, state);
+    if (state === "current") refuseCompletedLegacyPolicy(owner.database, version);
+    refuseIntermediate(status);
+    if (expect !== undefined && expect !== preflight) throw new UpgradeError("upgrade_base_changed", PROJECT_IDS_NEXT_STEP, false, state);
+    const { totalProjects, projectIds } = scanProjectIds(owner.database, offset);
+    if (recognize(path, owner.database, source, version).preflight !== preflight) throw new UpgradeError("upgrade_base_changed", PROJECT_IDS_NEXT_STEP);
+    if (offset > 0 && offset >= projectIds.count) throw new UpgradeError("upgrade_invalid_input", PROJECT_IDS_NEXT_STEP, false, state);
+    const end = offset + projectIds.projects.length;
+    return { state, schemaVersion: source, target: version, preflight, totalProjects, listingLimitExceeded: totalProjects > PROJECT_CREATION_PROJECT_LIMIT,
+      offset, nextOffset: end < projectIds.count ? end : null, projectIds };
+  } finally { release(lock, owner); }
+}
+
+/**
+ * The schema transaction's acts: every project ID checked and the whole plan
+ * validated again at the target (after the structural steps, before the first
+ * act), the plan's data acts, the project IDs once more, then the marker, then
+ * this run's commit evidence.
  */
 function upgradeActs(database: Database.Database, plan: UpgradePlan, receipt: string, planHash: string): void {
   const now = new Date().toISOString();
+  refuseNonConformingProjectIds(database);
   validateUpgradeProposal(database, plan, plan.target);
   executeUpgradeActs(database, plan, { source: plan.source, target: plan.target, planHash, receipt, at: now });
   // Step 53: no retained outcome survives an upgrade as replayable. From the
   // released 49 the table is new and empty; from a pending marker it holds what
   // the quarantine already invalidated.
   if (plan.target >= OPERATION_IDEMPOTENCY_VERSION) invalidateOperationIdempotency(database, Date.parse(now));
+  // The acts create projects too: no database is marked complete with an ID outside the grammar.
+  refuseNonConformingProjectIds(database);
   if (database.prepare("UPDATE upgrade_marker SET state='complete',changed_at=?,plan_hash=? WHERE singleton=1").run(now, planHash).changes !== 1) throw new Error("Upgrade marker update failed.");
   // The last act and this run's durable commit evidence (see upgradeCommitted).
   database.prepare("INSERT INTO controller_audit_events(event_type,actor,details_json,created_at) VALUES('authentication.upgrade_applied','local-cli',?,?)")
@@ -343,7 +411,8 @@ function witnessUnchanged(path: string, database: Database.Database, source: num
  * Offline. Executes exactly the plan named by `expect`, in the protocol's order:
  * both locks; state `upgrade_needed` (or "already applied" for the plan the
  * `complete` marker records, only when the database is at the target);
- * owner continuity; the plan, its hash, binding,
+ * owner continuity; every Knowledge project ID inside the contract grammar
+ * (`upgrade_project_ids_invalid`); the plan, its hash, binding,
  * base and steps; the whole plan recomputed read-only at the source
  * (`upgrade_plan_unproposed` on a difference); this run's validated backup;
  * the whole transaction rehearsed on a private copy of it
@@ -382,6 +451,8 @@ async function applyUpgrade(paths: AppPaths, expect: string, backup: UpgradeBack
     if (version >= OPERATOR_PRINCIPAL_VERSION) refuseOperatorCollision(owner.database, status.state);
     if (version >= OWNER_CONTINUITY_VERSION) refuseUnsupportedAccountIds(owner.database, status.state);
     try { SecurityFence.assertOwnerContinuity(path, owner.database); } catch { throw new UpgradeError("upgrade_owner_changed", "auth fence resume", false, "fenced"); }
+    // Whatever plan exists, and before it is read: a plan written while every ID conformed must not carry the upgrade past one that does not.
+    refuseNonConformingProjectIds(owner.database);
     const { plan, hash } = readUpgradePlan(path);
     if (hash !== expect) throw new UpgradeError("upgrade_plan_mismatch", "upgrade inspect");
     if (plan.binding !== securityFenceBinding(path) || plan.installation !== checkpoint(owner.database).installation) throw new UpgradeError("upgrade_plan_foreign", "upgrade inspect");

@@ -34,9 +34,15 @@ export type UpgradeState = "current" | "upgrade_needed" | "pre_fence" | "fenced"
  * comes first when both are broken). The upgrade reports either opening refusal as
  * `upgrade_failed` with this step, the fence as `security_fence_pending`, both
  * with {@link OWNER_CONTINUITY_OPENING_GUIDANCE}.
+ * `project-ids inspect`: a Knowledge project ID is outside the contract
+ * grammar and stops the upgrade; that command lists every such ID and changes
+ * none. It is also the next step of its own refusals.
  */
 export type UpgradeNextStep = "none" | "upgrade inspect" | "upgrade apply" | "auth fence inspect" | "auth fence establish" | "auth fence resume" | "stop the controller"
-  | "start the controller" | "resolve the operator ID collision" | "resolve the unsupported account IDs" | "resolve the owner continuity failure";
+  | "start the controller" | "resolve the operator ID collision" | "resolve the unsupported account IDs" | "resolve the owner continuity failure"
+  | "project-ids inspect";
+/** The next step while a Knowledge project ID is outside the contract grammar, and of a refused `project-ids inspect`. */
+export const PROJECT_IDS_NEXT_STEP: UpgradeNextStep = "project-ids inspect";
 /**
  * The next step of every report of the reserved operator ID held by another
  * principal (`auth fence inspect`, the upgrade's refusal): a reviewed
@@ -95,7 +101,7 @@ export type UpgradeErrorCode =
   | "upgrade_decisions_invalid" | "upgrade_plan_unproposed" | "upgrade_plan_bounds"
   | "upgrade_mapping_collision" | "upgrade_mapping_dangling" | "upgrade_mapping_divergent" | "upgrade_mapping_unexpected"
   | "upgrade_mapping_journal" | "upgrade_mapping_malformed" | "upgrade_mapping_clock"
-  | "upgrade_authority_malformed" | "upgrade_authority_unexpected" | "upgrade_operator_collision" | "upgrade_account_id_unsupported"
+  | "upgrade_authority_malformed" | "upgrade_authority_unexpected" | "upgrade_operator_collision" | "upgrade_account_id_unsupported" | "upgrade_project_ids_invalid"
   | "upgrade_legacy_confirmation_required" | "upgrade_authentication_malformed" | "upgrade_authentication_unsupported"
   | "upgrade_required" | "upgrade_intermediate_schema";
 const MESSAGES: Readonly<Record<UpgradeErrorCode, string>> = {
@@ -108,7 +114,7 @@ const MESSAGES: Readonly<Record<UpgradeErrorCode, string>> = {
   upgrade_plan_invalid: "The upgrade plan is unreadable, malformed, of another format or contains an unknown act.",
   upgrade_plan_foreign: "The upgrade plan belongs to another database.",
   upgrade_plan_mismatch: "The upgrade plan is not the one named by --expect.",
-  upgrade_base_changed: "The database or its security witness changed after the plan was written.",
+  upgrade_base_changed: "The database or its security witness changed after the plan was written or the earlier page was read.",
   upgrade_step_mismatch: "The plan's schema steps differ from this release's.",
   upgrade_plan_storage: "The upgrade plan directory is unsafe or holds unexpected entries.",
   upgrade_backup_failed: "The pre-upgrade backup could not be written or validated; nothing was changed. The backup directory needs free space for the database and its attachments. "
@@ -133,6 +139,7 @@ const MESSAGES: Readonly<Record<UpgradeErrorCode, string>> = {
   upgrade_authority_unexpected: "Grants of the new model are stored although the upgrade is needed; no plan was written.",
   upgrade_operator_collision: "A principal already holds the reserved operator ID; it is never converted or replaced. Nothing was written. Keep the database, its witness and backups; resolve the conflict through a reviewed migration of that principal before the fence or the upgrade can continue.",
   upgrade_account_id_unsupported: "An account's ID cannot be used by the account operations, which accept 1 to 160 characters of ASCII letters, digits, '.', '_', ':' and '-', beginning with a letter or digit. No account was renamed, dropped or changed, and no plan was written. Keep the database, its witness and backups; resolve those accounts through a reviewed migration before the upgrade can continue.",
+  upgrade_project_ids_invalid: "A Knowledge project's ID does not match the contract grammar, 1 to 160 characters of ASCII letters, digits, '.', '_', ':' and '-', beginning with a letter or digit. The upgrade never renames or drops a project, and this release has no command that changes a project ID. Keep the database, its witness and backups; project-ids inspect lists every such ID, active and archived.",
   upgrade_legacy_confirmation_required: "The stored authentication mode is legacy, which this release no longer has. The upgrade converts it only to token mode, and only when you confirm it: "
     + "add \"convertLegacyTo\": \"token\" to a JSON decisions file and run upgrade inspect --decisions FILE. The conversion clears any stored installation token; "
     + "generate a new one offline with auth token generate after the upgrade and before the first start. No plan was written.",
