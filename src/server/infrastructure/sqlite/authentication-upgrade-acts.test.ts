@@ -78,7 +78,7 @@ async function refusal(operation: () => unknown): Promise<Refusal> {
 }
 async function upgrade(paths: AppPaths, decisions?: unknown) {
   const inspection = inspectSqliteUpgrade(paths, undefined, decisions);
-  expect(inspection).toMatchObject({ state: "upgrade_needed", target: 63 });
+  expect(inspection).toMatchObject({ state: "upgrade_needed", target: 64 });
   return { inspection, result: await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths)) };
 }
 function resume(paths: AppPaths, mode: "token" | "open" | "better-auth" = "token") {
@@ -88,7 +88,7 @@ function resume(paths: AppPaths, mode: "token" | "open" | "better-auth" = "token
 const offline = (store: SqliteStateStore) => new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
 const converted = (generation: number) => ({ mode: "token", token: null, generation, requiresTokenGeneration: true });
 
-it("starts converting at the supported schema", () => {
+it("starts converting at schema 63, within the supported schema", () => {
   expect(AUTHENTICATION_CONVERSION_TARGET).toBe(63);
   expect(SUPPORTED_SCHEMA_VERSION).toBeGreaterThanOrEqual(AUTHENTICATION_CONVERSION_TARGET);
 });
@@ -104,7 +104,7 @@ describe("the confirmed conversion of a legacy installation", () => {
     expect(inspection.acts).toContain(GENERATE_TOKEN_AFTER_CONVERSION);
     // No line of any domain promises the mode or the token this plan changes.
     expect(inspection.acts!.join("\n")).not.toMatch(/Kept unchanged:[^.]*(authentication mode|installation token)/);
-    expect(result).toMatchObject({ state: "current", schemaVersion: 63 });
+    expect(result).toMatchObject({ state: "current", schemaVersion: 64 });
     expect(JSON.parse(stored(paths))).toEqual(converted(5));
     expect(witness(paths)).toMatchObject({ state: "confirmed", policy: { mode: "token", generation: 5 } });
     expect(audit(paths, "authentication.legacy_converted")).toEqual([{ actor: "local-cli", details_json: JSON.stringify({ mode: "token", tokenPrefix: null, generation: 5 }) }]);
@@ -155,8 +155,8 @@ describe("the confirmed conversion of a legacy installation", () => {
     // Before the fence exists there is nothing to decide yet: the state is reported with or without the decision.
     expect(inspectSqliteUpgrade(paths, undefined, DECISION)).toMatchObject({ state: "pre_fence", nextStep: "auth fence establish" });
     const status = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF);
-    expect(maintainSqliteSecurityFence(paths, { action: "establish", expect: status.preflight }, HANDOFF)).toMatchObject({ trusted: true, schemaVersion: 63 });
-    // Schema 63 with the marker pending: the historical policy is kept, and ordinary access asks for the upgrade.
+    expect(maintainSqliteSecurityFence(paths, { action: "establish", expect: status.preflight }, HANDOFF)).toMatchObject({ trusted: true, schemaVersion: 64 });
+    // Schema 64 with the marker pending: the historical policy is kept, and ordinary access asks for the upgrade.
     expect(JSON.parse(stored(paths))).toEqual({ mode: "legacy", token: null, generation: 0 });
     expect(await refusal(() => new SqliteStateStore(paths.databasePath))).toMatchObject({ code: "upgrade_required", nextStep: "upgrade inspect" });
     expect(await refusal(() => inspectSqliteUpgrade(paths))).toMatchObject({ code: "upgrade_legacy_confirmation_required" });
@@ -329,9 +329,9 @@ describe("legacy mode outside the conversion", () => {
     expect(JSON.parse(stored(paths))).toEqual(policy);
   }, CYCLE);
 
-  it("in a completed schema 63 is refused by the ordinary opening, inspect and apply, and never rewritten", async () => {
+  it("in a completed schema 64 is refused by the ordinary opening, inspect and apply, and never rewritten", async () => {
     const paths = newPaths();
-    createFencedDatabase(paths.databasePath, 63);
+    createFencedDatabase(paths.databasePath, 64);
     storePolicy(paths, JSON.stringify({ mode: "legacy", token: null, generation: 0 }));
     const before = untouched(paths), calls = { count: 0 };
     for (const operation of [() => new SqliteStateStore(paths.databasePath), () => inspectSqliteUpgrade(paths), () => inspectSqliteUpgrade(paths, undefined, DECISION),
@@ -348,7 +348,7 @@ describe("a quarantine and an interrupted conversion", () => {
     const paths = at49({ mode: "legacy", token: null, generation: 0 });
     await upgrade(paths, DECISION);
     rmSync(witnessFile(paths));
-    expect(resume(paths, mode)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 63 });
+    expect(resume(paths, mode)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 64 });
     expect(JSON.parse(stored(paths))).toEqual({ mode, token: null, generation: 2 });
     // The pending marker needs another upgrade, which keeps this policy.
     expect((await upgrade(paths)).inspection.review).toMatchObject({ authentication: { policy: "keep", mode, tokenStored: false } });
