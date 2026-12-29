@@ -103,7 +103,7 @@ export type UpgradeErrorCode =
   | "upgrade_mapping_collision" | "upgrade_mapping_dangling" | "upgrade_mapping_divergent" | "upgrade_mapping_unexpected"
   | "upgrade_mapping_journal" | "upgrade_mapping_malformed" | "upgrade_mapping_clock"
   | "upgrade_authority_malformed" | "upgrade_authority_unexpected" | "upgrade_operator_collision" | "upgrade_account_id_unsupported" | "upgrade_project_ids_invalid"
-  | "upgrade_legacy_confirmation_required" | "upgrade_authentication_malformed" | "upgrade_authentication_unsupported"
+  | "upgrade_project_repair_evidence" | "upgrade_legacy_confirmation_required" | "upgrade_authentication_malformed" | "upgrade_authentication_unsupported"
   | "upgrade_required" | "upgrade_intermediate_schema";
 const MESSAGES: Readonly<Record<UpgradeErrorCode, string>> = {
   upgrade_unsupported: "Unsupported schema target.",
@@ -141,6 +141,8 @@ const MESSAGES: Readonly<Record<UpgradeErrorCode, string>> = {
   upgrade_operator_collision: "A principal already holds the reserved operator ID; it is never converted or replaced. Nothing was written. Keep the database, its witness and backups; resolve the conflict through a reviewed migration of that principal before the fence or the upgrade can continue.",
   upgrade_account_id_unsupported: "An account's ID cannot be used by the account operations, which accept 1 to 160 characters of ASCII letters, digits, '.', '_', ':' and '-', beginning with a letter or digit. No account was renamed, dropped or changed, and no plan was written. Keep the database, its witness and backups; resolve those accounts through a reviewed migration before the upgrade can continue.",
   upgrade_project_ids_invalid: "A Knowledge project's ID does not match the contract grammar, 1 to 160 characters of ASCII letters, digits, '.', '_', ':' and '-', beginning with a letter or digit. The upgrade never renames or drops a project, and this release has no command that changes a project ID. Keep the database, its witness and backups; project-ids inspect lists every such ID, active and archived.",
+  upgrade_project_repair_evidence: "The stored evidence of the offline project ID repair is incomplete, damaged or contradicted by the database, so the import origins of the repaired projects cannot be proven. "
+    + "No plan was written and no origin was recorded. Keep the database, its witness and backups; resolve the evidence through a reviewed migration, or restore a backup in which it verifies.",
   upgrade_legacy_confirmation_required: "The stored authentication mode is legacy, which this release no longer has. The upgrade converts it only to token mode, and only when you confirm it: "
     + "add \"convertLegacyTo\": \"token\" to a JSON decisions file and run upgrade inspect --decisions FILE. The conversion clears any stored installation token; "
     + "generate a new one offline with auth token generate after the upgrade and before the first start. No plan was written.",
