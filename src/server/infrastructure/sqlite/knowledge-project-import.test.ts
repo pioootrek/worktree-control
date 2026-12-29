@@ -3,13 +3,15 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { assessTaskState, DEFAULT_ATTACHMENT_LIMITS, exportKnowledgeProject, MAX_TRANSFER_DATA_BYTES, prepareProjectImport, type KnowledgeTask, type KnowledgeThread } from "@/server/modules/knowledge";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { acquireControllerLock } from "@/server/controller-lock";
+import { assessTaskState, calculateHubImportPlanHash, DEFAULT_ATTACHMENT_LIMITS, executeLocalHubImport, exportKnowledgeProject, MAX_TRANSFER_DATA_BYTES, prepareProjectImport, type HubImportMapping, type HubImportPlan, type KnowledgeTask, type KnowledgeThread } from "@/server/modules/knowledge";
 import { taskCurrentStateSchema } from "@/shared/contracts/knowledge-task-state";
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { createAttachment } from "./fixtures/attachment-content-fixture";
 import { rowOrder } from "./fixtures/exact-rows";
 import { knowledgeContent, type ContentAuthor } from "./fixtures/knowledge-content-fixture";
+import { hubImportRecordId } from "./hub-import-ownership";
 import { initializeSchema } from "./migrations";
 import { OwnedSqliteDatabase } from "./owned-database";
 import { ProjectTransferQueries } from "./project-transfer-queries";
@@ -592,5 +594,81 @@ describe("import origins", () => {
       damaged.exec("DROP TABLE knowledge_import_origins");
       expect(() => new ProjectTransferQueries(damaged).snapshot(PROJECT)).toThrow("no such table");
     } finally { damaged.close(); }
+  });
+});
+
+/**
+ * A later Hub import completes a task that arrived with a transfer: its
+ * `item_id` finds the task only through the transferred source row. Neither
+ * source has an import origin.
+ */
+describe("a Hub completion of a transferred task", () => {
+  const [A, B] = ["hub-a", "hub-b"], PATH = "docs/backlog/feature/one.json", PROOF = Buffer.from("proof");
+  const mapping = (sourcePath: string, sourceKind: HubImportMapping["sourceKind"], targetKind: HubImportMapping["targetKind"], originalPayload: Row): HubImportMapping =>
+    ({ sourcePath, sourceKind, targetKind, legacyId: String(originalPayload.id), disposition: "mapped", sourceSha256: "a".repeat(64), size: 10, mappedFields: [], sourceOnlyFields: [], originalPayload });
+  function plan(sourceId: string, commit: string, mappings: HubImportMapping[]): HubImportPlan {
+    const value: HubImportPlan = { formatVersion: 1, mappingVersion: 2, planId: "", planHash: "", source: { sourceId, repository: "/source", commit, backlogPath: "docs/backlog" },
+      validator: { repository: "/validator", commit: "e".repeat(40), command: ["validate"], valid: true, diagnostics: [] },
+      counts: { files: mappings.length, bytes: 0, tasks: 0, embeddedNotes: 0, done: 0, notes: 0, attachments: 0, documents: 0, configurations: 0, schemas: 0, derived: 0, unclassified: 0, mapped: mappings.length, sourceOnly: 0, skipped: 0, missing: 0, conflicts: 0, unresolvedRelations: 0 },
+      mappings, missing: [], conflicts: [], unresolvedRelations: [], guarantees: { dataWritten: false, sourceReadFromCommit: true, importedRepositoryScriptsExecuted: false } };
+    value.planHash = calculateHubImportPlanHash(value);
+    value.planId = `hub:${sourceId}:${commit}:${value.planHash.slice(0, 16)}`;
+    return value;
+  }
+  const verify = vi.fn((value: HubImportPlan) => value), read = vi.fn(() => PROOF);
+  /** The production import into the stored project, as the CLI runs it. */
+  function hub(i: Installation, value: HubImportPlan) {
+    const { name, revision } = i.store.getKnowledgeProject(PROJECT)!, lock = acquireControllerLock(join(i.root, "state", "controller.lock"));
+    try {
+      return executeLocalHubImport(i.store, lock, { plan: value, targetProjectId: PROJECT, targetProjectName: name, expectedTargetRevision: revision, attachmentDirectory: i.objects }, () => T2, verify, read);
+    } finally { lock.release(); }
+  }
+  /** Completes A's task "one", which the plan itself does not contain, and brings a note with a file. */
+  const completion = () => plan(A, "2".repeat(40), [
+    mapping("docs/backlog/done/one.json", "done", "task_completion", { id: "DONE-one", item_id: "one", title: "One", summary: "Shipped" }),
+    mapping("docs/backlog/notes/N/note.json", "note", "memory", { id: "N", title: "Note", body: "Body" }),
+    { ...mapping("docs/backlog/notes/N/proof.txt", "attachment", "attachment", {}), legacyId: null, originalPayload: undefined, sourceSha256: createHash("sha256").update(PROOF).digest("hex"), size: PROOF.byteLength },
+  ]);
+  const TASK_A = hubImportRecordId(PROJECT, A, PATH, "task"), TASK_B = hubImportRecordId(PROJECT, B, PATH, "task");
+  const taskRow = (i: Installation, id: string) => i.rows("knowledge_tasks").find(row => row.id === id);
+
+  /** A project into which both sources imported their task "one", transferred with `change` to its bundle; `target` is the task that A's source row then names. */
+  async function transferred(target: string, change: Parameters<typeof rewrite>[1] = () => undefined) {
+    const from = source(), to = installation("Target");
+    for (const id of [A, B]) expect(hub(from, plan(id, "1".repeat(40), [mapping(PATH, "task", "task", { id: "one", title: `One of ${id}` })])).status).toBe("published");
+    const directory = await from.exported();
+    rewrite(directory, (snapshot, counts, manifest) => {
+      // The operator's authorship selects format 2, not an origin.
+      expect(manifest.formatVersion).toBe(2); expect(snapshot).not.toHaveProperty("importOrigins");
+      change(snapshot, counts, manifest);
+    });
+    expect((await to.run(directory, null)).added).toMatchObject({ tasks: 3, importSources: 2 });
+    // Both tasks and both source rows are here, with IDs their source and path derive and the current revision, and no origin or batch.
+    const records = to.rows("knowledge_import_sources").map(row => [row.source_id, row.id, row.source_path, row.legacy_id, row.target_id, row.target_revision]);
+    expect(records.sort()).toEqual([[A, hubImportRecordId(PROJECT, A, PATH, "source"), PATH, "one", target, 1], [B, hubImportRecordId(PROJECT, B, PATH, "source"), PATH, "one", TASK_B, 1]]);
+    for (const [id, title] of [[TASK_A, `One of ${A}`], [TASK_B, `One of ${B}`]] as const) expect(taskRow(to, id)).toMatchObject({ project_id: PROJECT, title, status: "open", revision: 1 });
+    for (const table of ["knowledge_import_origins", "knowledge_import_batches", "knowledge_import_staging"]) expect(to.rows(table), table).toEqual([]);
+    verify.mockClear(); read.mockClear();
+    return to;
+  }
+
+  it("is refused before any effect when the transferred source row names the task of another source", async () => {
+    const to = await transferred(TASK_B, snapshot => { snapshot.importSources!.find(row => row.source_id === A)!.target_id = TASK_B; });
+    const before = to.everything(), objects = to.objectCount();
+    expect(() => hub(to, completion())).toThrowError(expect.objectContaining({ code: "revision_conflict", message: expect.stringMatching(/belongs to another project or import source/) }));
+    expect(verify).not.toHaveBeenCalled(); expect(read).not.toHaveBeenCalled();
+    expect(to.everything()).toEqual(before);
+    expect(to.objectCount()).toBe(objects);
+  });
+
+  it("completes the source's own transferred task, adds no other task and leaves the other source's alone", async () => {
+    const to = await transferred(TASK_A), other = taskRow(to, TASK_B), ids = to.rows("knowledge_tasks").map(row => row.id);
+    expect(hub(to, completion()).status).toBe("published");
+    expect(verify).toHaveBeenCalledOnce(); expect(read).toHaveBeenCalledOnce();
+    expect(taskRow(to, TASK_A)).toMatchObject({ status: "done", revision: 2, description: expect.stringMatching(/\n\nCompletion summary\nShipped$/) });
+    expect(taskRow(to, TASK_B)).toEqual(other);
+    expect(to.rows("knowledge_tasks").map(row => row.id)).toEqual(ids);
+    expect(to.rows("knowledge_import_sources").find(row => row.legacy_id === "DONE-one")).toMatchObject({ source_id: A, target_kind: "task_completion", target_id: TASK_A, target_revision: 2 });
+    expect(to.objectCount()).toBe(2);
   });
 });
