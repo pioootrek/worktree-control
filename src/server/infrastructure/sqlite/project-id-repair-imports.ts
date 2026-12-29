@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
+import { PROJECT_ID_REPAIR_LIMITS, type RepairMapping } from "./project-id-repair-evidence";
 import { PROJECT_ID_GRAMMAR } from "./upgrade-project-ids";
 
 /**
@@ -18,24 +19,31 @@ import { PROJECT_ID_GRAMMAR } from "./upgrade-project-ids";
  */
 
 /** One Hub source a project had at the repair: the old ID, the current one and the source ID, each exactly as stored. */
-export interface RepairedImportSource { readonly from: string; readonly to: string; readonly sourceId: string }
+export interface RepairedImportSource extends RepairMapping { readonly sourceId: string }
+/** One batch that was published at the repair, by its `rowid` under the caller's ownership. */
+export interface RepairedImportResult extends RepairMapping { readonly rowid: bigint }
 /**
  * Whose imports are listed:
  *
  * - `unrepaired`: those of every stored project whose ID is outside the grammar.
- * - `repaired`: those of exactly these pairs of project and source, from verified
- *   evidence. They come in strict byte order of `from`, then of `sourceId`. A
- *   source imported later is not among them and is not listed.
+ * - `repaired`: exactly `results`, the batches that verified evidence proves were
+ *   published at the repair (`repairSources` and `repairResults` of
+ *   `project-id-repair-evidence.ts`). `sources` come in strict byte order of
+ *   `from`, then of `sourceId`; `results` in the same order of `from`, then by
+ *   creation time, ID and rowid. The sources tell a recorded source's other
+ *   batches, which are only counted, from those of a source imported later,
+ *   which are not. A published batch of a recorded source that is not the next
+ *   result, or a result that is no such batch, refuses the listing.
  */
 export type ProjectIdImportSelection =
   | { readonly state: "unrepaired" }
-  | { readonly state: "repaired"; readonly sources: Iterable<RepairedImportSource> };
+  | { readonly state: "repaired"; readonly sources: Iterable<RepairedImportSource>; readonly results: Iterable<RepairedImportResult> };
 
-/** The most entries of one page and its most bytes as indented JSON with every character outside printable ASCII escaped; the bounds of a selection. */
-export const PROJECT_ID_IMPORT_LIMITS = { entries: 100, bytes: 256 * 1024, startCodePoints: 200, projects: 10_000, sources: 100_000 } as const;
+/** The most entries of one page and its most bytes as indented JSON with every character outside printable ASCII escaped. A selection has the bounds of the evidence, {@link PROJECT_ID_REPAIR_LIMITS}. */
+export const PROJECT_ID_IMPORT_LIMITS = { entries: 100, bytes: 256 * 1024, startCodePoints: 200 } as const;
 
-/** Why a listing is refused. The names are fixed; no stored value is part of one. */
-export type ProjectIdImportRefusal = "offset_invalid" | "offset_out_of_range" | "selection_invalid" | "selection_bounds";
+/** Why a listing is refused: `selection_mismatch` when the stored batches are not the ones the evidence names. The names are fixed; no stored value is part of one. */
+export type ProjectIdImportRefusal = "offset_invalid" | "offset_out_of_range" | "selection_invalid" | "selection_bounds" | "selection_mismatch";
 export class ProjectIdImportError extends Error {
   constructor(readonly reason: ProjectIdImportRefusal) {
     super(`The listing of recorded imports was refused (${reason}).`);
@@ -133,13 +141,13 @@ function* repairedProjects(pairs: Iterable<RepairedImportSource>): Generator<Rep
   let project: RepairedProject | undefined, previous = "", total = 0;
   for (const { from, to, sourceId } of pairs) {
     if (!storableId(from) || !storableId(to) || !storableId(sourceId)) return refuse("selection_invalid");
-    if (++total > PROJECT_ID_IMPORT_LIMITS.sources) return refuse("selection_bounds");
+    if (++total > PROJECT_ID_REPAIR_LIMITS.sources) return refuse("selection_bounds");
     if (project?.from === from) {
       if (project.to !== to || byBytes(previous, sourceId) >= 0) return refuse("selection_invalid");
     } else {
       if (PROJECT_ID_GRAMMAR.test(from) || !PROJECT_ID_GRAMMAR.test(to) || targets.has(to) || (project && byBytes(project.from, from) >= 0)) return refuse("selection_invalid");
       if (project) yield project;
-      if (targets.add(to).size > PROJECT_ID_IMPORT_LIMITS.projects) return refuse("selection_bounds");
+      if (targets.add(to).size > PROJECT_ID_REPAIR_LIMITS.mappings) return refuse("selection_bounds");
       project = { from, to, sources: new Set() };
     }
     project.sources.add(sourceId);
@@ -147,6 +155,8 @@ function* repairedProjects(pairs: Iterable<RepairedImportSource>): Generator<Rep
   }
   if (project) yield project;
 }
+
+const iterable = (value: unknown): boolean => typeof (value as Partial<Iterable<unknown>> | null | undefined)?.[Symbol.iterator] === "function";
 
 /** A batch of the selection. `recorded` is its old project ID; undefined when that is still its target. */
 interface SelectedBatch { readonly rowid: bigint; readonly published: boolean; readonly operator: boolean; readonly recorded?: string }
@@ -158,6 +168,10 @@ const batch = ([rowid, published, operator]: unknown[], recorded?: string): Sele
  * The batches in the listing's order: projects in byte order of the old ID, and
  * in each its imports by creation time, ID and rowid. The repair and the
  * upgrade change none of these, so the order is the same before and after.
+ *
+ * The recorded results have that order too. Each is compared with its batch as
+ * both are read, so none is kept here, and at most one is read beyond the
+ * batches it could be.
  *
  * IDs are compared as bytes, never through SQLite's text functions, which stop
  * at U+0000. A stored project is joined by rowid, because an ID that is not
@@ -175,17 +189,34 @@ function* selectedBatches(database: Database.Database, selection: ProjectIdImpor
     return;
   }
   // Anything else than the two known states, such as a refused receipt, is not a reason to list more.
-  if (selection.state !== "repaired" || typeof selection.sources?.[Symbol.iterator] !== "function") return refuse("selection_invalid");
+  if (selection.state !== "repaired" || !iterable(selection.sources) || !iterable(selection.results)) return refuse("selection_invalid");
   const batches = database.prepare(`SELECT ${BATCH},typeof(source_id),octet_length(source_id),substr(CAST(source_id AS BLOB),1,${ID_BYTES}) FROM knowledge_import_batches WHERE target_project_id=? ORDER BY created_at,id,rowid`)
     .raw().safeIntegers(true);
-  for (const { from, to, sources } of repairedProjects(selection.sources)) {
-    for (const row of batches.iterate(to) as IterableIterator<unknown[]>) {
-      const [type, bytes, head] = row.slice(3);
-      if (type !== "text" || !Buffer.isBuffer(head) || BigInt(head.length) !== bytes) continue;
-      const sourceId = decoded(head, true);
-      if (sourceId !== null && sources.has(sourceId)) yield batch(row, from);
+  const results = selection.results[Symbol.iterator]();
+  const nextResult = (): RepairedImportResult | undefined => {
+    const next = results.next();
+    if (next.done) return undefined;
+    return typeof next.value?.rowid === "bigint" ? next.value : refuse("selection_invalid");
+  };
+  try {
+    let result = nextResult();
+    for (const { from, to, sources } of repairedProjects(selection.sources)) {
+      for (const row of batches.iterate(to) as IterableIterator<unknown[]>) {
+        const [type, bytes, head] = row.slice(3);
+        const sourceId = type === "text" && Buffer.isBuffer(head) && BigInt(head.length) === bytes ? decoded(head, true) : null;
+        // The evidence takes no source ID that no release could write, so nobody can tell whose batch this is.
+        if (!storableId(sourceId)) return refuse("selection_mismatch");
+        if (!sources.has(sourceId)) continue;
+        const selected = batch(row, from);
+        if (selected.published) {
+          if (!result || result.rowid !== selected.rowid || result.from !== from || result.to !== to) return refuse("selection_mismatch");
+          result = nextResult();
+        }
+        yield selected;
+      }
     }
-  }
+    if (result) return refuse("selection_mismatch");
+  } finally { results.return?.(); }
 }
 
 /** One row by rowid: each text's storage class, length and bounded bytes, then the numbers and the flags. Neither the repository's path nor an error's text leaves this module. */
@@ -251,11 +282,14 @@ const outputBytes = (entry: RecordedImport) => JSON.stringify({ imports: [entry]
  * `offset` of them (see {@link ProjectIdImportSelection} for whose, and
  * {@link selectedBatches} for the order). A row that fails a check is listed
  * with it. Throws only a {@link ProjectIdImportError}, SQLite's own error, or
- * what the caller's `sources` throw; then there is no page.
+ * what the caller's `sources` and `results` throw; then there is no page.
  *
  * Every call reads the whole selection, so the counts are complete and all of
- * the evidence was read before anything is returned. In memory are one page and
- * one project's source IDs; a text is read up to its field's bound.
+ * the evidence was read and compared before anything is returned: a recorded
+ * result that changed after one page refuses the next, whichever page had it.
+ * In memory are one page, the new project IDs and one project's source IDs,
+ * next to what the evidence's own iterators hold; a text is read up to its
+ * field's bound.
  */
 export function listRecordedImports(database: Database.Database, selection: ProjectIdImportSelection, offset = 0): RecordedImportPage {
   if (!Number.isSafeInteger(offset) || offset < 0) refuse("offset_invalid");

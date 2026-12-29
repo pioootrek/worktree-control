@@ -7,15 +7,19 @@ import { exact } from "./fixtures/exact-rows";
 import { SUPPORTED_SCHEMA_VERSION } from "./migration-registry";
 import { initializeSchema } from "./migrations";
 import {
-  listRecordedImports, PROJECT_ID_IMPORT_LIMITS, ProjectIdImportError, type ProjectIdImportSelection, type RecordedImport, type RepairedImportSource,
+  PROJECT_ID_REPAIR_EVENTS, PROJECT_ID_REPAIR_LIMITS, PROJECT_ID_REPAIR_SETTING, readRepairEvidence, RepairEvidenceError, repairResults, repairSources, writeRepairEvidence, type VerifiedRepairEvidence,
+} from "./project-id-repair-evidence";
+import {
+  listRecordedImports, PROJECT_ID_IMPORT_LIMITS, ProjectIdImportError, type ProjectIdImportSelection, type RecordedImport, type RepairedImportResult, type RepairedImportSource,
 } from "./project-id-repair-imports";
 import { inspectSchema } from "./schema-inspection";
 
 /**
  * The listing of recorded imports on synthetic in-memory databases, at the
- * released schema 49 and at the supported schema with a pending marker. The
- * pairs that verified evidence supplies are written out by hand; ownership,
- * the preflight and the evidence itself are the coordinator's.
+ * released schema 49 and at the supported schema with a pending marker. After
+ * a repair the selection comes from evidence that its real writer stored and
+ * its real reader verified; only the refusals of a contradictory selection are
+ * written out by hand. Ownership and the preflight are the coordinator's.
  */
 const AT = "2026-10-01T00:00:00.000Z", REPOSITORY = "/home/operator/private-hub", FAILURE = "private failure text";
 const sha = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -56,15 +60,36 @@ function batch(database: Database.Database, { target, source = "hub", actor = "i
     .run(stored, planId, planHash, source, repository, commit, target, actor, method, status, status === "published" ? items : 0, items, at, at, status === "published" ? at : null, status === "failed" ? FAILURE : null);
   return stored;
 }
-/** What the repair does to these rows; the batch IDs stay. */
+const sourceRow = (database: Database.Database, projectId: string, source: string) => database.prepare(`INSERT INTO knowledge_import_sources(id,project_id,batch_id,source_id,source_repository,source_commit,source_path,source_sha256,mapping_version,created_at)
+  VALUES(?,?,NULL,?,?,?,'task.json',?,2,?)`).run(`row ${projectId} ${source}`, projectId, source, REPOSITORY, "c".repeat(40), "d".repeat(64), AT);
+/** What the repair does to the rows of these fixtures, with its evidence; the batch IDs stay. The mappings are in byte order. */
 function repair(database: Database.Database, mappings: ReadonlyArray<readonly [string, string]>): void {
-  for (const [from, to] of mappings) {
-    database.prepare("UPDATE knowledge_projects SET id=? WHERE id=?").run(to, from);
-    database.prepare("UPDATE knowledge_import_batches SET target_project_id=? WHERE target_project_id=?").run(to, from);
-  }
+  database.pragma("foreign_keys=OFF");
+  database.transaction(() => {
+    for (const [from, to] of mappings) {
+      for (const [table, column] of [["knowledge_import_batches", "target_project_id"], ["knowledge_import_sources", "project_id"], ["knowledge_projects", "id"]]) {
+        database.prepare(`UPDATE ${table} SET ${column}=? WHERE ${column}=?`).run(to, from);
+      }
+    }
+    writeRepairEvidence(database, { plan: "a".repeat(64), receipt: "0f8c3a52-6d1e-4b7a-9c35-2e4d6f8a1b03", at: AT }, mappings.map(([from, to]) => ({ from, to })));
+  }).immediate();
+  database.pragma("foreign_keys=ON");
 }
-const repaired = (...pairs: ReadonlyArray<readonly [string, string, string]>): ProjectIdImportSelection => ({ state: "repaired", sources: pairs.map(([from, to, sourceId]) => ({ from, to, sourceId })) });
-const reason = (operation: () => unknown) => { try { operation(); } catch (error) { if (error instanceof ProjectIdImportError) return error.reason; throw error; } return "accepted"; };
+function verified(database: Database.Database): VerifiedRepairEvidence {
+  const evidence = readRepairEvidence(database);
+  if (evidence.state !== "verified") throw new Error(`Expected verified evidence: ${JSON.stringify(evidence)}`);
+  return evidence;
+}
+/** The selection as the coordinator makes it. The iterators run once, so every listing takes a new one. */
+const recorded = (database: Database.Database, evidence = verified(database)): ProjectIdImportSelection =>
+  ({ state: "repaired", sources: repairSources(database, evidence), results: repairResults(database, evidence) });
+type Pair = readonly [from: string, to: string, sourceId: string];
+const byHand = (pairs: readonly Pair[], results: Iterable<RepairedImportResult> = []): ProjectIdImportSelection =>
+  ({ state: "repaired", sources: pairs.map(([from, to, sourceId]) => ({ from, to, sourceId })), results });
+const reason = (operation: () => unknown) => {
+  try { operation(); } catch (error) { if (error instanceof ProjectIdImportError || error instanceof RepairEvidenceError) return error.reason; throw error; }
+  return "accepted";
+};
 const ids = (entries: readonly RecordedImport[]) => entries.map(entry => entry.id);
 /** One entry of a database whose only import was changed by `sql` after it was stored. */
 function damaged(sql: string, input: Partial<Import> = {}): RecordedImport {
@@ -78,7 +103,7 @@ function damaged(sql: string, input: Partial<Import> = {}): RecordedImport {
 }
 
 describe.each([49, SUPPORTED_SCHEMA_VERSION])("recorded imports at schema %i", target => {
-  /** Two authors, a raw source ID, an explicit batch ID and rows that are never listed. */
+  /** Two authors, a raw source ID, an explicit batch ID, a source without a batch and rows that are never listed. */
   function installation() {
     const database = empty(target);
     project(database, SPACED, NUL, BOM, "ops", "conforming");
@@ -92,10 +117,10 @@ describe.each([49, SUPPORTED_SCHEMA_VERSION])("recorded imports at schema %i", t
     batch(database, { target: "conforming" });
     // The start of the old ID up to its U+0000 is another project.
     batch(database, { target: "ops" });
+    sourceRow(database, BOM, "carried");
     return { database, listed };
   }
   const MAPPINGS = [[SPACED, "my-project"], [NUL, "ops-old"], [BOM, "turtle"]] as const;
-  const PAIRS = repaired([SPACED, "my-project", "hub"], [NUL, "ops-old", RAW_SOURCE], [BOM, "turtle", "without-a-batch"]);
 
   it("lists every completed import into a project with an invalid ID as stored, without the path, and writes nothing", () => {
     const { database, listed } = installation(), before = exact(database);
@@ -119,23 +144,43 @@ describe.each([49, SUPPORTED_SCHEMA_VERSION])("recorded imports at schema %i", t
   it("lists the same results after the repair, with the recorded and the current project", () => {
     const { database } = installation(), before = listRecordedImports(database, UNREPAIRED);
     repair(database, MAPPINGS);
-    const stored = exact(database), after = listRecordedImports(database, PAIRS), current = new Map<string | null, string>(MAPPINGS);
+    const stored = exact(database), after = listRecordedImports(database, recorded(database)), current = new Map<string | null, string>(MAPPINGS);
     expect(exact(database)).toEqual(stored);
     expect(after).toEqual({ ...before, imports: before.imports.map(entry => ({ ...entry, targetProjectId: current.get(entry.targetProjectId) })) });
     expect(after.imports.map(entry => [entry.recordedTargetProjectId, entry.targetProjectId, entry.idKind]))
       .toEqual([[SPACED, "my-project", "derived"], [SPACED, "my-project", "explicit"], [NUL, "ops-old", "derived"]]);
+    for (const secret of [REPOSITORY, FAILURE]) expect(JSON.stringify(after)).not.toContain(secret);
     // Nothing is left of the state before, and the repaired IDs do not open it.
     expect(listRecordedImports(database, UNREPAIRED)).toMatchObject({ count: 0, imports: [] });
   });
 
-  it("does not list an import of another source or project that came after the repair", () => {
+  it("neither lists nor counts an import of another source or project that came after the repair", () => {
     const { database, listed } = installation();
     repair(database, MAPPINGS);
+    const before = listRecordedImports(database, recorded(database));
     for (const source of ["later", "Hub", "hub\u0000", "hub\u0000\u202E"]) batch(database, { target: "my-project", source });
     batch(database, { target: "ops-old", source: "hub" });
     batch(database, { target: "turtle" });
-    expect(ids(listRecordedImports(database, PAIRS).imports)).toEqual(listed);
+    batch(database, { target: "my-project", source: "later", status: "failed" });
+    const after = listRecordedImports(database, recorded(database));
+    expect(after).toEqual(before);
+    expect(ids(after.imports)).toEqual(listed);
   });
+});
+
+it("lists the results of a repair at 49 the same after the structural steps", () => {
+  const database = empty();
+  // An account of its own is no part of this listing, and the steps have rules for one.
+  database.exec("DELETE FROM remote_principals WHERE id='former-owner'");
+  project(database, SPACED, NUL);
+  const listed = [batch(database, { target: SPACED, id: "typed by hand" }), batch(database, { target: NUL, source: RAW_SOURCE, method: "legacy_unknown" })];
+  batch(database, { target: NUL, source: RAW_SOURCE, status: "failed" });
+  repair(database, [[SPACED, "my-project"], [NUL, "ops-old"]]);
+  const before = listRecordedImports(database, recorded(database));
+  expect(ids(before.imports)).toEqual(listed);
+  expect(before.notListed).toEqual({ unpublished: 1, operator: 0 });
+  initializeSchema(database, false, current => { inspectSchema(current); });
+  expect(listRecordedImports(database, recorded(database))).toEqual(before);
 });
 
 it("leaves out and counts what the reserved operator imported", () => {
@@ -143,7 +188,13 @@ it("leaves out and counts what the reserved operator imported", () => {
   project(database, SPACED);
   const other = batch(database, { target: SPACED });
   batch(database, { target: SPACED, actor: "operator", method: "local_lock" });
-  expect(listRecordedImports(database, UNREPAIRED)).toMatchObject({ count: 1, imports: [{ id: other }], notListed: { unpublished: 0, operator: 1 } });
+  batch(database, { target: SPACED, actor: "operator", method: "local_lock", status: "failed" });
+  const expected = { count: 1, imports: [{ id: other }], notListed: { unpublished: 0, operator: 2 } };
+  expect(listRecordedImports(database, UNREPAIRED)).toMatchObject(expected);
+  // The evidence records the operator's published result as well.
+  repair(database, [[SPACED, "my-project"]]);
+  expect(verified(database).receipt.results).toBe(2);
+  expect(listRecordedImports(database, recorded(database))).toMatchObject(expected);
 });
 
 describe("pages of recorded imports", () => {
@@ -167,7 +218,24 @@ describe("pages of recorded imports", () => {
     expect(before.map(page => [page.count, page.offset, page.imports.length, page.nextOffset])).toEqual([[250, 0, 100, 100], [250, 100, 100, 200], [250, 200, 50, null]]);
     expect(before.flatMap(page => ids(page.imports))).toEqual(order);
     repair(database, [[SPACED, "my-project"]]);
-    expect(walk(database, () => repaired([SPACED, "my-project", "hub"])).flatMap(page => ids(page.imports))).toEqual(order);
+    const after = walk(database, () => recorded(database));
+    expect(after.map(page => [page.count, page.offset, page.imports.length, page.nextOffset])).toEqual(before.map(page => [page.count, page.offset, page.imports.length, page.nextOffset]));
+    expect(after.flatMap(page => ids(page.imports))).toEqual(order);
+  });
+
+  it("gives no next page once a recorded result changed, whichever page had it", () => {
+    for (const changed of ["batch-000", "batch-100"]) {
+      const database = empty();
+      project(database, SPACED);
+      for (let index = 0; index <= 100; index++) batch(database, { target: SPACED, id: `batch-${String(index).padStart(3, "0")}` });
+      repair(database, [[SPACED, "my-project"]]);
+      const evidence = verified(database), next = () => listRecordedImports(database, recorded(database, evidence), 100);
+      expect(listRecordedImports(database, recorded(database, evidence))).toMatchObject({ count: 101, nextOffset: 100 });
+      expect(ids(next().imports)).toEqual(["batch-100"]);
+      database.prepare("UPDATE knowledge_import_batches SET target_project_name='Other' WHERE id=?").run(changed);
+      expect(reason(next), changed).toBe("results_changed");
+      expect(readRepairEvidence(database), changed).toEqual({ state: "refused", reason: "results_changed" });
+    }
   });
 
   it("ends a page at its byte bound, counted with every escape", () => {
@@ -240,10 +308,54 @@ describe("a stored row that cannot be taken as it is", () => {
   });
 });
 
-describe("the selection after a repair", () => {
-  const A = [" a", "a", "hub"] as const, B = [" b", "b", "hub"] as const;
+describe("evidence that no longer agrees with the rows", () => {
+  const chunk = `event_type='${PROJECT_ID_REPAIR_EVENTS.chunk}'`;
+  /** Two results and a failed import of one recorded source, and another project. */
+  function repairedInstallation(): Database.Database {
+    const database = empty();
+    project(database, SPACED, "other");
+    batch(database, { target: SPACED, id: "first" });
+    batch(database, { target: SPACED, id: "second" });
+    batch(database, { target: SPACED, id: "unfinished", status: "failed" });
+    repair(database, [[SPACED, "my-project"]]);
+    return database;
+  }
 
-  it.each<[string, ReadonlyArray<readonly [string, string, string]>]>([
+  // `held` is what a listing gives with evidence verified before the change, `read` what the reader says after it.
+  it.each<[string, string, string, (database: Database.Database) => unknown]>([
+    ["a changed result", "results_changed", "results_changed", db => db.exec("UPDATE knowledge_import_batches SET source_repository='elsewhere' WHERE id='second'")],
+    ["a missing result", "results_changed", "results_changed", db => db.exec("DELETE FROM knowledge_import_batches WHERE id='first'")],
+    ["a result of another project", "results_changed", "results_changed", db => db.exec("UPDATE knowledge_import_batches SET target_project_id='other' WHERE id='first'")],
+    ["a later publication of the recorded source", "selection_mismatch", "import_conflict", db => batch(db, { target: "my-project", at: "2026-12-30T00:00:00.000Z" })],
+    ["an earlier time on a later publication", "selection_mismatch", "import_conflict", db => batch(db, { target: "my-project", at: "2026-01-01T00:00:00.000Z" })],
+    ["a failed import that became a result", "selection_mismatch", "import_conflict", db => db.exec(`UPDATE knowledge_import_batches SET status='published',cursor=total_items,published_at='${AT}',error=NULL WHERE id='unfinished'`)],
+    ["a source ID that no release could write", "selection_mismatch", "source_unreadable", db => db.exec("UPDATE knowledge_import_batches SET source_id=CAST(X'FF' AS TEXT) WHERE id='unfinished'")],
+    ["an altered chunk", "evidence_damaged", "evidence_damaged", db => db.exec(`UPDATE controller_audit_events SET details_json=replace(details_json,'"hub"','"hug"') WHERE ${chunk}`)],
+    ["a missing chunk", "evidence_damaged", "events_mismatch", db => db.exec(`DELETE FROM controller_audit_events WHERE ${chunk}`)],
+  ])("gives no page for %s", (_name, held, read, change) => {
+    const database = repairedInstallation(), evidence = verified(database);
+    expect(ids(listRecordedImports(database, recorded(database, evidence)).imports)).toEqual(["first", "second"]);
+    change(database);
+    const before = exact(database);
+    expect(reason(() => listRecordedImports(database, recorded(database, evidence)))).toBe(held);
+    expect(readRepairEvidence(database)).toEqual({ state: "refused", reason: read });
+    expect(exact(database)).toEqual(before);
+  });
+
+  it("lists nothing for refused or absent evidence, and nothing from evidence the reader did not verify", () => {
+    const database = repairedInstallation(), evidence = verified(database);
+    expect(reason(() => listRecordedImports(database, recorded(database, { ...evidence })))).toBe("evidence_unverified");
+    database.prepare("DELETE FROM controller_settings WHERE key=?").run(PROJECT_ID_REPAIR_SETTING);
+    const refused = readRepairEvidence(database), absent = readRepairEvidence(empty());
+    expect([refused, absent]).toEqual([{ state: "refused", reason: "receipt_missing" }, { state: "absent" }]);
+    for (const selection of [refused, absent]) expect(reason(() => listRecordedImports(database, selection as unknown as ProjectIdImportSelection))).toBe("selection_invalid");
+  });
+});
+
+describe("a selection that contradicts itself or the rows", () => {
+  const A: Pair = [" a", "a", "hub"], B: Pair = [" b", "b", "hub"];
+
+  it.each<[string, readonly Pair[]]>([
     ["projects out of order", [B, A]],
     ["a pair twice", [A, A]],
     ["sources out of order", [[" a", "a", "z"], A]],
@@ -255,29 +367,79 @@ describe("the selection after a repair", () => {
     ["a source ID with a lone surrogate", [[" a", "a", "\uD800"]]],
     ["a source ID beyond its bound", [[" a", "a", "s".repeat(161)]]],
   ])("refuses %s", (_name, pairs) => {
-    expect(reason(() => listRecordedImports(empty(), repaired(...pairs)))).toBe("selection_invalid");
+    expect(reason(() => listRecordedImports(empty(), byHand(pairs)))).toBe("selection_invalid");
   });
 
-  it("refuses a state that is neither, so refused evidence never lists as none", () => {
-    for (const selection of [{ state: "refused" }, { state: "absent" }, { state: "repaired" }, {}]) {
-      expect(reason(() => listRecordedImports(empty(), selection as ProjectIdImportSelection)), JSON.stringify(selection)).toBe("selection_invalid");
+  it("refuses a state that is neither, and a repaired one without its sources or its results", () => {
+    for (const selection of [{ state: "refused" }, { state: "absent" }, { state: "repaired" }, { state: "repaired", sources: [] }, { state: "repaired", results: [] }, {}]) {
+      expect(reason(() => listRecordedImports(empty(), selection as unknown as ProjectIdImportSelection)), JSON.stringify(selection)).toBe("selection_invalid");
     }
+    expect(reason(() => listRecordedImports(empty(), byHand([A], [{ from: " a", to: "a", rowid: 1 } as unknown as RepairedImportResult])))).toBe("selection_invalid");
   });
 
-  it("refuses more sources than the bound and reads no further", () => {
+  /** Two results of A, one of B, and of A a failed import and a result of a source that is not recorded. */
+  function rows() {
+    const database = empty();
+    project(database, "a", "b");
+    const rowid = (id: string) => database.prepare("SELECT rowid FROM knowledge_import_batches WHERE id=?").pluck().safeIntegers(true).get(id) as bigint;
+    const result = ([from, to]: Pair, id: string, input: Partial<Import> = {}): RepairedImportResult => { batch(database, { target: to, id, ...input }); return { from, to, rowid: rowid(id) }; };
+    const first = result(A, "first"), second = result(A, "second"), failed = result(A, "third", { status: "failed" }), later = result(A, "fourth", { source: "later" }), other = result(B, "first of b");
+    return { database, first, second, failed, later, other };
+  }
+  type Rows = ReturnType<typeof rows>;
+
+  it("lists exactly the named results", () => {
+    const { database, first, second, other } = rows();
+    expect(listRecordedImports(database, byHand([A, B], [first, second, other]))).toMatchObject({ count: 3, notListed: { unpublished: 1, operator: 0 },
+      imports: [{ id: "first", recordedTargetProjectId: " a", targetProjectId: "a" }, { id: "second" }, { id: "first of b", recordedTargetProjectId: " b", targetProjectId: "b" }] });
+  });
+
+  it.each<[string, readonly Pair[], (rows: Rows) => RepairedImportResult[]]>([
+    ["no result at all", [A, B], () => []],
+    ["a result left out", [A, B], ({ first, other }) => [first, other]],
+    ["the last result left out", [A, B], ({ first, second }) => [first, second]],
+    ["a result twice", [A, B], ({ first, second, other }) => [first, first, second, other]],
+    ["results out of order", [A, B], ({ first, second, other }) => [second, first, other]],
+    ["projects out of order", [A, B], ({ first, second, other }) => [other, first, second]],
+    ["a result without a row", [A, B], ({ first, second, other }) => [first, second, other, { ...other, rowid: 9_000n }]],
+    ["an unfinished import", [A, B], ({ first, second, failed, other }) => [first, second, failed, other]],
+    ["a result of a source that is not recorded", [A, B], ({ first, second, later, other }) => [first, later, second, other]],
+    ["a result of a project without a recorded source", [A], ({ first, second, other }) => [first, second, other]],
+    ["a result under another old ID", [A, B], ({ first, second, other }) => [{ ...first, from: " b" }, second, other]],
+    ["a result under another new ID", [A, B], ({ first, second, other }) => [{ ...first, to: "b" }, second, other]],
+  ])("refuses %s, and names no stored value", (_name, pairs, results) => {
+    const fixture = rows(), operation = () => listRecordedImports(fixture.database, byHand(pairs, results(fixture)));
+    expect(reason(operation)).toBe("selection_mismatch");
+    expect(operation).toThrow(/^The listing of recorded imports was refused \(selection_mismatch\)\.$/);
+  });
+
+  it("refuses more sources or projects than the evidence can hold, and reads no further", () => {
     let read = 0;
-    function* endless(): Generator<RepairedImportSource> { for (;;) yield { from: " a", to: "a", sourceId: String(read++).padStart(9, "0") }; }
-    expect(reason(() => listRecordedImports(empty(), { state: "repaired", sources: endless() }))).toBe("selection_bounds");
-    expect(read).toBe(PROJECT_ID_IMPORT_LIMITS.sources + 1);
+    const number = () => String(read++).padStart(9, "0");
+    function* sources(): Generator<RepairedImportSource> { for (;;) yield { from: " a", to: "a", sourceId: number() }; }
+    expect(reason(() => listRecordedImports(empty(), { state: "repaired", sources: sources(), results: [] }))).toBe("selection_bounds");
+    expect(read).toBe(PROJECT_ID_REPAIR_LIMITS.sources + 1);
+    read = 0;
+    function* projects(): Generator<RepairedImportSource> { for (;;) { const id = number(); yield { from: ` ${id}`, to: id, sourceId: "hub" }; } }
+    expect(reason(() => listRecordedImports(empty(), { state: "repaired", sources: projects(), results: [] }))).toBe("selection_bounds");
+    expect(read).toBe(PROJECT_ID_REPAIR_LIMITS.mappings + 1);
+  });
+
+  it("reads no more results than it can match, and closes what it does not finish", () => {
+    const { database, first } = rows();
+    let read = 0, closed = false;
+    function* endless(): Generator<RepairedImportResult> { try { for (;;) { read++; yield first; } } finally { closed = true; } }
+    expect(reason(() => listRecordedImports(database, byHand([A, B], endless())))).toBe("selection_mismatch");
+    expect([read, closed]).toEqual([2, true]);
   });
 
   it("gives no page when the evidence fails while it is read, even after an entry", () => {
-    const database = empty(), failure = new Error("evidence");
-    project(database, "a");
-    batch(database, { target: "a" });
-    function* failing(): Generator<RepairedImportSource> { yield { from: " a", to: "a", sourceId: "hub" }; yield { from: " b", to: "b", sourceId: "hub" }; throw failure; }
-    expect(() => listRecordedImports(database, { state: "repaired", sources: failing() })).toThrow(failure);
+    const { database, first, second } = rows(), failure = new Error("evidence");
+    function* sources(): Generator<RepairedImportSource> { yield { from: " a", to: "a", sourceId: "hub" }; yield { from: " b", to: "b", sourceId: "hub" }; throw failure; }
+    expect(() => listRecordedImports(database, { state: "repaired", sources: sources(), results: [first, second] })).toThrow(failure);
+    function* results(): Generator<RepairedImportResult> { yield first; yield second; throw failure; }
+    expect(() => listRecordedImports(database, byHand([A, B], results()))).toThrow(failure);
     // The connection is free again.
-    expect(() => project(database, "b")).not.toThrow();
+    expect(() => project(database, "c")).not.toThrow();
   });
 });
