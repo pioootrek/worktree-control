@@ -3578,6 +3578,12 @@ revision advances once if anything was added, with the caller as the author.
 that ID. It publishes the change of `project.create`, and an import that of a
 Knowledge write.
 
+A bundle can carry
+[import origins](architecture.md#knowledge-import-origins-schema-step-64-integration-branch-only)
+in format 2. They are checked with the bundle and again in the transaction,
+grant nothing and are absent from the released counts. The operation inputs and
+results are unchanged.
+
 Imported history is attribution. A bundle carries no account, credential,
 grant, registration, startup selection, schedule, session, claim or
 idempotency record, so no import writes one from it. An imported approval is
@@ -5015,7 +5021,11 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   mounted, and the release stays blocked on conforming IDs, prevention and a
   repair procedure. The agreed procedure is a separate offline operator tool
   with an explicit mapping, a prior backup and a second inspection. It is not
-  implemented. The upgrade does not remap IDs, and the grammar is not widened.
+  implemented. Schema step 64 adds the
+  [import origins](architecture.md#knowledge-import-origins-schema-step-64-integration-branch-only)
+  it will need, with their reads, import guard and transfer; no command or
+  upgrade act records a repaired origin yet. The upgrade does not remap IDs, and
+  the grammar is not widened.
 - The project resource views in row 1.R, the test queue and capacity are
   on the operations listener. The legacy endpoint has no resource left.
 - Moving the 204 current operations onto the registry, as decided in the
