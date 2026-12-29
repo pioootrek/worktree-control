@@ -126,6 +126,10 @@ describe("authentication request lifetime and socket peer", () => {
     ["COMMIT found no space and its outcome is unknown", new SecurityFenceSpaceError(undefined, uncertain, cause)],
     // The owner saw COMMIT succeed but could not read the checkpoint afterwards: `committed` stays false, only the diagnostic knows.
     ["COMMIT succeeded and only the diagnostic says so", new SecurityFenceError(pending, undefined, { phase: "confirm", reason: "unreadable", commit: "committed" }, cause)],
+    ["a proxy hides the diagnostic of an unknown COMMIT", new Proxy(new SecurityFenceError(pending, undefined, uncertain, cause), { has: (target, key) => key !== "diagnostic" && key in target })],
+    ["a proxied diagnostic calls an unknown COMMIT rolled back", Object.defineProperty(new SecurityFenceError(pending, undefined, uncertain, cause), "diagnostic", {
+      value: new Proxy({ ...uncertain }, { getOwnPropertyDescriptor: () => ({ value: "not_committed", configurable: true, enumerable: true, writable: true }) }),
+    })],
   ])("never offers a mutation for a retry when it may have committed: %s", async (_case, error) => {
     const f = adapter(), answer = await signOut(f, error);
     expect(error.committed).toBe(false);

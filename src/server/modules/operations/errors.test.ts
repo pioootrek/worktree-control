@@ -87,6 +87,10 @@ describe("operation errors", () => {
       ["an unknown COMMIT", pending(unknown)],
       ["an unknown COMMIT for lack of space", new SecurityFenceSpaceError(undefined, unknown, cause)],
       ["a COMMIT that only the diagnostic proves", pending({ phase: "confirm", reason: "unreadable", commit: "committed" })],
+      ["an unknown COMMIT whose diagnostic a proxy hides", new Proxy(pending(unknown), { has: (target, key) => key !== "diagnostic" && key in target })],
+      ["an unknown COMMIT that a proxied diagnostic calls rolled back", Object.defineProperty(pending(unknown), "diagnostic", {
+        value: new Proxy({ ...unknown }, { getOwnPropertyDescriptor: () => ({ value: "not_committed", configurable: true, enumerable: true, writable: true }) }),
+      })],
     ])("offers no retry before an observed effect after %s", (_, error) => {
       expect(beforeEffect(error)).toEqual(released("none"));
     });

@@ -1,3 +1,5 @@
+import { types } from "node:util";
+
 /**
  * Core admission to the controller database, shared by every module that uses
  * the synchronous store. The SQLite owner implements it on its single
@@ -159,11 +161,13 @@ const LASTING_STORAGE_FAULT = /^(?:security_fence_recovery_required|SQLITE_(?:RE
  * Whether the failed work committed or may have. A fence failure tells it by `committed` and, where that proves
  * nothing, by the `commit` of its diagnostic. A failure without a diagnostic, such as the refusal of a later request at
  * a latched fence, had no COMMIT to be uncertain about. Only own data properties count: a fact that is malformed,
- * inherited or behind an accessor proves nothing, so the work may have committed. Never throws, never runs an accessor.
+ * inherited, behind an accessor or told by a proxy proves nothing, so the work may have committed. Never throws, never
+ * runs an accessor.
  */
 function mayHaveCommitted(error: Error): boolean {
   /** `undefined` if there is no such property, `null` if it cannot be trusted. */
   const fact = (source: object, key: string): unknown => {
+    if (types.isProxy(source)) return null;
     if (!(key in source)) return undefined;
     const property = Object.getOwnPropertyDescriptor(source, key);
     return property && "value" in property ? property.value : null;

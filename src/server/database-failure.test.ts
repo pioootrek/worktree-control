@@ -56,6 +56,18 @@ describe("a security fence failure, by what is known of its COMMIT", () => {
     }
   });
 
+  // Each proxy answers without throwing, so only its being a proxy tells that the answer is no proof.
+  it.each([
+    ["an error that hides its diagnostic", (error: SecurityFenceError) => new Proxy(error, { has: (target, key) => key !== "diagnostic" && key in target })],
+    ["a diagnostic that claims a rollback", (error: SecurityFenceError) => Object.defineProperty(error, "diagnostic", {
+      value: new Proxy({ ...error.diagnostic }, { getOwnPropertyDescriptor: () => ({ value: "not_committed", configurable: true, enumerable: true, writable: true }) }),
+    })],
+  ])("believes no proxy about an unknown COMMIT: %s", (_, disguise) => {
+    const error = disguise(pending({ phase: "commit", reason: "commit_unknown", commit: "unknown" }));
+    expect(databaseFailure(error)).toStrictEqual({ ...unavailable, retryable: false });
+    expect(databaseUnavailable(error)).toBe(true);
+  });
+
   it("never runs an accessor to learn about the COMMIT, and trusts nothing inherited", () => {
     const read = vi.fn(() => false), storage = () => Object.assign(new Error("fixture"), { code: "SQLITE_FULL" });
     const accessors = [
