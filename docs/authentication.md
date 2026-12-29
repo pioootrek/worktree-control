@@ -2300,15 +2300,31 @@ For any other error, follow its `nextStep`.
 The following two errors happen before the database is fenced. The database,
 its witness, credentials and plan are unchanged, so no resume is needed.
 
-- `upgrade_backup_failed`. Check that the backup directory has free space for
-  the database and attachments. An existing directory must belong to you with
-  mode `0700`, and no parent may be writable by group or others. An interrupted
-  attempt can leave a hidden `.partial-` directory, which is not a usable
-  backup. Apply again with the same plan hash.
+- `upgrade_backup_failed`. Read
+  [`backupCategory`](#why-a-backup-failed) and fix that cause. Check that the
+  backup directory has free space for the database and attachments. An existing
+  directory must belong to you with mode `0700`, and no parent may be writable
+  by group or others. An interrupted attempt can leave a hidden `.partial-`
+  directory, which is not a usable backup. Apply again with the same plan hash.
 - `upgrade_rehearsal_failed`. The backup of this run was kept. Fix the cause
   named in `details`, run `worktree-control upgrade inspect` and apply the plan
   hash it reports. See the
   [rehearsal](#rehearsal-before-the-database-is-fenced).
+
+### Why a backup failed
+
+`upgrade_backup_failed` from `upgrade apply` and `security_fence_backup_failed`
+from `auth fence establish --backup-dir` carry `backupCategory`. It is one value
+from a closed list. The answer does not include the underlying error or its
+path.
+
+| `backupCategory` | What to check |
+| --- | --- |
+| `destination` | The backup directory or the new backup path was refused. Check its owner, mode `0700` and parent directories, and that nothing else is in the way. |
+| `capacity` | Free space or quota. |
+| `io` | Another host fault, such as a disk, memory, open file, lock or permission fault. |
+| `validation` | The snapshot, manifest or attachments were refused. Keep the database and its witness and check the stored attachments. |
+| `unknown` | No cause could be proved. Check the destination, space and the host before you try again. |
 
 ### Rehearsal before the database is fenced
 
@@ -4013,13 +4029,35 @@ Neutral fixed errors distinguish `security_fence_establishment_required`,
 On the integration branch, `auth fence establish --backup-dir` refuses a backup
 that fails, does not validate or is not this run's copy with
 `security_fence_backup_failed`: nothing was changed and no witness was written;
-inspect, then establish again. A stopped
+check [`backupCategory`](#why-a-backup-failed), inspect, then establish again. A stopped
 [rehearsal](#rehearsal-before-the-database-is-fenced) is
 `security_fence_rehearsal_failed`. It also leaves the database and witness
 unchanged, keeps the backup and
 reports `rehearsal.category`, fixed `rehearsal.guidance` and, when available,
 the backup name. The CLI omits `committed` from this error because it is false.
 Fix the cause, inspect and establish again with the current preflight.
+
+On the integration branch, `auth fence establish` and `auth fence resume` can
+fail after they wrote their own pending witness. A
+`security_fence_pending` or `security_fence_recovery_required` answer then
+carries `maintenanceCategory` when the run can tell where it stopped. A failure
+before that witness has no category.
+
+| `maintenanceCategory` | Where or why the run stopped |
+| --- | --- |
+| `publication` | Writing the witness. |
+| `transaction` | The database transaction, from reopening the database for writing to its commit. |
+| `validation` | The durability and database checks after the commit. |
+| `handoff` | Acknowledging a restored backup. |
+| `capacity` | No free space or quota, at any point. |
+| `io` | Another host fault outside a witness write or handoff. |
+| `unknown` | After the confirmed witness. |
+
+`committed: true` means the commit is proved. Without it, do not assume that the
+transaction was rolled back. The category does not replace inspection. Run
+`auth fence inspect`, fix the cause and follow its result. Do not repeat
+`establish` or `resume` blindly.
+
 Tests cover raw/supported rollback, native provider recovery, corrupt/missing
 witnesses, filesystem synchronization faults, SQL rollback, idle rechecks and
 real child-process crashes. See the historical implementation reference for
@@ -4030,8 +4068,8 @@ the detailed test boundaries.
 **A full disk.** Without space the controller cannot record a protected write
 and refuses every request until it can:
 
-- HTTP and MCP answer `503` with `database_unavailable`, and with
-  `Retry-After: 1` when repeating the request is safe. A
+- HTTP and MCP answer `503` with `database_unavailable`. A retry hint
+  follows the [rules below](#when-an-answer-offers-a-retry). A
   valid credential is never called invalid because of it, so do not replace
   tokens; sessions stay.
 - The dashboard still opens. It says that the controller cannot use its data now
@@ -4041,9 +4079,13 @@ and refuses every request until it can:
   controller, `auth fence` and `auth provider` commands and the commands that
   answer in JSON name the full disk with `database_unavailable`.
 - A remote worker keeps its work and tries again.
-- `logs/controller.log` gets one line `security_fence.latched`, with the phase
-  and with `outOfSpace: true` when space was the cause. If the disk has no room
-  for this line either, only `security_fence.regained` appears, later. Other
+- `logs/controller.log` gets one line `security_fence.latched`. It describes
+  the first failure that stopped the fence with `code`, `phase`, `reason`,
+  `commit` and `causeCode`, and has `outOfSpace: true` when space was the cause.
+  A field is `null` when it is not known. `commit` is `committed`,
+  `not_committed`, `unknown` or `none` (no transaction was involved).
+  `causeCode` is a system, SQLite or fence code from a fixed list, never error
+  text or a path. If the disk has no room for this line either, only `security_fence.regained` appears, later. Other
   lines that a full disk causes, such as `test_summary.retention_failed`, say that
   the controller continues by itself once there is space.
 - `auth fence inspect` needs a little space itself. On a full disk it answers
@@ -4062,6 +4104,25 @@ A request with an idempotency key that was refused during the full disk can be
 repeated with the same key. It runs once. If its effect had already begun, the
 answer is `previous_attempt_outcome_unknown`; inspect the result first.
 
+#### When an answer offers a retry
+
+The controller offers no retry after a failed database write that committed or
+may have committed. The answer has no `retry` disposition that invites a repeat
+and no `Retry-After`. The account sign-in endpoints answer the same way with
+`503` `completion_unconfirmed`, with or without `committed: true`. Status and
+body are unchanged. An `inspect_first` disposition stays. Inspect the result
+before you decide to send the change again.
+
+A passing storage fault still offers a retry when rollback is proved. So does a
+later request that a stopped fence refuses before doing any work. That hint
+concerns only the later request and says nothing about the earlier write.
+Cancellation before the request is admitted remains a retryable
+`request_cancelled`. A cancellation that coincides with a lasting fault, or
+with a write that may have committed, does not turn it into one.
+
+The hint changes no idempotency rule. Key checks, authorization and replay work
+as before.
+
 Do not stop the controller while the disk is full. A new process cannot tell
 whether the last write was rolled back, and may need the explicit recovery that
 revokes credentials and grants. Monitor the free space of the disk with the data
@@ -4072,9 +4133,16 @@ controller with the same database, state directory and witness. If it opens
 normally, leave the credentials and grants in place. If it refuses with
 `security_fence_recovery_required`, stop the controller and run
 `auth fence inspect` before deciding whether to resume. Inspection alone
-does not confirm a write. While the disk is full the controller may ignore the
-first SIGTERM and print `Controller shutdown did not complete cleanly.`; free
-some space before you send a second one. In the inspection result, `witness.phase` names
+does not confirm a write.
+
+While the disk is full the first `SIGTERM` may not stop the controller. It then
+prints one line that starts with
+`Controller shutdown did not complete cleanly.` The line lists up to eight
+`Known cause codes` from a fixed list, or says `No known cause code.` It has no
+error text or paths. The process keeps running and keeps the ownership it has
+not released. Free some space before you send a second signal.
+
+In the inspection result, `witness.phase` names
 the last recorded stage and `witness.reason` identifies a mismatch without
 exposing credential values. Check `witness.recovery` before taking action.
 
