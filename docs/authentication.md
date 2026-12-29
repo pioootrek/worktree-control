@@ -4037,11 +4037,12 @@ reports `rehearsal.category`, fixed `rehearsal.guidance` and, when available,
 the backup name. The CLI omits `committed` from this error because it is false.
 Fix the cause, inspect and establish again with the current preflight.
 
-On the integration branch, `auth fence establish` and `auth fence resume` can
-fail after they wrote their own pending witness. A
-`security_fence_pending` or `security_fence_recovery_required` answer then
-carries `maintenanceCategory` when the run can tell where it stopped. A failure
-before that witness has no category.
+On the integration branch, a `security_fence_pending` or
+`security_fence_recovery_required` answer of `auth fence establish` or
+`auth fence resume` carries `maintenanceCategory` when the run failed at or
+after its first attempt to write its own pending witness. An earlier failure has
+no category. The field does not prove that a witness was written: the first
+attempt can fail without writing a file.
 
 | `maintenanceCategory` | Where or why the run stopped |
 | --- | --- |
@@ -4049,7 +4050,7 @@ before that witness has no category.
 | `transaction` | The database transaction, from reopening the database for writing to its commit. |
 | `validation` | The durability and database checks after the commit. |
 | `handoff` | Acknowledging a restored backup. |
-| `capacity` | No free space or quota, at any point. |
+| `capacity` | No free space or quota, at any point from that first attempt. |
 | `io` | Another host fault outside a witness write or handoff. |
 | `unknown` | After the confirmed witness. |
 
@@ -4106,19 +4107,25 @@ answer is `previous_attempt_outcome_unknown`; inspect the result first.
 
 #### When an answer offers a retry
 
-The controller offers no retry after a failed database write that committed or
-may have committed. The answer has no `retry` disposition that invites a repeat
-and no `Retry-After`. The account sign-in endpoints answer the same way with
-`503` `completion_unconfirmed`, with or without `committed: true`. Status and
-body are unchanged. An `inspect_first` disposition stays. Inspect the result
-before you decide to send the change again.
+When the storage fault that the controller reports carries evidence that the
+write committed, or that its outcome is uncertain, the answer offers no retry:
+no `retry` disposition that invites a repeat and no `Retry-After`. An
+`inspect_first` disposition stays. The account sign-in endpoints send no
+`Retry-After` with `503` `completion_unconfirmed`, with or without
+`committed: true`; status and body are unchanged. Inspect the result before you
+decide to send the change again.
 
-A passing storage fault still offers a retry when rollback is proved. So does a
-later request that a stopped fence refuses before doing any work. That hint
-concerns only the later request and says nothing about the earlier write.
-Cancellation before the request is admitted remains a retryable
-`request_cancelled`. A cancellation that coincides with a lasting fault, or
-with a write that may have committed, does not turn it into one.
+This rule rests on that evidence. It does not classify every failed write, a raw
+I/O error from a library, or every cancellation or timeout of a transport.
+
+A transient storage fault still offers a retry when rollback is proved. So does
+a later request that a stopped fence refuses before doing any work. That hint
+concerns only the later request and says nothing about the earlier write. A
+deadline or admission refusal before the operation is dispatched, and a request
+body read that the stopping controller cuts off, stay retryable. Where an
+account provider call, session resolution or coordination activity meets a
+cancellation together with a lasting fault, or with a fault that carries the
+evidence above, the storage fault is reported instead of `request_cancelled`.
 
 The hint changes no idempotency rule. Key checks, authorization and replay work
 as before.
@@ -4138,8 +4145,9 @@ does not confirm a write.
 While the disk is full the first `SIGTERM` may not stop the controller. It then
 prints one line that starts with
 `Controller shutdown did not complete cleanly.` The line lists up to eight
-`Known cause codes` from a fixed list, or says `No known cause code.` It has no
-error text or paths. The process keeps running and keeps the ownership it has
+`Known cause codes` from a fixed list, for example a system or SQLite code or
+`disposal_unconfirmed`, or says `No known cause code.` It has no error text or
+paths. The process keeps running and keeps the ownership it has
 not released. Free some space before you send a second signal.
 
 In the inspection result, `witness.phase` names

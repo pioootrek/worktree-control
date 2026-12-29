@@ -757,11 +757,14 @@ body read also returns retryable `unavailable` / `request_cancelled` (503,
 that the provider itself rejects (a failed plugin, an unavailable or disposed
 provider) is retryable `unavailable` / `provider_session_unavailable`, never
 `internal`. Storage faults retain `unavailable` / `database_unavailable`. They are not retryable
-when only a recovery or a repair of the installation ends them, or when the failed write committed
-or may have committed. The latter also holds when the caller cancelled at the same time, and
-authentication `completion_unconfirmed` (503) sends no `Retry-After`. A proved rollback of a passing
-fault, and a later request refused by a latched fence before any work, keep their retry. Idempotency
-key checks and replay are unchanged. The default ten-second deadline
+when only a recovery or a repair of the installation ends them, or when the reported fault carries
+evidence that the write committed or that its outcome is uncertain. A coincident cancellation of
+the session resolution does not replace such a fault, and authentication `completion_unconfirmed`
+(503) sends no `Retry-After`. This does not classify every failed write, raw library I/O errors or
+independent transport cancellations and timeouts. A transient fault with a proved rollback, and a
+later request refused by a latched fence before any work, keep their retry; deadline and admission
+refusals before dispatch and stopped body reads stay retryable. Idempotency key checks and replay
+are unchanged. The default ten-second deadline
 aborts provider resolution and admission and answers retryable
 `unavailable` / `request_timed_out` when that timer causes a caught refusal.
 A runner clock deadline refusal is `release_timed_out`.
