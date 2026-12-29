@@ -116,11 +116,11 @@ const stored = (database: Database.Database, id: string) => database.prepare("SE
 describe("schema step 60: registration claim slots", () => {
   it("is a supported target, with its name, checksum, structural step and limits", () => {
     expect(CLAIM_SLOT_VERSION).toBe(60);
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(63);
-    expect(schemaTarget(undefined)).toBe(63);
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(64);
+    expect(schemaTarget(undefined)).toBe(64);
     expect(schemaTarget(60)).toBe(60);
-    expect(upgradeTarget()).toBe(63);
-    expect(() => schemaTarget(64)).toThrow("Unsupported schema target.");
+    expect(upgradeTarget()).toBe(64);
+    expect(() => schemaTarget(65)).toThrow("Unsupported schema target.");
     expect(claimSlotMigration.name).toBe("registration-claim-slots");
     expect(claimSlotChecksum).toBe(createHash("sha256").update(`60\0registration-claim-slots\0${claimSlotMigration.sql}`).digest("hex"));
     expect(structuralSteps(59, 60)).toEqual([{ version: 60, name: claimSlotMigration.name, checksum: claimSlotChecksum }]);

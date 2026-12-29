@@ -92,12 +92,13 @@ const ROLE_STEP = `${SQLITE}/role-revision-migration.ts`, ROLE_ADMIN = `${SQLITE
 const SESSION_STEP = `${SQLITE}/coordination-session-migration.ts`, SESSION_PORT = `${SQLITE}/coordination-session-queries.ts`;
 const ORIGIN_STEP = `${SQLITE}/test-run-origin-migration.ts`;
 const REGISTRATION_STEP = `${SQLITE}/remote-registration-migration.ts`;
+const IMPORT_ORIGIN_STEP = `${SQLITE}/knowledge-import-origin-migration.ts`;
 const CUTOVER_STEP = `${SQLITE}/claim-cutover-migration.ts`;
 const CLAIM_STEP = `${SQLITE}/registration-claim-slot-migration.ts`, CLAIM_PORT = `${SQLITE}/claim-slot-queries.ts`;
 const AUTHORITY_RESET = `${SQLITE}/authority-reset.ts`, RECOVERY_PREDICTION = `${SQLITE}/test-run-recovery-prediction.ts`, STORED_TEXT = `${SQLITE}/stored-text.ts`;
 const STEP_MODULES = Object.freeze([MARKER_STEP, COVERAGE, MAPPING_STEP, DIRECTORY, MAPPING_ACTS, GRANTS_STEP, GRANTS_READER, AUTHORITY_ACTS, AUTHORITY_RESET, RECOVERY_PREDICTION,
   STORED_TEXT, FENCE_EPOCH_STEP, IDEMPOTENCY_FENCE_STEP, OPERATOR_STEP, OPERATOR_ACTS, OWNER_STEP, ACCOUNT_ACTS, AUTHENTICATION_ACTS, ACCOUNT_ADMIN, ROLE_STEP, ROLE_ADMIN,
-  SESSION_STEP, SESSION_PORT, CLAIM_STEP, CUTOVER_STEP, ORIGIN_STEP, REGISTRATION_STEP, CLAIM_PORT]);
+  SESSION_STEP, SESSION_PORT, CLAIM_STEP, CUTOVER_STEP, ORIGIN_STEP, REGISTRATION_STEP, IMPORT_ORIGIN_STEP, CLAIM_PORT]);
 /** Store ports on the owned connection. The catalog and transition queries also use the slot reader. */
 const STORE_PORTS = Object.freeze([DIRECTORY, GRANTS_READER, ACCOUNT_ADMIN, ROLE_ADMIN, SESSION_PORT, CLAIM_PORT]);
 /**
@@ -129,6 +130,7 @@ const STEP_IMPORTS: Readonly<Record<string, Readonly<Record<string, string>>>> =
     [SESSION_STEP]: "applies step 59 when initializeSchema is given the target",
     [ORIGIN_STEP]: "applies step 62 after claim cutover",
     [REGISTRATION_STEP]: "applies step 63 when initializeSchema is given the target",
+    [IMPORT_ORIGIN_STEP]: "applies step 64 when initializeSchema is given the target",
     [CUTOVER_STEP]: "includes step 61 alongside the claim slot schema",
     [CLAIM_STEP]: "applies step 60 when initializeSchema is given the target" },
   [`${SQLITE}/schema-inspection.ts`]: { [MARKER_STEP]: "recognises step 50 by its text and checksum", [COVERAGE]: "builds the expected triggers of each version",
@@ -141,6 +143,7 @@ const STEP_IMPORTS: Readonly<Record<string, Readonly<Record<string, string>>>> =
     [SESSION_STEP]: "recognises step 59's name and checksum at ceiling 59",
     [ORIGIN_STEP]: "recognises origin schema, name and checksum",
     [REGISTRATION_STEP]: "recognises step 63's name, checksum and exact rebuilt tables, and their columns before it",
+    [IMPORT_ORIGIN_STEP]: "recognises step 64's name and checksum at ceiling 64",
     [CUTOVER_STEP]: "includes step 61 alongside the claim slot schema",
     [CLAIM_STEP]: "recognises step 60's name and checksum at ceiling 60" },
   [`${SQLITE}/fixtures/schema-rewind.ts`]: { [MARKER_STEP]: "rewinds synthetic step-50 fixtures", [MAPPING_STEP]: "rewinds synthetic step-51 fixtures", [GRANTS_STEP]: "rewinds synthetic step-52 fixtures",
@@ -166,6 +169,7 @@ const STEP_IMPORTS: Readonly<Record<string, Readonly<Record<string, string>>>> =
     [SESSION_STEP]: "names step 59 and its checksum among the structural steps",
     [ORIGIN_STEP]: "names step 62 and its checksum among the structural steps",
     [REGISTRATION_STEP]: "names step 63 and its checksum among the structural steps",
+    [IMPORT_ORIGIN_STEP]: "names step 64 and its checksum among the structural steps",
     [CUTOVER_STEP]: "includes step 61 alongside the claim slot schema",
     [CLAIM_STEP]: "names step 60 and its checksum among the structural steps" },
   [`${SQLITE}/security-fence.ts`]: { [FENCE_EPOCH_STEP]: "registers the step-54 epoch function and the legacy observer only below step 54",
@@ -208,7 +212,8 @@ const STEP_IMPORTS: Readonly<Record<string, Readonly<Record<string, string>>>> =
     [ROLE_STEP]: "validates the shape of the role-set revisions and a revision for every subject holding a grant at version 58",
     [SESSION_STEP]: "validates the shape and the physical capacity of the coordination sessions at version 59",
     [CUTOVER_STEP]: "includes step 61 alongside the claim slot schema",
-    [CLAIM_STEP]: "validates the claim slot floor and the shape of every claim slot at version 60" },
+    [CLAIM_STEP]: "validates the claim slot floor and the shape of every claim slot at version 60",
+    [IMPORT_ORIGIN_STEP]: "validates the IDs of every import origin and the one old ID of each project at version 64" },
   [`${SQLITE}/security-maintenance.ts`]: { [MAPPING_STEP]: "plans and applies the step-51 mapping quarantine at target 51",
     [GRANTS_STEP]: "deletes every step-52 grant in the quarantine at target 52", [AUTHORITY_RESET]: "runs the reset statements it shares with the upgrade, in the quarantine's order, at every target",
     [OPERATOR_STEP]: "refuses a reserved-operator collision before establishment or resume changes anything",
@@ -620,27 +625,27 @@ const HANDOFF = { preflight: () => undefined, acknowledge: () => undefined };
 const UNUSED_BACKUP = async (): Promise<never> => { throw new Error("fixture backup must not run"); };
 
 describe("schema entry points", () => {
-  it("supports 63, keeps the fence base at 49 and refuses 64 at every public entry point, before any lock or file", async () => {
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(63);
+  it("supports 64, keeps the fence base at 49 and refuses 65 at every public entry point, before any lock or file", async () => {
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(64);
     expect(SECURITY_FENCE_SCHEMA_VERSION).toBe(49);
-    expect(schemaTarget()).toBe(63);
+    expect(schemaTarget()).toBe(64);
     const root = mkdtempSync(join(tmpdir(), "schema-entry-")); temporary.push(root);
     const paths = resolveAppPaths(join(root, "data"));
     const memory = new Database(":memory:");
     try {
       const refusals = {
-        schemaTarget: () => schemaTarget(64),
-        initializeSchema: () => initializeSchema(memory, undefined, undefined, { target: 64 }),
-        inspectSchema: () => inspectSchema(memory, 64),
-        OwnedSqliteDatabase: () => new OwnedSqliteDatabase(paths.databasePath, true, 64),
-        maintainSqliteSecurityFence: () => maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, 64),
-        quarantineAuthority: () => quarantineAuthority(memory, "receipt", "token", 64),
-        parseManifest: () => parseManifest({}, 64),
-        upgradeTarget: () => upgradeTarget(64),
-        inspectSqliteUpgrade: () => inspectSqliteUpgrade(paths, 64),
-        inspectSqliteProjectIds: () => inspectSqliteProjectIds(paths, {}, 64),
-        applySqliteUpgrade: () => applySqliteUpgrade(paths, { expect: "0".repeat(64) }, UNUSED_BACKUP, 64),
-        establishSqliteSecurityFence: () => establishSqliteSecurityFence(paths, { action: "establish", expect: "0".repeat(64) }, HANDOFF, UNUSED_BACKUP, 64),
+        schemaTarget: () => schemaTarget(65),
+        initializeSchema: () => initializeSchema(memory, undefined, undefined, { target: 65 }),
+        inspectSchema: () => inspectSchema(memory, 65),
+        OwnedSqliteDatabase: () => new OwnedSqliteDatabase(paths.databasePath, true, 65),
+        maintainSqliteSecurityFence: () => maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, 65),
+        quarantineAuthority: () => quarantineAuthority(memory, "receipt", "token", 65),
+        parseManifest: () => parseManifest({}, 65),
+        upgradeTarget: () => upgradeTarget(65),
+        inspectSqliteUpgrade: () => inspectSqliteUpgrade(paths, 65),
+        inspectSqliteProjectIds: () => inspectSqliteProjectIds(paths, {}, 65),
+        applySqliteUpgrade: () => applySqliteUpgrade(paths, { expect: "0".repeat(64) }, UNUSED_BACKUP, 65),
+        establishSqliteSecurityFence: () => establishSqliteSecurityFence(paths, { action: "establish", expect: "0".repeat(64) }, HANDOFF, UNUSED_BACKUP, 65),
       };
       for (const [entry, refusal] of Object.entries(refusals)) expect(message(refusal), entry).toBe(UNSUPPORTED);
       expect(memory.prepare("SELECT count(*) FROM sqlite_master").pluck().get()).toBe(0);

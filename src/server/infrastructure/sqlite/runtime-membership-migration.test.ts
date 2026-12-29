@@ -59,7 +59,7 @@ describe("runtime membership migration 45", () => {
       await resumeFixtureSecurity(target);
       const restored = new SqliteStateStore(target);
       try {
-        expect(restored.schemaVersion()).toBe(63);
+        expect(restored.schemaVersion()).toBe(64);
         // Revoked by the resume's quarantine, then again by the upgrade's reset: each advances the revision.
         expect(runtimeMemberships(restored).getRuntimeMembership("human", "runtime")).toMatchObject({...row,revision:row.revision+2,revokedAt:expect.any(String),updatedAt:expect.any(String)});
         expect(storedCredentials(restored).listPrincipalCredentials("human")).toEqual([]);

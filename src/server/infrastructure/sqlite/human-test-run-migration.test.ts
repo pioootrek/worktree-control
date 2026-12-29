@@ -71,7 +71,7 @@ describe("human test attribution schema47",()=>{
     const f=fixture();try{
       f.store.saveTestRun(f.run,"key",f.requester);const backup=join(f.root,"backup");await createControllerBackup(f.store,backup,{applicationVersion:"test",attachmentDirectory:join(f.root,"attachments")});f.store.close();
       const path=join(f.root,"restored.sqlite3");restoreControllerBackup(backup,path);await resumeFixtureSecurity(path);const store=new SqliteStateStore(path);try{
-        expect(store.getHumanTestRunRequester(f.run.id)).toEqual(f.requester);expect(store.schemaVersion()).toBe(63);
+        expect(store.getHumanTestRunRequester(f.run.id)).toEqual(f.requester);expect(store.schemaVersion()).toBe(64);
         // Recovery evidence only: it never becomes a registry origin, which alone lets a run dispatch.
         expect(store.getTestRunOrigin(f.run.id)).toBeNull();
       }finally{store.close();}

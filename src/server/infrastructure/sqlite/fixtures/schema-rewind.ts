@@ -59,12 +59,23 @@ function rebuilding(database: Database.Database, rewind: () => void): void {
 }
 
 /**
- * Removes step 63 from a synthetic fixture; a no-op below it. The rebuilt
+ * Removes step 64 from a synthetic fixture; a no-op below it. A fixture that
+ * holds an import origin has no step-63 form and is refused.
+ */
+export function rewindKnowledgeImportOrigins(database: Database.Database): void {
+  if (!database.prepare("SELECT 1 FROM schema_migrations WHERE version=64").get()) return;
+  if (database.prepare("SELECT 1 FROM knowledge_import_origins LIMIT 1").get()) throw new Error("A fixture with import origins cannot be rewound below step 64.");
+  database.exec("DROP TABLE knowledge_import_origins; DELETE FROM schema_migrations WHERE version=64");
+}
+
+/**
+ * Removes step 63 (and 64 above it) from a synthetic fixture; a no-op below it. The rebuilt
  * tables get their step-62 text back by the step's own rebuild, and the two
  * retired guards return. A fixture that holds a registration, a request for a
  * project or one of the local operator has no step-62 form and is refused.
  */
 export function rewindRemoteRegistrations(database: Database.Database): void {
+  rewindKnowledgeImportOrigins(database);
   if (!database.prepare("SELECT 1 FROM schema_migrations WHERE version=63").get()) return;
   if (database.prepare(`SELECT 1 FROM remote_worker_projects UNION ALL SELECT 1 FROM remote_workers WHERE generation>0
     UNION ALL SELECT 1 FROM remote_verification_requests WHERE project_id IS NOT NULL OR idempotency_key IS NULL OR requested_by='operator'
@@ -91,7 +102,7 @@ export function rewindRemoteRegistrations(database: Database.Database): void {
 }
 
 /**
- * Removes step 60 (and 61 to 63 above it) from a synthetic fixture; a no-op below it. Its triggers go
+ * Removes step 60 (and 61 to 64 above it) from a synthetic fixture; a no-op below it. Its triggers go
  * first, then its tables (the indexes go with the slot table), with any slots
  * in them: nothing refers to a slot, and the registrations they name stay.
  */
