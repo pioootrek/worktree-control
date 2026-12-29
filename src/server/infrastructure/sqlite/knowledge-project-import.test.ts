@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { assessTaskState, DEFAULT_ATTACHMENT_LIMITS, exportKnowledgeProject, prepareProjectImport, type KnowledgeTask, type KnowledgeThread } from "@/server/modules/knowledge";
+import { assessTaskState, DEFAULT_ATTACHMENT_LIMITS, exportKnowledgeProject, MAX_TRANSFER_DATA_BYTES, prepareProjectImport, type KnowledgeTask, type KnowledgeThread } from "@/server/modules/knowledge";
 import { taskCurrentStateSchema } from "@/shared/contracts/knowledge-task-state";
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { createAttachment } from "./fixtures/attachment-content-fixture";
@@ -509,18 +509,65 @@ describe("import origins", () => {
     }
   });
 
-  it("exports no origin or source ID whose stored bytes do not read back", async () => {
-    const bytes = Buffer.from([0x68, 0xff]);
-    const badOrigin = source();
-    badOrigin.database.prepare("INSERT INTO knowledge_import_origins(project_id,source_id,derivation_project_id) VALUES(?,CAST(? AS TEXT),?)").run(PROJECT, bytes, FORMER);
-    const badSource = source(), row = sourceRow({ target_id: "task-1" }), columns = Object.keys(row);
-    badSource.database.prepare(`INSERT INTO knowledge_import_sources(${columns.join(",")}) VALUES(${columns.map(column => column === "source_id" ? "CAST(? AS TEXT)" : "?").join(",")})`).run(...columns.map(column => column === "source_id" ? bytes : row[column]));
-    store(badSource, origin("h\ufffd"));
-    for (const i of [badOrigin, badSource]) {
+  /** Inserts `row` with the bytes of its `column` as text. */
+  const insertBytes = (i: Installation, table: string, row: Row, column: string) => {
+    const columns = Object.keys(row);
+    i.database.prepare(`INSERT INTO ${table}(${columns.join(",")}) VALUES(${columns.map(name => name === column ? "CAST(? AS TEXT)" : "?").join(",")})`).run(...Object.values(row));
+  };
+
+  it("exports no origin, source ID or path of a source with an origin whose stored bytes do not read back", async () => {
+    const bytes = Buffer.from([0x68, 0xff]), decoded = "h\ufffd";
+    const badOrigin = source(); insertBytes(badOrigin, "knowledge_import_origins", { ...origin(), source_id: bytes }, "source_id");
+    const badSource = source(); insertBytes(badSource, "knowledge_import_sources", sourceRow({ target_id: "task-1", source_id: bytes }), "source_id"); store(badSource, origin(decoded));
+    // The record's ID is the hash of the path as it reads back, so the exported path would prove an origin that the stored one does not.
+    const path = sourceRow({ id: derived(decoded, "source"), target_id: "task-1", source_path: bytes });
+    const badPath = source(); insertBytes(badPath, "knowledge_import_sources", path, "source_path"); store(badPath, origin());
+    for (const i of [badOrigin, badSource, badPath]) {
       const entries = readdirSync(i.root);
       await expect(i.exported()).rejects.toMatchObject({ code: "invalid_request" });
       expect(readdirSync(i.root)).toEqual(entries);
     }
+    // No origin reads the path of another source, and U+FFFD itself is ordinary text.
+    const other = source(); insertBytes(other, "knowledge_import_sources", path, "source_path"); store(other, origin("other"));
+    expect(dataOf(await other.exported()).importSources).toHaveLength(1);
+    const exact = source(); insert(exact, "knowledge_import_sources", sourceRow({ source_id: decoded, source_path: decoded, target_id: "task-1" })); store(exact, origin(decoded));
+    expect(dataOf(await exact.exported()).importSources).toMatchObject([{ source_id: decoded, source_path: decoded }]);
+  });
+
+  it("checks every stored origin on an import that names none of them, past the first page of rows", async () => {
+    const plain = withoutOrigins(await repaired().exported());
+    const target = () => { const i = installation("Target"); i.project(PROJECT); store(i, ...Array.from({ length: 200 }, (_, index) => origin(`a${String(index).padStart(3, "0")}`))); return i; };
+    const sound = target(), stored = sound.rows("knowledge_import_origins");
+    expect((await sound.run(plain, destination)).added.importSources).toBe(3);
+    expect(sound.rows("knowledge_import_origins")).toEqual(stored);
+    expect(dataOf(await sound.exported()).importOrigins).toEqual(stored);
+    const damage: Array<(i: Installation) => void> = [
+      i => store(i, origin("z", "other former")), i => store(i, origin("")),
+      i => insertBytes(i, "knowledge_import_origins", { ...origin(), source_id: Buffer.from([0x7a, 0xff]) }, "source_id"),
+    ];
+    for (const apply of damage) {
+      const to = target(); apply(to);
+      const before = to.everything();
+      await expect(to.run(plain, destination)).rejects.toMatchObject({ code: "invalid_request" });
+      expect(to.everything()).toEqual(before);
+    }
+    // An origin past the first page still refuses the records of its source.
+    const held = target(); store(held, origin());
+    await refusedWithoutTrace(held, plain, destination, "bundle_record_conflict");
+  });
+
+  it("counts the origins' bytes, U+0000 and structure included, before it reads one", () => {
+    // A view gives the size without a large file. Its IDs are over 160 units, so reading one fails with another error.
+    const rows = MAX_TRANSFER_DATA_BYTES / 1024 ** 2, database = unmanagedFixtureDatabase();
+    try {
+      initializeSchema(database, true);
+      database.prepare("INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES(?,'Large','active',1,?,?)").run(PROJECT, T0, T0);
+      database.exec("DROP TABLE knowledge_import_origins");
+      // The values of a row are 8 bytes short of 1 MiB; only its structure takes the export over the limit.
+      database.exec(`CREATE VIEW knowledge_import_origins AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<${rows})
+        SELECT '${PROJECT}' AS project_id, CAST(zeroblob(${1024 ** 2 - 8 - PROJECT.length - "former project".length}) AS TEXT) AS source_id, 'former project' AS derivation_project_id FROM n`);
+      expect(() => new ProjectTransferQueries(database).snapshot(PROJECT)).toThrowError(expect.objectContaining({ code: "limit_exceeded" }));
+    } finally { database.close(); }
   });
 
   it("transfers a project without origins at schema 63, refuses origins there, and never reads a damaged schema 64 as an older one", async () => {

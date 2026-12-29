@@ -32,6 +32,8 @@ const HISTORY_COLUMNS = ["project_id", "record_kind", "record_id", "operation", 
 /** The schema step that creates `knowledge_import_origins`. At or above it the table is read as it is, so a damaged schema is never taken for an older one. */
 const IMPORT_ORIGINS_SCHEMA = 64;
 const ORIGIN_COLUMNS = ["project_id", "source_id", "derivation_project_id"] as const;
+/** The bytes an export takes for one import origin besides its three values. */
+const ORIGIN_OVERHEAD_BYTES = JSON.stringify(Object.fromEntries(ORIGIN_COLUMNS.map(column => [column, ""]))).length;
 /** The text columns that decide how large an export is. */
 const TEXT_COLUMNS = {
   knowledge_threads: ["body"], knowledge_replies: ["body"], knowledge_tasks: ["description", "current_state_json"], knowledge_memories: ["body", "sources_json"],
@@ -44,19 +46,13 @@ function* batches<T>(rows: readonly T[]): Generator<readonly T[]> { for (let sta
 const marks = (size: number) => Array.from({ length: size }, () => "?").join(",");
 const tupleMarks = (size: number, columns: number) => Array.from({ length: size }, () => `(${marks(columns)})`).join(",");
 
-/** What makes `origins` of the project no set of import origins, or null. A historical ID is any 1 to 160 UTF-16 units: white space at its ends, U+FEFF and U+0000 are part of it, and IDs compare exactly. */
-function originProblem(projectId: string, origins: readonly KnowledgeImportOrigin[]): string | null {
+/** What makes `origin` no import origin of the project, whose origins all name the former project ID `former`, or null. A historical ID is any 1 to 160 UTF-16 units: white space at its ends, U+FEFF and U+0000 are part of it, and IDs compare exactly. */
+function originProblem(projectId: string, origin: KnowledgeImportOrigin, former: string): string | null {
   const historical = (value: unknown) => typeof value === "string" && value.length >= 1 && value.length <= 160 && Buffer.from(value, "utf8").toString("utf8") === value;
-  const shape = [...ORIGIN_COLUMNS].sort().join("\0"), sources = new Set<string>();
-  for (const origin of origins) {
-    if (Object.keys(origin).sort().join("\0") !== shape || !historical(origin.source_id) || !historical(origin.derivation_project_id)) return "is not readable";
-    if (isKnowledgeProjectId(origin.derivation_project_id)) return "names a former project ID inside the project ID grammar";
-    if (origin.project_id !== projectId) return "names another project";
-    if (sources.has(origin.source_id)) return "repeats a source";
-    if (origin.derivation_project_id !== origins[0]!.derivation_project_id) return "names a second former project ID";
-    sources.add(origin.source_id);
-  }
-  return null;
+  if (Object.keys(origin).sort().join("\0") !== [...ORIGIN_COLUMNS].sort().join("\0") || !historical(origin.source_id) || !historical(origin.derivation_project_id)) return "is not readable";
+  if (isKnowledgeProjectId(origin.derivation_project_id)) return "names a former project ID inside the project ID grammar";
+  if (origin.project_id !== projectId) return "names another project";
+  return origin.derivation_project_id === former ? null : "names a second former project ID";
 }
 
 const conflict = (message: string) => new ProjectTransferError("bundle_record_conflict", message);
@@ -88,7 +84,11 @@ export class ProjectTransferQueries {
       const size = columns.map(column => `coalesce(length(${column}),0)`).join("+");
       text += (this.database.prepare(`SELECT coalesce(sum(${size}),0) AS total FROM ${table} WHERE project_id = ?`).get(projectId) as { total: number }).total;
     }
-    // Every character takes at least one byte of the export.
+    // Every character takes at least one byte of the export, and so does every byte of an import origin, U+0000 included.
+    if (this.schemaVersion() >= IMPORT_ORIGINS_SCHEMA) {
+      const size = [...ORIGIN_COLUMNS.map(column => `octet_length(${column})`), ORIGIN_OVERHEAD_BYTES].join("+");
+      text += (this.database.prepare(`SELECT coalesce(sum(${size}),0) AS total FROM knowledge_import_origins WHERE project_id = ?`).get(projectId) as { total: number }).total;
+    }
     if (text > MAX_TRANSFER_DATA_BYTES) throw transferDataTooLarge();
     const table = (name: string) => this.database.prepare(`SELECT * FROM ${name} WHERE project_id = ? ORDER BY id`).all(projectId) as Row[];
     const threads = table("knowledge_threads"), replies = table("knowledge_replies"), tasks = table("knowledge_tasks"), memories = table("knowledge_memories");
@@ -104,8 +104,13 @@ export class ProjectTransferQueries {
       const approval = JSON.parse(row.approval_json) as { principalId?: unknown };
       if (typeof approval.principalId === "string") required.add(approval.principalId);
     }
-    const importOrigins = this.storedOrigins(projectId);
-    if (importOrigins.length) this.assertExactSourceIds(projectId);
+    const importOrigins = [...this.storedOrigins(projectId)];
+    if (importOrigins.length) {
+      // Changed text could prove what the stored bytes do not: a source ID that of another source, a path the hash in the record's ID.
+      this.assertExact("source_id", importSources);
+      const held = new Set<unknown>(importOrigins.map(origin => origin.source_id));
+      this.assertExact("source_path", importSources.filter(row => held.has(row.source_id)));
+    }
     return { project, threads, replies, tasks, memories, relations, history, attachments, importSources, ...(importOrigins.length ? { importOrigins } : {}), requiredPrincipals: [...required].sort() };
   }
 
@@ -227,13 +232,21 @@ export class ProjectTransferQueries {
    */
   private originsToAdd(projectId: string, incoming: KnowledgeImportOrigin[] | undefined, sources: readonly Row[]): KnowledgeImportOrigin[] {
     if (incoming && this.schemaVersion() < IMPORT_ORIGINS_SCHEMA) throw new ProjectTransferError("bundle_unsupported", "This installation's schema has no import origins.");
-    if (incoming) {
-      const problem = incoming.length === 0 ? "is missing from a declared list" : originProblem(projectId, incoming);
+    const origins = incoming ?? [], carried = new Set<unknown>();
+    for (const origin of origins) {
+      const problem = originProblem(projectId, origin, origins[0]!.derivation_project_id) ?? (carried.has(origin.source_id) ? "repeats a source" : null);
       if (problem) throw new KnowledgeError("invalid_request", `An import origin of the export ${problem}.`);
+      carried.add(origin.source_id);
     }
-    const origins = incoming ?? [], stored = this.storedOrigins(projectId);
-    if (origins.length && stored.length && origins[0]!.derivation_project_id !== stored[0]!.derivation_project_id) throw conflict("The project's import origins name another former project ID.");
-    const held = new Set<unknown>(stored.map(origin => origin.source_id)), carried = new Set<unknown>(origins.map(origin => origin.source_id));
+    if (incoming?.length === 0) throw new KnowledgeError("invalid_request", "An import origin of the export is missing from a declared list.");
+    // Every stored origin is checked, but only those of the bundle's sources are kept.
+    const named = new Set<unknown>([...carried, ...sources.map(row => row.source_id)]), held = new Set<unknown>();
+    let former: string | undefined;
+    for (const origin of this.storedOrigins(projectId)) {
+      former = origin.derivation_project_id;
+      if (named.has(origin.source_id)) held.add(origin.source_id);
+    }
+    if (origins.length && former !== undefined && origins[0]!.derivation_project_id !== former) throw conflict("The project's import origins name another former project ID.");
     if (sources.some(row => held.has(row.source_id) && !carried.has(row.source_id))) throw conflict("The export adds records to an import source without its stored origin.");
     const missing = origins.filter(origin => !held.has(origin.source_id));
     const recorded = this.batched(size => `SELECT 1 FROM knowledge_import_sources WHERE project_id = ? AND source_id IN (${marks(size)}) LIMIT 1`);
@@ -247,22 +260,38 @@ export class ProjectTransferQueries {
     return (this.database.prepare("SELECT max(version) AS version FROM schema_migrations").get() as { version: number }).version;
   }
 
-  /** The project's stored import origins; none below step 64. Refuses rows whose bytes do not read back or that break the rules of a set. */
-  private storedOrigins(projectId: string): KnowledgeImportOrigin[] {
-    if (this.schemaVersion() < IMPORT_ORIGINS_SCHEMA) return [];
-    const rows = this.database.prepare(`SELECT project_id,source_id,derivation_project_id,CAST(source_id AS BLOB) AS source_bytes,CAST(derivation_project_id AS BLOB) AS derivation_bytes
-      FROM knowledge_import_origins WHERE project_id = ? ORDER BY source_id`).all(projectId) as Array<KnowledgeImportOrigin & { source_bytes: unknown; derivation_bytes: unknown }>;
-    const exact = rows.every(row => readsBack(row.source_id, row.source_bytes) && readsBack(row.derivation_project_id, row.derivation_bytes));
-    const origins = rows.map(({ project_id, source_id, derivation_project_id }) => ({ project_id, source_id, derivation_project_id }));
-    const problem = exact ? originProblem(projectId, origins) : "is not valid UTF-8 text";
-    if (problem) throw new KnowledgeError("invalid_request", `A stored import origin of the project ${problem}.`);
-    return origins;
+  /**
+   * The project's stored import origins by source ID; none below step 64.
+   * Refuses one whose bytes do not read back or that breaks the rules of a set;
+   * the primary key already excludes a repeated source. Read in pages: `all`
+   * would hold every row, and the fence checks every step of an iterator.
+   */
+  private *storedOrigins(projectId: string): Generator<KnowledgeImportOrigin> {
+    if (this.schemaVersion() < IMPORT_ORIGINS_SCHEMA) return;
+    const page = (after: ">=" | ">") => this.database.prepare(`SELECT source_id,derivation_project_id,CAST(source_id AS BLOB) AS source_bytes,CAST(derivation_project_id AS BLOB) AS derivation_bytes
+      FROM knowledge_import_origins WHERE project_id = ? AND source_id ${after} ? ORDER BY source_id LIMIT ${BATCH_ROWS}`);
+    const next = page(">");
+    let rows = page(">=").all(projectId, "") as Array<{ source_id: string; derivation_project_id: string; source_bytes: unknown; derivation_bytes: unknown }>, former: string | undefined;
+    while (rows.length) {
+      for (const { source_id, derivation_project_id, source_bytes, derivation_bytes } of rows) {
+        const origin = { project_id: projectId, source_id, derivation_project_id };
+        const exact = readsBack(source_id, source_bytes) && readsBack(derivation_project_id, derivation_bytes);
+        const problem = exact ? originProblem(projectId, origin, former ??= derivation_project_id) : "is not valid UTF-8 text";
+        if (problem) throw new KnowledgeError("invalid_request", `A stored import origin of the project ${problem}.`);
+        yield origin;
+      }
+      rows = rows.length < BATCH_ROWS ? [] : next.all(projectId, rows.at(-1)!.source_id) as typeof rows;
+    }
   }
 
-  /** Refuses a source ID whose bytes do not read back: an export would give the record another source's ID, and with it that source's origin. */
-  private assertExactSourceIds(projectId: string): void {
-    const rows = this.database.prepare("SELECT DISTINCT source_id,CAST(source_id AS BLOB) AS bytes FROM knowledge_import_sources WHERE project_id = ?").iterate(projectId) as Iterable<{ source_id: unknown; bytes: unknown }>;
-    for (const row of rows) if (!readsBack(row.source_id, row.bytes)) throw new KnowledgeError("invalid_request", "An import source ID of the project is not valid UTF-8 text.");
+  /** Refuses import source rows, as read, whose `column` is not the stored bytes. Only text with U+FFFD can differ from them; bound again, it then matches no row. */
+  private assertExact(column: "source_id" | "source_path", rows: readonly Row[]): void {
+    const matching = this.batched(size => `SELECT count(*) AS count FROM knowledge_import_sources WHERE (id,${column}) IN (VALUES ${tupleMarks(size, 2)})`);
+    const text = (row: Row) => typeof row[column] === "string";
+    for (const batch of batches(rows.filter(row => !text(row) || (row[column] as string).includes("\ufffd")))) {
+      const { count } = matching(batch.length).get(...batch.flatMap(row => [row.id, row[column]])) as { count: number };
+      if (count !== batch.length || !batch.every(text)) throw new KnowledgeError("invalid_request", `An import ${column === "source_id" ? "source ID" : "source path"} of the project is not valid UTF-8 text.`);
+    }
   }
 
   /** The stored project an import adds to; null once a new project of that ID may be created. */
