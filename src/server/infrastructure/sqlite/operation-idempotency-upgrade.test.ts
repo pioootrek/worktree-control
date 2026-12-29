@@ -73,7 +73,7 @@ describe("the upgrade to 64", () => {
     new SqliteStateStore(paths.databasePath).close();
   }, CYCLE);
 
-  it.each([50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 63])("refuses a trusted database completed at %i before any proposal, plan file or backup", async source => {
+  it.each([50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63])("refuses a trusted database completed at %i before any proposal, plan file or backup", async source => {
     const paths = installation(), calls = { count: 0 };
     createFencedDatabase(paths.databasePath, source);
     const before = bytes(paths);
