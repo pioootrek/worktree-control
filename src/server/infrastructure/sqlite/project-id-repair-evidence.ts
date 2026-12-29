@@ -1,8 +1,8 @@
-import { createHash } from "node:crypto";
+import { createHash, type Hash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { z } from "zod";
 import { SECURITY_FENCE_SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSION } from "./migration-registry";
-import { canonicalJson } from "./upgrade-contract";
+import { canonicalJson, UPGRADE_PLAN_LIMITS } from "./upgrade-contract";
 import { inspectProjectIds, PROJECT_ID_GRAMMAR } from "./upgrade-project-ids";
 
 /**
@@ -31,8 +31,13 @@ import { inspectProjectIds, PROJECT_ID_GRAMMAR } from "./upgrade-project-ids";
 export const PROJECT_ID_REPAIR_SETTING = "project_id_repair";
 /** The audit event types of the evidence chunks and of the final commit evidence. */
 export const PROJECT_ID_REPAIR_EVENTS = { chunk: "knowledge.project_id_repair_evidence", applied: "knowledge.project_ids_repair_applied" } as const;
-/** Hard bounds. A repair beyond them is refused, never truncated. */
-export const PROJECT_ID_REPAIR_LIMITS = { mappings: 10_000, sources: 100_000, results: 100_000, chunks: 4_096, chunkEntries: 500, chunkBytes: 64 * 1024, receiptBytes: 4_096 } as const;
+/**
+ * Hard bounds. A repair beyond them is refused, never truncated;
+ * {@link inspectRepairEvidenceCapacity} finds that before anything is written.
+ * `mappings` is the repair plan's own bound, from the same constant. The most
+ * entries at their widest take fewer than `chunks` chunks.
+ */
+export const PROJECT_ID_REPAIR_LIMITS = { mappings: UPGRADE_PLAN_LIMITS.acts, sources: 100_000, results: 100_000, chunks: 4_096, chunkEntries: 500, chunkBytes: 64 * 1024, receiptBytes: 4_096 } as const;
 
 const ACTOR = "local-cli";
 /** The step that creates `knowledge_import_origins`; a literal, as in the origin readers, so that no migration is imported. */
@@ -41,6 +46,8 @@ const IMPORT_ORIGIN_STEP = 64;
 const ID_UNITS = 160, ID_BYTES = ID_UNITS * 3;
 /** What a chunk's own fields may take of {@link PROJECT_ID_REPAIR_LIMITS}.chunkBytes. */
 const CHUNK_ENVELOPE_BYTES = 512;
+/** The largest cell of an import result read together with its row, above every bounded value a release wrote, and the slice in which a larger one is read. */
+const RESULT_CELL_BYTES = 16 * 1024, RESULT_SLICE_BYTES = 1024 * 1024;
 const HEX64 = /^[0-9a-f]{64}$/, UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** Why evidence is refused. The names are fixed; no stored value is part of one. */
@@ -48,10 +55,10 @@ export type RepairEvidenceRefusal =
   // The stored evidence.
   | "receipt_missing" | "receipt_malformed" | "receipt_foreign" | "receipt_schema" | "events_mismatch" | "applied_event_mismatch" | "evidence_damaged" | "evidence_malformed"
   // The current rows against it.
-  | "old_id_present" | "project_missing" | "invalid_ids_remain" | "sources_changed" | "source_unreadable" | "results_changed" | "import_conflict" | "import_link_conflict"
+  | "old_id_present" | "project_missing" | "invalid_ids_remain" | "sources_changed" | "source_unreadable" | "results_changed" | "result_unreadable" | "import_conflict" | "import_link_conflict"
   | "origin_conflict" | "origins_missing"
-  // The writer's input and state, and an iterator without verified evidence.
-  | "transaction_required" | "context_invalid" | "mappings_invalid" | "state_unsupported" | "evidence_present" | "evidence_bounds" | "events_not_contiguous" | "evidence_unverified";
+  // The writer's and the preflight's input and state, and an iterator without verified evidence.
+  | "transaction_required" | "context_invalid" | "mappings_invalid" | "state_unsupported" | "evidence_present" | "new_id_present" | "evidence_bounds" | "events_not_contiguous" | "evidence_unverified";
 
 export class RepairEvidenceError extends Error {
   constructor(readonly reason: RepairEvidenceRefusal) {
@@ -121,12 +128,13 @@ function decoded(bytes: unknown): string | null {
   if (!Buffer.isBuffer(bytes)) return null;
   try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return null; }
 }
-/** The stored source ID, read as bytes because SQLite's text functions stop at U+0000; null when no release could have written it. */
-function storedSourceId(type: unknown, head: unknown): string | null {
-  const id = type === "text" ? decoded(head) : null;
+/** A project or source ID as SQL: its bytes, because SQLite's text functions stop at U+0000, or NULL when it is longer than any release wrote. The size comes from the record header, so such a value is not read. */
+const idBytes = (column: string) => `CASE WHEN octet_length(${column})<=${ID_BYTES} THEN CAST(${column} AS BLOB) END`;
+/** The stored source ID from its storage class and {@link idBytes}; null when no release could have written it. */
+function storedSourceId(type: unknown, bytes: unknown): string | null {
+  const id = type === "text" ? decoded(bytes) : null;
   return storableId(id) ? id : null;
 }
-const sourceIdHead = `typeof(source_id),substr(CAST(source_id AS BLOB),1,${ID_BYTES + 1})`;
 
 /** The value of `text` when it is the canonical JSON of the schema's shape; null for any other spelling, a duplicate key included. */
 function canonical<T>(schema: z.ZodType<T>, text: string | null): T | null {
@@ -225,8 +233,9 @@ function* recordedProjects(database: Database.Database, receipt: RepairReceipt, 
 
 /** Every distinct source ID of a project's import batches, of any status, and of its source rows, in byte order. */
 function* projectSources(database: Database.Database, projectId: string): Generator<string> {
-  for (const [type, head] of database.prepare(`SELECT ${sourceIdHead} FROM (SELECT source_id FROM knowledge_import_batches WHERE target_project_id=? UNION SELECT source_id FROM knowledge_import_sources WHERE project_id=?) ORDER BY source_id`)
-    .raw().iterate(projectId, projectId) as IterableIterator<unknown[]>) yield storedSourceId(type, head) ?? refuse("source_unreadable");
+  const source = `SELECT typeof(source_id) AS type,${idBytes("source_id")} AS id`;
+  for (const [type, id] of database.prepare(`SELECT type,id FROM (${source} FROM knowledge_import_batches WHERE target_project_id=? UNION ${source} FROM knowledge_import_sources WHERE project_id=?) ORDER BY id`)
+    .raw().iterate(projectId, projectId) as IterableIterator<unknown[]>) yield storedSourceId(type, id) ?? refuse("source_unreadable");
 }
 
 /**
@@ -236,26 +245,55 @@ function* projectSources(database: Database.Database, projectId: string): Genera
  */
 const RESULT_COLUMNS = ["id", "plan_id", "plan_hash", "source_id", "source_repository", "source_commit", "target_project_name", "expected_target_revision", "actor_principal_id",
   "authentication_method", "status", "cursor", "total_items", "created_at", "updated_at", "published_at", "error"] as const;
-interface PublishedImport { readonly rowid: bigint; readonly sourceId: string | null; readonly digest: string }
-/** Every published batch of a project, oldest first, with the digest of its result: each column's storage class, length and bytes. */
-function* publishedImports(database: Database.Database, projectId: string): Generator<PublishedImport> {
-  for (const [rowid, type, head, ...cells] of database.prepare(`SELECT rowid,${sourceIdHead},${RESULT_COLUMNS.map(column => `typeof(${column}),CAST(${column} AS BLOB)`).join(",")}
-    FROM knowledge_import_batches WHERE target_project_id=? AND status='published' ORDER BY created_at,id,rowid`).raw().safeIntegers(true).iterate(projectId) as IterableIterator<unknown[]>) {
+interface PublishedImport { readonly rowid: bigint; readonly digest: string }
+/** Adds one cell of a published batch to its digest: storage class, length and exact bytes. `bytes` is null for a cell above {@link RESULT_CELL_BYTES}, which is read in slices. */
+function hashCell(database: Database.Database, hash: Hash, rowid: bigint, column: string, [type, size, bytes]: readonly unknown[]): void {
+  if (type === "null" || size === 0n) { hash.update(`${String(type)}:0:`); return; }
+  if (Buffer.isBuffer(bytes)) { hash.update(`${String(type)}:${bytes.length}:`).update(bytes); return; }
+  // Only text and BLOBs can be this large; anything else here is not what was stored, and must not get a digest.
+  if (typeof size !== "bigint" || size <= RESULT_CELL_BYTES || (type !== "text" && type !== "blob")) return refuse("result_unreadable");
+  const length = Number(size), slice = database.prepare(`SELECT substr(CAST(${column} AS BLOB),?,${RESULT_SLICE_BYTES}) FROM knowledge_import_batches WHERE rowid=?`).pluck();
+  hash.update(`${type}:${length}:`);
+  for (let at = 0; at < length; at += RESULT_SLICE_BYTES) {
+    const part = slice.get(at + 1, rowid);
+    if (!Buffer.isBuffer(part) || part.length !== Math.min(RESULT_SLICE_BYTES, length - at)) return refuse("result_unreadable");
+    hash.update(part);
+  }
+}
+/**
+ * Every published batch of a project, oldest first, with the digest of its
+ * result: each column's storage class, length and bytes. With `recorded`, a
+ * batch of another readable source is left out: it is none of the results at
+ * the repair, whose sources are all recorded.
+ *
+ * No release bounded a typed batch ID, so no size is refused. At most
+ * {@link RESULT_CELL_BYTES} of each cell come with the row and one slice of a
+ * larger one at a time; SQLite itself still loads the cell it slices.
+ */
+function* publishedImports(database: Database.Database, projectId: string, recorded?: ReadonlySet<string>): Generator<PublishedImport> {
+  const cells = RESULT_COLUMNS.map(column => `typeof(${column}),octet_length(${column}),CASE WHEN octet_length(${column})<=${RESULT_CELL_BYTES} THEN CAST(${column} AS BLOB) END`).join(",");
+  for (const [rowid, type, id, ...values] of database.prepare(`SELECT rowid,typeof(source_id),${idBytes("source_id")},${cells}
+    FROM knowledge_import_batches WHERE target_project_id=? AND status='published' ORDER BY created_at,id,rowid`).raw().safeIntegers(true).iterate(projectId) as IterableIterator<[bigint, ...unknown[]]>) {
+    const sourceId = storedSourceId(type, id);
+    if (recorded && sourceId !== null && !recorded.has(sourceId)) continue;
     const hash = createHash("sha256").update("worktree-control import result 1\n");
-    for (let index = 0; index < cells.length; index += 2) {
-      const bytes = Buffer.isBuffer(cells[index + 1]) ? cells[index + 1] as Buffer : Buffer.alloc(0);
-      hash.update(`${String(cells[index])}:${bytes.length}:`).update(bytes);
-    }
-    yield { rowid: rowid as bigint, sourceId: storedSourceId(type, head), digest: hash.digest("hex") };
+    for (const [index, column] of RESULT_COLUMNS.entries()) hashCell(database, hash, rowid, column, values.slice(index * 3, index * 3 + 3));
+    yield { rowid, digest: hash.digest("hex") };
   }
 }
 
-/** Refuses a source row of a repaired project whose batch is of another project or source, and one of another project whose batch is of a repaired one. */
-function assertImportLinks(database: Database.Database, targets: ReadonlySet<string>): void {
-  for (const [project, target] of database.prepare(`SELECT source.project_id,batch.target_project_id FROM knowledge_import_sources source JOIN knowledge_import_batches batch ON batch.id=source.batch_id
-    WHERE source.project_id<>batch.target_project_id OR source.source_id<>batch.source_id`).raw().iterate() as IterableIterator<[string, string]>) {
-    if (targets.has(project) || targets.has(target)) refuse("import_link_conflict");
+/** Refuses a source row of one of these projects whose batch is of another project or source, and one of another project whose batch is of one of these. */
+function assertImportLinks(database: Database.Database, projects: ReadonlySet<string>): void {
+  for (const ids of database.prepare(`SELECT ${idBytes("source.project_id")},${idBytes("batch.target_project_id")} FROM knowledge_import_sources source JOIN knowledge_import_batches batch ON batch.id=source.batch_id
+    WHERE source.project_id<>batch.target_project_id OR source.source_id<>batch.source_id`).raw().iterate() as IterableIterator<unknown[]>) {
+    if (ids.some(bytes => { const id = decoded(bytes); return id !== null && projects.has(id); })) refuse("import_link_conflict");
   }
+}
+
+/** Whether a project, an import batch, a source row or an import origin names this ID. */
+function idInUse(database: Database.Database, id: string, state: DatabaseState): boolean {
+  return ["SELECT 1 FROM knowledge_projects WHERE id=?", "SELECT 1 FROM knowledge_import_batches WHERE target_project_id=? LIMIT 1", "SELECT 1 FROM knowledge_import_sources WHERE project_id=? LIMIT 1",
+    ...(state.origins ? ["SELECT 1 FROM knowledge_import_origins WHERE project_id=? LIMIT 1"] : [])].some(sql => database.prepare(sql).get(id) !== undefined);
 }
 
 /**
@@ -266,17 +304,16 @@ function assertImportLinks(database: Database.Database, targets: ReadonlySet<str
  */
 function assertProject(database: Database.Database, project: RepairedProject, state: DatabaseState): number {
   const { from, to } = project;
-  for (const sql of ["SELECT 1 FROM knowledge_projects WHERE id=?", "SELECT 1 FROM knowledge_import_batches WHERE target_project_id=? LIMIT 1", "SELECT 1 FROM knowledge_import_sources WHERE project_id=? LIMIT 1",
-    ...(state.origins ? ["SELECT 1 FROM knowledge_import_origins WHERE project_id=? LIMIT 1"] : [])]) if (database.prepare(sql).get(from)) refuse("old_id_present");
+  if (idInUse(database, from, state)) refuse("old_id_present");
   if (!database.prepare("SELECT 1 FROM knowledge_projects WHERE id=?").get(to)) refuse("project_missing");
 
   const sources = new Set(project.sources), results = new Set(project.results);
   let present = 0, unchanged = 0, conflict = false;
   for (const source of projectSources(database, to)) if (sources.has(source)) present++;
   if (present !== sources.size) refuse("sources_changed");
-  for (const { digest, sourceId } of publishedImports(database, to)) {
+  for (const { digest } of publishedImports(database, to, sources)) {
     if (results.has(digest)) unchanged++;
-    else if (sourceId === null || sources.has(sourceId)) conflict = true;
+    else conflict = true;
   }
   if (unchanged !== results.size) refuse("results_changed");
   if (conflict) refuse("import_conflict");
@@ -372,15 +409,15 @@ export function* repairSources(database: Database.Database, evidence: VerifiedRe
  * under the same ownership: a caller that lists a page reads each row itself.
  */
 export function* repairResults(database: Database.Database, evidence: VerifiedRepairEvidence): Generator<RepairMapping & { readonly rowid: bigint }> {
-  for (const { from, to, results } of verifiedProjects(database, evidence)) {
+  for (const { from, to, sources, results } of verifiedProjects(database, evidence)) {
     const recorded = new Set(results), rows: bigint[] = [];
-    for (const { digest, rowid } of publishedImports(database, to)) if (recorded.has(digest)) rows.push(rowid);
+    for (const { digest, rowid } of publishedImports(database, to, new Set(sources))) if (recorded.has(digest)) rows.push(rowid);
     if (rows.length !== recorded.size) return refuse("results_changed");
     for (const rowid of rows) yield { from, to, rowid };
   }
 }
 
-/** Refuses anything but 1 to 10 000 mappings in strict byte order of `from`, each from an ID outside the grammar to a distinct one inside it. */
+/** Refuses anything but 1 to {@link PROJECT_ID_REPAIR_LIMITS}.mappings mappings in strict byte order of `from`, each from an ID outside the grammar to a distinct one inside it. */
 function assertMappings(mappings: readonly RepairMapping[]): void {
   if (mappings.length === 0) refuse("mappings_invalid");
   if (mappings.length > PROJECT_ID_REPAIR_LIMITS.mappings) refuse("evidence_bounds");
@@ -393,6 +430,87 @@ function assertMappings(mappings: readonly RepairMapping[]): void {
   }
 }
 
+/** The database's state, once it is one the repair may change and holds no evidence, not even a part of it. */
+function assertUnrepaired(database: Database.Database): DatabaseState {
+  const state = databaseState(database);
+  if (state.schema !== SECURITY_FENCE_SCHEMA_VERSION && !(state.schema === SUPPORTED_SCHEMA_VERSION && state.marker === "pending")) refuse("state_unsupported");
+  if (database.prepare("SELECT 1 FROM controller_settings WHERE key=?").get(PROJECT_ID_REPAIR_SETTING) || repairEvents(database).count > 0) refuse("evidence_present");
+  return state;
+}
+
+interface Totals { sources: number; results: number }
+/**
+ * The entries of one mapping, in the order they are stored. `id` is the ID its
+ * rows name now: `from` before the rewrite, `to` after it. The list is
+ * complete before the caller writes: a connection takes no write while it
+ * iterates. `totals` counts over all mappings and stops at the bounds.
+ */
+function projectEntries(database: Database.Database, { from, to }: RepairMapping, id: string, state: DatabaseState, totals: Totals, digests: Iterable<string>): Entry[] {
+  if (state.origins && database.prepare("SELECT 1 FROM knowledge_import_origins WHERE project_id=? LIMIT 1").get(id)) refuse("origin_conflict");
+  const entries: Entry[] = [["project", from, to]], results: string[] = [];
+  for (const source of projectSources(database, id)) { if (++totals.sources > PROJECT_ID_REPAIR_LIMITS.sources) refuse("evidence_bounds"); entries.push(["source", source]); }
+  for (const digest of digests) { if (++totals.results > PROJECT_ID_REPAIR_LIMITS.results) refuse("evidence_bounds"); results.push(digest); }
+  for (const digest of results.sort()) entries.push(["result", digest]);
+  return entries;
+}
+/** Packs entries into chunks within the bounds and hands each to `emit`. `finish` closes the last one and returns their number. */
+function chunkPacker(emit: (entries: readonly Entry[], chunk: number) => void): { add(entry: Entry): void; finish(): number } {
+  let entries: Entry[] = [], bytes = 0, chunks = 0;
+  const flush = () => {
+    if (entries.length === 0) return;
+    if (chunks === PROJECT_ID_REPAIR_LIMITS.chunks) refuse("evidence_bounds");
+    emit(entries, chunks++);
+    entries = [];
+    bytes = 0;
+  };
+  return {
+    add(entry) {
+      const size = Buffer.byteLength(canonicalJson(entry), "utf8") + 1;
+      if (entries.length === PROJECT_ID_REPAIR_LIMITS.chunkEntries || bytes + size > PROJECT_ID_REPAIR_LIMITS.chunkBytes - CHUNK_ENVELOPE_BYTES) flush();
+      entries.push(entry);
+      bytes += size;
+    },
+    finish() { flush(); return chunks; },
+  };
+}
+
+/** What the evidence of a repair will hold: the counts of its receipt and the number of its chunks. */
+export interface RepairEvidenceCapacity { readonly mappings: number; readonly sources: number; readonly results: number; readonly chunks: number }
+/** Every result entry has the size of this one. */
+const ANY_DIGEST = "0".repeat(64);
+function* unhashedResults(database: Database.Database, projectId: string): Generator<string> {
+  const published = database.prepare("SELECT count(*) FROM knowledge_import_batches WHERE target_project_id=? AND status='published'").pluck().get(projectId) as number;
+  for (let index = 0; index < published; index++) yield ANY_DIGEST;
+}
+/**
+ * Read-only, on the source before the rewrite, whose rows still name each
+ * `from`: refuses with a {@link RepairEvidenceError} what
+ * {@link writeRepairEvidence} would refuse after a rewrite that changes only
+ * those IDs, so that no plan is approved for it. That is a mapping or a state
+ * the writer does not take, evidence that is already there, a new ID in use,
+ * an ID without a mapping, unreadable or contradictory import sources, and a
+ * repair beyond the bounds. The entries are collected and packed as the writer
+ * does it; only the results are counted instead of hashed.
+ */
+export function inspectRepairEvidenceCapacity(database: Database.Database, mappings: readonly RepairMapping[]): RepairEvidenceCapacity {
+  assertMappings(mappings);
+  const state = assertUnrepaired(database), totals: Totals = { sources: 0, results: 0 }, packer = chunkPacker(() => {});
+  for (const mapping of mappings) {
+    if (idInUse(database, mapping.to, state)) refuse("new_id_present");
+    if (!database.prepare("SELECT 1 FROM knowledge_projects WHERE id=?").get(mapping.from)) refuse("project_missing");
+    for (const entry of projectEntries(database, mapping, mapping.from, state, totals, unhashedResults(database, mapping.from))) packer.add(entry);
+  }
+  const chunks = packer.finish();
+  assertImportLinks(database, new Set(mappings.map(({ from }) => from)));
+  // Every `from` is a stored project outside the grammar, so any more of them have no mapping.
+  if (inspectProjectIds(database).count !== mappings.length) refuse("invalid_ids_remain");
+  return { mappings: mappings.length, ...totals, chunks };
+}
+
+/** The digests of the results a project has now. */
+function* resultDigests(database: Database.Database, projectId: string): Generator<string> {
+  for (const { digest } of publishedImports(database, projectId)) yield digest;
+}
 /**
  * Writes the evidence as the last act of the repair's own open transaction,
  * after every ID is rewritten, and returns it verified. It derives the source
@@ -409,9 +527,7 @@ export function writeRepairEvidence(database: Database.Database, context: Repair
   const parsed = contextSchema.safeParse(context);
   if (!parsed.success) return refuse("context_invalid");
   assertMappings(mappings);
-  const { plan, receipt, at } = parsed.data, state = databaseState(database);
-  if (state.schema !== SECURITY_FENCE_SCHEMA_VERSION && !(state.schema === SUPPORTED_SCHEMA_VERSION && state.marker === "pending")) refuse("state_unsupported");
-  if (database.prepare("SELECT 1 FROM controller_settings WHERE key=?").get(PROJECT_ID_REPAIR_SETTING) || repairEvents(database).count > 0) refuse("evidence_present");
+  const { plan, receipt, at } = parsed.data, state = assertUnrepaired(database);
 
   const insert = database.prepare("INSERT INTO controller_audit_events(event_type,actor,details_json,created_at) VALUES(?,?,?,?)");
   let first = 0, last = 0;
@@ -421,36 +537,16 @@ export function writeRepairEvidence(database: Database.Database, context: Repair
     else if (id !== last + 1) refuse("events_not_contiguous");
     last = id;
   };
-  const chunks: string[] = [];
-  let entries: Entry[] = [], bytes = 0, sources = 0, results = 0;
-  const flush = () => {
-    if (entries.length === 0) return;
-    if (chunks.length === PROJECT_ID_REPAIR_LIMITS.chunks) refuse("evidence_bounds");
-    const details = canonicalJson({ format: 1, plan, receipt, chunk: chunks.length, entries });
+  const chunks: string[] = [], totals: Totals = { sources: 0, results: 0 };
+  const packer = chunkPacker((entries, chunk) => {
+    const details = canonicalJson({ format: 1, plan, receipt, chunk, entries });
     append(PROJECT_ID_REPAIR_EVENTS.chunk, details);
     chunks.push(sha256(details));
-    entries = [];
-    bytes = 0;
-  };
-  const add = (entry: Entry) => {
-    const size = Buffer.byteLength(canonicalJson(entry), "utf8") + 1;
-    if (entries.length === PROJECT_ID_REPAIR_LIMITS.chunkEntries || bytes + size > PROJECT_ID_REPAIR_LIMITS.chunkBytes - CHUNK_ENVELOPE_BYTES) flush();
-    entries.push(entry);
-    bytes += size;
-  };
-  for (const { from, to } of mappings) {
-    if (state.origins && database.prepare("SELECT 1 FROM knowledge_import_origins WHERE project_id=? LIMIT 1").get(to)) refuse("origin_conflict");
-    // Both lists are complete before the first insert: a connection takes no write while it iterates.
-    const pairs: string[] = [], digests: string[] = [];
-    for (const source of projectSources(database, to)) { if (++sources > PROJECT_ID_REPAIR_LIMITS.sources) refuse("evidence_bounds"); pairs.push(source); }
-    for (const { digest } of publishedImports(database, to)) { if (++results > PROJECT_ID_REPAIR_LIMITS.results) refuse("evidence_bounds"); digests.push(digest); }
-    add(["project", from, to]);
-    for (const source of pairs) add(["source", source]);
-    for (const digest of digests.sort()) add(["result", digest]);
-  }
-  flush();
+  });
+  for (const mapping of mappings) for (const entry of projectEntries(database, mapping, mapping.to, state, totals, resultDigests(database, mapping.to))) packer.add(entry);
+  packer.finish();
   const stored: RepairReceipt = {
-    format: 1, plan, receipt, installation: state.installation, schema: state.schema, mappings: mappings.length, sources, results,
+    format: 1, plan, receipt, installation: state.installation, schema: state.schema, mappings: mappings.length, ...totals,
     // The applied event follows the last chunk; `append` refuses any other ID.
     events: { first, last: last + 1 }, digest: evidenceDigest(chunks), at,
   };
