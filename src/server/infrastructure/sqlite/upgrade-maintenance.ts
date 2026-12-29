@@ -1,42 +1,45 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync } from "node:fs";
+import { existsSync } from "node:fs";
 import Database from "better-sqlite3";
-import { z } from "zod";
 import type { AppPaths } from "../../paths";
-import { acquireControllerLock, ControllerAlreadyRunningError, type ControllerLock } from "../../controller-lock";
 import { maintenanceBackupCategory } from "../../maintenance-backup-failure";
-import { ownerContinuityRefusal, SecurityFence, securityFenceBinding } from "./security-fence";
-import { OwnedSqliteDatabase, ReopenedDatabaseChangedError, UnfinishedRestoreError } from "./owned-database";
-import { assertDurability, configureDurability, OwnerContinuityInvariantError, validateDatabase } from "./database-validation";
+import { SecurityFence, securityFenceBinding } from "./security-fence";
+import { ReopenedDatabaseChangedError } from "./owned-database";
+import { assertDurability, configureDurability, validateDatabase } from "./database-validation";
 import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
-import { BACKUP_LIMITS, hashFile } from "./backup-validation";
 import { bindMaintenanceBackup, type BoundBackup, type MaintenanceBackup, type MaintenanceBackupSource } from "./backup-binding";
 import { rehearsalReport, rehearseMaintenance } from "./maintenance-rehearsal";
 import { rehearsalGuidance } from "./maintenance-scratch";
 import {
   canonicalJson, describeUpgradeActs, executeUpgradeActs, normaliseUpgradeDecisions, proposeUpgrade, readUpgradePlan, removeUpgradePlan, structuralSteps,
   UPGRADE_PLAN_FORMAT, UPGRADE_PLAN_KIND, UPGRADE_PLAN_LIMITS, UpgradeError, upgradePlanPath, upgradeTarget, validateUpgradeProposal, writeUpgradePlan,
-  type UpgradeAct, type UpgradeNextStep, type UpgradePlan, type UpgradeState,
+  type UpgradeAct, type UpgradePlan,
 } from "./upgrade-plan";
-import { boundedFindings, OWNER_CONTINUITY_NEXT_STEP, PROJECT_IDS_NEXT_STEP, UpgradeOwnerContinuityOpeningError, type UpgradeFinding, type UpgradeFindings } from "./upgrade-contract";
-import { readUpgradeMarker, UPGRADE_NEXT_STEP, upgradeState, type UpgradeMarkerState } from "./upgrade-state";
+import { boundedFindings, PROJECT_IDS_NEXT_STEP, type UpgradeFinding, type UpgradeFindings } from "./upgrade-contract";
+import {
+  acquireMaintenanceOwnership, maintenanceCommandSchema, maintenancePageSchema, recognizeTrusted, recognizeUpgrade, refuseIntermediate, releaseMaintenanceOwnership, securityCheckpoint,
+  sourceImage, witnessUnchanged, type UpgradeStatus,
+} from "./maintenance-ownership";
 import { inspectProjectIds, refuseNonConformingProjectIds, scanProjectIds, type ProjectIdReport } from "./upgrade-project-ids";
 import { PROJECT_CREATION_PROJECT_LIMIT } from "./project-creation-queries";
-import { SECURITY_FENCE_SCHEMA_VERSION } from "./migration-registry";
 import { invalidateOperationIdempotency, OPERATION_IDEMPOTENCY_VERSION } from "./operation-idempotency-migration";
-import { OPERATOR_PRINCIPAL_VERSION, operatorCollision } from "./operator-principal-migration";
+import { OPERATOR_PRINCIPAL_VERSION } from "./operator-principal-migration";
 import { refuseOperatorCollision } from "./operator-upgrade-acts";
 import { OWNER_CONTINUITY_VERSION } from "./owner-continuity-migration";
 import { refuseUnsupportedAccountIds } from "./account-upgrade-acts";
 import { refuseCompletedLegacyPolicy } from "./authentication-policy-record";
+import { requireRepairEvidence } from "./project-id-repair-upgrade-acts";
+export type { UpgradeStatus } from "./maintenance-ownership";
 
 /**
  * The explicit offline upgrade: `upgrade inspect` writes the plan the operator
  * reads, `upgrade apply --expect <plan hash>` executes exactly that plan, and
  * `project-ids inspect` lists the project IDs that stop both. Only
  * the composition in `src/server/bootstrap/upgrade-maintenance.ts` calls it,
- * for those CLI commands. The protocol, its states and its failure table are
+ * for those CLI commands. The repair of such IDs is
+ * `project-id-repair-maintenance.ts`; both use `maintenance-ownership.ts`.
+ * The protocol, its states and its failure table are
  * in `docs/architecture.md`. Every entry point refuses as unsupported before
  * any lock or file unless the schema target is at least 50 and at most the
  * supported version.
@@ -47,18 +50,6 @@ import { refuseCompletedLegacyPolicy } from "./authentication-policy-record";
  * `OwnedSqliteDatabase.enableVerifiedWrites`.
  */
 
-export interface UpgradeStatus {
-  state: UpgradeState;
-  nextStep: UpgradeNextStep;
-  /** The database's schema version and the target of this run. */
-  schemaVersion: number;
-  target: number;
-  /** `SecurityFence.preflight` over the database, its WAL and the witness. */
-  preflight: string;
-  marker: UpgradeMarkerState;
-  /** The hash of the plan the `complete` marker records; null on a fresh installation. */
-  appliedPlan: string | null;
-}
 export interface UpgradeInspection extends UpgradeStatus {
   /**
    * Present only in `upgrade_needed` when every Knowledge project ID conforms: the plan written, its hash, the
@@ -123,113 +114,6 @@ export interface UpgradeApplyResult {
   schemaVersion: number;
 }
 
-const applyCommandSchema = z.object({ expect: z.string().regex(/^[0-9a-f]{64}$/) }).strict();
-const projectIdRequestSchema = z.object({ offset: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(), expect: applyCommandSchema.shape.expect.optional() }).strict()
-  .refine(request => (request.offset === undefined) === (request.expect === undefined));
-
-/**
- * The four states, from the fence's own verdict, the marker and the schema
- * version (read-only), as `upgrade-state.ts` defines them: `current` needs a
- * trusted fence, a `complete` marker and the requested target reached (the
- * upgrade's targets are 50 and above). A trusted database below the target is
- * `upgrade_needed` whatever its marker says, so a completed step-50 database
- * still plans and runs the steps up to 51. A database above the target never
- * gets here: the ownership's schema ceiling is the target, and it refuses a
- * newer schema as unrecognised before any state is read.
- */
-function recognize(path: string, database: Database.Database, schemaVersion: number, target: number): UpgradeStatus {
-  const fence = SecurityFence.preflight(path, database, schemaVersion);
-  const { marker, appliedPlan } = readUpgradeMarker(database, schemaVersion);
-  // A confirmed witness with an earlier recovery receipt is trusted like any
-  // other: `SecurityFence.preflight` decides trust, and nothing here refines it.
-  const state = upgradeState(fence, marker, schemaVersion, target);
-  return { state, nextStep: fencedStep(path, database, schemaVersion, target, state), schemaVersion, target, preflight: fence.preflight, marker, appliedPlan };
-}
-/**
- * The next step of a state. A fenced database whose witness is an exact
- * prepared candidate that the next ordinary start confirms (inspection's
- * `automatic` recovery: no pending restore, handoff or upgrade, the current
- * schema with a complete marker) needs that start, never the quarantine of
- * `auth fence resume`; every other fenced state keeps the explicit recovery.
- *
- * From target 57, a pre-fence or fenced database whose owner identity the
- * versioned owner reader refuses (`ownerContinuityRefusal`) can be neither
- * established nor resumed: its next step is {@link OWNER_CONTINUITY_NEXT_STEP}.
- * A reserved-operator collision keeps its priority (inspect refuses it after
- * recognition, and `auth fence resume` or `establish` refuses it first), as
- * does a collision that cannot be checked. The state itself is the fence's.
- * Both inspections are read-only and bounded, and never throw.
- */
-function fencedStep(path: string, database: Database.Database, schemaVersion: number, target: number, state: UpgradeState): UpgradeNextStep {
-  if (state === "fenced" && SecurityFence.inspectWitness(path, database, schemaVersion, target).recovery === "automatic") return "start the controller";
-  if ((state === "pre_fence" || state === "fenced") && !collisionPossible(database, target) && ownerContinuityRefusal(database, target)) return OWNER_CONTINUITY_NEXT_STEP;
-  return UPGRADE_NEXT_STEP[state];
-}
-/** Whether a reserved-operator collision exists at a target from step 56 on, or cannot be ruled out because the check failed. */
-function collisionPossible(database: Database.Database, target: number): boolean {
-  if (target < OPERATOR_PRINCIPAL_VERSION) return false;
-  try { return operatorCollision(database) !== null; } catch { return true; }
-}
-/**
- * The supported sources of an upgrade to step 53 or above are the released 49
- * and a database whose marker a quarantine or establishment set to pending. A
- * trusted database completed at an intermediate schema (from 50 to the one
- * below the target: 50 to 52 at target 53, 50 to 53 at target 54, 50 to 54 at
- * target 55, 50 to 55 at target 56, 50 to 56 at target 57, 50 to 57 at target 58, 50 to 58
- * at target 59, 50 to 59 at target 60) was built
- * by an unreleased integration build: it is disposable, and the target-only
- * mapping and authority acts must not run on it a second time. It is refused
- * here, after recognition and before any proposal, plan file or backup. An
- * untrusted fence keeps its own next step, and a pending marker its proposal.
- */
-function refuseIntermediate(status: UpgradeStatus): void {
-  if (status.state === "upgrade_needed" && status.marker === "complete" && status.target >= OPERATION_IDEMPOTENCY_VERSION
-    && status.schemaVersion > SECURITY_FENCE_SCHEMA_VERSION && status.schemaVersion < status.target) {
-    throw new UpgradeError("upgrade_intermediate_schema", "none", false, "upgrade_needed");
-  }
-}
-function checkpoint(database: Database.Database): { installation: string; epoch: string } {
-  return database.prepare("SELECT installation,epoch FROM security_checkpoint WHERE singleton=1").get() as { installation: string; epoch: string };
-}
-/**
- * Both singleton locks, as the fence maintenance takes them, but inspection-only
- * on the database: nothing is recovered or normalised. An unfinished restore is
- * refused as `fenced`; `auth fence inspect` completes it (its ordinary ownership
- * recovers the restore) and reports the preflight for the resume that follows.
- * From target 57, step 57's `owner continuity` or `owner session` invariant
- * refusing this opening is {@link UpgradeOwnerContinuityOpeningError}; every other failure of the
- * opening, and every later one, is as it was. The caller releases.
- */
-function ownership(paths: AppPaths, target: number): { lock: ControllerLock; owner: OwnedSqliteDatabase } {
-  let lock: ControllerLock;
-  try { lock = acquireControllerLock(paths.controllerLockPath); } catch (error) {
-    if (error instanceof ControllerAlreadyRunningError) throw new UpgradeError("upgrade_owner_running", "stop the controller");
-    throw error;
-  }
-  try { return { lock, owner: new OwnedSqliteDatabase(paths.databasePath, false, target, { inspectOnly: true }) }; } catch (error) {
-    lock.release();
-    if (error instanceof ControllerAlreadyRunningError) throw new UpgradeError("upgrade_owner_running", "stop the controller");
-    if (error instanceof UnfinishedRestoreError) throw new UpgradeError("upgrade_restore_unfinished", "auth fence inspect", false, "fenced");
-    if (target >= OWNER_CONTINUITY_VERSION && error instanceof OwnerContinuityInvariantError) throw new UpgradeOwnerContinuityOpeningError(error);
-    throw error;
-  }
-}
-function release(lock: ControllerLock, owner: OwnedSqliteDatabase): void {
-  // Do not release controller ownership if closing SQLite failed.
-  owner.close();
-  lock.release();
-}
-/**
- * The bytes of the database and its WAL. A missing and an empty WAL are the same
- * state: SQLite's read-only open creates an empty WAL when none exists. Opening
- * and reading through a writable connection changes neither file (only its
- * close checkpoints), so the value is comparable across the reopen.
- */
-function sourceImage(path: string): string {
-  const wal = `${path}-wal`;
-  return JSON.stringify([hashFile(path, BACKUP_LIMITS.fileBytes), existsSync(wal) && lstatSync(wal).size > 0 ? hashFile(wal, BACKUP_LIMITS.fileBytes) : "empty"]);
-}
-
 /**
  * The act list of the existing plan file when it was written for this same
  * database state and these decisions (equal binding, installation, base,
@@ -255,7 +139,9 @@ function reusableActs(path: string, header: Omit<UpgradePlan, "acts" | "review">
  * operator's next step. In `upgrade_needed` and `current` it also reports the
  * Knowledge project IDs outside the contract grammar; in `upgrade_needed` one
  * such ID means no proposal and no plan, and an earlier plan file stays as it
- * was (`upgrade apply` refuses on its own before reading it). SQLite's read-only open may still create an empty WAL
+ * was (`upgrade apply` refuses on its own before reading it). A `current`
+ * database whose project IDs were repaired must still hold the verified
+ * evidence and every import origin (`upgrade_project_repair_evidence`). SQLite's read-only open may still create an empty WAL
  * and its shared-memory file beside a database that has none.
  *
  * `decisions` are the operator's (see `mapping-upgrade-acts.ts` and, for the
@@ -268,12 +154,13 @@ function reusableActs(path: string, header: Omit<UpgradePlan, "acts" | "review">
 export function inspectSqliteUpgrade(paths: AppPaths, target?: number, decisions?: unknown): UpgradeInspection {
   const version = upgradeTarget(target);
   const normalised = normaliseUpgradeDecisions(decisions, version);
-  const { lock, owner } = ownership(paths, version);
+  const { lock, owner } = acquireMaintenanceOwnership(paths, version);
   try {
     const path = owner.canonicalPath, source = owner.inspection.version;
-    const status = recognize(path, owner.database, source, version);
+    const status = recognizeUpgrade(path, owner.database, source, version);
     if (status.state === "current") {
       refuseCompletedLegacyPolicy(owner.database, version);
+      requireRepairEvidence(owner.database, "current");
       return { ...status, projectIds: inspectProjectIds(owner.database) };
     }
     // Step 56: a principal holding the reserved operator ID is reported here, before any
@@ -290,7 +177,7 @@ export function inspectSqliteUpgrade(paths: AppPaths, target?: number, decisions
     const projectIds = inspectProjectIds(owner.database);
     if (projectIds.count > 0) return { ...status, nextStep: PROJECT_IDS_NEXT_STEP, projectIds };
     const header = {
-      kind: UPGRADE_PLAN_KIND, format: UPGRADE_PLAN_FORMAT, binding: securityFenceBinding(path), installation: checkpoint(owner.database).installation,
+      kind: UPGRADE_PLAN_KIND, format: UPGRADE_PLAN_FORMAT, binding: securityFenceBinding(path), installation: securityCheckpoint(owner.database).installation,
       base: status.preflight, source, target: version, steps: structuralSteps(source, version), decisions: normalised,
     } as const;
     const proposal = proposeUpgrade(owner.database, { schemaVersion: source, source, target: version }, normalised, reusableActs(path, header), true);
@@ -301,7 +188,7 @@ export function inspectSqliteUpgrade(paths: AppPaths, target?: number, decisions
     }
     const planHash = writeUpgradePlan(path, plan);
     return { ...status, plan, planHash, decisions: normalised, acts: describeUpgradeActs(plan), review: proposal.review, projectIds };
-  } finally { release(lock, owner); }
+  } finally { releaseMaintenanceOwnership(lock, owner); }
 }
 
 /**
@@ -319,24 +206,21 @@ export function inspectSqliteUpgrade(paths: AppPaths, target?: number, decisions
  */
 export function inspectSqliteProjectIds(paths: AppPaths, request: ProjectIdInspectionRequest, target?: number): ProjectIdInspection {
   const version = upgradeTarget(target);
-  const parsed = projectIdRequestSchema.safeParse(request);
+  const parsed = maintenancePageSchema.safeParse(request);
   if (!parsed.success) throw new UpgradeError("upgrade_invalid_input", PROJECT_IDS_NEXT_STEP);
   const { offset = 0, expect } = parsed.data;
-  const { lock, owner } = ownership(paths, version);
+  const { lock, owner } = acquireMaintenanceOwnership(paths, version);
   try {
     const path = owner.canonicalPath, source = owner.inspection.version;
-    const status = recognize(path, owner.database, source, version), { state, preflight } = status;
-    if (state !== "current" && state !== "upgrade_needed") throw new UpgradeError("upgrade_wrong_state", status.nextStep, false, state);
-    if (state === "current") refuseCompletedLegacyPolicy(owner.database, version);
-    refuseIntermediate(status);
+    const { state, preflight } = recognizeTrusted(path, owner.database, source, version);
     if (expect !== undefined && expect !== preflight) throw new UpgradeError("upgrade_base_changed", PROJECT_IDS_NEXT_STEP, false, state);
     const { totalProjects, projectIds } = scanProjectIds(owner.database, offset);
-    if (recognize(path, owner.database, source, version).preflight !== preflight) throw new UpgradeError("upgrade_base_changed", PROJECT_IDS_NEXT_STEP);
+    if (recognizeUpgrade(path, owner.database, source, version).preflight !== preflight) throw new UpgradeError("upgrade_base_changed", PROJECT_IDS_NEXT_STEP);
     if (offset > 0 && offset >= projectIds.count) throw new UpgradeError("upgrade_invalid_input", PROJECT_IDS_NEXT_STEP, false, state);
     const end = offset + projectIds.projects.length;
     return { state, schemaVersion: source, target: version, preflight, totalProjects, listingLimitExceeded: totalProjects > PROJECT_CREATION_PROJECT_LIMIT,
       offset, nextOffset: end < projectIds.count ? end : null, projectIds };
-  } finally { release(lock, owner); }
+  } finally { releaseMaintenanceOwnership(lock, owner); }
 }
 
 /**
@@ -396,22 +280,10 @@ function upgradeCommitted(database: Database.Database, receipt: string): boolean
 }
 
 /**
- * After a failed publication of the pending witness, under the ownership still
- * held: true only when the fence is still trusted and the preflight (database,
- * WAL and witness bytes) still equals the plan's base. A rename that happened
- * before a failed directory sync leaves a pending witness, so this is false.
- */
-function witnessUnchanged(path: string, database: Database.Database, source: number, target: number, base: string): boolean {
-  try {
-    const status = recognize(path, database, source, target);
-    return status.state === "upgrade_needed" && status.preflight === base;
-  } catch { return false; }
-}
-
-/**
  * Offline. Executes exactly the plan named by `expect`, in the protocol's order:
  * both locks; state `upgrade_needed` (or "already applied" for the plan the
- * `complete` marker records, only when the database is at the target);
+ * `complete` marker records, only when the database is at the target and the
+ * evidence of a project ID repair, if there was one, verifies with its origins);
  * owner continuity; every Knowledge project ID inside the contract grammar
  * (`upgrade_project_ids_invalid`); the plan, its hash, binding,
  * base and steps; the whole plan recomputed read-only at the source
@@ -426,13 +298,13 @@ function witnessUnchanged(path: string, database: Database.Database, source: num
  */
 export function applySqliteUpgrade(paths: AppPaths, command: { expect: string }, backup: UpgradeBackup, target?: number): Promise<UpgradeApplyResult> {
   const version = upgradeTarget(target);
-  const parsed = applyCommandSchema.safeParse(command);
+  const parsed = maintenanceCommandSchema.safeParse(command);
   if (!parsed.success || typeof backup !== "function") throw new UpgradeError("upgrade_invalid_input", "upgrade inspect");
   return applyUpgrade(paths, parsed.data.expect, backup, version);
 }
 
 async function applyUpgrade(paths: AppPaths, expect: string, backup: UpgradeBackup, version: number): Promise<UpgradeApplyResult> {
-  const { lock, owner } = ownership(paths, version);
+  const { lock, owner } = acquireMaintenanceOwnership(paths, version);
   // `attempted`: from the attempt to publish the pending witness on, a failure is
   // examined before it is reported. `verified`: the connection reopened for
   // writing is the inspected database, so commit evidence may be read from it.
@@ -440,11 +312,14 @@ async function applyUpgrade(paths: AppPaths, expect: string, backup: UpgradeBack
   let attempted = false, verified = false, committed = false, backupFailed = false, receipt: string | undefined;
   const source = owner.inspection.version, path = owner.canonicalPath;
   try {
-    const status = recognize(path, owner.database, source, version);
+    const status = recognizeUpgrade(path, owner.database, source, version);
     if (status.state === "current") {
       refuseCompletedLegacyPolicy(owner.database, version);
       // How a success the operator did not see is reported. Nothing changes.
-      if (status.appliedPlan === expect) return { state: "current", alreadyApplied: true, planHash: expect, receipt: null, backup: null, planRemoved: !existsSync(upgradePlanPath(path)), schemaVersion: source };
+      if (status.appliedPlan === expect) {
+        requireRepairEvidence(owner.database, "current");
+        return { state: "current", alreadyApplied: true, planHash: expect, receipt: null, backup: null, planRemoved: !existsSync(upgradePlanPath(path)), schemaVersion: source };
+      }
       throw new UpgradeError("upgrade_wrong_state", "none", false, "current");
     }
     if (status.state !== "upgrade_needed") throw new UpgradeError("upgrade_wrong_state", status.nextStep, false, status.state);
@@ -457,7 +332,7 @@ async function applyUpgrade(paths: AppPaths, expect: string, backup: UpgradeBack
     refuseNonConformingProjectIds(owner.database);
     const { plan, hash } = readUpgradePlan(path);
     if (hash !== expect) throw new UpgradeError("upgrade_plan_mismatch", "upgrade inspect");
-    if (plan.binding !== securityFenceBinding(path) || plan.installation !== checkpoint(owner.database).installation) throw new UpgradeError("upgrade_plan_foreign", "upgrade inspect");
+    if (plan.binding !== securityFenceBinding(path) || plan.installation !== securityCheckpoint(owner.database).installation) throw new UpgradeError("upgrade_plan_foreign", "upgrade inspect");
     if (plan.base !== status.preflight) throw new UpgradeError("upgrade_base_changed", "upgrade inspect");
     if (plan.source !== source || plan.target !== version || canonicalJson(plan.steps) !== canonicalJson(structuralSteps(source, version))) throw new UpgradeError("upgrade_step_mismatch", "upgrade inspect");
     // Whole-plan validation, read-only at the source: the acts and review are
@@ -477,7 +352,7 @@ async function applyUpgrade(paths: AppPaths, expect: string, backup: UpgradeBack
     // rehearsal wrote only its own copy, so the base must still hold exactly.
     // The source image is taken first, so a change after it either moves this preflight or differs from it after the reopen.
     const image = sourceImage(path);
-    const after = recognize(path, owner.database, source, version);
+    const after = recognizeUpgrade(path, owner.database, source, version);
     if (after.state !== "upgrade_needed" || after.preflight !== plan.base) throw new UpgradeError("upgrade_base_changed", "upgrade inspect");
     const runReceipt = receipt = randomUUID();
     attempted = true;
@@ -526,7 +401,7 @@ async function applyUpgrade(paths: AppPaths, expect: string, backup: UpgradeBack
     }
     throw new UpgradeError("upgrade_outcome_uncertain", "auth fence resume", committed, "fenced", refusalCause(error));
   } finally {
-    if (backupFailed) { try { release(lock, owner); } catch { /* The backup's failure is reported; what could not be released stays held. */ } }
-    else release(lock, owner);
+    if (backupFailed) { try { releaseMaintenanceOwnership(lock, owner); } catch { /* The backup's failure is reported; what could not be released stays held. */ } }
+    else releaseMaintenanceOwnership(lock, owner);
   }
 }

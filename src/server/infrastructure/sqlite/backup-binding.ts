@@ -7,9 +7,10 @@ import { BACKUP_LIMITS, parseManifest, readBoundedJson, validateBackup, type Con
 
 /**
  * The maintenance backup bound to one run: the explicit offline upgrade's
- * pre-upgrade backup and fence establishment's pre-establishment backup.
- * Both run under both singleton locks, on the owner's read-only connection,
- * before anything is written.
+ * pre-upgrade backup, fence establishment's pre-establishment backup and the
+ * offline project ID repair's pre-project-id-repair backup. All three run
+ * under both singleton locks, on the owner's read-only connection, before
+ * anything is written.
  */
 
 /**
@@ -27,9 +28,9 @@ export type MaintenanceBackup = (source: MaintenanceBackupSource, context: { dat
  * What the binding uses of the run's `OwnedSqliteDatabase`: its Backup API copy
  * and its connection. Not that class, because its module depends on the fence,
  * and the fence on the scratch database that claims a bound backup. The shape
- * proves no ownership: that rests on the only two callers, the establishment
- * and the upgrade, which `schema-entry-points.test.ts` pins and which pass the
- * owner they opened under both locks.
+ * proves no ownership: that rests on the only three callers, the establishment,
+ * the upgrade and the project ID repair, which `schema-entry-points.test.ts`
+ * pins and which pass the owner they opened under both locks.
  */
 interface MaintenanceOwner extends Pick<MaintenanceBackupSource, "backup"> { readonly database: Database.Database }
 
@@ -73,7 +74,7 @@ function sameCheckpoint(copy: ReturnType<typeof checkpoint>, live: ReturnType<ty
  * version.
  *
  * When the source has a `security_checkpoint` (a fenced database, as the
- * upgrade's always is), the copy must also hold its installation and epoch, so
+ * upgrade's and the project ID repair's always are), the copy must also hold its installation and epoch, so
  * no authority write separates the two and an older state of the same
  * installation written into this run's file is refused.
  *
@@ -96,7 +97,7 @@ export async function takeBoundBackup(owner: MaintenanceOwner, path: string, sou
  * {@link takeBoundBackup}, returning the accepted backup itself, which one
  * rehearsal may copy. A failure of the callback is thrown as it is; a refusal
  * here is recorded as `validation` for `maintenanceBackupCategory`, which the
- * two callers use to name the category of the failed backup.
+ * three callers use to name the category of the failed backup.
  */
 export async function bindMaintenanceBackup(owner: MaintenanceOwner, path: string, source: number, ceiling: number, backup: MaintenanceBackup): Promise<BoundBackup> {
   const taken: { calls: number; settled: boolean; snapshot?: { device: number; inode: number }; failure?: { error: unknown }; running?: Promise<void> } = { calls: 0, settled: false };
