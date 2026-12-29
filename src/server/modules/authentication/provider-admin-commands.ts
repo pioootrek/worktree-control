@@ -120,11 +120,15 @@ export function providerAdminFailure(error: unknown): ProviderAdminError {
 }
 export function providerAdminErrorBody(error: unknown) {
   const safe = providerAdminFailure(error);
+  // Checked here too: a ProviderAdminError passes through `providerAdminFailure` as it came.
+  const backupCategory = safe.code === "security_fence_backup_failed" ? category(backupCategorySchema, safe, "backupCategory") : undefined;
+  const maintenanceCategory = safe.code === "security_fence_pending" || safe.code === "security_fence_recovery_required"
+    ? category(maintenanceCategorySchema, safe, "maintenanceCategory") : undefined;
   return { code: safe.code, error: safe.message, ...(safe.committed ? { committed: true as const } : {}),
     ...(safe.cleanupConfirmed === false ? { cleanupConfirmed: false as const } : {}),
     ...(safe.effect === "unknown" || safe.effect === "cleanup_unconfirmed" ? { effect: safe.effect } : {}),
-    ...(safe.backupCategory ? { backupCategory: safe.backupCategory } : {}),
-    ...(safe.maintenanceCategory ? { maintenanceCategory: safe.maintenanceCategory } : {}),
+    ...(backupCategory ? { backupCategory } : {}),
+    ...(maintenanceCategory ? { maintenanceCategory } : {}),
     ...(safe.rehearsal ? { rehearsal: { category: safe.rehearsal.category, guidance: safe.rehearsal.guidance,
       ...(safe.rehearsal.scratchRemains ? { scratchRemains: true as const } : {}), ...(safe.rehearsal.backup ? { backup: safe.rehearsal.backup } : {}) } } : {}) };
 }

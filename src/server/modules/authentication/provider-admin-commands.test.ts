@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { SecurityFenceBackupError, SecurityFenceError, type SecurityFenceCode } from "@/server/infrastructure/sqlite/security-fence";
 import { MAINTENANCE_BACKUP_CATEGORIES } from "@/server/maintenance-backup-failure";
-import { providerAdminErrorBody } from "./provider-admin-commands";
+import { ProviderAdminError, providerAdminErrorBody, type ProviderAdminErrorCode } from "./provider-admin-commands";
 
 const SECRET = "/fixture/secret";
 const plain = (code: SecurityFenceCode) => ({ code, error: expect.any(String) });
@@ -40,5 +40,26 @@ describe("the offline body of a failed fence maintenance", () => {
       expect(providerAdminErrorBody(forged(code, both))).toEqual(plain(code));
     }
     expect(providerAdminErrorBody(Object.assign(new Error(SECRET), both))).toEqual({ code: "provider_failed", error: expect.any(String) });
+  });
+
+  it("checks a direct ProviderAdminError the same way", () => {
+    const direct = (code: ProviderAdminErrorCode, values: Record<string, unknown>) => Object.assign(new ProviderAdminError(code), values);
+    const body = (code: ProviderAdminErrorCode) => ({ code, error: expect.any(String) });
+    const both = { backupCategory: "io", maintenanceCategory: "publication" };
+    expect(providerAdminErrorBody(direct("security_fence_backup_failed", both))).toEqual({ ...body("security_fence_backup_failed"), backupCategory: "io" });
+    for (const code of ["security_fence_pending", "security_fence_recovery_required"] as const) expect(providerAdminErrorBody(direct(code, both))).toEqual({ ...body(code), maintenanceCategory: "publication" });
+    expect(providerAdminErrorBody(direct("provider_failed", both))).toEqual(body("provider_failed"));
+    expect(providerAdminErrorBody(direct("security_fence_backup_failed", { backupCategory: SECRET }))).toEqual(body("security_fence_backup_failed"));
+    expect(providerAdminErrorBody(direct("security_fence_pending", { maintenanceCategory: SECRET }))).toEqual(body("security_fence_pending"));
+    for (const [code, key] of [["security_fence_backup_failed", "backupCategory"], ["security_fence_pending", "maintenanceCategory"]] as const) {
+      let reads = 0;
+      const accessor = Object.defineProperty(new ProviderAdminError(code), key, { configurable: true, get() { reads++; return "io"; } });
+      expect(providerAdminErrorBody(accessor)).toEqual(body(code));
+      expect(reads).toBe(0);
+      const inherited = new ProviderAdminError(code);
+      Reflect.deleteProperty(inherited, key);
+      Object.setPrototypeOf(inherited, Object.create(ProviderAdminError.prototype, { [key]: { value: "io" } }));
+      expect(providerAdminErrorBody(inherited)).toEqual(body(code));
+    }
   });
 });

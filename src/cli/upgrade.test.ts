@@ -512,6 +512,14 @@ describe("upgrade CLI runner: error bodies", () => {
     }
     expect(upgradeErrorBody(failed("upgrade_plan_storage", "io"))).not.toHaveProperty("backupCategory");
     expect(upgradeErrorBody(new UpgradeError("upgrade_backup_failed", "upgrade apply"))).not.toHaveProperty("backupCategory");
+    let reads = 0;
+    const accessor = Object.defineProperty(new UpgradeError("upgrade_backup_failed", "upgrade apply"), "backupCategory", { configurable: true, get() { reads++; return "io"; } });
+    expect(upgradeErrorBody(accessor)).toEqual(plain);
+    expect(reads).toBe(0);
+    const inherited = new UpgradeError("upgrade_backup_failed", "upgrade apply");
+    Reflect.deleteProperty(inherited, "backupCategory");
+    Object.setPrototypeOf(inherited, Object.create(UpgradeError.prototype, { backupCategory: { value: "io" } }));
+    expect(upgradeErrorBody(inherited)).toEqual(plain);
   });
 
   it("gives a committed UpgradeError its state and committed flag", () => {

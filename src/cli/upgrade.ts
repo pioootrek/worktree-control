@@ -183,9 +183,11 @@ export const UPGRADE_OWNER_CONTINUITY_OPENING_FAILED = Object.freeze({
  */
 export function upgradeErrorBody(error: unknown): Record<string, unknown> {
   if (error instanceof UpgradeError) {
+    // An own data property, read once: a getter is never invoked and an inherited value is no category.
+    const backupCategory: unknown = Object.getOwnPropertyDescriptor(error, "backupCategory")?.value;
     return { code: error.code, error: error.message, nextStep: error.nextStep, ...(error.state ? { state: error.state } : {}),
       ...(error.committed ? { committed: true as const } : {}), ...(error.details ? { details: error.details } : {}),
-      ...(error.code === "upgrade_backup_failed" && isMaintenanceBackupCategory(error.backupCategory) ? { backupCategory: error.backupCategory } : {}) };
+      ...(error.code === "upgrade_backup_failed" && isMaintenanceBackupCategory(backupCategory) ? { backupCategory } : {}) };
   }
   if (error instanceof UpgradeOwnerContinuityOpeningError) return { ...UPGRADE_OWNER_CONTINUITY_OPENING_FAILED };
   if (error instanceof AuthenticationProviderError || error instanceof ProviderAdminError) return providerAdminErrorBody(error);
