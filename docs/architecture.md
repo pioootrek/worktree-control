@@ -1103,14 +1103,14 @@ candidate used `project list [--json]` for its dashboard snapshot.
 
 The `projects` commands run the shared operations over the controller's
 owner-only admin socket in every mode, and publish the same events as the API.
-`doctor` reads `project.list` and then `project.worktrees` for each registration,
-and reports each repository that Git cannot read. With a running user service it uses
-the owner-only access record and the HTTP API: token mode requires
-`WORKTREE_CONTROL_TOKEN`; open mode does not. Account mode issues no CLI
-credential, so `doctor` uses the socket there.
-When no controller owns the state, the CLI acquires the same
-singleton lock before opening SQLite. A foreground controller without a safe
-access record causes a clear refusal instead of concurrent database access.
+On the integration branch, `doctor` reads `project.list` and then
+`project.worktrees` for each registration, and reports each repository that Git
+cannot read. It tries the singleton lock first. When no controller owns the
+state, it reads through the offline runner while it holds that lock. When a
+running controller owns it, as a service or in the foreground, `doctor` uses the
+owner-only admin socket in every mode. It reads no token or access record and
+has no HTTP fallback. An unavailable socket is reported as a failed state check,
+and the CLI does not open the database beside the lock owner.
 
 Until the package is published, source-checkout commands use the built entry
 point:
