@@ -263,7 +263,7 @@ describe("upgrade CLI runner: through the composition", () => {
     for (const [id] of OUTSIDE) expect(output.projectIds.notice).not.toContain(id);
     const applied = await run(["upgrade", "apply", "--expect", clean.planHash, "--backup-dir", backups], paths);
     expect(applied.lines).toEqual([]);
-    expect(applied.body).toMatchObject({ code: "upgrade_project_ids_invalid", nextStep: "project-ids inspect", state: "upgrade_needed" });
+    expect(applied.body).toMatchObject({ code: "upgrade_project_ids_invalid", error: expect.stringContaining("project-ids inspect --mapping FILE"), nextStep: "project-ids inspect", state: "upgrade_needed" });
     expect(applied.body).not.toHaveProperty("committed");
     expectInert(terminalSafeJson(JSON.stringify(applied.body)));
     // No backup, no write, and the earlier plan stays as it was.
@@ -544,6 +544,12 @@ describe("upgrade CLI runner: error bodies", () => {
     Reflect.deleteProperty(inherited, "backupCategory");
     Object.setPrototypeOf(inherited, Object.create(UpgradeError.prototype, { backupCategory: { value: "io" } }));
     expect(upgradeErrorBody(inherited)).toEqual(plain);
+  });
+
+  it("prints no backup category for the other refusals of a project ID repair", () => {
+    for (const code of ["project_ids_plan_invalid", "project_ids_rehearsal_failed", "project_ids_witness_unchanged", "project_ids_outcome_uncertain"] as const) {
+      expect(upgradeErrorBody(new UpgradeError(code, "project-ids inspect", false, undefined, undefined, { category: "io", cause: null })), code).not.toHaveProperty("backupCategory");
+    }
   });
 
   it("gives a committed UpgradeError its state and committed flag", () => {

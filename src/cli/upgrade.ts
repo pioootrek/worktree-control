@@ -1,8 +1,8 @@
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { AuthenticationProviderError, ProviderAdminError, providerAdminErrorBody } from "../server/modules/authentication";
 import type { AppPaths } from "../server/paths";
 import { isMaintenanceBackupCategory } from "../server/maintenance-backup-failure";
-import { OWNER_CONTINUITY_NEXT_STEP, OWNER_CONTINUITY_OPENING_GUIDANCE, readBoundedJson, UPGRADE_PLAN_LIMITS, UpgradeError, UpgradeOwnerContinuityOpeningError } from "../server/infrastructure/sqlite";
+import { OWNER_CONTINUITY_NEXT_STEP, OWNER_CONTINUITY_OPENING_GUIDANCE, readBoundedJson, UPGRADE_PLAN_LIMITS, UpgradeError, UpgradeOwnerContinuityOpeningError, type UpgradeErrorCode, type UpgradeNextStep } from "../server/infrastructure/sqlite";
 import { applyProjectIdRepair, applyUpgrade, inspectProjectIdImports, inspectProjectIdRepair, inspectUpgrade, inspectUpgradeProjectIds, type ProjectIdInspection, type UpgradeInspection } from "../server/bootstrap/upgrade-maintenance";
 import { visibleOutput, type CliOutputStream } from "./output";
 
@@ -175,19 +175,30 @@ export type ProjectIdsOutcome = ProjectIdsCliCommand["action"] | "replay";
 /**
  * The fixed bodies of a finished command whose result did not reach the
  * operator. The generic failure body would be wrong for a repair that is
- * stored. A replay does not name the backup again, so this one says where the
- * operator finds it.
+ * stored. Only `apply` says that this run committed, because only its returned
+ * result proves it: a failure, an uncertain outcome included, is thrown and
+ * keeps its own body and next step.
  */
 const UNDELIVERED = Object.freeze({
   inspect: { error: "The command finished, but its result could not be delivered. No project ID was changed. Run the same command again.", nextStep: "project-ids inspect" },
   imports: { error: "The command finished, but its result could not be delivered. No import was run and nothing was changed. Run the same command again.", nextStep: "project-ids imports" },
-  apply: { error: "The project ID repair is complete, but its result could not be delivered. The backup of this run is the newest pre-project-id-repair- directory in the backup directory. "
-    + "Run the same command again: it changes nothing and confirms the repair.", nextStep: "project-ids apply", committed: true },
+  apply: { error: "The project ID repair is complete, but its result could not be delivered. Run the same command again: it changes nothing and confirms the repair.", nextStep: "project-ids apply", committed: true },
   replay: { error: "The project ID repair was already stored and this run changed nothing, but its result could not be delivered. Run the same command again.", nextStep: "project-ids apply" },
-} as const);
-/** A finished `project-ids` command whose result could not be delivered. */
+} as const) satisfies Readonly<Record<ProjectIdsOutcome, { error: string; nextStep: UpgradeNextStep; committed?: true }>>;
+/** The name the composition generates for the backup of a project ID repair; as in `rehearsalReport`. */
+const REPAIR_BACKUP = /^pre-project-id-repair-v\d{1,4}-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+/** Where the backup of this run is: its generated name, never its path. Any other name is withheld, and no other backup is pointed to in its place. */
+function repairBackupText(backup: unknown): string {
+  const name = typeof backup === "string" ? basename(backup) : "";
+  return REPAIR_BACKUP.test(name) ? `The backup of this run is ${name} in the directory given with --backup-dir.`
+    : "The name of this run's backup cannot be shown here; keep every backup in the directory given with --backup-dir.";
+}
+/** A finished `project-ids` command whose result could not be delivered. `backup` is the backup path of the `apply` that just succeeded; the other outcomes have none. */
 export class ProjectIdsOutputError extends Error {
-  constructor(readonly outcome: ProjectIdsOutcome) { super(UNDELIVERED[outcome].error); this.name = "ProjectIdsOutputError"; }
+  constructor(readonly outcome: ProjectIdsOutcome, backup?: unknown) {
+    super(outcome === "apply" ? `${UNDELIVERED.apply.error} ${repairBackupText(backup)}` : UNDELIVERED[outcome].error);
+    this.name = "ProjectIdsOutputError";
+  }
 }
 /** Writes the one result; `undelivered` is what to report when that fails, now or after the call. */
 export type ProjectIdsWrite = (line: string, undelivered: ProjectIdsOutputError) => void;
@@ -236,15 +247,15 @@ export function createProjectIdsOutput(stdout: ProjectIdsStream = process.stdout
  */
 export async function runProjectIdsCommand(args: readonly string[], paths: AppPaths, write: ProjectIdsWrite, options: { applicationVersion: string; target?: number }): Promise<void> {
   const command = parseProjectIdsArguments(args);
-  let result: object, outcome: ProjectIdsOutcome = command.action;
+  let result: object, outcome: ProjectIdsOutcome = command.action, backup: string | null = null;
   if (command.action === "apply") {
     const applied = await applyProjectIdRepair(paths, { expect: command.expect }, { directory: command.backupDirectory, applicationVersion: options.applicationVersion }, options.target);
-    if (applied.alreadyApplied) outcome = "replay";
+    if (applied.alreadyApplied) outcome = "replay"; else backup = applied.backup;
     result = applied;
   } else if (command.action === "imports") result = await inspectProjectIdImports(paths, command.page, options.target);
   else if ("mapping" in command) result = await inspectProjectIdRepair(paths, { mappingFile: command.mapping }, options.target);
   else result = projectIdInspectionOutput(inspectUpgradeProjectIds(paths, command.page, options.target));
-  const line = terminalSafeJson(JSON.stringify(result, null, 2)), undelivered = new ProjectIdsOutputError(outcome);
+  const line = terminalSafeJson(JSON.stringify(result, null, 2)), undelivered = new ProjectIdsOutputError(outcome, backup);
   try { write(line, undelivered); } catch { throw undelivered; }
 }
 
@@ -266,7 +277,7 @@ export const UPGRADE_OWNER_CONTINUITY_OPENING_FAILED = Object.freeze({
 } as const);
 
 /** The refusals of a failed backup, the only bodies with a `backupCategory`. */
-const BACKUP_FAILURES: ReadonlySet<string> = new Set(["upgrade_backup_failed", "project_ids_backup_failed"]);
+const BACKUP_FAILURES: ReadonlySet<UpgradeErrorCode> = new Set(["upgrade_backup_failed", "project_ids_backup_failed"]);
 
 /**
  * The JSON error body of a thrown error. An `UpgradeError` gives its code,
@@ -274,12 +285,14 @@ const BACKUP_FAILURES: ReadonlySet<string> = new Set(["upgrade_backup_failed", "
  * details when it has them; a failed backup before the upgrade or the project
  * ID repair adds `backupCategory`, one of a closed list, and never its cause.
  * A finished `project-ids` command without its output gives the fixed body of
- * its outcome ({@link ProjectIdsOutputError}). The owner
+ * its outcome, and for a repair the generated name of its backup
+ * ({@link ProjectIdsOutputError}). The owner
  * continuity refusal of the opening gives
  * {@link UPGRADE_OWNER_CONTINUITY_OPENING_FAILED}; fence and provider errors
  * give the fixed body of `providerAdminErrorBody`; anything else is
  * {@link UPGRADE_FAILED}. No body carries a library message, path, secret or
- * file content: every message is fixed text and details hold IDs only.
+ * file content: every message is fixed text, apart from that name, and details
+ * hold IDs only.
  */
 export function upgradeErrorBody(error: unknown): Record<string, unknown> {
   if (error instanceof UpgradeError) {
@@ -289,7 +302,7 @@ export function upgradeErrorBody(error: unknown): Record<string, unknown> {
       ...(error.committed ? { committed: true as const } : {}), ...(error.details ? { details: error.details } : {}),
       ...(BACKUP_FAILURES.has(error.code) && isMaintenanceBackupCategory(backupCategory) ? { backupCategory } : {}) };
   }
-  if (error instanceof ProjectIdsOutputError) return { code: "project_ids_output_unavailable", ...UNDELIVERED[error.outcome] };
+  if (error instanceof ProjectIdsOutputError) return { code: "project_ids_output_unavailable", ...UNDELIVERED[error.outcome], error: error.message };
   if (error instanceof UpgradeOwnerContinuityOpeningError) return { ...UPGRADE_OWNER_CONTINUITY_OPENING_FAILED };
   if (error instanceof AuthenticationProviderError || error instanceof ProviderAdminError) return providerAdminErrorBody(error);
   return { ...UPGRADE_FAILED };

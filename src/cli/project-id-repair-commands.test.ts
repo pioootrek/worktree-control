@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as composition from "../server/bootstrap/upgrade-maintenance";
-import { UpgradeError } from "../server/infrastructure/sqlite/upgrade-contract";
+import { boundedFindings, UpgradeError } from "../server/infrastructure/sqlite/upgrade-contract";
 import { resolveAppPaths } from "../server/paths";
 import { createProjectIdsOutput, ProjectIdsOutputError, runProjectIdsCommand, UPGRADE_FAILED, upgradeErrorBody, type ProjectIdsStream, type ProjectIdsWrite } from "./upgrade";
 
@@ -24,7 +24,8 @@ const HASH = "a".repeat(64), TARGET = 64, OPTIONS = { applicationVersion: "0.0.0
 const HOSTILE = "old\u0000id\u001b[2J\u009b\u202e\u2028 ";
 const RAW_CONTROL = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
 const INSPECT = ["project-ids", "inspect", "--mapping", "/operator/mapping.json"], APPLY = ["project-ids", "apply", "--expect", HASH, "--backup-dir", "/operator/backups"], IMPORTS = ["project-ids", "imports"];
-const APPLIED = { schemaVersion: 49, planHash: HASH, alreadyApplied: false, backup: "/operator/backups/pre-project-id-repair-v49-x\u202e", planRemoved: true, nextStep: "upgrade inspect" };
+const BACKUP = "pre-project-id-repair-v49-0b9f7c1e-52d4-4c3a-9a61-7d2e8f30b415", WITHHELD = "The name of this run's backup cannot be shown here; keep every backup in the directory given with --backup-dir.";
+const APPLIED = { schemaVersion: 49, planHash: HASH, alreadyApplied: false, backup: `/operator/backups/${BACKUP}`, planRemoved: true, nextStep: "upgrade inspect" };
 const REPLAYED = { ...APPLIED, alreadyApplied: true, backup: null };
 
 const roots: string[] = [];
@@ -42,7 +43,7 @@ describe("project-ids repair commands", () => {
   it.each([
     ["the proposal of a mapping", INSPECT, inspectRepair, { state: "upgrade_needed", schemaVersion: 49, planHash: HASH, review: { mappings: [{ from: HOSTILE, to: "new", completedImports: 2 }] }, nextStep: "project-ids apply" },
       [{ mappingFile: "/operator/mapping.json" }, TARGET]],
-    ["an applied repair", APPLY, applyRepair, APPLIED, [{ expect: HASH }, { directory: "/operator/backups", applicationVersion: "0.0.0-fixture" }, TARGET]],
+    ["an applied repair", APPLY, applyRepair, { ...APPLIED, backup: `/operator/\u202ebackups/${BACKUP}` }, [{ expect: HASH }, { directory: "/operator/backups", applicationVersion: "0.0.0-fixture" }, TARGET]],
     ["a confirmed replay", APPLY, applyRepair, REPLAYED, [{ expect: HASH }, { directory: "/operator/backups", applicationVersion: "0.0.0-fixture" }, TARGET]],
     ["the first page of imports", IMPORTS, inspectImports, { preflight: HASH, offset: 0, nextOffset: 100, imports: [{ recordedTargetProjectId: HOSTILE, targetProjectId: "new", actorPrincipalId: "installation" }] }, [{}, TARGET]],
     ["a later page of imports", [...IMPORTS, "--offset", "100", "--expect", HASH], inspectImports, { preflight: HASH, offset: 100, nextOffset: null, imports: [] }, [{ offset: 100, expect: HASH }, TARGET]],
@@ -68,9 +69,27 @@ describe("project-ids repair commands", () => {
   it("reports an uncertain outcome as thrown, with and without the proof of a commit, and does not try again", async () => {
     for (const committed of [true, false]) {
       applyRepair.mockReset();
-      applyRepair.mockImplementationOnce(() => { throw new UpgradeError("upgrade_outcome_uncertain", "auth fence resume", committed, "fenced"); });
+      applyRepair.mockImplementationOnce(() => { throw new UpgradeError("project_ids_outcome_uncertain", "auth fence resume", committed, "fenced"); });
       const { body } = await failure(APPLY);
-      expect(body).toEqual({ code: "upgrade_outcome_uncertain", error: expect.any(String), nextStep: "auth fence resume", state: "fenced", ...(committed ? { committed: true } : {}) });
+      expect(body).toEqual({ code: "project_ids_outcome_uncertain", error: expect.stringContaining("while that is auth fence resume, do not run project-ids apply."), nextStep: "auth fence resume", state: "fenced", ...(committed ? { committed: true } : {}) });
+      expect(String(body.error).includes("The repair transaction committed.")).toBe(committed);
+      // Neither the confirmation of a finished repair nor an invitation to repeat this one.
+      expect(body.error).not.toMatch(/is complete|same command again|confirms the repair/);
+      expectOnly(applyRepair);
+    }
+  });
+
+  it("passes a refusal on with its category and bounded details, and adds nothing", async () => {
+    const details = boundedFindings([{ table: "knowledge_projects.id", id: HOSTILE, problem: "target_in_use" }], 1), cause = new Error("ENOSPC: /operator/secret-token.json");
+    for (const [error, expected] of [
+      [new UpgradeError("project_ids_links_refused", "project-ids inspect", false, "upgrade_needed", details), { nextStep: "project-ids inspect", state: "upgrade_needed", details }],
+      [new UpgradeError("project_ids_backup_failed", "project-ids apply", false, undefined, undefined, { category: "capacity", cause }), { nextStep: "project-ids apply", backupCategory: "capacity" }],
+    ] as const) {
+      applyRepair.mockReset();
+      applyRepair.mockImplementationOnce(() => { throw error; });
+      const { body } = await failure(APPLY), text = JSON.stringify(body);
+      expect(body).toEqual({ code: error.code, error: error.message, ...expected });
+      expect(text).not.toMatch(RAW_CONTROL); expect(text).not.toMatch(/ENOSPC|\/operator|secret/);
       expectOnly(applyRepair);
     }
   });
@@ -100,9 +119,23 @@ describe("project-ids results that are not delivered", () => {
     expect(error).toBeInstanceOf(ProjectIdsOutputError);
     expect(body).toEqual({ code: "project_ids_output_unavailable", error: expect.stringContaining(text), ...fields });
     expect(JSON.stringify(body)).not.toMatch(/EPIPE|operator/);
-    // Only this run's own repair names a backup and counts as committed.
-    expect(String(body.error).includes("pre-project-id-repair-")).toBe(outcome === "apply");
+    // Only this run's own repair names its backup and counts as committed.
+    expect(String(body.error).includes(`The backup of this run is ${BACKUP} in the directory given with --backup-dir.`)).toBe(outcome === "apply");
+    expect(body.error).not.toMatch(/newest|latest/);
     expectOnly(entry);
+  });
+
+  it.each([
+    ["no name", null], ["a value that is not text", 49], ["an empty name", ""], ["another kind", `/operator/backups/${BACKUP.replace("project-id-repair", "upgrade")}`],
+    ["a partial copy", `/operator/backups/.${BACKUP}.partial-abcdef`], ["a renamed copy", `/operator/backups/${BACKUP}-operator`], ["a name without a UUID", "/operator/backups/pre-project-id-repair-v49-x"],
+    ["an upper-case UUID", `/operator/backups/pre-project-id-repair-v49-${BACKUP.slice(-36).toUpperCase()}`], ["a line break", `/operator/backups/${BACKUP}\n`],
+    ["control characters", `/operator/backups/${BACKUP}\u001b[2J\u202e`], ["a file inside the backup", `/operator/backups/${BACKUP}/state.sqlite3`],
+  ] as const)("withholds %s where the backup of a finished repair belongs, and still reports the commit", async (_name, backup) => {
+    applyRepair.mockReturnValueOnce({ ...APPLIED, backup } as never);
+    const { body } = await failure(APPLY, () => { throw new Error("EPIPE"); });
+    expect(body).toEqual({ code: "project_ids_output_unavailable", nextStep: "project-ids apply", committed: true,
+      error: `The project ID repair is complete, but its result could not be delivered. Run the same command again: it changes nothing and confirms the repair. ${WITHHELD}` });
+    expectOnly(applyRepair);
   });
 
   function stream(options: { isTTY?: boolean; writable?: boolean; write?: () => unknown } = {}) {
@@ -111,7 +144,7 @@ describe("project-ids results that are not delivered", () => {
       write: chunk => { options.write?.(); written.push(chunk); return true; } };
     return { value, written, fail: () => { for (const listener of listeners) listener(); } };
   }
-  const lost = new ProjectIdsOutputError("apply");
+  const lost = new ProjectIdsOutputError("apply", APPLIED.backup);
 
   it("writes the line and sets no exit code when it is delivered", () => {
     const stdout = stream(), stderr = stream(), fail = vi.fn();
@@ -126,6 +159,7 @@ describe("project-ids results that are not delivered", () => {
     expect(fail).toHaveBeenCalled();
     expect(stderr.written).toHaveLength(1);
     expect(JSON.parse(stderr.written[0]!)).toEqual(upgradeErrorBody(lost));
+    expect(stderr.written[0]).toContain(BACKUP); expect(stderr.written[0]).not.toContain("/operator");
   });
 
   it("throws the same error for a closed stream or a failed write, and leaves the report to the caller", () => {
