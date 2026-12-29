@@ -135,7 +135,7 @@ describe("the maintenance commands through the CLI entry", () => {
     const database = sha(paths.databasePath);
     const failed = await cli(root, ["auth", "fence", "establish", "--expect", status.preflight, "--backup-dir", occupied, ...dirs(paths)]);
     expect(failed.code).toBe(1);
-    expect(body(failed)).toEqual({ code: "security_fence_backup_failed", error: "The pre-establishment backup failed; nothing was changed. Run auth fence inspect, then establish again." });
+    expect(body(failed)).toEqual({ code: "security_fence_backup_failed", error: "The pre-establishment backup failed; nothing was changed. Run auth fence inspect, then establish again.", backupCategory: "destination" });
     expect(sha(paths.databasePath)).toBe(database);
     expect(existsSync(witness(paths))).toBe(false);
     expect(readFileSync(occupied, "utf8")).toBe("operator file");
