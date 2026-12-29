@@ -176,10 +176,10 @@ describe("upgrade bootstrap composition", () => {
     }, 2 * CYCLE);
 
     it.each([
-      ["capacity", "mkdtempSync", "ENOSPC", "the staging directory cannot be created for lack of space"],
-      ["io", "renameSync", "EIO", "the finished tree cannot be published"],
-      ["destination", "mkdtempSync", "EACCES", "the staging directory may not be created"],
-    ] as const)("reports %s when %s fails with %s (%s), leaves no partial tree, and the same plan applies afterwards", async (category, call, code) => {
+      { category: "capacity", call: "mkdtempSync", code: "ENOSPC", reason: "the staging directory cannot be created for lack of space" },
+      { category: "io", call: "renameSync", code: "EIO", reason: "the finished tree cannot be published" },
+      { category: "destination", call: "mkdtempSync", code: "EACCES", reason: "the staging directory may not be created" },
+    ] as const)("reports $category when $call fails with $code ($reason), leaves no partial tree, and the same plan applies afterwards", async ({ category, call, code }) => {
       const paths = installation(), directory = join(temporary(), "backups"), hits: string[] = [];
       const spied = fs as unknown as Record<string, (...args: unknown[]) => unknown>, original = spied[call]!;
       vi.spyOn(spied, call).mockImplementation((...args: unknown[]) => {
