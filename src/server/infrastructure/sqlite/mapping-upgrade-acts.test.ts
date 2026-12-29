@@ -999,6 +999,24 @@ const memoryProject = (database: Database.Database, id: string) => database.prep
 const journalRow = (database: Database.Database, kind: string, subject: string, incarnation: number, project: string, basis: string) => database.prepare(`INSERT INTO project_mapping_journal
   (subject_kind,subject_id,subject_incarnation,project_id,basis,plan_hash,run_receipt,recorded_at) VALUES(?,?,?,?,?,?,?,?)`).run(kind, subject, incarnation, project, basis, "a".repeat(64), "00000000-0000-4000-8000-000000000000", PAST);
 const proposeAt51 = (database: Database.Database, decisions: Record<string, unknown> = {}) => proposeProjectMapping(database, { schemaVersion: TARGET, source: TARGET, target: TARGET }, normaliseMappingDecisions(decisions), null, true);
+/** The pass at the source schema, called directly on an installation's file: past the public upgrade's earlier check of the Knowledge project IDs. */
+const proposeAt49 = (paths: AppPaths, decisions: Record<string, unknown> = {}) => read(paths, database =>
+  proposeProjectMapping(database, { schemaVersion: 49, source: 49, target: TARGET }, normaliseMappingDecisions(decisions), null, true));
+/**
+ * The public upgrade while a Knowledge project ID is outside the contract grammar: inspect reports `projectIds` and
+ * proposes nothing, apply refuses `hash` before it reads a plan or takes a backup, and no file changes. The mapping
+ * pass, which would refuse or plan the same rows, is not reached.
+ */
+async function stopsOnProjectIds(paths: AppPaths, projectIds: Record<string, unknown>, decisions?: unknown, hash = "a".repeat(64)) {
+  const before = files(paths), calls: string[] = [];
+  const inspection = inspect(paths, decisions);
+  expect(inspection).toMatchObject({ state: "upgrade_needed", nextStep: "project-ids inspect", projectIds });
+  for (const key of ["plan", "planHash", "acts", "review", "decisions"]) expect(inspection).not.toHaveProperty(key);
+  expect(await failure(() => apply(paths, hash, backups(paths, calls)))).toMatchObject({ name: "UpgradeError", code: "upgrade_project_ids_invalid",
+    nextStep: "project-ids inspect", committed: false, state: "upgrade_needed" });
+  expect(calls).toEqual([]);
+  expect(files(paths)).toEqual(before);
+}
 const incarnationOf = (database: Database.Database, table: string, id: string) => database.prepare(`SELECT incarnation FROM ${table} WHERE id=?`).pluck().get(id) as number;
 
 describe("project mapping: subjects that join a project created in this plan", () => {
@@ -1320,19 +1338,27 @@ describe("project mapping: bounded refusal details", () => {
   it("cuts the findings of one refusal to its byte bound, keeping the complete count", async () => {
     const paths = installation();
     const id = (index: number) => `${"\u0001".repeat(150)}${index}`;
-    tamper(paths, database => {
+    const cut = (refusal: Awaited<ReturnType<typeof failure>>, tables: string) => {
+      expect(refusal).toMatchObject({ code: "upgrade_mapping_collision", details: { count: 150, truncated: true } });
+      expect(refusal.details!.findings.length).toBeGreaterThan(0);
+      expect(refusal.details!.findings.length).toBeLessThan(100);
+      expect(new Set(refusal.details!.findings.map(entry => entry.table))).toEqual(new Set([tables]));
+      expect(Buffer.byteLength(JSON.stringify(refusal.details), "utf8")).toBeLessThanOrEqual(UPGRADE_DETAILS_LIMITS.bytes);
+    };
+    // Registrations and remote identities: their IDs are outside the project ID check, so the public upgrade reaches the collision.
+    tamper(paths, database => database.transaction(() => {
       for (let index = 0; index < 150; index++) {
+        memoryRegistration(database, id(index), "r");
         database.prepare("INSERT INTO remote_project_identities(id,name,source_remote,status) VALUES(?,'r','origin','active')").run(id(index));
-        database.prepare("INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES(?,'k','active',1,?,?)").run(id(index), PAST, PAST);
       }
-    });
+    })());
     const before = files(paths);
-    const refusal = await failure(() => inspect(paths));
-    expect(refusal).toMatchObject({ code: "upgrade_mapping_collision", details: { count: 150, truncated: true } });
-    expect(refusal.details!.findings.length).toBeGreaterThan(0);
-    expect(refusal.details!.findings.length).toBeLessThan(100);
-    expect(Buffer.byteLength(JSON.stringify(refusal.details), "utf8")).toBeLessThanOrEqual(UPGRADE_DETAILS_LIMITS.bytes);
+    cut(await failure(() => inspect(paths)), "projects,remote_project_identities");
     expect(files(paths)).toEqual(before);
+    // Knowledge projects with the same IDs: the public upgrade stops on those IDs first, and the pass itself still bounds the collision.
+    tamper(paths, database => database.transaction(() => { for (let index = 0; index < 150; index++) memoryProject(database, id(index)); })());
+    await stopsOnProjectIds(paths, { count: 150, truncated: true });
+    cut(await failure(() => proposeAt49(paths)), "projects,knowledge_projects,remote_project_identities");
   });
 });
 
@@ -1638,21 +1664,28 @@ describe("project mapping: identifiers that do not read back exactly", () => {
    * linked Knowledge project whose link was accepted), or was matched in
    * JavaScript to rows other than its own bytes (a worker): each now refused,
    * with every reference to it, at inspect and at the validation before the backup.
+   * The public upgrade refuses a Knowledge project's ID ({@link PROJECT_CASES}) before
+   * either, so there the pass and the validation are called directly.
    */
   /** Each case: the change, the decisions (before the change, then after it: the accepted link names the project as it reads back), the findings. */
-  const CASES: ReadonlyArray<[string, (database: Database.Database, ids: Ids) => void, (ids: Ids, changed: boolean) => unknown, (ids: Ids) => Array<{ table: string; id: unknown; problem: string }>]> = [
+  type Case = [string, (database: Database.Database, ids: Ids) => void, (ids: Ids, changed: boolean) => Record<string, unknown> | undefined, (ids: Ids) => Array<{ table: string; id: unknown; problem: string }>];
+  const CASES: readonly Case[] = [
     ["a registration's ID", (database, ids) => storeBytes(database, "projects", ids.plain, "7280"), () => undefined,
       () => [{ table: "projects", id: BY_ROWID, problem: NOT_UTF8("id") }]],
     ["a remote identity's ID", (database, ids) => storeBytes(database, "remote_project_identities", ids.remote, "6980"), () => undefined,
       () => [{ table: "remote_project_identities", id: BY_ROWID, problem: NOT_UTF8("id") }, { table: "remote_worker_project_grants", id: BY_ROWID, problem: NOT_UTF8("project_id") }]],
+    ["a worker's ID", (database, ids) => storeBytes(database, "remote_workers", ids.worker, "7780"), ids => ({ bindings: [{ remoteIdentityId: ids.remote, registrationId: ids.linked }] }),
+      ids => [{ table: "remote_worker_project_grants", id: ids.remote, problem: NOT_UTF8("worker_id") }, { table: "remote_workers", id: BY_ROWID, problem: NOT_UTF8("id") }]],
+  ];
+  const PROJECT_CASES: readonly Case[] = [
     ["a linked Knowledge project's ID, its link accepted", (database, ids) => storeBytes(database, "knowledge_projects", ids.knowledge, "6b80"),
       (ids, changed) => ({ links: [{ registrationId: ids.linked, projectId: changed ? "k\uFFFD" : ids.knowledge }] }),
       () => [{ table: "knowledge_projects", id: BY_ROWID, problem: NOT_UTF8("id") }, { table: "knowledge_project_runtime_links", id: BY_ROWID, problem: NOT_UTF8("knowledge_project_id") }]],
     ["an unlinked Knowledge project's ID", (database, ids) => storeBytes(database, "knowledge_projects", ids.lonely, "6c80"), () => undefined,
       () => [{ table: "knowledge_projects", id: BY_ROWID, problem: NOT_UTF8("id") }]],
-    ["a worker's ID", (database, ids) => storeBytes(database, "remote_workers", ids.worker, "7780"), ids => ({ bindings: [{ remoteIdentityId: ids.remote, registrationId: ids.linked }] }),
-      ids => [{ table: "remote_worker_project_grants", id: ids.remote, problem: NOT_UTF8("worker_id") }, { table: "remote_workers", id: BY_ROWID, problem: NOT_UTF8("id") }]],
   ];
+  /** The public report of the one project of {@link PROJECT_CASES}: no ID, since its bytes are not valid UTF-8. */
+  const UNREADABLE_PROJECT = { count: 1, truncated: false, projects: [{ id: null, status: "active" }] };
   const writePlan = (paths: AppPaths, payload: unknown) => {
     const hash = sha(canonicalJson(payload));
     writeFileSync(planFile(paths), JSON.stringify({ payload, sha256: hash }), { mode: 0o600 });
@@ -1684,6 +1717,28 @@ describe("project mapping: identifiers that do not read back exactly", () => {
     expect(files(paths)).toEqual(before);
   });
 
+  it.each(PROJECT_CASES)("refuses %s in its own pass, naming the rows and no value, after the public upgrade stopped on the project ID", async (_name, mutate, decisions, expected) => {
+    const { paths, ids } = standard();
+    tamper(paths, database => mutate(database, ids));
+    await stopsOnProjectIds(paths, UNREADABLE_PROJECT, decisions(ids, true));
+    expect(existsSync(planFile(paths))).toBe(false);
+    const refusal = await failure(() => proposeAt49(paths, decisions(ids, true)));
+    expect(refusal).toMatchObject({ name: "UpgradeError", code: "upgrade_mapping_malformed", nextStep: "upgrade inspect", committed: false });
+    expect(refusal.details!.findings).toEqual(expected(ids));
+  });
+
+  it.each(PROJECT_CASES)("refuses a plan written before %s stops reading back: publicly for the project ID, before the backup, and in the plan validation itself", async (_name, mutate, decisions, expected) => {
+    const { paths, ids } = standard();
+    const genuine = inspect(paths, decisions(ids, false)).plan!;
+    tamper(paths, database => mutate(database, ids));
+    // Rebased as above: without the project ID check, only the validation could refuse this plan.
+    const rebased: UpgradePlan = { ...genuine, base: maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, TARGET).preflight };
+    await stopsOnProjectIds(paths, UNREADABLE_PROJECT, decisions(ids, true), writePlan(paths, rebased));
+    const refusal = await failure(() => read(paths, database => validateUpgradeProposal(database, rebased, 49)));
+    expect(refusal).toMatchObject({ code: "upgrade_plan_unproposed", nextStep: "upgrade inspect", committed: false });
+    expect(refusal.details!.findings).toEqual(expected(ids));
+  });
+
   it("shows why: the string read back is other bytes, and matches no row when bound again", () => {
     const { paths, ids } = standard();
     tamper(paths, database => { storeBytes(database, "projects", ids.plain, "7280"); storeBytes(database, "knowledge_projects", ids.knowledge, "6b80"); });
@@ -1693,13 +1748,19 @@ describe("project mapping: identifiers that do not read back exactly", () => {
     });
   });
 
-  it("plans a registration and a project whose IDs hold U+FFFD as their own UTF-8, which read back exactly", () => {
+  it("plans a registration and a project whose IDs hold U+FFFD as their own UTF-8, which read back exactly; the public upgrade stops on the project's", async () => {
     const { paths, ids } = standard();
-    tamper(paths, database => { storeBytes(database, "projects", ids.plain, "72efbfbd"); storeBytes(database, "knowledge_projects", ids.knowledge, "6befbfbd"); });
-    const plan = inspect(paths, { links: [{ registrationId: ids.linked, projectId: "k\uFFFD" }] }).plan!;
-    expect(plan.acts).toEqual(expect.arrayContaining([
-      { kind: "attach_registration", payload: { registrationId: "r\uFFFD", projectId: expect.any(String), basis: "created_project" } },
-      { kind: "attach_registration", payload: { registrationId: ids.linked, projectId: "k\uFFFD", basis: "accepted_link" } },
+    const registration = { kind: "attach_registration", payload: { registrationId: "r\uFFFD", projectId: expect.any(String), basis: "created_project" } };
+    tamper(paths, database => { storeBytes(database, "projects", ids.plain, "72efbfbd"); });
+    expect(inspect(paths, { links: [{ registrationId: ids.linked, projectId: ids.knowledge }] }).plan!.acts).toEqual(expect.arrayContaining([
+      registration, { kind: "attach_registration", payload: { registrationId: ids.linked, projectId: ids.knowledge, basis: "accepted_link" } },
+    ]));
+    tamper(paths, database => { storeBytes(database, "knowledge_projects", ids.knowledge, "6befbfbd"); });
+    const decisions = { links: [{ registrationId: ids.linked, projectId: "k\uFFFD" }] };
+    // Its bytes are valid UTF-8, so the report gives the ID exactly; it is still outside the grammar.
+    await stopsOnProjectIds(paths, { count: 1, truncated: false, projects: [{ id: "k\uFFFD", status: "active" }] }, decisions);
+    expect(proposeAt49(paths, decisions).acts).toEqual(expect.arrayContaining([
+      registration, { kind: "attach_registration", payload: { registrationId: ids.linked, projectId: "k\uFFFD", basis: "accepted_link" } },
     ]));
   });
 
