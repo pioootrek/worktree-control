@@ -312,8 +312,9 @@ describe("explicit offline upgrade: inspect", () => {
   });
 
   it("refuses a plan at target 50 that contains an act or decisions: the first act domain (mapping) starts at 51", async () => {
-    // Since C3a the authority domain follows the mapping domain, from 52.
-    expect(UPGRADE_ACT_DOMAINS.map(domain => [domain.name, domain.minimumTarget])).toEqual([["mapping", 51], ["authority", 52], ["operator", 56], ["accounts", 57], ["authentication", 63]]);
+    // Since C3a the authority domain follows the mapping domain, from 52. Since F-ID3 the import origins of a project ID repair come last, from 64.
+    expect(UPGRADE_ACT_DOMAINS.map(domain => [domain.name, domain.minimumTarget])).toEqual([["mapping", 51], ["authority", 52], ["operator", 56], ["accounts", 57], ["authentication", 63],
+      ["importOrigins", 64]]);
     const paths = installation(), status = inspect(paths);
     const mapping = { kind: "attach_registration", payload: { registrationId: "r", projectId: "p", basis: "created_project" } };
     for (const payload of [{ ...status.plan!, acts: [{ kind: "fixture.note", payload: {} }] }, { ...status.plan!, acts: [mapping] },

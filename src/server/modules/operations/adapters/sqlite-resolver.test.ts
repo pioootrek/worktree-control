@@ -248,10 +248,14 @@ describe("SQLite resolver: projects", () => {
       "src/server/infrastructure/sqlite/project-directory-queries.ts",
       // F-ID3: the evidence of a repair looks a project up by ID (`SELECT 1`); it writes only the receipt setting and audit events.
       "src/server/infrastructure/sqlite/project-id-repair-evidence.ts",
+      // F-ID3: the listing of recorded imports reads project IDs (`SELECT`) to find those outside the grammar; it writes nothing.
+      "src/server/infrastructure/sqlite/project-id-repair-imports.ts",
       // F-ID3: the inventory names every table's columns as text and runs no statement on a project.
       "src/server/infrastructure/sqlite/project-id-repair-links-inventory.ts",
       // F-ID3: the offline repair, with the one rename the test above allows.
       "src/server/infrastructure/sqlite/project-id-repair-links.ts",
+      // F-ID3: the repair's protocol names the table only as the position of a refusal; it runs no statement on a project.
+      "src/server/infrastructure/sqlite/project-id-repair-maintenance.ts",
       // D3-10b: an import creates a project with one plain INSERT of a new ID (refused when any project, registration or remote identity
       // holds it) or advances the revision of the active one it adds to; it never deletes, replaces or renames a project.
       "src/server/infrastructure/sqlite/project-transfer-queries.ts",
