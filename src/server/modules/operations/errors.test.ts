@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { errorCategories, errorCategoryStatus } from "@/shared/contracts/operations";
 import { ExclusiveConnectionError } from "@/server/infrastructure/sqlite/exclusive-connection";
-import { SecurityFenceError } from "@/server/infrastructure/sqlite/security-fence";
+import { SecurityFenceError, SecurityFenceSpaceError, type FenceDiagnostic } from "@/server/infrastructure/sqlite/security-fence";
 import { classify, classifyBeforeCommit, OperationError, portFailure, publicError } from "./errors";
 import { releaseError } from "./release";
 
@@ -70,6 +70,54 @@ describe("operation errors", () => {
       expect(publicError(fault(code)), code).toMatchObject({ category: "internal", reason: "unexpected_failure" });
       expect(portFailure(fault(code), "read_failed"), code).toMatchObject({ category: "internal", reason: "read_failed" });
     }
+  });
+
+  describe("a security fence failure, by what is known of its COMMIT", () => {
+    const cause = Object.assign(new Error("COMMIT failed at /secret/path"), { code: "SQLITE_IOERR" });
+    const pending = (diagnostic: FenceDiagnostic) => new SecurityFenceError("security_fence_pending", undefined, diagnostic, cause);
+    const unknown = { phase: "commit", reason: "commit_unknown", commit: "unknown" } as const;
+    const refused = { category: "unavailable", status: 503, reason: "database_unavailable" };
+    /** Every way a failure is released while the runner observed no effect; the last is a port that classified it first. */
+    const beforeEffect = (error: unknown) => [publicError(error), publicError(error, "not_started"), classifyBeforeCommit(error).toPublic(),
+      classifyBeforeCommit(classify(error, null)).toPublic()];
+    const released = (retry: "retry" | "none") => [null, "not_started", "not_started", "not_started"].map(effect => ({ ...refused, retry, effect }));
+
+    // `committed` is false on each of them: the exact public shape also shows that no diagnostic or cause leaves.
+    it.each([
+      ["an unknown COMMIT", pending(unknown)],
+      ["an unknown COMMIT for lack of space", new SecurityFenceSpaceError(undefined, unknown, cause)],
+      ["a COMMIT that only the diagnostic proves", pending({ phase: "confirm", reason: "unreadable", commit: "committed" })],
+      ["an unknown COMMIT whose diagnostic a proxy hides", new Proxy(pending(unknown), { has: (target, key) => key !== "diagnostic" && key in target })],
+      ["an unknown COMMIT that a proxied diagnostic calls rolled back", Object.defineProperty(pending(unknown), "diagnostic", {
+        value: new Proxy({ ...unknown }, { getOwnPropertyDescriptor: () => ({ value: "not_committed", configurable: true, enumerable: true, writable: true }) }),
+      })],
+    ])("offers no retry before an observed effect after %s", (_, error) => {
+      expect(beforeEffect(error)).toEqual(released("none"));
+    });
+
+    it("offers no retry and releases nothing of a malformed diagnostic", () => {
+      for (const diagnostic of [{ value: null }, { value: { commit: "/secret/path" } }, { value: { ...unknown, commit: "none ", detail: "/secret/path" } },
+        { get: () => { throw new Error("/secret/path"); } }]) {
+        const error = Object.defineProperty(new SecurityFenceError("security_fence_pending", undefined, undefined, cause), "diagnostic", { configurable: true, ...diagnostic });
+        expect(beforeEffect(error)).toEqual(released("none"));
+      }
+    });
+
+    it("still offers a retry before an observed effect after a proved rollback", () => {
+      expect(beforeEffect(pending({ phase: "confirm", reason: "publication", commit: "not_committed", republished: true }))).toEqual(released("retry"));
+    });
+
+    it("lets the observed effect decide the answer to an unknown COMMIT", () => {
+      const error = pending(unknown);
+      expect(publicError(error, "committed")).toEqual({ ...refused, retry: "none", effect: "committed" });
+      expect(publicError(error, "cleanup_unconfirmed")).toEqual({ ...refused, retry: "inspect_first", effect: "cleanup_unconfirmed" });
+      expect(publicError(error, "unknown")).toEqual({ category: "outcome_unknown", status: 409, reason: "effect_interrupted", retry: "inspect_first", effect: "unknown" });
+    });
+
+    it("passes an unknown COMMIT through a port unchanged, so the runner can still settle the idempotency record it owes", () => {
+      const error = pending(unknown);
+      expect(portFailure(error, "write_failed")).toBe(error);
+    });
   });
 
   it("lets the observed effect state win over a typed error", () => {

@@ -84,9 +84,12 @@ describe("fence establishment with a pre-establishment backup", () => {
     try { await establish(paths, file); } catch (caught) { error = caught; }
     expect(error).toMatchObject({ name: "SecurityFenceBackupError", code: "security_fence_backup_failed", committed: false,
       message: "security_fence_backup_failed: The pre-establishment backup failed; nothing was changed. Run protected offline auth fence inspect, then establish again with its current preflight." });
-    // The operator's body is the new fixed message, without a path.
+    // The first failure stays internal: not enumerable, so in no serialised form.
+    expect((error as { cause?: unknown }).cause).toBeInstanceOf(Error);
+    expect(JSON.stringify(error)).not.toContain(root);
+    // The operator's body is the fixed message and the category, without a path.
     expect(providerAdminErrorBody(error)).toEqual({ code: "security_fence_backup_failed",
-      error: "The pre-establishment backup failed; nothing was changed. Run auth fence inspect, then establish again." });
+      error: "The pre-establishment backup failed; nothing was changed. Run auth fence inspect, then establish again.", backupCategory: "destination" });
     expect(JSON.stringify(providerAdminErrorBody(error))).not.toContain(root);
     expect(untouched(paths)).toEqual(before);
     expect(readdirSync(root)).toEqual(["backups"]);
@@ -94,6 +97,22 @@ describe("fence establishment with a pre-establishment backup", () => {
     // The database still needs establishment, which inspect reports with its own code.
     expect(maintainSecurityFence(paths, { action: "inspect" })).toMatchObject({ code: "security_fence_establishment_required", establishmentAllowed: true, schemaVersion: 40 });
     expect(await establish(paths, join(root, "usable"))).toMatchObject({ trusted: true, changed: true, backup: expect.stringContaining(join(root, "usable", "pre-establishment-v40-")) });
+  }, CYCLE);
+
+  it("refuses a backup directory open to others as destination before any write, repairs nothing, and the same preflight establishes once its mode is 0700", async () => {
+    const paths = preFence(), directory = join(temporary(), "backups");
+    mkdirSync(directory, { mode: 0o700 }); chmodSync(directory, 0o755);
+    const { preflight } = maintainSecurityFence(paths, { action: "inspect" }), before = untouched(paths), files = dataFiles(paths);
+    const run = () => establishSecurityFenceWithBackup(paths, { action: "establish", expect: preflight }, OPTIONS(directory));
+    let error: unknown;
+    try { await run(); } catch (caught) { error = caught; }
+    expect(providerAdminErrorBody(error)).toEqual({ code: "security_fence_backup_failed", error: expect.any(String), backupCategory: "destination" });
+    expect(untouched(paths)).toEqual(before);
+    expect(dataFiles(paths)).toEqual(files);
+    expect(lstatSync(directory).mode & 0o777).toBe(0o755);
+    expect(readdirSync(directory)).toEqual([]);
+    chmodSync(directory, 0o700);
+    expect(await run()).toMatchObject({ trusted: true, changed: true, backup: expect.stringContaining(join(directory, "pre-establishment-v40-")) });
   }, CYCLE);
 
   it("refuses a database the schema steps cannot migrate as security_fence_rehearsal_failed, keeps the backup, and establishes once it is repaired", async () => {

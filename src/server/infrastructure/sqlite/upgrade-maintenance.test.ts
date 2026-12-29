@@ -157,8 +157,8 @@ const apply = (paths: AppPaths, expect: string, backup: UpgradeBackup = backups(
 const ordinary = (paths: AppPaths) => { try { new SqliteStateStore(paths.databasePath).close(); return "opened"; } catch (error) { return (error as { code?: string }).code ?? (error as Error).message; } };
 async function failure(operation: () => Promise<unknown> | unknown) {
   try { await operation(); } catch (error) {
-    const { name, code, nextStep, committed, state } = error as { name: string; code: string; nextStep: string; committed: boolean; state?: string };
-    return { name, code, nextStep, committed, state };
+    const { name, code, nextStep, committed, state, backupCategory } = error as { name: string; code: string; nextStep: string; committed: boolean; state?: string; backupCategory?: string };
+    return { name, code, nextStep, committed, state, backupCategory };
   }
   throw new Error("expected a refusal");
 }
@@ -529,20 +529,73 @@ describe("explicit offline upgrade: apply refusals change nothing", () => {
   it("aborts with nothing changed when the backup fails or does not validate", async () => {
     const paths = installation(), noted = inspect(paths).planHash!;
     const throwing: UpgradeBackup = async () => { throw new Error("fixture backup fault"); };
-    expect((await refused(paths, () => apply(paths, noted, throwing))).result).toMatchObject({ code: "upgrade_backup_failed", nextStep: "upgrade apply", committed: false });
+    expect((await refused(paths, () => apply(paths, noted, throwing))).result).toMatchObject({ code: "upgrade_backup_failed", nextStep: "upgrade apply", committed: false, backupCategory: "unknown" });
     const corrupt: UpgradeBackup = async (source, context) => {
       const created = await backups(paths)(source, context);
       writeFileSync(join(created.root, "state.sqlite3"), Buffer.concat([readFileSync(join(created.root, "state.sqlite3")), Buffer.alloc(1)]));
       return created;
     };
-    expect((await refused(paths, () => apply(paths, noted, corrupt))).result).toMatchObject({ code: "upgrade_backup_failed" });
+    expect((await refused(paths, () => apply(paths, noted, corrupt))).result).toMatchObject({ code: "upgrade_backup_failed", backupCategory: "validation" });
     const other: UpgradeBackup = async (source, context) => {
       const created = await backups(paths)(source, context);
       return { ...created, manifest: { ...(created.manifest as Record<string, unknown>), applicationVersion: "other" } };
     };
-    expect((await refused(paths, () => apply(paths, noted, other))).result).toMatchObject({ code: "upgrade_backup_failed" });
+    expect((await refused(paths, () => apply(paths, noted, other))).result).toMatchObject({ code: "upgrade_backup_failed", backupCategory: "validation" });
+    // The first failure is the internal cause, as it was thrown; neither it nor its text is enumerable or in the message.
+    const fault = Object.assign(new Error("fixture-path /home/operator"), { code: "SQLITE_FULL" });
+    const refusal = await apply(paths, noted, async () => { throw fault; }).then(() => undefined, (error: unknown) => error as UpgradeError);
+    expect(refusal).toBeInstanceOf(UpgradeError);
+    expect(refusal).toMatchObject({ code: "upgrade_backup_failed", backupCategory: "capacity" });
+    expect(refusal!.cause).toBe(fault);
+    expect(Object.keys(refusal!)).not.toContain("cause");
+    expect(`${refusal!.message} ${JSON.stringify(refusal)}`).not.toContain("fixture-path");
     // The same plan still applies afterwards.
     expect(await apply(paths, noted)).toMatchObject({ alreadyApplied: false, planHash: noted });
+  });
+
+  it("reports the failed backup when the database cannot be closed after it, keeps both locks, and shows a close failure on its own", async () => {
+    const paths = installation(), noted = inspect(paths).planHash!, before = files(paths), locks = [paths.controllerLockPath, `${canonical(paths)}.owner.lock`];
+    const held = () => locks.map(file => readFileSync(file, "utf8")), closeFault = new Error("fixture close fault");
+    /** Runs `operation` while the owner's SQLite connection refuses to close, returns what it throws, then ends what it left held. */
+    async function unclosable(operation: () => Promise<unknown>, whileHeld: () => Promise<void> = async () => undefined) {
+      const owners: OwnedSqliteDatabase[] = [], close = OwnedSqliteDatabase.prototype.close;
+      vi.spyOn(OwnedSqliteDatabase.prototype, "close").mockImplementation(function (this: OwnedSqliteDatabase) {
+        owners.push(this);
+        vi.spyOn(this.database, "close").mockImplementation(() => { throw closeFault; });
+        close.call(this);
+      });
+      try {
+        const error = await operation().then(() => undefined, (thrown: unknown) => thrown);
+        vi.restoreAllMocks();
+        // One attempt, and the connection it could not close is still open.
+        expect(owners.map(owner => owner.database.open)).toEqual([true]);
+        await whileHeld();
+        return error;
+      } finally {
+        vi.restoreAllMocks();
+        // Closing releases the owner lock. The controller lock's object is out of reach, so its file goes, only in this fixture.
+        for (const owner of owners) owner.close();
+        rmSync(paths.controllerLockPath, { force: true });
+        expect(locks.filter(file => existsSync(file))).toEqual([]);
+      }
+    }
+    const fault = Object.assign(new Error("fixture backup fault"), { code: "SQLITE_FULL" });
+    let acquired: string[] | undefined;
+    const refusal = await unclosable(() => apply(paths, noted, async () => { acquired = held(); throw fault; }), async () => {
+      // The very locks of the run, by their tokens: neither released nor taken again.
+      expect(acquired).toHaveLength(2);
+      expect(held()).toEqual(acquired);
+      expect(await failure(() => apply(paths, noted))).toMatchObject({ code: "upgrade_owner_running" });
+      expect(held()).toEqual(acquired);
+    }) as UpgradeError;
+    expect(refusal).toBeInstanceOf(UpgradeError);
+    expect(refusal).toMatchObject({ code: "upgrade_backup_failed", nextStep: "upgrade apply", committed: false, backupCategory: "capacity" });
+    expect(refusal.cause).toBe(fault);
+    expect(files(paths)).toEqual(before);
+    // Nothing stays held: the same plan applies. With no failure before it, the close's own is thrown as it is.
+    expect(await apply(paths, noted)).toMatchObject({ alreadyApplied: false, planHash: noted });
+    expect(await unclosable(() => apply(paths, noted))).toBe(closeFault);
+    expect(await apply(paths, noted)).toMatchObject({ alreadyApplied: true, planHash: noted });
   });
 
   /** A valid backup tree of an installation, written through ordinary ownership before the upgrade runs. */
@@ -595,7 +648,7 @@ describe("explicit offline upgrade: apply refusals change nothing", () => {
     ];
     for (const [name, backup] of variants) {
       const { result } = await refused(paths, () => apply(paths, noted, backup));
-      expect(result, name).toMatchObject({ code: "upgrade_backup_failed", nextStep: "upgrade apply", committed: false });
+      expect(result, name).toMatchObject({ code: "upgrade_backup_failed", nextStep: "upgrade apply", committed: false, backupCategory: "validation" });
     }
     // The run's own backup, through createControllerBackup, is accepted.
     const result = await apply(paths, noted);
@@ -636,7 +689,7 @@ describe("explicit offline upgrade: apply refusals change nothing", () => {
     const paths = installation(true), noted = inspect(paths).planHash!, content = read(paths, all);
     const unfinished: { root?: string; completedAtReturn?: boolean } = {};
     const { result } = await refused(paths, () => apply(paths, noted, ownTree(false, unfinished)));
-    expect(result).toMatchObject({ code: "upgrade_backup_failed", nextStep: "upgrade apply", committed: false });
+    expect(result).toMatchObject({ code: "upgrade_backup_failed", nextStep: "upgrade apply", committed: false, backupCategory: "validation" });
     expect(unfinished.completedAtReturn).toBe(false);
     // The refusal drained the copy before refusing: the refused tree is now
     // complete and passes every later check. Its file is the one the snapshot

@@ -5,10 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FileProviderConfiguration } from "@/server/authentication-provider-configuration";
+import { SecurityFenceError } from "@/server/infrastructure/sqlite/security-fence";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { resolveAppPaths } from "@/server/paths";
 import { AuthenticationProviderError, AuthenticationService, type AuthenticationProviderRuntime } from "@/server/modules/authentication";
-import { ProviderSessionVerifier, sessionDescribe, type AuthenticationContext } from "./index";
+import { OperationError, ProviderSessionVerifier, sessionDescribe, type AuthenticationContext } from "./index";
 import { createProviderWorld } from "./adapters/provider-session-fixture";
 import { hash, iso, none, NOW, presentedBearer, token } from "./adapters/credential-verifier-fixture";
 import { createControllerAuthentication } from "@/server/bootstrap/authentication-provider-lifetime";
@@ -360,6 +361,38 @@ describe("production provider administration and operations composition", () => 
     const outcome = expect(resolution.result).rejects.toMatchObject({ category: "unavailable", reason: "request_cancelled", retry: "retry" });
     signal.abort(); borrowed.resolve();
     await outcome; await resolution.settled;
+  });
+
+  it("keeps an uncertain or lasting storage fault of the provider's work over a coincident abort", async () => {
+    const f = await fixture(); f.configure(); const prepared = f.prepare(); await f.started.promise; f.resume.resolve(); await prepared;
+    const cause = new Error("COMMIT failed at /private/state/control.sqlite");
+    const refusalOf = async (fault: Error, abort: boolean) => {
+      const working = gate(), signal = new AbortController();
+      f.resolveRequest.mockImplementation(() => ({ settled: working.promise, result: working.promise.then(() => { throw fault; }) }));
+      const resolution = f.operations.resolveSession(new Headers(), { signal: signal.signal });
+      const outcome = resolution.result.then(() => null, (thrown: unknown) => thrown);
+      if (abort) signal.abort();
+      working.resolve();
+      const error = await outcome; await resolution.settled;
+      if (!(error instanceof OperationError)) throw new Error("expected an operation error");
+      expect(error.message).not.toContain("private");
+      return error.toPublic();
+    };
+    const answer = (reason: string, retry: string) => ({ category: "unavailable", status: 503, reason, retry, effect: null });
+    for (const fault of [
+      new SecurityFenceError("security_fence_pending", undefined, { phase: "commit", reason: "commit_unknown", commit: "unknown" }, cause),
+      new SecurityFenceError("security_fence_pending", true, { phase: "confirm", reason: "publication", commit: "committed" }, cause),
+      new SecurityFenceError("security_fence_recovery_required"),
+    ]) {
+      for (const abort of [true, false]) expect(await refusalOf(fault, abort)).toStrictEqual(answer("database_unavailable", "none"));
+    }
+    const later = new SecurityFenceError("security_fence_pending");
+    expect(await refusalOf(later, true)).toStrictEqual(answer("request_cancelled", "retry"));
+    expect(await refusalOf(later, false)).toStrictEqual(answer("database_unavailable", "retry"));
+    // Contention that coincides with the abort stays a cancellation.
+    const busy = Object.assign(new Error("gate"), { name: "ExclusiveConnectionError", code: "busy" });
+    expect(await refusalOf(busy, true)).toStrictEqual(answer("request_cancelled", "retry"));
+    expect(await refusalOf(busy, false)).toStrictEqual({ ...answer("admission_refused", "retry"), category: "busy" });
   });
 
   // Mint's outer admission refuses here; the inner eligibility branch is covered by the

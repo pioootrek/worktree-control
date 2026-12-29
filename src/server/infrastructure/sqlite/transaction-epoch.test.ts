@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveAppPaths } from "../../paths";
 import { configureDurability } from "./database-validation";
 import { SqliteStateStore } from "./sqlite-state-store";
-import { SecurityFence, securityFenceRoot } from "./security-fence";
+import { SecurityFence, SecurityFenceError, securityFenceRoot } from "./security-fence";
 import { acquireControllerLock } from "../../controller-lock";
 import { hash } from "./security-fence-record";
 import { createFencedDatabase, openStoreAt } from "./fixtures/released-schema";
@@ -478,6 +478,35 @@ describe("the owner's failures inside one outer transaction", () => {
       expect(witness(f.path)).toMatchObject({ state: "announced", epoch: e0 });
       expect(() => f.fence.assert()).toThrowError(pending);
       if (!after) f.raw.exec("ROLLBACK");
+    }
+  });
+
+  it("tells its observer once the code of a ROLLBACK the driver refused, and nothing a failure makes up about itself", () => {
+    const secret = "/fixture/secret", refuse = () => { throw new Error(secret); };
+    for (const [name, failure, causeCode] of [
+      ["a driver code", Object.assign(new Error(secret), { code: "SQLITE_IOERR" }), "SQLITE_IOERR"],
+      ["a code outside the list", Object.assign(new Error(secret), { code: secret }), null],
+      ["accessors", Object.defineProperties(new Error(secret), { code: { get: refuse }, cause: { get: refuse } }), null],
+      ["a forged refusal", Object.assign(new SecurityFenceError("security_fence_pending"), { code: secret, diagnostic: { phase: secret, reason: "constructor", commit: {} }, cause: { code: secret } }), null],
+      ["a proxy", new Proxy(new Error(secret), { getPrototypeOf: refuse, getOwnPropertyDescriptor: refuse, get: refuse }), null],
+    ] as const) {
+      const f = attached(), told: unknown[] = [];
+      f.fence.observe((state, latch) => { told.push([state, latch]); });
+      const run = (source: string) => f.fence.execute(() => f.raw.prepare(source).run(), false, { kind: "statement", source });
+      run("BEGIN IMMEDIATE"); run(principal("tx-a"));
+      // Not a spy: Vitest runs `instanceof` on what a spy threw, which fires the trap of the proxy and replaces the failure.
+      const prototype = Object.getPrototypeOf(f.raw.prepare("SELECT 1")) as { run: (...parameters: unknown[]) => unknown }, original = prototype.run;
+      prototype.run = function (this: Database.Statement, ...parameters: unknown[]) {
+        if (this.source === "ROLLBACK") throw failure;
+        return original.apply(this, parameters);
+      };
+      let thrown: unknown;
+      try { run("ROLLBACK"); } catch (caught) { thrown = caught; } finally { prototype.run = original; }
+      // The caller still gets the failure itself.
+      expect(thrown === failure, name).toBe(true);
+      expect(() => f.fence.assert(), name).toThrowError(pending);
+      expect(told, name).toEqual([["latched", { code: null, phase: null, reason: null, commit: null, causeCode, outOfSpace: false, since: expect.any(String) }]]);
+      f.raw.exec("ROLLBACK");
     }
   });
 

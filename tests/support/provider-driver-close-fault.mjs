@@ -12,7 +12,8 @@ const close = Database.prototype.close;
 Database.prototype.close = function () {
   if (!this.readonly && resolve(this.name) === databasePath && existsSync(join(data, "fixture-driver-close-failure"))) {
     process.stderr.write("fixture.driver_close_refused\n");
-    throw new Error("fixture-driver-close-private-sentinel");
+    // As the driver reports a failed close: a known code beside a message that must never be shown.
+    throw Object.assign(new Error("fixture-driver-close-private-sentinel"), { code: "SQLITE_IOERR_CLOSE" });
   }
   return close.call(this);
 };

@@ -3,7 +3,9 @@ import { ProviderAdminError } from "../../modules/authentication";
 import { randomUUID } from "node:crypto";
 import type { AppPaths } from "../../paths";
 import { acquireControllerLock, ControllerAlreadyRunningError } from "../../controller-lock";
-import { ownerContinuityOpeningFailure, ownerContinuityRefusal, SecurityFence, SecurityFenceBackupError, SecurityFenceError, SecurityFenceRehearsalError } from "./security-fence";
+import { maintenanceFailure, ownerContinuityOpeningFailure, ownerContinuityRefusal, SecurityFence, SecurityFenceBackupError, SecurityFenceError, SecurityFenceRehearsalError } from "./security-fence";
+import type { FenceCommitKnowledge, MaintenanceStage } from "./fence-diagnostics";
+import { maintenanceBackupCategory } from "../../maintenance-backup-failure";
 import { OwnedSqliteDatabase } from "./owned-database";
 import { configureDurability, assertDurability, validateDatabase } from "./database-validation";
 import { initializeSchema } from "./migrations";
@@ -215,6 +217,8 @@ function* maintenance(paths: AppPaths, command: SecurityMaintenanceCommand, hand
   let owner: OwnedSqliteDatabase | undefined;
   let committed = false;
   let receipt: string | undefined;
+  // What this run is doing, from its own pending witness on, and whether its transaction can have begun.
+  let stage: MaintenanceStage | undefined, began = false, failure: SecurityFenceError | undefined;
   try {
     // From target 57, step 57's `owner continuity` or `owner session` invariant refusing this opening
     // (and only those, only here, before the requested action's status, backup, witness or write) names
@@ -264,7 +268,7 @@ function* maintenance(paths: AppPaths, command: SecurityMaintenanceCommand, hand
       // The pre-establishment backup, before anything is written. A failure
       // leaves the database, its WAL and the absent witness as they were.
       let bound: BoundBackup;
-      try { bound = yield backup(owner, databasePath); } catch { throw new SecurityFenceBackupError(); }
+      try { bound = yield backup(owner, databasePath); } catch (error) { throw new SecurityFenceBackupError(maintenanceBackupCategory(error), error); }
       // The same transaction on a disposable copy of that backup: a failure the
       // database itself causes stops here, before the witness is pending.
       try { rehearseMaintenance(databasePath, bound, version, transaction); }
@@ -279,20 +283,28 @@ function* maintenance(paths: AppPaths, command: SecurityMaintenanceCommand, hand
       if (after.preflight !== status.preflight || after.trusted || !after.establishmentAllowed) throw new SecurityFenceError("security_fence_preflight_changed");
     }
     const runReceipt = receipt = randomUUID();
+    stage = "publication";
     SecurityFence.beginMaintenance(databasePath, runReceipt, command.action === "resume" ? new Date().toISOString() : null,ownerId);
+    stage = "transaction";
     const database = owner.enableWrites();
     configureDurability(database);
     SecurityFence.registerMaintenanceObserver(databasePath,database,runReceipt,version);
     // That transaction is the maintenance epoch owner's only one: one fresh E1.
+    began = true;
     SecurityFence.maintenanceTransaction(database, () => transaction(database, mode ? current => quarantineAuthority(current, runReceipt, mode, version) : undefined));
-    if (mode) committed = true;
+    // It returned, so its COMMIT did: a resume always writes in it, an establishment when it raises the version.
+    if (mode || owner.inspection.version < version) committed = true;
+    stage = "validation";
     assertDurability(database);
     validateDatabase(database,version);
+    stage = "publication";
     SecurityFence.maintenanceReceipt(databasePath,database,runReceipt,"pending");
     // Handoff acknowledgement is AFTER quarantine and BEFORE the final receipt.
     // A failure leaves a pending witness and cannot resume an old identity.
-    if (command.action === "resume") handoff.acknowledge(databasePath);
+    if (command.action === "resume") { stage = "handoff"; handoff.acknowledge(databasePath); }
+    stage = "publication";
     SecurityFence.maintenanceReceipt(databasePath,database,runReceipt,"confirmed");
+    stage = "unknown";
     owner.completeInitialization();
     return {...SecurityFence.preflight(databasePath,database,version),changed:true,receipt:runReceipt,quarantined:command.action === "resume"};
   } catch (error) {
@@ -302,21 +314,25 @@ function* maintenance(paths: AppPaths, command: SecurityMaintenanceCommand, hand
     // this run's quarantine audit event (a resume at the current version changes
     // no version). Rolled-back statements and the external pending witness alone
     // do not prove a committed database change. Use only the still-owned connection.
+    // Their absence proves that nothing committed only where the run would have left
+    // them; evidence that is missing or cannot be read stays unknown.
+    let absent = false;
     if (!committed && owner?.database.open && !owner.database.inTransaction) {
       try {
         const row = owner.database.prepare("SELECT max(version) AS version FROM schema_migrations").get() as { version: number };
         committed = row.version > owner.inspection.version;
+        absent = !committed && command.action === "establish" && owner.inspection.version < version;
       } catch { /* Preserve the original failure when commit evidence cannot be read. */ }
       if (!committed && receipt && command.action === "resume") {
-        try { committed = quarantineCommitted(owner.database, receipt); } catch { /* As above. */ }
+        try { committed = quarantineCommitted(owner.database, receipt); absent = !committed; } catch { /* As above. */ }
       }
     }
-    if (error instanceof SecurityFenceError) throw committed && !error.committed ? new SecurityFenceError(error.code as ConstructorParameters<typeof SecurityFenceError>[0],true) : error;
-    if(error instanceof ControllerAlreadyRunningError)throw new SecurityFenceError("security_fence_owner_running");
-    throw new SecurityFenceError("security_fence_pending", committed ? true : undefined, undefined, error);
+    const commit: FenceCommitKnowledge = committed ? "committed" : !began ? "none" : absent ? "not_committed" : "unknown";
+    throw failure = error instanceof ControllerAlreadyRunningError ? new SecurityFenceError("security_fence_owner_running") : maintenanceFailure(error, stage, commit);
   } finally {
-    // Do not release controller ownership if closing SQLite failed.
-    if (owner) owner.close();
-    lock.release();
+    // Do not release controller ownership if closing SQLite failed. The run's own
+    // failure, with what it proved about the commit, outlives a failed cleanup.
+    if (failure) { try { owner?.close(); lock.release(); } catch { /* The first failure is reported; what could not be released stays held. */ } }
+    else { owner?.close(); lock.release(); }
   }
 }

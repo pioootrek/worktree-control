@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import * as crypto from "node:crypto";
+import * as fs from "node:fs";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveAppPaths, type AppPaths } from "../paths";
@@ -19,6 +20,8 @@ import { applyUpgrade, inspectUpgrade } from "./upgrade-maintenance";
 
 // The collision case fixes the backup's UUID; every other test uses the real one.
 vi.mock("node:crypto", async original => ({ ...await original<typeof import("node:crypto")>() }));
+// The host fault cases fail one call on the backup's own path.
+vi.mock("node:fs", async original => ({ ...await original<typeof import("node:fs")>() }));
 
 /*
  * The upgrade through its bootstrap composition: the real createControllerBackup
@@ -47,8 +50,10 @@ const HANDOFF = { preflight: (database: string) => { preflightSecurityRecoveryHa
 const OPTIONS = (directory: string) => ({ directory, applicationVersion: "0.0.0-fixture" });
 async function failure(operation: () => Promise<unknown>) {
   try { await operation(); } catch (error) {
-    const { name, code, nextStep, committed, state, message } = error as { name: string; code: string; nextStep: string; committed: boolean; state?: string; message: string };
-    return { name, code, nextStep, committed, state, message };
+    const { name, code, nextStep, committed, state, message, backupCategory } = error as UpgradeError;
+    // The first failure stays internal: not enumerable, so in no serialised form.
+    expect(Object.keys(error as object)).not.toContain("cause");
+    return { name, code, nextStep, committed, state, message, backupCategory };
   }
   throw new Error("expected a refusal");
 }
@@ -112,11 +117,12 @@ describe("upgrade bootstrap composition", () => {
   describe("a failed pre-upgrade backup", () => {
     const refused = { name: "UpgradeError", code: "upgrade_backup_failed", nextStep: "upgrade apply", committed: false, state: undefined };
     /** Inspect, a refused apply with `directory`, then the checks every case shares; returns the plan hash. */
-    async function refusedApply(paths: AppPaths, directory: string) {
+    async function refusedApply(paths: AppPaths, directory: string, backupCategory: string) {
       const { planHash } = inspectUpgrade(paths, undefined, TARGET);
       const before = files(paths);
       const error = await failure(() => applyUpgrade(paths, { expect: planHash! }, OPTIONS(directory), TARGET));
-      expect(error).toMatchObject(refused);
+      vi.restoreAllMocks();
+      expect(error).toMatchObject({ ...refused, backupCategory });
       // The message is the code's fixed text: no path.
       expect(error.message).not.toContain(directory);
       expect(error.message).not.toContain(paths.dataDirectory);
@@ -129,7 +135,7 @@ describe("upgrade bootstrap composition", () => {
     it("is refused when the directory cannot be created, leaving nothing behind, and apply succeeds again with a usable one", async () => {
       const paths = installation(), root = temporary(), file = join(root, "not-a-directory");
       writeFileSync(file, "operator file", { mode: 0o600 });
-      const planHash = await refusedApply(paths, join(file, "backups"));
+      const planHash = await refusedApply(paths, join(file, "backups"), "destination");
       expect(readdirSync(root)).toEqual(["not-a-directory"]);
       expect(readFileSync(file, "utf8")).toBe("operator file");
       // Nothing is pending: the same plan applies with a usable directory.
@@ -139,7 +145,7 @@ describe("upgrade bootstrap composition", () => {
     it("is refused when the backup directory is a file, leaving the file as it was", async () => {
       const paths = installation(), root = temporary(), file = join(root, "backups");
       writeFileSync(file, "operator file", { mode: 0o600 });
-      await refusedApply(paths, file);
+      await refusedApply(paths, file, "destination");
       expect(readdirSync(root)).toEqual(["backups"]);
       expect(readFileSync(file, "utf8")).toBe("operator file");
     }, CYCLE);
@@ -151,7 +157,7 @@ describe("upgrade bootstrap composition", () => {
       writeFileSync(join(existing, "operator.txt"), "kept");
       // The refusal comes before the run's receipt, so the fixed UUID names only the destination.
       vi.spyOn(crypto, "randomUUID").mockReturnValue(uuid);
-      await refusedApply(paths, directory);
+      await refusedApply(paths, directory, "destination");
       expect(readdirSync(directory)).toEqual([`pre-upgrade-v49-${uuid}`]);
       expect(readdirSync(existing)).toEqual(["operator.txt"]);
     }, CYCLE);
@@ -159,15 +165,37 @@ describe("upgrade bootstrap composition", () => {
     it("is refused when the existing directory is open to others, names the mode it needs, and neither repairs nor uses it", async () => {
       const paths = installation(), directory = join(temporary(), "backups");
       mkdirSync(directory, { mode: 0o700 }); chmodSync(directory, 0o755);
-      const planHash = await refusedApply(paths, directory);
+      const planHash = await refusedApply(paths, directory, "destination");
       const error = await failure(() => applyUpgrade(paths, { expect: planHash }, OPTIONS(directory), TARGET));
-      expect(error).toMatchObject({ code: "upgrade_backup_failed", message: expect.stringContaining("0700") });
+      expect(error).toMatchObject({ code: "upgrade_backup_failed", backupCategory: "destination", message: expect.stringContaining("0700") });
       expect(lstatSync(directory).mode & 0o777).toBe(0o755);
       expect(readdirSync(directory)).toEqual([]);
       // What the message asks for is enough.
       chmodSync(directory, 0o700);
       expect(await applyUpgrade(paths, { expect: planHash }, OPTIONS(directory), TARGET)).toMatchObject({ state: "current", alreadyApplied: false });
     }, 2 * CYCLE);
+
+    for (const [category, call, code, reason] of [
+      ["capacity", "mkdtempSync", "ENOSPC", "the staging directory cannot be created for lack of space"],
+      ["io", "renameSync", "EIO", "the finished tree cannot be published"],
+      ["destination", "mkdtempSync", "EACCES", "the staging directory may not be created"],
+    ] as const) {
+      it(`reports ${category} when ${call} fails with ${code} (${reason}), leaves no partial tree, and the same plan applies afterwards`, async () => {
+        const paths = installation(), directory = join(temporary(), "backups"), hits: string[] = [];
+        const spied = fs as unknown as Record<string, (...args: unknown[]) => unknown>, original = spied[call]!;
+        vi.spyOn(spied, call).mockImplementation((...args: unknown[]) => {
+          // The staging prefix, or the destination of the rename: only the backup's own path.
+          const target = basename(String(args.at(call === "renameSync" ? 1 : 0)));
+          if (!/^\.?pre-upgrade-v49-/.test(target)) return original(...args);
+          hits.push(target); throw Object.assign(new Error(`${code}: ${directory}`), { code });
+        });
+        const planHash = await refusedApply(paths, directory, category);
+        expect(hits).toHaveLength(1);
+        expect(readdirSync(directory)).toEqual([]);
+        expect(await applyUpgrade(paths, { expect: planHash }, OPTIONS(directory), TARGET)).toMatchObject({ state: "current", alreadyApplied: false, planHash });
+        expect(readdirSync(directory)).toEqual([expect.stringMatching(/^pre-upgrade-v49-[0-9a-f-]{36}$/)]);
+      }, 2 * CYCLE);
+    }
   });
 
   it.each([["the released schema 49", installation, 49], ["schema 63 with a pending marker", pendingAtTarget, 63]] as const)

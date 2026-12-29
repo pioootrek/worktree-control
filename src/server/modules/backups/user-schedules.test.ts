@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { scheduleOwnerRefusal } from "@/server/bootstrap/user-backups";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
+import { SecurityFenceError } from "@/server/infrastructure/sqlite/security-fence";
 import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import type { UserScheduleSettings } from "@/shared/contracts/user-backup-operations";
 import { BackupOperations, backupPolicySchema, UserSchedules, userBackupPolicySchema, type UserScheduleDependencies } from "./index";
@@ -377,7 +378,11 @@ describe("restarts and restores", () => {
     expect(readFileSync(f.path).equals(before)).toBe(true);
     f.restart(); expect(f.update(id, {}, 1).version).toBe(2);
   });
-  it("goes on by itself after ticks the database refused for now, and stops when it needs a recovery", async () => {
+  // A tick whose own write may have landed stops the schedules like an uncertain ledger (above), rather than going on over it.
+  it.each([
+    ["it needs a recovery", Object.assign(new Error("fence"), { code: "security_fence_recovery_required" })],
+    ["the outcome of a tick's own COMMIT is unknown", new SecurityFenceError("security_fence_pending", undefined, { phase: "commit", reason: "commit_unknown", commit: "unknown" })],
+  ])("goes on by itself after ticks the database refused for now, and stops when %s", async (_case, stopping) => {
     const f = fixture(); f.create(); vi.useFakeTimers();
     try {
       const admission = f.backups.admission, refusals: unknown[] = [];
@@ -385,7 +390,9 @@ describe("restarts and restores", () => {
       const ticked = async (...errors: unknown[]) => { refusals.push(...errors); await vi.advanceTimersByTimeAsync(1000 * errors.length); expect(refusals).toEqual([]); return f.schedules.busy; };
       f.schedules.start(); await vi.advanceTimersByTimeAsync(0);
       expect(await ticked(...["security_fence_pending", "SQLITE_FULL"].map(code => Object.assign(new Error(code), { code })))).toBe(false);
-      expect(await ticked(Object.assign(new Error("fence"), { code: "security_fence_recovery_required" }))).toBe(true);
+      // Neither a latched fence's ordinary refusal nor a proved rollback leaves anything uncertain.
+      expect(await ticked(new SecurityFenceError("security_fence_pending"), new SecurityFenceError("security_fence_pending", undefined, { phase: "announce", reason: "publication", commit: "not_committed" }))).toBe(false);
+      expect(await ticked(stopping)).toBe(true);
     } finally { vi.useRealTimers(); }
   });
   it("tells why an enabled schedule exports nothing when the policy no longer allows it", async () => {

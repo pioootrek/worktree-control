@@ -6,13 +6,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FileProviderConfiguration } from "@/server/authentication-provider-configuration";
+import { SecurityFenceError } from "@/server/infrastructure/sqlite/security-fence";
 import { resolveAppPaths } from "@/server/paths";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import {
   AuthenticationProviderError, AuthenticationService, ProviderAdminError,
   type AuthenticationProviderRuntime, type LocalAdministrationHooks,
 } from "@/server/modules/authentication";
-import { OperationError, type AccountProviderHooks } from "@/server/modules/operations";
+import { OperationError, publicError, type AccountProviderHooks } from "@/server/modules/operations";
 import { accountId } from "@/shared/contracts/operations";
 import { accountProviderFailure, createControllerAuthentication } from "./authentication-provider-lifetime";
 import { humanAccounts } from "../../../tests/support/stored-state";
@@ -35,6 +36,19 @@ const reasonOf = async (pending: Promise<unknown>): Promise<string> => {
     return error instanceof OperationError ? `${error.category}:${error.reason}` : `untyped:${String(error)}`;
   }
 };
+
+const cause = Object.assign(new Error("failed at /private/state/control.sqlite"), { code: "SQLITE_IOERR" });
+const storageFault = (code: string) => Object.assign(new Error("failed at /private/state/control.sqlite"), { code });
+/** Faults that offer no retry, whatever the caller's signal says. */
+const KEPT: ReadonlyArray<readonly [string, Error]> = [
+  ["an unknown COMMIT", new SecurityFenceError("security_fence_pending", undefined, { phase: "commit", reason: "commit_unknown", commit: "unknown" }, cause)],
+  ["a COMMIT only the diagnostic proves", new SecurityFenceError("security_fence_pending", undefined, { phase: "confirm", reason: "unreadable", commit: "committed" }, cause)],
+  ["a fence that needs its recovery", new SecurityFenceError("security_fence_recovery_required")],
+  ["a damaged file", storageFault("SQLITE_CORRUPT")],
+  ["a file that may not be written", storageFault("SQLITE_READONLY")],
+];
+const UNAVAILABLE = { category: "unavailable", status: 503, reason: "database_unavailable", retry: "none", effect: null };
+const CANCELLED = { category: "unavailable", reason: "request_cancelled", retry: "retry" };
 
 interface Call { method: "provisionLocal" | "recoverLocal"; input: Record<string, unknown>; hooks: LocalAdministrationHooks }
 
@@ -201,6 +215,28 @@ describe("account provider port (D3-1d)", () => {
     await expect(f.recover()).rejects.toBe(refusal);
   });
 
+  it("keeps an uncertain or lasting storage fault when the caller's signal aborts during the change", async () => {
+    const f = await fixture();
+    const change = async (error: unknown) => {
+      const controller = new AbortController();
+      f.behaviour.error = error;
+      // The change is past its last decision point, so the abort is no reason for what the storage then reports.
+      const pending = f.enroll("hana", f.hooks({ signal: controller.signal, recheck() { controller.abort(); } }).hooks);
+      const caught = await pending.then(() => null, (thrown: unknown) => thrown);
+      expect(controller.signal.aborted).toBe(true);
+      return caught;
+    };
+    for (const [, error] of KEPT) {
+      const caught = await change(error);
+      expect(caught).toBe(error);
+      expect(publicError(caught)).toStrictEqual(UNAVAILABLE);
+    }
+    expect(await change(new SecurityFenceError("security_fence_pending"))).toMatchObject(CANCELLED);
+    // The signal ends one request only; the lifetime keeps serving.
+    f.behaviour.error = undefined;
+    await expect(f.enroll()).resolves.toBeUndefined();
+  });
+
   it("is tracked by the lifetime: dispose waits for an accepted change, and later calls are refused", async () => {
     const f = await fixture();
     const hold = gate();
@@ -233,5 +269,50 @@ describe("accountProviderFailure", () => {
     expect(accountProviderFailure(new ProviderAdminError("disposal_unconfirmed"))).toMatchObject({ category: "internal", reason: "provider_failed" });
     const own = new OperationError("conflict", "account_disabled");
     expect(accountProviderFailure(own)).toBe(own);
+  });
+
+  const aborted = AbortSignal.abort();
+
+  it.each(KEPT)("keeps %s with and without an aborted signal, and offers no retry", (_, error) => {
+    for (const signal of [undefined, new AbortController().signal, aborted]) {
+      expect(accountProviderFailure(error, signal)).toBe(error);
+      expect(publicError(accountProviderFailure(error, signal))).toStrictEqual(UNAVAILABLE);
+    }
+  });
+
+  it.each<[string, Error]>([
+    ["a later request at the latched fence", new SecurityFenceError("security_fence_pending")],
+    ["a proved rollback", new SecurityFenceError("security_fence_pending", undefined, { phase: "prepare", reason: "publication", commit: "not_committed" }, cause)],
+    ["a passing storage fault", storageFault("SQLITE_FULL")],
+    ["an admission timeout", Object.assign(new Error("gate"), { name: "ExclusiveConnectionError", code: "admission_timeout" })],
+    ["an admission the abort ended", Object.assign(new Error("gate"), { name: "ExclusiveConnectionError", code: "cancelled" })],
+  ])("still answers an aborted request as cancelled for %s", (_, error) => {
+    expect(accountProviderFailure(error, new AbortController().signal)).toBe(error);
+    expect(accountProviderFailure(error, aborted)).toMatchObject(CANCELLED);
+  });
+
+  it("keeps the proof of a committed change over the abort", () => {
+    for (const error of [
+      new SecurityFenceError("security_fence_pending", true, { phase: "confirm", reason: "publication", commit: "committed", republished: true }, cause),
+      new AuthenticationProviderError("invalidation_failed", "detail", true), new AuthenticationProviderError("cancelled", "detail", true),
+    ]) {
+      const refusal = accountProviderFailure(error, aborted);
+      expect(publicError(refusal)).toStrictEqual({ category: "internal", status: 500, reason: "provider_outcome_unconfirmed", retry: "none", effect: null });
+      expect((refusal as Error).cause).toBeUndefined();
+    }
+  });
+
+  it("never runs an accessor to learn about the commit, and takes an unreadable fact for no proof of a refusal", () => {
+    const read = vi.fn(() => false);
+    const hidden = <T extends Error>(error: T): T => Object.defineProperty(error, "committed", { configurable: true, get: read });
+    for (const error of [hidden(new SecurityFenceError("security_fence_pending")), hidden(storageFault("SQLITE_FULL"))]) {
+      expect(accountProviderFailure(error, aborted)).toBe(error);
+      expect(publicError(accountProviderFailure(error, aborted))).toStrictEqual(UNAVAILABLE);
+    }
+    for (const code of ["provider_failed", "cancelled"] as const) {
+      expect(accountProviderFailure(hidden(new AuthenticationProviderError(code, "detail")), aborted))
+        .toMatchObject({ category: "internal", reason: "provider_outcome_unconfirmed", retry: "none" });
+    }
+    expect(read).not.toHaveBeenCalled();
   });
 });

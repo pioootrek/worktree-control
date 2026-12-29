@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { AuthenticationProviderError, type AuthenticationProviderRuntime, type BrowserRelease } from "@/server/modules/authentication";
 import { directAdmission } from "@/server/database-admission";
-import { SecurityFenceError } from "@/server/infrastructure/sqlite/security-fence";
+import { SecurityFenceError, SecurityFenceSpaceError } from "@/server/infrastructure/sqlite/security-fence";
 import { describe, expect, it, vi } from "vitest";
 import { approvedAuthenticationCookies, AuthenticationHttp } from "./authentication-http";
 import { BoundaryError, COOKIE_POLICY, parseStrictJson, readBoundedBody, requestCookies, validateTransportLimits } from "./authentication-http-boundary";
@@ -47,12 +47,12 @@ function outgoing() {
 }
 const limits = { passwordBodyBytes: 4096, webAuthnBodyBytes: 32_768, cookieBytes: 8192, bodyTimeoutMs: 10_000,
   json: { maxDepth: 8, maxFields: 64 }, reservedCompletionSlots: 0 };
-function adapter(assertAvailable?: () => void) {
+function adapter(assertAvailable?: () => void, runtime: Partial<AuthenticationProviderRuntime> = {}) {
   const release = Object.freeze({ operation: "sign-out", outcome: "signed-out" }) as BrowserRelease;
   const browser = vi.fn<AuthenticationProviderRuntime["browser"]>().mockImplementation(() => ({ result: Promise.resolve(release), settled: Promise.resolve() }));
   const value = new AuthenticationHttp({ origin: "https://controller.test", admission: directAdmission, limits, assertAvailable,
     runtime: { browser, browserReleaseHeaders: () => new Headers(), browserReleaseCommitted: () => false, discardBrowserRelease: () => ({ result: Promise.resolve(), settled: Promise.resolve() }),
-      finishBrowserRelease: () => ({ authenticated: false }) } as never, status: () => ({ mode: "open", loginAvailable: true }), maxInFlight: 1 });
+      finishBrowserRelease: () => ({ authenticated: false }), ...runtime } as never, status: () => ({ mode: "open", loginAvailable: true }), maxInFlight: 1 });
   return { value, browser };
 }
 describe("authentication request lifetime and socket peer", () => {
@@ -105,6 +105,93 @@ describe("authentication request lifetime and socket peer", () => {
     expect([response.status, response.body, response.headers.get("retry-after")]).toEqual([503, { code: "database_unavailable" }, retryAfter]);
     expect(f.browser).not.toHaveBeenCalled();
     response.emit("finish");
+  });
+
+  /**
+   * G5: a POST whose provider work failed on the fence. The provider runtime passes a fence error through unchanged
+   * (`safeError`), so the adapter receives exactly the diagnostics the fence attaches to its own failures.
+   */
+  const cause = new Error("private commit failure"), pending = "security_fence_pending";
+  const uncertain = { phase: "commit", reason: "commit_unknown", commit: "unknown" } as const;
+  const signOut = async (f: ReturnType<typeof adapter>, error?: unknown) => {
+    if (error !== undefined) f.browser.mockImplementation(() => ({ result: Promise.reject(error), settled: Promise.resolve() }));
+    const response = outgoing();
+    await f.value.handle(incoming("127.0.0.1") as never, response as never);
+    response.emit("finish");
+    return { status: response.status, body: response.body, retryAfter: response.headers.get("retry-after"), headers: JSON.stringify([...response.headers]) };
+  };
+  it.each([
+    ["the outcome of COMMIT is unknown", new SecurityFenceError(pending, undefined, uncertain, cause)],
+    ["the transaction ended unobserved", new SecurityFenceError(pending, undefined, { ...uncertain, reason: "unobserved_end" }, cause)],
+    ["COMMIT found no space and its outcome is unknown", new SecurityFenceSpaceError(undefined, uncertain, cause)],
+    // The owner saw COMMIT succeed but could not read the checkpoint afterwards: `committed` stays false, only the diagnostic knows.
+    ["COMMIT succeeded and only the diagnostic says so", new SecurityFenceError(pending, undefined, { phase: "confirm", reason: "unreadable", commit: "committed" }, cause)],
+    ["a proxy hides the diagnostic of an unknown COMMIT", new Proxy(new SecurityFenceError(pending, undefined, uncertain, cause), { has: (target, key) => key !== "diagnostic" && key in target })],
+    ["a proxied diagnostic calls an unknown COMMIT rolled back", Object.defineProperty(new SecurityFenceError(pending, undefined, uncertain, cause), "diagnostic", {
+      value: new Proxy({ ...uncertain }, { getOwnPropertyDescriptor: () => ({ value: "not_committed", configurable: true, enumerable: true, writable: true }) }),
+    })],
+  ])("never offers a mutation for a retry when it may have committed: %s", async (_case, error) => {
+    const f = adapter(), answer = await signOut(f, error);
+    expect(error.committed).toBe(false);
+    expect(f.browser).toHaveBeenCalledOnce();
+    expect([answer.status, answer.body, answer.retryAfter]).toEqual([503, { code: "database_unavailable" }, undefined]);
+    expect(answer.headers).not.toMatch(/private|commit|unobserved/);
+  });
+  it.each([
+    ["the witness could not be announced, so nothing ran", new SecurityFenceError(pending, undefined, { phase: "announce", reason: "publication", commit: "not_committed" }, cause)],
+    ["there was no space to prepare the witness", new SecurityFenceSpaceError(undefined, { phase: "prepare", reason: "publication", commit: "not_committed" }, cause)],
+    ["the rollback was proved and only its witness failed", new SecurityFenceError(pending, undefined, { phase: "confirm", reason: "publication", commit: "not_committed", republished: true }, cause)],
+  ])("still offers a retry of a mutation that certainly did not commit: %s", async (_case, error) => {
+    const answer = await signOut(adapter(), error);
+    expect([answer.status, answer.body, answer.retryAfter]).toEqual([503, { code: "database_unavailable" }, "1"]);
+  });
+  it("answers the attempt after an uncertain one as a refused admission: the provider is not asked again", async () => {
+    let latched = false;
+    const f = adapter(() => { if (latched) throw new SecurityFenceError(pending); });
+    const first = await signOut(f, new SecurityFenceError(pending, undefined, uncertain, cause));
+    latched = true;
+    const second = await signOut(f);
+    expect(f.browser).toHaveBeenCalledOnce();
+    // This request never ran, so waiting and asking again is safe for it whatever happened to the first.
+    expect([second.status, second.body, second.retryAfter]).toEqual([503, { code: "database_unavailable" }, "1"]);
+    expect([first.status, first.body, first.retryAfter]).toEqual([503, { code: "database_unavailable" }, undefined]);
+  });
+  it("keeps the answers of a provider that proves its commit or reports its own uncertainty", async () => {
+    const proven = await signOut(adapter(), new SecurityFenceError(pending, true, { phase: "confirm", reason: "publication", commit: "committed", republished: true }, cause));
+    expect([proven.status, proven.body, proven.retryAfter]).toEqual([500, { code: "committed_notification_failed", committed: true }, undefined]);
+    const receipt = await signOut(adapter(), new AuthenticationProviderError("outcome_committed", "private detail", true));
+    // Neither answer invites a repeat: the change committed, or may have.
+    expect([receipt.status, receipt.body, receipt.retryAfter]).toEqual([503, { code: "completion_unconfirmed", committed: true }, undefined]);
+    const unconfirmed = await signOut(adapter(), new AuthenticationProviderError("outcome_unconfirmed", "private detail"));
+    expect([unconfirmed.status, unconfirmed.body, unconfirmed.retryAfter]).toEqual([503, { code: "completion_unconfirmed" }, undefined]);
+  });
+  it.each([
+    ["committed", true, { code: "completion_unconfirmed", committed: true }, undefined],
+    ["did not commit", false, { code: "database_unavailable" }, "1"],
+  ] as const)("answers a fence that refuses the release by what the release says of its change: it %s", async (_case, committed, body, retryAfter) => {
+    // The release phase meets the latch as an ordinary refusal, without a diagnostic of its own.
+    const finishBrowserRelease = vi.fn(() => { throw new SecurityFenceError(pending); });
+    const answer = await signOut(adapter(undefined, { browserReleaseCommitted: () => committed, finishBrowserRelease }));
+    expect(finishBrowserRelease).toHaveBeenCalledOnce();
+    expect([answer.status, answer.body, answer.retryAfter]).toEqual([503, body, retryAfter]);
+  });
+  it.each([
+    ["capacity", 503, "database_busy", "1"],
+    ["provider_unavailable", 503, "database_unavailable", "1"],
+    ["rate_limited", 429, "rate_limited", "60"],
+  ] as const)("keeps the wait of a refusal that proves nothing ran: %s", async (code, status, answered, retryAfter) => {
+    const answer = await signOut(adapter(), new AuthenticationProviderError(code, "private detail"));
+    expect([answer.status, answer.body, answer.retryAfter]).toEqual([status, { code: answered }, retryAfter]);
+  });
+  it.each<[string, PropertyDescriptor]>([
+    ["an unlisted commit state", { value: { ...uncertain, commit: "private state" } }],
+    ["no object", { value: "private state" }],
+    ["a throwing accessor", { get: () => { throw new Error("private state"); } }],
+  ])("answers a malformed diagnostic without a retry, a detail or a crash: %s", async (_case, diagnostic) => {
+    const error = Object.defineProperty(new SecurityFenceError(pending, undefined, undefined, cause), "diagnostic", { configurable: true, ...diagnostic });
+    const answer = await signOut(adapter(), error);
+    expect([answer.status, answer.body, answer.retryAfter]).toEqual([503, { code: "database_unavailable" }, undefined]);
+    expect(answer.headers).not.toContain("private");
   });
 
   it("closes a partially sent response without attempting a replacement error write", async () => {

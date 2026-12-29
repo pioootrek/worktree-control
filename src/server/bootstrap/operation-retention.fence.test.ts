@@ -269,6 +269,78 @@ describe("a disk that was full while an attempt ended", () => {
   }, 30_000);
 });
 
+describe("a write before the effect whose COMMIT has no known outcome", () => {
+  /** The COMMIT of the first write of `state`, once, ends as `end` makes it and then throws what `end` returns. */
+  function loseCommit(target: Owner, state: IdempotencyRecord["state"], end: (run: (source?: string) => unknown) => Error) {
+    const probe = new Database(":memory:"), prototype = Object.getPrototypeOf(probe.prepare("SELECT 1")) as Database.Statement;
+    probe.close();
+    const run = prototype.run as (...parameters: unknown[]) => unknown, put = target.idempotency.put.bind(target.idempotency);
+    const fault = { armed: false, fired: 0 };
+    vi.spyOn(prototype, "run").mockImplementation(function (this: Database.Statement, ...parameters: unknown[]) {
+      if (!fault.armed || this.source !== "COMMIT") return run.apply(this, parameters);
+      fault.armed = false; fault.fired++;
+      throw end(source => run.apply(source === undefined ? this : this.database.prepare(source), []));
+    } as never);
+    vi.spyOn(target.idempotency, "put").mockImplementation((idempotencyKey, record) => { if (record.state === state && fault.fired === 0) fault.armed = true; put(idempotencyKey, record); });
+    return fault;
+  }
+  const refusedAs = (retry: "retry" | "none") => ({ ok: false, error: { category: "unavailable", status: 503, reason: "database_unavailable", retry, effect: "not_started" } });
+  /** `runs` counts entries into the handler, `effects` only what is past its commit point. */
+  function counted(world: ReturnType<typeof createWorld>) {
+    const seen = { effects: 0 }, { operation, counts } = admittedWrite(world, { after: () => { seen.effects++; } });
+    return { operation, counts, seen };
+  }
+
+  it("a reservation that did commit: no retry is offered, and after the restart the same key runs once", async () => {
+    const { paths, world, alice } = scene(), { operation, counts, seen } = counted(world);
+    const first = await owner(paths, world), canonical = first.store.canonicalDatabasePath;
+    const fault = loseCommit(first, "reserved", run => { run(); return new Error("fixture commit outcome lost"); });
+    const attempt = (target: Owner) => target.runner.run(operation, alice.context, { n: 1 }, key("k-1"));
+    expect(await attempt(first)).toEqual(refusedAs("none"));
+    expect(fault.fired).toBe(1);
+    expect(rowOf(canonical, "k-1")).toEqual({ state: "reserved", expires_at: null });
+    // The latch refuses the next request before it writes anything: that refusal is certain, and may be repeated.
+    expect(await attempt(first)).toEqual(refusedAs("retry"));
+    expect(counts.runs).toBe(0);
+    first.close();
+    const second = await owner(paths, world);
+    expect(second.repaired).toEqual([{ deletedExpired: 0, convertedForeign: 0, deletedReserved: 1, convertedStarted: 0 }]);
+    expect(await attempt(second)).toEqual(fresh(1));
+    expect(await attempt(second)).toEqual(replay(1));
+    expect([counts.runs, seen.effects]).toEqual([1, 1]);
+  }, 30_000);
+
+  it("a reservation a full disk rolled back: no retry is offered, and the same key runs once in the same process", async () => {
+    const { paths, world, alice } = scene(), { operation, counts, seen } = counted(world);
+    const target = await owner(paths, world), canonical = target.store.canonicalDatabasePath;
+    const fault = loseCommit(target, "reserved", run => { run("ROLLBACK"); return Object.assign(new Error("fixture: no space"), { code: "SQLITE_FULL" }); });
+    const attempt = () => target.runner.run(operation, alice.context, { n: 1 }, key("k-1"));
+    expect(await attempt()).toEqual(refusedAs("none"));
+    expect(fault.fired).toBe(1);
+    expect(counts.runs).toBe(0);
+    expect(rowOf(canonical, "k-1")).toBeUndefined();
+    expect(await attempt()).toEqual(fresh(1));
+    expect(await attempt()).toEqual(replay(1));
+    expect([counts.runs, seen.effects]).toEqual([1, 1]);
+  }, 30_000);
+
+  it("a started record that did commit: no retry is offered, and after the restart the same key is an unknown outcome, never a second run", async () => {
+    const { paths, world, alice } = scene(), { operation, counts, seen } = counted(world);
+    const first = await owner(paths, world), canonical = first.store.canonicalDatabasePath;
+    const fault = loseCommit(first, "started", run => { run(); return new Error("fixture commit outcome lost"); });
+    const attempt = (target: Owner) => target.runner.run(operation, alice.context, { n: 1 }, key("k-1"));
+    expect(await attempt(first)).toEqual(refusedAs("none"));
+    expect(fault.fired).toBe(1);
+    expect(rowOf(canonical, "k-1")).toEqual({ state: "started", expires_at: null });
+    first.close();
+    const second = await owner(paths, world);
+    expect(second.repaired).toEqual([{ deletedExpired: 0, convertedForeign: 0, deletedReserved: 0, convertedStarted: 1 }]);
+    expect(await attempt(second)).toEqual({ ok: false, error: RECORD_ANSWERS.unknown });
+    // The handler was entered once and stopped at its commit point.
+    expect([counts.runs, seen.effects]).toEqual([1, 0]);
+  }, 30_000);
+});
+
 describe("an earlier image of the same file after an acknowledged key", () => {
   it.each(["main file", "main file and WAL"] as const)("refuses at every opening when the %s is put back", async image => {
     const { paths, world, alice } = scene();

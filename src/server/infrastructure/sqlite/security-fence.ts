@@ -12,42 +12,23 @@ import { announcementSchema, confirmedFromPrepared, envelope, hash, policySchema
 import { getOwnedRestoreStatus, observeOwnedRestoreJournal } from "./restore-recovery";
 import { FENCE_EPOCH_FUNCTION, FENCE_EPOCH_VERSION } from "./fence-epoch-migration";
 import { statementControl, batchHasTransactionControl, savepointStatement, type SavepointStatement, type TransactionControl } from "./transaction-control";
+import { fenceFault, maintenanceCategory, ownData, type FenceCommitKnowledge, type FenceFailurePhase, type FenceFailureReason, type FenceFault, type MaintenanceCategory, type MaintenanceStage,
+  type SecurityFenceCode } from "./fence-diagnostics";
 import { classifyFenceWitness, type FenceObservation, type FenceRefusal } from "./security-fence-classification";
 import { readUpgradeMarker } from "./upgrade-state";
 import { observeRestoreHandoff } from "./restore-handoff-observation";
 import { OWNER_CONTINUITY_VERSION, OwnerContinuityError, ownerContinuityFailure, readOwnerIdentity, type OwnerContinuityReason } from "./owner-continuity-migration";
 import { OWNER_CONTINUITY_OPENING_GUIDANCE } from "./upgrade-contract";
 import { claimScratchDatabase, type RehearsalReport } from "./maintenance-scratch";
+import type { MaintenanceBackupCategory } from "../../maintenance-backup-failure";
 
 export type SecurityUpgradeReceipt = z.infer<typeof upgradeSchema>;
-export type SecurityFenceCode = "security_fence_owner_running" | "security_fence_establishment_required" | "security_fence_recovery_required" | "security_fence_pending" | "security_fence_preflight_changed"
-  | "security_fence_backup_failed" | "security_fence_rehearsal_failed" | "security_fence_operator_collision";
-/**
- * Where a fence failure arose. `admission`: the ordinary opening's check;
- * `announce`, `prepare`, `commit`, `rollback` and `confirm`: the phases of one
- * owned outer transaction; `recovery`: startup confirmation of a prepared E1.
- */
-export type FenceFailurePhase = "admission" | "announce" | "prepare" | "commit" | "rollback" | "confirm" | "recovery";
-/**
- * Why, as a bounded category: a classification refusal of the witness, or
- * `publication` (a durable witness write failed), `witness_changed` (the
- * witness, file or binding is no longer what this owner published or
- * observed), `tuple` (the checkpoint, policy or owner does not match what the
- * phase requires), `unreadable` (a fact could not be read), `durability`,
- * `unobserved_end` and `commit_unknown` (the transaction ended without a
- * proof of its outcome), `rollback_failed`, `schema` (startup recovery needs
- * the complete current schema), `unrecovered` (a prepared E1 that only startup
- * recovery under both ownership locks may confirm) and `changed` (a fact
- * changed between observation and the write).
- */
-export type FenceFailureReason = FenceRefusal | "publication" | "witness_changed" | "tuple" | "unreadable" | "durability" | "unobserved_end" | "commit_unknown"
-  | "rollback_failed" | "schema" | "unrecovered" | "changed" | "unsafe";
-/** What is known about the outer COMMIT: it committed, it did not, neither is proved, or no transaction was involved. */
-export type FenceCommitKnowledge = "committed" | "not_committed" | "unknown" | "none";
+export type { FenceCommitKnowledge, FenceFailurePhase, FenceFailureReason, SecurityFenceCode } from "./fence-diagnostics";
 /**
  * Internal diagnostics of a fence failure: bounded enumerations only, never
- * SQL, parameters, paths, row payloads or credential values. Public answers
- * map the error by its code and `committed` alone; this stays internal.
+ * SQL, parameters, paths, row payloads or credential values. No public answer
+ * contains it. A public answer offers a retry only when neither `committed`
+ * nor `commit` says that the work committed or may have (`databaseFailure`).
  * `republished` reports whether the attempt to put the previous witness back
  * after a failed confirmation succeeded; the first failure stays the `cause`.
  */
@@ -60,12 +41,11 @@ export interface FenceDiagnostic {
 /**
  * What an observer of a live fence is told: once when it latches and once when
  * it regained by itself. Bounded categories and times only. `regained` repeats
- * the latch, whose own message may have found no space either.
+ * the latch, whose own message may have found no space either. The fields of
+ * {@link FenceFault} describe the first failure that latched, also when the
+ * call that met it then failed with another error.
  */
-export interface FenceLatch {
-  readonly code: SecurityFenceCode | null;
-  /** Null when the failure that latched carried no diagnostic. */
-  readonly phase: FenceFailurePhase | null;
+export interface FenceLatch extends FenceFault {
   /** Whether a lack of space caused it, so that the fence may regain by itself. */
   readonly outOfSpace: boolean;
   /** When it was first seen latched, as an ISO instant. */
@@ -75,6 +55,9 @@ export type FenceObserver = (state: "latched" | "regained", latch: FenceLatch) =
 export class SecurityFenceError extends AuthenticationProviderError {
   /** Bounded internal diagnostics; absent on refusals that predate them. */
   readonly diagnostic?: FenceDiagnostic;
+  /** Set by {@link maintenanceFailure} only: what the maintenance run was doing, and what it could prove about its own transaction. */
+  readonly maintenanceCategory?: MaintenanceCategory;
+  readonly maintenanceCommit?: FenceCommitKnowledge;
   constructor(code: SecurityFenceCode, committed?: true, diagnostic?: FenceDiagnostic, cause?: unknown) {
     super(code, code === "security_fence_operator_collision"
       ? `${code}: A principal already holds the reserved operator ID; establish and resume refuse it until a reviewed migration resolves it. Preserve recovery evidence.`
@@ -108,11 +91,13 @@ export class SecurityFenceSpaceError extends SecurityFenceError {
  * `auth fence inspect` and startup report as
  * `security_fence_establishment_required`; this refusal has its own code,
  * `security_fence_backup_failed`, so the operator sees that the backup is the
- * cause. Only `establishSqliteSecurityFence` throws it.
+ * cause. `backupCategory` is the bounded kind of that cause and safe to show;
+ * the first failure stays the `cause`. Only `establishSqliteSecurityFence`
+ * throws it.
  */
 export class SecurityFenceBackupError extends SecurityFenceError {
-  constructor() {
-    super("security_fence_backup_failed");
+  constructor(readonly backupCategory?: MaintenanceBackupCategory, cause?: unknown) {
+    super("security_fence_backup_failed", undefined, undefined, cause);
     this.message = "security_fence_backup_failed: The pre-establishment backup failed; nothing was changed. Run protected offline auth fence inspect, then establish again with its current preflight.";
     this.name = "SecurityFenceBackupError";
   }
@@ -198,6 +183,26 @@ export function ownerContinuityOpeningFailure(error: unknown, target: number): u
  */
 export function ownerContinuityRefusal(database: Database.Database, target: number): OwnerContinuityReason | null {
   return target >= OWNER_CONTINUITY_VERSION ? ownerContinuityFailure(database) : null;
+}
+/** `value` as a fence refusal, or null; never throws, since what a caller threw may be anything. */
+const asFenceError = (value: unknown): SecurityFenceError | null => { try { return value instanceof SecurityFenceError ? value : null; } catch { return null; } };
+/** What led to `error`: the cause of a fence refusal, which may have none, or the failure itself. */
+const causeOf = (error: unknown): unknown => { const refusal = asFenceError(error); return refusal ? ownData(refusal, "cause") : error; };
+/**
+ * The error an establish or resume ends with after `error`. A fence refusal
+ * stays the same object, so its class, message, diagnostic and first cause
+ * survive; any other failure becomes `security_fence_pending` with that
+ * failure as its cause. `commit` is what the run could prove about its own
+ * transaction: only `committed` sets the public `committed`, which is never
+ * taken back. `stage` is absent for a failure before the run's own pending
+ * witness, which then has no category.
+ */
+export function maintenanceFailure(error: unknown, stage: MaintenanceStage | undefined, commit: FenceCommitKnowledge): SecurityFenceError {
+  const failure = error instanceof SecurityFenceError ? error : new SecurityFenceError("security_fence_pending", undefined, undefined, error);
+  const set = (key: "committed" | "maintenanceCategory" | "maintenanceCommit", value: unknown) => { Object.defineProperty(failure, key, { value, enumerable: true, writable: true, configurable: true }); };
+  if (commit === "committed") set("committed", true);
+  if (stage) { set("maintenanceCategory", maintenanceCategory(stage, causeOf(failure))); set("maintenanceCommit", failure.committed ? "committed" : commit); }
+  return failure;
 }
 export const securityFenceRoot = (database: string) => `${database}.security`;
 const witnessPath = (database: string) => join(securityFenceRoot(database), "witness.json");
@@ -503,6 +508,8 @@ export class SecurityFence implements SqliteExecutionBoundary {
   #depth = 0;
   /** The failure that latched a nested statement's stamp while its own failure propagated; the cause of the owner's later refusal. */
   #latch: unknown;
+  /** The first failure that latched this fence, kept until it regains; what the observer is told describes it. */
+  #first: unknown;
   /**
    * Whether the current outermost call observed its outer transaction's COMMIT
    * (or END, or outermost RELEASE) succeed. Reset when each outermost call
@@ -800,7 +807,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
       const point = checkpoint(database);
       if (hash(record.file) !== hash(fileIdentity(path)) || record.installation !== point.installation || record.epoch !== point.epoch
         || hash(record.policy) !== hash(policy(database)) || record.owner !== ownerIdentity(database) || record.restore !== restore(path)) throw new Error();
-    } catch { throw new SecurityFenceError("security_fence_recovery_required"); }
+    } catch (error) { throw new SecurityFenceError("security_fence_recovery_required", undefined, undefined, error); }
     maintenanceEpochs.set(database, new MaintenanceEpoch(database, target < FENCE_EPOCH_VERSION));
   }
   /**
@@ -851,12 +858,14 @@ export class SecurityFence implements SqliteExecutionBoundary {
     catch (error) { failure = error; throw error; }
     finally { if (this.failed !== (this.#reported !== null) && this.#depth === 0) this.#report(failure); }
   }
+  /** Keeps the first failure that latched and returns `error`, for the caller to throw. */
+  #latching<E>(error: E): E { this.#first ??= error; return error; }
   #report(failure: unknown): void {
     const latch = this.#reported;
     if (latch) { this.#reported = null; this.#tell("regained", latch); return; }
-    const error = failure instanceof SecurityFenceError ? failure : null;
-    this.#reported = Object.freeze({ code: (error?.code as SecurityFenceCode | undefined) ?? null, phase: error?.diagnostic?.phase ?? null,
-      outOfSpace: this.#spaceFault, since: new Date().toISOString() });
+    // The call's own failure is only a fallback: it latched the fence if it is a fence refusal, and may be unrelated otherwise.
+    const first = this.#first ?? failure, refusal = asFenceError(first);
+    this.#reported = Object.freeze({ ...fenceFault(refusal, refusal ? ownData(refusal, "cause") : this.#first), outOfSpace: this.#spaceFault, since: new Date().toISOString() });
     this.#tell("latched", this.#reported);
   }
   assert(): void { this.#watched(() => { this.#assert(); }); }
@@ -870,7 +879,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
         // Even this owned SELECT can spill dirty non-authority cache pages to WAL.
         this.images=imageStamp(this.path);
       }
-    } catch (error) { this.failed = true; throw new SecurityFenceError("security_fence_recovery_required", undefined, { phase: "admission", reason: "witness_changed", commit: "none" }, error); }
+    } catch (error) { this.failed = true; throw this.#latching(new SecurityFenceError("security_fence_recovery_required", undefined, { phase: "admission", reason: "witness_changed", commit: "none" }, error)); }
   }
   /**
    * Ends the latch a lack of space caused, as soon as there is space again.
@@ -917,7 +926,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
       }
     } catch { this.#settlement = null; return false; }
     this.#base = target; this.#published = target; this.pending = false;
-    this.failed = false; this.#settlement = null; this.#latch = undefined;
+    this.failed = false; this.#settlement = null; this.#latch = undefined; this.#first = undefined;
     return true;
   }
   /** Every publication of an owned transaction; remembers what a failed one may have left visible, and whether only space was missing. */
@@ -1002,7 +1011,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
       if (owner.phase !== "ended") { owner.phase = "ended"; owner.outcome = "ambiguous"; }
       this.#finish();
     }
-    if (!this.#owner && this.database.inTransaction) { this.failed = true; throw new FenceTransactionError("unowned"); }
+    if (!this.#owner && this.database.inTransaction) { this.failed = true; throw this.#latching(new FenceTransactionError("unowned")); }
   }
   /**
    * Runs an outermost call and then accounts for the image it left. Only a
@@ -1034,8 +1043,8 @@ export class SecurityFence implements SqliteExecutionBoundary {
    */
   #stampFault(error: unknown, phase: "commit" | "confirm"): SecurityFenceError {
     this.failed = true; this.#latch = error;
-    if (!this.#committed) return new SecurityFenceError("security_fence_pending", undefined, undefined, error);
-    return this.#committedFault = new SecurityFenceError("security_fence_pending", true, { phase, reason: "unreadable", commit: "committed" }, error);
+    if (!this.#committed) return this.#latching(new SecurityFenceError("security_fence_pending", undefined, undefined, error));
+    return this.#committedFault = this.#latching(new SecurityFenceError("security_fence_pending", true, { phase, reason: "unreadable", commit: "committed" }, error));
   }
   /**
    * The outermost call's own explicit transaction around `body`: BEGIN, the
@@ -1064,7 +1073,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
       // after a COMMIT inside the body that committed keeps its own committed error.
       if (this.failed) {
         this.#abort(owner);
-        throw this.#committedFault ?? this.#pendingError(undefined, { phase: "commit", reason: "publication", commit: "not_committed" }, this.#latch);
+        throw this.#committedFault ?? this.#pendingError(undefined, { phase: "commit", reason: "publication", commit: "not_committed" }, this.#latch ?? causeOf(this.#first));
       }
       // The body caught a failed nested COMMIT, or a statement of the body ended
       // the transaction: the call fails, and an active transaction is rolled back
@@ -1106,7 +1115,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
     if (owner.phase === "ended") return;
     owner.phase = "ended"; owner.outcome = "ambiguous";
     if (!this.database.inTransaction) { owner.cause = cause; return; }
-    const failure = (error: unknown) => { this.failed = true; return new SecurityFenceError("security_fence_pending", undefined, { phase: "rollback", reason: "rollback_failed", commit: "not_committed" }, cause ?? error); };
+    const failure = (error: unknown) => { this.failed = true; return this.#latching(new SecurityFenceError("security_fence_pending", undefined, { phase: "rollback", reason: "rollback_failed", commit: "not_committed" }, cause ?? error)); };
     try { this.#sql.rollback.run(); } catch (error) { throw failure(error); }
     if (this.database.inTransaction) throw failure(undefined);
     owner.outcome = "rolled_back";
@@ -1123,10 +1132,10 @@ export class SecurityFence implements SqliteExecutionBoundary {
       if (isThenable(result)) throw new TypeError("Transaction function cannot return a promise");
     } catch (error) {
       // A savepoint that cannot be undone leaves an unknown transaction: latch.
-      if (this.database.inTransaction) try { this.#sql.rollbackTo.run(); this.#sql.release.run(); } catch { this.failed = true; throw new SecurityFenceError("security_fence_pending", undefined, { phase: "rollback", reason: "rollback_failed", commit: "not_committed" }, error); }
+      if (this.database.inTransaction) try { this.#sql.rollbackTo.run(); this.#sql.release.run(); } catch { this.failed = true; throw this.#latching(new SecurityFenceError("security_fence_pending", undefined, { phase: "rollback", reason: "rollback_failed", commit: "not_committed" }, error)); }
       throw error;
     }
-    try { this.#sql.release.run(); } catch (error) { this.failed = true; throw new SecurityFenceError("security_fence_pending", undefined, { phase: "rollback", reason: "rollback_failed", commit: "not_committed" }, error); }
+    try { this.#sql.release.run(); } catch (error) { this.failed = true; throw this.#latching(new SecurityFenceError("security_fence_pending", undefined, { phase: "rollback", reason: "rollback_failed", commit: "not_committed" }, error)); }
     return result;
   }
   /** An outermost call inside the open transaction (or opening one): run it, interpret the transition, settle. */
@@ -1201,7 +1210,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
     try {
       const stat = lstatSync(this.path);
       if (stat.dev !== this.inode.dev || stat.ino !== this.inode.ino || imageStamp(this.path) !== this.images) throw new Error();
-    } catch (error) { this.failed = true; throw new SecurityFenceError("security_fence_recovery_required", undefined, { phase: "admission", reason: "witness_changed", commit: "none" }, error); }
+    } catch (error) { this.failed = true; throw this.#latching(new SecurityFenceError("security_fence_recovery_required", undefined, { phase: "admission", reason: "witness_changed", commit: "none" }, error)); }
   }
   /**
    * After a nested statement, whether or not it threw: account for SQLite's own
@@ -1224,7 +1233,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
   #transition(before: boolean, control: TransactionControl, threw: boolean, savepoint: SavepointStatement | null, failure: unknown): void {
     const after = this.database.inTransaction, owner = this.#owner;
     // A ROLLBACK of an open transaction that threw latches, whether or not the transaction ended.
-    if (control === "rollback" && threw && before) this.failed = true;
+    if (control === "rollback" && threw && before) { this.failed = true; this.#latching(failure); }
     if (!before && after) {
       // A statement (a provider's BEGIN or SAVEPOINT) opened the transaction that later calls join.
       if (!owner) this.#owner = newOwner(savepoint?.action === "savepoint" ? [savepoint.name!] : null);
@@ -1269,8 +1278,8 @@ export class SecurityFence implements SqliteExecutionBoundary {
       this.failed = true;
       // SQLite itself ends a transaction whose COMMIT finds no space. What the database then holds is read later, never inferred.
       if (outOfSpace(owner.cause, "SQLITE_FULL")) { this.#spaceFault = true; this.#awaitSpace(this.#base); }
-      throw this.#pendingError(undefined,
-        { phase: "commit", reason: owner.prepared ? "commit_unknown" : "unobserved_end", commit: "unknown" }, owner.cause);
+      throw this.#latching(this.#pendingError(undefined,
+        { phase: "commit", reason: owner.prepared ? "commit_unknown" : "unobserved_end", commit: "unknown" }, owner.cause));
     }
     this.#confirm(this.#prove(owner.outcome, owner));
   }
@@ -1289,7 +1298,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
     if (owner.phase !== "open") throw new FenceTransactionError(owner.phase === "ended" ? "ended" : owner.phase);
     // The checkpoint inside the transaction is E0, or E1 after an earlier fenced row.
     if (!legacy && (typeof observed !== "string" || (observed !== this.#base.epoch && observed !== owner.epoch))) {
-      this.failed = true; throw new SecurityFenceError("security_fence_recovery_required", undefined, { phase: "announce", reason: "tuple", commit: "not_committed" });
+      this.failed = true; throw this.#latching(new SecurityFenceError("security_fence_recovery_required", undefined, { phase: "announce", reason: "tuple", commit: "not_committed" }));
     }
     if (owner.epoch === null) {
       // All ordinary execution was admitted and checked before reaching the
@@ -1298,7 +1307,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
         const stat=lstatSync(this.path),current=this.readCurrent();
         if(stat.dev!==this.inode.dev || stat.ino!==this.inode.ino || hash(current)!==hash(this.#published)) throw new Error();
       } catch (error) {
-        this.failed=true;throw new SecurityFenceError("security_fence_recovery_required", undefined, { phase: "announce", reason: "witness_changed", commit: "not_committed" }, error);
+        this.failed=true;throw this.#latching(new SecurityFenceError("security_fence_recovery_required", undefined, { phase: "announce", reason: "witness_changed", commit: "not_committed" }, error));
       }
       const epoch = freshEpoch(this.#base.epoch), nonce = randomBytes(32).toString("hex");
       owner.epoch = epoch;
@@ -1307,7 +1316,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
         this.#published = this.#epochTriggers
           ? this.#publish(announcementSchema.parse({ format: 3, purpose: "ordinary", state: "announced", base: this.#base, nextEpoch: epoch, nonce }))
           : this.#publish({ ...this.#base, state: "pending" });
-      } catch (error) { this.failed=true; throw this.#pendingError(undefined, { phase: "announce", reason: "publication", commit: "not_committed" }, error); }
+      } catch (error) { this.failed=true; throw this.#latching(this.#pendingError(undefined, { phase: "announce", reason: "publication", commit: "not_committed" }, error)); }
     }
     return owner.epoch;
   }
@@ -1360,7 +1369,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
       prepared = this.#publish(preparationSchema.parse({ ...fields, digest: preparedDigest(fields) }));
     } catch (error) {
       this.failed = true;
-      throw this.#pendingError(undefined, { phase: "prepare", reason, commit: "not_committed" }, error);
+      throw this.#latching(this.#pendingError(undefined, { phase: "prepare", reason, commit: "not_committed" }, error));
     }
     this.#published = prepared; owner.prepared = prepared;
   }
@@ -1407,7 +1416,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
       reason = "durability";
       assertDurability(this.database);
       return { next, committed, commit };
-    } catch (error) { this.failed = true; throw new SecurityFenceError("security_fence_pending", committed, { phase: "confirm", reason, commit: committed ? "committed" : commit }, error); }
+    } catch (error) { this.failed = true; throw this.#latching(new SecurityFenceError("security_fence_pending", committed, { phase: "confirm", reason, commit: committed ? "committed" : commit }, error)); }
   }
   /**
    * Publishes the confirmed witness the proof allowed. A publication that
@@ -1428,7 +1437,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
         republished = false; // Keep the original uncertainty; never announce success.
         if (!outOfSpace(second, "ENOSPC")) this.#settlement = null;
       }
-      throw this.#pendingError(committed, { phase: "confirm", reason: "publication", commit: committed ? "committed" : commit, republished }, first);
+      throw this.#latching(this.#pendingError(committed, { phase: "confirm", reason: "publication", commit: committed ? "committed" : commit, republished }, first));
     }
     this.#base = next; this.#published = next; this.pending = false;
   }

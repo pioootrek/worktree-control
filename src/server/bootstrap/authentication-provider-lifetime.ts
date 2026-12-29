@@ -9,7 +9,7 @@ import {
 import { AuthenticationHttp } from "../transports/authentication-http";
 import type { SqliteStateStore } from "../sqlite-store";
 import { databaseAdmissionFailure, databaseFailure, databaseUnavailable } from "../database-admission";
-import { assertAccountProviderTarget, OperationError, type AccountProviderHooks, type AccountProviderPort } from "../modules/operations";
+import { admissionFailureOf, assertAccountProviderTarget, OperationError, type AccountProviderHooks, type AccountProviderPort } from "../modules/operations";
 import type { LocalAdministrationHooks } from "../modules/authentication";
 import type { AccountEnrollInput, AccountRecoverInput } from "../../shared/contracts/operations";
 
@@ -69,13 +69,33 @@ export function createControllerOperationEligibility(input: {
 }
 
 /**
+ * Whether the caller's abort may be the answer to a failure of the database, as `request_cancelled` with a retry.
+ * It may for every refusal of the connection gate, as in the runner, and for a storage fault that passes. It may not
+ * for a fault that lasts or whose work committed or may have: an abort that happens to coincide proves neither away,
+ * and a repeat could apply the change twice. Any other error is false. Never throws.
+ */
+export function abortExplains(error: unknown, signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true && (admissionFailureOf(error) !== null || databaseFailure(error)?.retryable === true);
+}
+
+/** The error's own `committed` fact; `null` if it is absent, malformed, inherited or behind an accessor, which is never run. */
+function committedFact(error: Error): boolean | null {
+  try {
+    const value: unknown = Object.getOwnPropertyDescriptor(error, "committed")?.value;
+    return typeof value === "boolean" ? value : null;
+  } catch { return null; }
+}
+
+/**
  * The safe public refusal of one account provider failure (D3-1d). An
  * `OperationError` is returned unchanged: a hook's refusal, the preflight's
  * target refusal or the runner's own decision. Provider and administration
  * errors become fixed categories and reasons, without their text, cause or
  * any provider state. Connection-gate failures stay as they are, so the
  * runner classifies contention as such, except after the caller's signal
- * aborted (`request_cancelled`). Anything else is `internal`/`provider_failed`.
+ * aborted (`request_cancelled`). A storage fault stays as it is too, and an
+ * abort replaces it only as `abortExplains` allows. Anything else is
+ * `internal`/`provider_failed`.
  * Past the declared commit point the runner reports every failure as an
  * unknown outcome; the reason is kept.
  */
@@ -84,9 +104,11 @@ export function accountProviderFailure(error: unknown, signal?: AbortSignal): un
   const cancelled = () => new OperationError("unavailable", "request_cancelled", { retry: "retry" });
   const providerUnavailable = () => new OperationError("unavailable", "provider_unavailable");
   // The security fence's refusal is a provider error by type, but it is the database's state.
-  if (databaseUnavailable(error) && (error as { committed?: unknown }).committed !== true) return signal?.aborted ? cancelled() : error;
+  // Only a proven commit leaves this branch: an unknown one stays the database's, which offers no retry.
+  if (databaseUnavailable(error) && committedFact(error as Error) !== true) return abortExplains(error, signal) ? cancelled() : error;
   if (error instanceof AuthenticationProviderError) {
-    if (error.committed) return new OperationError("internal", "provider_outcome_unconfirmed");
+    // The constructor always sets the fact, so one that cannot be read is no proof that nothing committed.
+    if (committedFact(error) !== false) return new OperationError("internal", "provider_outcome_unconfirmed");
     switch (error.code) {
       case "subject_conflict": case "email_in_use": case "not_linked": return new OperationError("conflict", error.code);
       // The preflight saw an active human. Now it is no active human: disabled in between.
@@ -105,9 +127,7 @@ export function accountProviderFailure(error: unknown, signal?: AbortSignal): un
       default: return new OperationError("internal", "provider_failed");
     }
   }
-  let admission: ReturnType<typeof databaseAdmissionFailure> = null;
-  try { admission = databaseAdmissionFailure(error); } catch { /* not a gate error */ }
-  if (admission) return signal?.aborted ? cancelled() : error;
+  if (admissionFailureOf(error)) return abortExplains(error, signal) ? cancelled() : error;
   return new OperationError("internal", "provider_failed");
 }
 

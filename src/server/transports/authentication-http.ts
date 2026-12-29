@@ -241,17 +241,17 @@ export class AuthenticationHttp {
   }
 }
 
-/** One fixed public failure. No branch distinguishes account, mapping, generation or SQL detail. `lasts`: asking again cannot help. */
+/** One fixed public failure. No branch distinguishes account, mapping, generation or SQL detail. `lasts`: asking again cannot help, or the change committed or may have, so no answer invites a repeat. */
 function failure(error: unknown): { status: number; code: string; committed?: boolean; lasts?: boolean } {
   if (error instanceof BoundaryError) return { status: error.status, code: error.code };
   // A provider error that proves its commit keeps that proof below, whatever failed after it.
   const database = error instanceof AuthenticationProviderError && error.committed ? null : databaseFailure(error);
   if (database) return { status: database.status, code: database.code, lasts: !database.retryable };
   if (error instanceof AuthenticationProviderError) {
-    if (error.code === "outcome_committed") return { status: 503, code: "completion_unconfirmed", committed: true };
+    if (error.code === "outcome_committed") return { status: 503, code: "completion_unconfirmed", committed: true, lasts: true };
     if (error.committed) return { status: 500, code: "committed_notification_failed", committed: true };
     switch (error.code) {
-      case "outcome_unconfirmed": return { status: 503, code: "completion_unconfirmed" };
+      case "outcome_unconfirmed": return { status: 503, code: "completion_unconfirmed", lasts: true };
       case "invalid_session": return { status: 401, code: "authentication_failed" };
       case "authentication_failed": return { status: 401, code: "authentication_failed" };
       case "rate_limited": return { status: 429, code: "rate_limited" };

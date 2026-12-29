@@ -2,6 +2,7 @@ import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { inspectSchema } from "./schema-inspection";
+import { atBackupStage, backupStage, withCleanup } from "../../maintenance-backup-failure";
 import { BACKUP_LIMITS, parseManifest, readBoundedJson, validateBackup, type ControllerBackupManifest } from "./backup-validation";
 
 /**
@@ -91,21 +92,29 @@ function sameCheckpoint(copy: ReturnType<typeof checkpoint>, live: ReturnType<ty
 export async function takeBoundBackup(owner: MaintenanceOwner, path: string, source: number, ceiling: number, backup: MaintenanceBackup): Promise<string> {
   return (await bindMaintenanceBackup(owner, path, source, ceiling, backup)).root;
 }
-/** {@link takeBoundBackup}, returning the accepted backup itself, which one rehearsal may copy. */
+/**
+ * {@link takeBoundBackup}, returning the accepted backup itself, which one
+ * rehearsal may copy. A failure of the callback is thrown as it is; a refusal
+ * here is recorded as `validation` for `maintenanceBackupCategory`, which the
+ * two callers use to name the category of the failed backup.
+ */
 export async function bindMaintenanceBackup(owner: MaintenanceOwner, path: string, source: number, ceiling: number, backup: MaintenanceBackup): Promise<BoundBackup> {
-  const taken: { calls: number; settled: boolean; snapshot?: { device: number; inode: number }; running?: Promise<void> } = { calls: 0, settled: false };
+  const taken: { calls: number; settled: boolean; snapshot?: { device: number; inode: number }; failure?: { error: unknown }; running?: Promise<void> } = { calls: 0, settled: false };
   const api: MaintenanceBackupSource = {
     backup: (destination, options) => {
-      if (++taken.calls > 1) return Promise.reject(new Error("The maintenance backup takes exactly one snapshot."));
+      if (++taken.calls > 1) return Promise.reject(atBackupStage("validation", new Error("The maintenance backup takes exactly one snapshot.")));
       const running = (async () => {
         if (typeof destination !== "string") throw new Error("Invalid backup destination.");
         await owner.backup(destination, options);
-        const stat = lstatSync(destination);
-        if (!stat.isFile()) throw new Error("The snapshot is not a regular file.");
+        const stat = backupStage("validation", () => {
+          const written = lstatSync(destination);
+          if (!written.isFile()) throw new Error("The snapshot is not a regular file.");
+          return written;
+        });
         taken.snapshot = { device: stat.dev, inode: stat.ino };
       })().finally(() => { taken.settled = true; });
-      // Also handled here, so a rejection the callback ignores is never unhandled.
-      running.catch(() => undefined);
+      // Also handled here, so a rejection the callback ignores is never unhandled, and stays the cause of the refusal below.
+      running.catch((error: unknown) => { taken.failure = { error }; });
       taken.running = running;
       return running;
     },
@@ -119,22 +128,26 @@ export async function bindMaintenanceBackup(owner: MaintenanceOwner, path: strin
     // Never leave a Backup API copy running on the connection the caller closes.
     await taken.running?.catch(() => undefined);
   }
-  const snapshot = taken.snapshot;
-  if (taken.calls !== 1 || unfinished || !snapshot) throw new Error("The backup is not this run's single completed snapshot.");
-  if (!created || typeof created.root !== "string") throw new Error("Backup returned no tree.");
-  const manifest = parseManifest(created.manifest, ceiling);
-  if (manifest.database.schemaVersion !== source) throw new Error("Backup schema version differs from the database.");
-  // The tree's own manifest is the one returned, and the tree matches it.
-  const stored = parseManifest(readBoundedJson(join(created.root, "manifest.json"), BACKUP_LIMITS.manifestBytes, true), ceiling);
-  if (JSON.stringify(stored) !== JSON.stringify(manifest)) throw new Error("Backup manifest differs from the returned one.");
-  const file = join(created.root, "state.sqlite3"), stat = lstatSync(file);
-  if (!stat.isFile() || stat.dev !== snapshot.device || stat.ino !== snapshot.inode) throw new Error("The backup's database is not this run's snapshot.");
-  validateBackup(created.root, manifest, true, ceiling);
-  const copy = new Database(file, { readonly: true, fileMustExist: true });
-  try {
-    if (inspectSchema(copy, ceiling).version !== source || !sameCheckpoint(checkpoint(copy), checkpoint(owner.database))) throw new Error("The snapshot is not of this source's current state.");
-  } finally { copy.close(); }
-  const bound: BoundBackup = Object.freeze({ root: created.root });
-  accepted.set(bound, { file, identity: snapshot, database: manifest.database });
-  return bound;
+  return backupStage("validation", () => {
+    const snapshot = taken.snapshot;
+    if (taken.calls !== 1 || unfinished || !snapshot) {
+      throw new Error("The backup is not this run's single completed snapshot.", taken.failure && { cause: taken.failure.error });
+    }
+    if (!created || typeof created.root !== "string") throw new Error("Backup returned no tree.");
+    const manifest = parseManifest(created.manifest, ceiling);
+    if (manifest.database.schemaVersion !== source) throw new Error("Backup schema version differs from the database.");
+    // The tree's own manifest is the one returned, and the tree matches it.
+    const stored = parseManifest(readBoundedJson(join(created.root, "manifest.json"), BACKUP_LIMITS.manifestBytes, true), ceiling);
+    if (JSON.stringify(stored) !== JSON.stringify(manifest)) throw new Error("Backup manifest differs from the returned one.");
+    const file = join(created.root, "state.sqlite3"), stat = lstatSync(file);
+    if (!stat.isFile() || stat.dev !== snapshot.device || stat.ino !== snapshot.inode) throw new Error("The backup's database is not this run's snapshot.");
+    validateBackup(created.root, manifest, true, ceiling);
+    const copy = new Database(file, { readonly: true, fileMustExist: true });
+    withCleanup(() => {
+      if (inspectSchema(copy, ceiling).version !== source || !sameCheckpoint(checkpoint(copy), checkpoint(owner.database))) throw new Error("The snapshot is not of this source's current state.");
+    }, () => { copy.close(); });
+    const bound: BoundBackup = Object.freeze({ root: created.root });
+    accepted.set(bound, { file, identity: snapshot, database: manifest.database });
+    return bound;
+  });
 }

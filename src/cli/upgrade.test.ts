@@ -296,7 +296,7 @@ describe("upgrade CLI runner: through the composition", () => {
     const { planHash } = composition.inspectUpgrade(paths, undefined, TARGET);
     const { body, lines } = await run(["upgrade", "apply", "--expect", planHash!, "--backup-dir", blocked], paths);
     expect(lines).toEqual([]);
-    expect(body).toEqual({ code: "upgrade_backup_failed", error: expect.stringMatching(/^upgrade_backup_failed: The pre-upgrade backup could not be written or validated; nothing was changed\. .* Next step: upgrade apply\.$/), nextStep: "upgrade apply" });
+    expect(body).toEqual({ code: "upgrade_backup_failed", error: expect.stringMatching(/^upgrade_backup_failed: The pre-upgrade backup could not be written or validated; nothing was changed\. .* Next step: upgrade apply\.$/), nextStep: "upgrade apply", backupCategory: "destination" });
     // What the operator can check: room, the directory's mode, and what an interrupted attempt leaves.
     for (const guidance of ["free space", "mode 0700", ".partial-"]) expect(body!.error).toContain(guidance);
     expect(JSON.stringify(body)).not.toMatch(/sentinel|\/tmp|cli-upgrade-/);
@@ -493,6 +493,33 @@ describe("upgrade CLI runner: error bodies", () => {
     const body = upgradeErrorBody(new UpgradeError("upgrade_mapping_dangling", "upgrade inspect", false, undefined, details));
     expect(body).toEqual({ code: "upgrade_mapping_dangling", error: expect.stringMatching(/^upgrade_mapping_dangling: .* Next step: upgrade inspect\.$/), nextStep: "upgrade inspect",
       details: { findings: [{ table: "runtime_projects", id: "registration\\u{7}a", problem: "links to a missing project" }], count: 1, truncated: false } });
+  });
+
+  it("gives a failed pre-upgrade backup its category from the closed list and never its cause", () => {
+    const cause = Object.assign(new Error("ENOSPC: /home/operator/secret-token.json"), { code: "ENOSPC", path: "/home/operator/secret-token.json" });
+    const failed = (code: "upgrade_backup_failed" | "upgrade_plan_storage", category: unknown) => new UpgradeError(code, "upgrade apply", false, undefined, undefined, { category: category as "io", cause });
+    const plain = { code: "upgrade_backup_failed", error: expect.any(String), nextStep: "upgrade apply" };
+    for (const category of ["destination", "capacity", "io", "validation", "unknown"]) {
+      const error = failed("upgrade_backup_failed", category), body = upgradeErrorBody(error);
+      expect(error.cause).toBe(cause);
+      expect(body).toEqual({ ...plain, backupCategory: category });
+      expect(`${JSON.stringify(body)} ${JSON.stringify(error)}`).not.toMatch(/ENOSPC|home|secret/);
+    }
+    // Anything outside the list is dropped, and no other refusal prints the field.
+    for (const forged of ["/home/operator/secret-token.json", "constructor", "", null, ["io"], { toString: () => "io" }]) {
+      const body = upgradeErrorBody(failed("upgrade_backup_failed", forged));
+      expect(body).toEqual(plain); expect(body).not.toHaveProperty("backupCategory");
+    }
+    expect(upgradeErrorBody(failed("upgrade_plan_storage", "io"))).not.toHaveProperty("backupCategory");
+    expect(upgradeErrorBody(new UpgradeError("upgrade_backup_failed", "upgrade apply"))).not.toHaveProperty("backupCategory");
+    let reads = 0;
+    const accessor = Object.defineProperty(new UpgradeError("upgrade_backup_failed", "upgrade apply"), "backupCategory", { configurable: true, get() { reads++; return "io"; } });
+    expect(upgradeErrorBody(accessor)).toEqual(plain);
+    expect(reads).toBe(0);
+    const inherited = new UpgradeError("upgrade_backup_failed", "upgrade apply");
+    Reflect.deleteProperty(inherited, "backupCategory");
+    Object.setPrototypeOf(inherited, Object.create(UpgradeError.prototype, { backupCategory: { value: "io" } }));
+    expect(upgradeErrorBody(inherited)).toEqual(plain);
   });
 
   it("gives a committed UpgradeError its state and committed flag", () => {

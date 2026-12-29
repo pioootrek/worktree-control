@@ -232,7 +232,8 @@ describe("external security checkpoint",()=>{
       return result;
     });
     if(stage==="receipt")vi.spyOn(SecurityFence,"maintenanceReceipt").mockImplementation(()=>{injected=true;throw new Error("fixture receipt fault");});
-    expect(()=>maintainSecurityFence(paths,{action:"establish",expect:status.preflight})).toThrowError(expect.objectContaining({code:"security_fence_pending",committed:stage!=="migration-rollback"}));
+    expect(()=>maintainSecurityFence(paths,{action:"establish",expect:status.preflight})).toThrowError(expect.objectContaining({code:"security_fence_pending",committed:stage!=="migration-rollback",
+      maintenanceCategory:stage==="receipt"?"publication":stage.startsWith("migration")?"transaction":"validation",maintenanceCommit:stage==="migration-rollback"?"not_committed":"committed"}));
     expect(injected).toBe(true);vi.restoreAllMocks();
     const after=unmanagedFixtureDatabase(paths.databasePath,{readonly:true});
     try{
@@ -354,7 +355,9 @@ describe("external security checkpoint",()=>{
       requesters:[{run_id:"history-00",principal_id:"agent",credential_id:"agent-credential"},{run_id:"history-50",principal_id:"agent",credential_id:"agent-credential"}],
       humanRequesters:[{run_id:"history-01",principal_id:"human",fingerprint:"c".repeat(64)},{run_id:"running-run",principal_id:"human",fingerprint:"c".repeat(64)}]});
     const fault=injectResumeFault(stage,paths,OWNER_TARGET);
-    expect(fault.run).toThrowError(expect.objectContaining({code:"security_fence_pending",committed}));
+    // The validation fault here strikes inside the transaction, before its COMMIT.
+    expect(fault.run).toThrowError(expect.objectContaining({code:"security_fence_pending",committed,
+      maintenanceCategory:stage==="handoff"?"handoff":stage==="confirmed-receipt"?"publication":"transaction",maintenanceCommit:committed?"committed":"not_committed"}));
     expect(fault.injected()).toBe(true);vi.restoreAllMocks();
     // At the current version only the quarantine itself can prove the commit.
     expect(read(paths,quarantine)).toEqual(committed?expected:before);
@@ -720,11 +723,12 @@ describe("establishment with a pre-establishment backup (default target)",()=>{
     "database-wal":fs.existsSync(`${paths.databasePath}-wal`)&&fs.lstatSync(`${paths.databasePath}-wal`).size>0?sha(`${paths.databasePath}-wal`):"empty",
     security:fs.existsSync(securityFenceRoot(paths.databasePath))?"present":"missing"});
   const refusal=async(operation:()=>Promise<unknown>)=>{
-    try{await operation();}catch(error){const {name,code,committed,message,rehearsal}=error as {name:string;code:string;committed:boolean;message:string;rehearsal?:{category:string;scratchRemains:boolean}};
-      return {name,code,committed,message,rehearsal,backupRefusal:error instanceof SecurityFenceBackupError};}
+    try{await operation();}catch(error){const {name,code,committed,message,rehearsal,backupCategory}=error as {name:string;code:string;committed:boolean;message:string;backupCategory?:string;rehearsal?:{category:string;scratchRemains:boolean}};
+      return {name,code,committed,message,rehearsal,backupCategory,backupRefusal:error instanceof SecurityFenceBackupError};}
     throw new Error("expected a refusal");
   };
-  const BACKUP_REFUSED={name:"SecurityFenceBackupError",code:"security_fence_backup_failed",committed:false,message:expect.stringMatching(/^security_fence_backup_failed: .*backup failed.*establish again/),backupRefusal:true};
+  /** `unknown`: the backup function's own failure without a code; `validation`: a tree the binding refused. */
+  const backupRefused=(backupCategory:"unknown"|"validation")=>({backupCategory,name:"SecurityFenceBackupError",code:"security_fence_backup_failed",committed:false,message:expect.stringMatching(/^security_fence_backup_failed: .*backup failed.*establish again/),backupRefusal:true});
   /** A valid backup tree of an installation, taken through ordinary ownership before establishment runs. */
   async function priorBackup(paths:ReturnType<typeof resolveAppPaths>) {
     const owner=new OwnedSqliteDatabase(paths.databasePath),destination=join(paths.dataDirectory,"..",`prior-${randomUUID()}`);
@@ -877,7 +881,7 @@ describe("establishment with a pre-establishment backup (default target)",()=>{
     const before=untouched(paths),preflight=inspect(paths).preflight;
     expect(before.security).toBe("missing");
     for(const [name,backup] of variants){
-      expect(await refusal(()=>establishSqliteSecurityFence(paths,{action:"establish",expect:preflight},HANDOFF,backup)),name).toEqual(BACKUP_REFUSED);
+      expect(await refusal(()=>establishSqliteSecurityFence(paths,{action:"establish",expect:preflight},HANDOFF,backup)),name).toEqual(backupRefused(name==="the backup function throws"?"unknown":"validation"));
       expect(untouched(paths),name).toEqual(before);
       expect(inspect(paths),name).toMatchObject({trusted:false,establishmentAllowed:true,preflight});
     }
@@ -891,7 +895,7 @@ describe("establishment with a pre-establishment backup (default target)",()=>{
     // written into, so only the completion guard tells.
     const paths=baseline28(),content=read(paths,all),before=untouched(paths),preflight=inspect(paths).preflight;
     const unfinished:{root?:string;completedAtReturn?:boolean}={};
-    expect(await refusal(()=>establishSqliteSecurityFence(paths,{action:"establish",expect:preflight},HANDOFF,ownTree(paths,false,unfinished)))).toEqual(BACKUP_REFUSED);
+    expect(await refusal(()=>establishSqliteSecurityFence(paths,{action:"establish",expect:preflight},HANDOFF,ownTree(paths,false,unfinished)))).toEqual(backupRefused("validation"));
     expect(unfinished.completedAtReturn).toBe(false);
     expect(untouched(paths)).toEqual(before);
     expect(inspect(paths)).toMatchObject({trusted:false,establishmentAllowed:true,preflight});
@@ -944,7 +948,7 @@ describe("establishment with a pre-establishment backup (default target)",()=>{
   it("fails the backup before any pending witness, and keeps the valid backup when the pending witness fails after it",async()=>{
     const paths=baseline28(),before=untouched(paths),content=read(paths,all);
     const begin=vi.spyOn(SecurityFence,"beginMaintenance");
-    expect(await refusal(()=>establish(paths,async()=>{throw new Error("fixture backup fault");}))).toEqual(BACKUP_REFUSED);
+    expect(await refusal(()=>establish(paths,async()=>{throw new Error("fixture backup fault");}))).toEqual(backupRefused("unknown"));
     expect(begin).not.toHaveBeenCalled();
     expect(fs.existsSync(securityFenceRoot(paths.databasePath))).toBe(false);
     expect(untouched(paths)).toEqual(before);

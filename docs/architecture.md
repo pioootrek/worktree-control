@@ -2324,7 +2324,9 @@ the state), `upgrade_owner_changed`, `upgrade_plan_missing`,
 and the stops listed below. Messages carry no secrets, paths or file contents;
 a refusal about rows names them in its `details` (IDs only, bounded). The
 `details` of `upgrade_outcome_uncertain` name the refusal that stopped the
-upgrade, when there was one, and its rows.
+upgrade, when there was one, and its rows. `upgrade_backup_failed` adds
+[`backupCategory`](authentication.md#why-a-backup-failed) from a closed list.
+The first failure stays an internal cause.
 
 The contract also defines `upgrade_required` (next step `upgrade inspect`,
 state "upgrade needed"). Only the ordinary admission check raises it, at every
@@ -3226,7 +3228,8 @@ Establishment follows this order:
 5. The pending witness, the migration and the receipts, as without a backup.
 
 A backup that fails, does not validate or is not this run's is refused as
-`SecurityFenceBackupError` with its own code, `security_fence_backup_failed`;
+`SecurityFenceBackupError` with its own code, `security_fence_backup_failed`,
+and a [`backupCategory`](authentication.md#why-a-backup-failed).
 `auth fence inspect` still reports the database as
 `security_fence_establishment_required`. A stopped rehearsal is
 `security_fence_rehearsal_failed`. Only this path throws these two codes. A moved

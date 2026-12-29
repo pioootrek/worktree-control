@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer, request as httpRequest, type Server as HttpServer } from "node:http";
+import { createServer, request as httpRequest, type IncomingHttpHeaders, type Server as HttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -15,7 +15,7 @@ import { AuthenticationRequestBudget } from "@/server/bootstrap/authentication-r
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { SystemGitWorktreeReader } from "@/server/git-worktrees";
 import type { WorktreeGit } from "./adapters/worktree-discovery";
-import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import { SecurityFenceError } from "@/server/infrastructure/sqlite/security-fence";
 import { resolveAppPaths } from "@/server/paths";
 import { createOperationsMcp } from "@/server/transports/operations-mcp";
@@ -97,25 +97,30 @@ async function fixture(mode: "open" | "token" | "better-auth" | "legacy",
   const mcp = createOperationsMcp({ runtime: built });
   servers.mcp = await serve((request, response) => { void mcp.handle(request, response); }, async () => { mcp.stop(); await mcp.drain(); });
   const secret = mode === "token" ? installation : mode === "better-auth" ? agent : undefined;
-  const post = (listener: "api" | "unix" | "worker", operation: string, body: unknown, options: { secret?: string; signal?: AbortSignal } = {}) =>
-    new Promise<{ status: number; body: unknown }>((resolve, reject) => {
-      const credential = listener === "unix" ? undefined : options.secret ?? secret;
-      const call = httpRequest({ host: "127.0.0.1", port: (servers[listener].address() as AddressInfo).port, path: `/api/operations/${operation}`, method: "POST", signal: options.signal,
-        headers: { "Content-Type": "application/json", ...(credential ? { Authorization: `Bearer ${credential}` } : {}) } }, response => {
+  const exchange = (server: HttpServer, path: string, body: unknown, headers: Record<string, string>, signal?: AbortSignal) =>
+    new Promise<{ status: number; text: string; headers: IncomingHttpHeaders }>((resolve, reject) => {
+      const call = httpRequest({ host: "127.0.0.1", port: (server.address() as AddressInfo).port, path, method: "POST", signal, headers: { "Content-Type": "application/json", ...headers } }, response => {
         const chunks: Buffer[] = []; response.on("data", chunk => chunks.push(chunk));
-        response.on("end", () => resolve({ status: response.statusCode!, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) }));
+        response.on("end", () => resolve({ status: response.statusCode!, text: Buffer.concat(chunks).toString("utf8"), headers: response.headers }));
       });
       call.on("error", reject); call.end(JSON.stringify(body));
     });
-  /** One raw JSON-RPC POST to the MCP adapter, with a valid envelope unless `headers` replaces part of it. */
-  const rpc = (body: unknown, headers: Record<string, string> = {}, signal?: AbortSignal) => new Promise<{ status: number; text: string }>((resolve, reject) => {
-    const call = httpRequest({ host: "127.0.0.1", port: (servers.mcp.address() as AddressInfo).port, path: "/mcp/operations", method: "POST", signal,
-      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...(secret ? { Authorization: `Bearer ${secret}` } : {}), ...headers } }, response => {
-      const chunks: Buffer[] = []; response.on("data", chunk => chunks.push(chunk));
-      response.on("end", () => resolve({ status: response.statusCode!, text: Buffer.concat(chunks).toString("utf8") }));
-    });
-    call.on("error", reject); call.end(JSON.stringify(body));
-  });
+  /** One operation request with its raw answer; `post` is its status and parsed body alone. */
+  const send = (listener: "api" | "unix" | "worker", operation: string, body: unknown, options: { secret?: string; signal?: AbortSignal; headers?: Record<string, string> } = {}) => {
+    const credential = listener === "unix" ? undefined : options.secret ?? secret;
+    return exchange(servers[listener], `/api/operations/${operation}`, body, { ...(credential ? { Authorization: `Bearer ${credential}` } : {}), ...options.headers }, options.signal);
+  };
+  const post = async (...request: Parameters<typeof send>): Promise<{ status: number; body: unknown }> => {
+    const { status, text } = await send(...request);
+    return { status, body: JSON.parse(text) };
+  };
+  /** One raw JSON-RPC POST to the MCP adapter, with a valid envelope unless `headers` replaces part of it; `rpc` leaves out the answer's headers. */
+  const sendRpc = (body: unknown, headers: Record<string, string> = {}, signal?: AbortSignal) => exchange(servers.mcp, "/mcp/operations", body,
+    { Accept: "application/json, text/event-stream", ...(secret ? { Authorization: `Bearer ${secret}` } : {}), ...headers }, signal);
+  const rpc = async (...request: Parameters<typeof sendRpc>): Promise<{ status: number; text: string }> => {
+    const { status, text } = await sendRpc(...request);
+    return { status, text };
+  };
   const client = async () => {
     const c = new Client({ name: "project-reads", version: "1" }); cleanups.push(() => c.close());
     await c.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${(servers.mcp.address() as AddressInfo).port}/mcp/operations`),
@@ -131,7 +136,7 @@ async function fixture(mode: "open" | "token" | "better-auth" | "legacy",
     db.prepare("UPDATE projects SET parent_project_id=?,mapping_version=(SELECT value FROM project_mapping_clock WHERE singleton=1) WHERE id=?").run(parent, id);
   });
   const mappingVersion = (id: string) => admission.run(() => (db.prepare("SELECT mapping_version AS version FROM projects WHERE id=?").get(id) as { version: number }).version);
-  return { built, ids, git, gates, placement, admission, post, rpc, mcp, client, grant, revoke, grantNow, revokeNow, reparent, mappingVersion };
+  return { built, ids, git, gates, placement, admission, send, post, sendRpc, rpc, mcp, client, grant, revoke, grantNow, revokeNow, reparent, mappingVersion };
 }
 const refusal = (category: string, status: number, reason: string, retry = "none") => ({ error: { category, status, reason, retry, effect: null } });
 const inputs = { "project.list": {}, "project.status": { projectId: "project-a" }, "project.worktrees": { projectId: "project-b" } } as const;
@@ -531,5 +536,108 @@ describe("project reads over every transport (D2a)", () => {
     expect(connect).toHaveBeenCalledTimes(2); expect(close).toHaveBeenCalledTimes(2);
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(unhandled).not.toHaveBeenCalled();
+  });
+});
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+type Transport = "api" | "unix" | "mcp";
+type Answer = { status: number; text: string; headers: IncomingHttpHeaders };
+
+/** Hands the next COMMIT to `fault`, once. Every statement runs through better-sqlite3's one prototype. Answers whether it was reached. */
+function faultCommit(fault: (commit: () => unknown) => unknown): () => boolean {
+  const probe = unmanagedFixtureDatabase();
+  const prototype = Object.getPrototypeOf(probe.prepare("SELECT 1")) as { run(...parameters: unknown[]): unknown };
+  probe.close();
+  const run = prototype.run;
+  let armed = true;
+  vi.spyOn(prototype, "run").mockImplementation(function (this: { source: string }, ...parameters: unknown[]) {
+    const call = () => run.apply(this, parameters);
+    if (!armed || this.source !== "COMMIT") return call();
+    armed = false;
+    return fault(call);
+  } as never);
+  return () => !armed;
+}
+/** SQLite committed and only its answer was lost, so the fence cannot prove the outcome. */
+const loseCommitAnswer = () => faultCommit(commit => { commit(); throw new Error("private commit failure"); });
+/** What admitted work of the store rejected with, as the operations runtime receives it. */
+function admissionFailures(f: Fixture): unknown[] {
+  const failures: unknown[] = [], run = f.admission.run.bind(f.admission);
+  vi.spyOn(f.admission, "run").mockImplementation((operation, options) => run(operation, options).catch((error: unknown) => { failures.push(error); throw error; }));
+  return failures;
+}
+const openSession = (f: Fixture, transport: Transport): Promise<Answer> => transport === "mcp"
+  ? f.sendRpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "project-reads", version: "1" } } })
+  : f.send(transport, "coordination.open", {});
+/** `project.status` presented with a coordination session of `transport`. */
+async function boundStatus(f: Fixture, transport: Transport): Promise<() => Promise<Answer>> {
+  const opened = await openSession(f, transport), input = { projectId: "project-a" };
+  expect(opened.status, opened.text).toBe(200);
+  if (transport === "mcp") {
+    const handle = opened.headers["mcp-session-id"];
+    if (typeof handle !== "string") throw new Error("initialize returned no handle");
+    return () => f.sendRpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "project_status", arguments: input } }, { "Mcp-Session-Id": handle });
+  }
+  const operator = opened.headers["coordination-operator"];
+  const headers = { "Coordination-Session": (JSON.parse(opened.text) as { secret: string }).secret, ...(typeof operator === "string" ? { "Coordination-Operator": operator } : {}) };
+  return () => f.send(transport, "project.status", input, { headers });
+}
+const view = (answer: Answer) => ({ status: answer.status, body: JSON.parse(answer.text) as unknown, retryAfter: answer.headers["retry-after"] });
+/** The refusal of a dispatched request: MCP answers it for the call's ID, inside HTTP 200. */
+const dispatched = (transport: Transport, retry: "retry" | "none", retryAfter: string | undefined) => {
+  const body = refusal("unavailable", 503, "database_unavailable", retry);
+  return transport === "mcp" ? { status: 200, body: { jsonrpc: "2.0", id: 7, error: { code: -32000, message: "database_unavailable", data: body.error } }, retryAfter }
+    : { status: 503, body, retryAfter };
+};
+
+/**
+ * G5 over the real store and its real fence. A project read commits nothing;
+ * the write that can lose its COMMIT is the request's own record of its
+ * coordination session's use, which precedes the read and is covered by the
+ * fence. The worker listener takes no coordination session, and its mint only
+ * reads, so no request in this fixture reaches this state there.
+ */
+describe("a write of the request itself that may have committed (G5)", () => {
+  it.each(["api", "unix", "mcp"] as const)("%s: the use of a session whose COMMIT has no known outcome is not offered for a retry; the next request is an ordinary refused admission", async transport => {
+    const f = await fixture("token"), read = await boundStatus(f, transport), failures = admissionFailures(f);
+    const reached = loseCommitAnswer();
+    const first = view(await read());
+    expect(reached()).toBe(true);
+    expect(failures).toEqual([expect.objectContaining({ name: "SecurityFenceError", code: "security_fence_pending", committed: false,
+      diagnostic: { phase: "commit", reason: "commit_unknown", commit: "unknown" } })]);
+    expect.soft(first).toEqual(dispatched(transport, "none", undefined));
+    // The latched fence refuses the next request before anything of it runs: its own failure carries no uncertainty.
+    const second = view(await read());
+    expect(failures).toHaveLength(2);
+    expect(failures[1]).toMatchObject({ name: "SecurityFenceError", code: "security_fence_pending", committed: false });
+    expect((failures[1] as SecurityFenceError).diagnostic).toBeUndefined();
+    expect(second).toEqual({ status: 503, body: refusal("unavailable", 503, "database_unavailable", "retry"), retryAfter: "1" });
+    expect(f.placement.statusSummary).not.toHaveBeenCalled();
+  });
+
+  it.each(["api", "unix", "mcp"] as const)("%s: a use whose rollback is proved is offered for a retry, and the retry succeeds", async transport => {
+    const f = await fixture("token"), read = await boundStatus(f, transport), failures = admissionFailures(f);
+    // Refused before it ran: the transaction is still open, so its owner rolls it back and the fence stays usable.
+    const reached = faultCommit(() => { throw Object.assign(new Error("private storage detail"), { code: "SQLITE_FULL" }); });
+    const first = view(await read());
+    expect(reached()).toBe(true);
+    expect(failures).toEqual([expect.objectContaining({ code: "SQLITE_FULL" })]);
+    expect(first).toEqual(dispatched(transport, "retry", "1"));
+    expect(f.placement.statusSummary).not.toHaveBeenCalled();
+    const second = await read();
+    expect(second.status, second.text).toBe(200);
+    expect(JSON.parse(second.text)).not.toHaveProperty("error");
+    expect(f.placement.statusSummary).toHaveBeenCalled();
+  });
+
+  it.each(["api", "unix", "mcp"] as const)("%s: a mutation whose effect began is an unknown outcome to inspect, never a retry", async transport => {
+    const f = await fixture("token"), reached = loseCommitAnswer();
+    const answer = await openSession(f, transport);
+    expect(reached()).toBe(true);
+    const { error } = JSON.parse(answer.text) as { error: { data?: unknown } };
+    expect(error.data ?? error).toMatchObject({ category: "outcome_unknown", status: 409, retry: "inspect_first", effect: "unknown" });
+    expect(answer.headers["retry-after"]).toBeUndefined();
+    expect(answer.headers["mcp-session-id"]).toBeUndefined();
+    expect(answer.text).not.toMatch(/private|commit_unknown|wcs_/);
   });
 });
