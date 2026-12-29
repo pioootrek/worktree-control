@@ -758,12 +758,15 @@ that the provider itself rejects (a failed plugin, an unavailable or disposed
 provider) is retryable `unavailable` / `provider_session_unavailable`, never
 `internal`. Storage faults retain `unavailable` / `database_unavailable`. They are not retryable
 when only a recovery or a repair of the installation ends them, or when the reported fault carries
-evidence that the write committed or that its outcome is uncertain. A coincident cancellation of
-the session resolution does not replace such a fault, and authentication `completion_unconfirmed`
-(503) sends no `Retry-After`. This does not classify every failed write, raw library I/O errors or
-independent transport cancellations and timeouts. A transient fault with a proved rollback, and a
-later request refused by a latched fence before any work, keep their retry; deadline and admission
-refusals before dispatch and stopped body reads stay retryable. Idempotency key checks and replay
+evidence that the write committed or that its outcome is uncertain. The bootstrap mappings for
+account provider calls, session resolution and coordination activity keep such a fault over a
+coincident cancellation. This claim does not cover transport deadlines. Authentication
+`completion_unconfirmed` (503) sends no `Retry-After`. The rule does not classify every failed
+write, raw library I/O errors or independent transport cancellations and timeouts. A transient fault
+with a proved rollback, and a later request refused by a latched fence before any work, keep their
+retry. A deadline refusal before dispatch stays retryable. So do an admission refusal from contention
+or from cancellation before admission, and a stopped body read. A closed or poisoned store offers no
+retry. Idempotency key checks and replay
 are unchanged. The default ten-second deadline
 aborts provider resolution and admission and answers retryable
 `unavailable` / `request_timed_out` when that timer causes a caught refusal.

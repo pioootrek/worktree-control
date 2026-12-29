@@ -4041,7 +4041,7 @@ On the integration branch, a `security_fence_pending` or
 `security_fence_recovery_required` answer of `auth fence establish` or
 `auth fence resume` carries `maintenanceCategory` when the run failed at or
 after its first attempt to write its own pending witness. An earlier failure has
-no category. The field does not prove that a witness was written: the first
+no category. The field does not prove that a witness was written. The first
 attempt can fail without writing a file.
 
 | `maintenanceCategory` | Where or why the run stopped |
@@ -4085,8 +4085,8 @@ and refuses every request until it can:
   `commit` and `causeCode`, and has `outOfSpace: true` when space was the cause.
   A field is `null` when it is not known. `commit` is `committed`,
   `not_committed`, `unknown` or `none` (no transaction was involved).
-  `causeCode` is a system, SQLite or fence code from a fixed list, never error
-  text or a path. If the disk has no room for this line either, only `security_fence.regained` appears, later. Other
+  `causeCode` is a system, SQLite or fence code from a fixed list. It carries no
+  error text or path. If the disk has no room for this line either, only `security_fence.regained` appears, later. Other
   lines that a full disk causes, such as `test_summary.retention_failed`, say that
   the controller continues by itself once there is space.
 - `auth fence inspect` needs a little space itself. On a full disk it answers
@@ -4094,25 +4094,29 @@ and refuses every request until it can:
   of a full disk.
 
 Free some space while the controller is still running, then send any request, for
-example open the dashboard. The running controller knows how its last write
-ended, so it can settle the witness and continue with the same credentials and
-grants. It then writes `security_fence.regained`, with the time since when it was
+example open the dashboard. When only the lack of space stopped the fence, the running
+controller may be able to check the database, settle the witness and continue
+with the same credentials and grants. It then writes `security_fence.regained`, with the time since when it was
 refusing requests. If the answer is still `503`, restart the controller. It opens
 normally, or it refuses with `security_fence_recovery_required`; then follow the
 steps below.
 
-A request with an idempotency key that was refused during the full disk can be
-repeated with the same key. It runs once. If its effect had already begun, the
-answer is `previous_attempt_outcome_unknown`; inspect the result first.
+For a request with an idempotency key that met the full disk, check the outcome
+first and follow an `inspect_first` answer. When it is safe to repeat the same
+operation, send the same input with the same identity and key. An attempt that
+was only reserved normally runs as a new request once the controller can write
+again. An attempt that had started can answer
+`previous_attempt_outcome_unknown`. A retained completion replays its result
+after authorization succeeds again.
 
 #### When an answer offers a retry
 
 When the storage fault that the controller reports carries evidence that the
-write committed, or that its outcome is uncertain, the answer offers no retry:
-no `retry` disposition that invites a repeat and no `Retry-After`. An
+write committed, or that its outcome is uncertain, the answer offers no retry.
+It has no `retry` disposition that invites a repeat and no `Retry-After`. An
 `inspect_first` disposition stays. The account sign-in endpoints send no
 `Retry-After` with `503` `completion_unconfirmed`, with or without
-`committed: true`; status and body are unchanged. Inspect the result before you
+`committed: true`. Status and body are unchanged. Inspect the result before you
 decide to send the change again.
 
 This rule rests on that evidence. It does not classify every failed write, a raw
@@ -4121,11 +4125,16 @@ I/O error from a library, or every cancellation or timeout of a transport.
 A transient storage fault still offers a retry when rollback is proved. So does
 a later request that a stopped fence refuses before doing any work. That hint
 concerns only the later request and says nothing about the earlier write. A
-deadline or admission refusal before the operation is dispatched, and a request
-body read that the stopping controller cuts off, stay retryable. Where an
-account provider call, session resolution or coordination activity meets a
-cancellation together with a lasting fault, or with a fault that carries the
-evidence above, the storage fault is reported instead of `request_cancelled`.
+deadline refusal before the operation is dispatched stays retryable. So does an
+admission refusal caused by contention or by cancellation before admission, and
+a request body read that the stopping controller cuts off. A closed or poisoned
+store offers no retry.
+
+Three bootstrap mappings cover account provider calls, session resolution and
+coordination activity. When one of them meets a cancellation together with a
+lasting fault, or with a fault that carries the evidence above, it reports the
+storage fault instead of `request_cancelled`. Deadlines of a transport are
+outside this rule.
 
 The hint changes no idempotency rule. Key checks, authorization and replay work
 as before.
