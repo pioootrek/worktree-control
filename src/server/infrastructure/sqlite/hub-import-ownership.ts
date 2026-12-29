@@ -70,6 +70,12 @@ const RECORDS: Readonly<Record<string, ReadonlyArray<readonly [table: string, ki
   attachment: [["knowledge_attachments", "attachment"]],
 };
 
+/** A task that an earlier import of the source wrote and a completion of this plan names, with the revision its source row recorded. */
+export interface HubImportEarlierTask {
+  readonly id: string;
+  readonly revision: number | null;
+}
+
 interface ExpectedRelation {
   readonly id: string;
   readonly type: "relates_to" | "derived_from";
@@ -146,30 +152,59 @@ export class HubImportOwnershipQueries {
     }
   }
 
-  /** {@link assertRecords} for all items of a plan, and the same for the relations between tasks that its publication would write. */
-  assertPlan(projectId: string, sourceId: string, items: readonly HubImportItem[]): void {
+  /**
+   * {@link assertRecords} for all items of a plan, and the same for the earlier
+   * tasks its completions name and the relations between tasks that its
+   * publication would write. Returns those earlier tasks by the `item_id` that
+   * names them. Publication must use them as they are: it changes source rows
+   * as it writes, so a second lookup could find another task.
+   */
+  assertPlan(projectId: string, sourceId: string, items: readonly HubImportItem[]): ReadonlyMap<string, HubImportEarlierTask> {
     this.assertRecords(projectId, sourceId, items);
+    const { targets, earlier } = this.taskTargets(projectId, sourceId, items);
     let pending: ExpectedRelation[] = [];
-    for (const relation of this.taskRelations(projectId, sourceId, items)) {
+    for (const relation of this.taskRelations(projectId, sourceId, items, targets)) {
       pending.push(relation);
       if (pending.length === BATCH_ROWS) { this.assertRelations(projectId, pending); pending = []; }
     }
     this.assertRelations(projectId, pending);
+    return earlier;
   }
 
-  /** The relations between tasks, resolved in the order `publishHubImport` resolves them. */
-  private *taskRelations(projectId: string, sourceId: string, items: readonly HubImportItem[]): Generator<ExpectedRelation> {
-    const targets = new Map<string, string>();
+  /** The task each legacy ID names, resolved in the order `publishHubImport` resolves them, and the earlier tasks among them. */
+  private taskTargets(projectId: string, sourceId: string, items: readonly HubImportItem[]) {
+    const targets = new Map<string, string>(), earlier = new Map<string, HubImportEarlierTask>(), sources: HubImportItem[] = [];
     for (const item of items) if (item.targetKind === "task" && item.legacyId) targets.set(item.legacyId, hubImportRecordId(projectId, sourceId, item.sourcePath, "task"));
-    const earlier = this.database.prepare("SELECT target_id FROM knowledge_import_sources WHERE project_id=? AND source_id=? AND legacy_id=? AND target_kind='task'");
+    const stored = this.database.prepare(`SELECT id,source_path path,target_id target,target_revision revision,
+      EXISTS (SELECT 1 FROM knowledge_tasks task WHERE task.id=source.target_id AND task.project_id=source.project_id) present
+      FROM knowledge_import_sources source WHERE project_id=? AND source_id=? AND legacy_id=? AND target_kind='task' LIMIT 2`);
     for (const item of items) {
       if (item.targetKind !== "task_completion") continue;
       let target = item.itemId ? targets.get(item.itemId) : undefined;
-      if (!target && item.itemId) target = (earlier.get(projectId, sourceId, item.itemId) as { target_id: string | null } | undefined)?.target_id ?? undefined;
+      if (!target && item.itemId) {
+        const rows = stored.all(projectId, sourceId, item.itemId) as Array<{ id: string; path: unknown; target: string | null; revision: number | null; present: number }>;
+        if (rows.length) {
+          // A project transfer stores source rows as its bundle gives them, so the row's own word for its task is no proof: both IDs must derive from its path.
+          // U+0000 is in no path of a Git tree, and with it the IDs could be those of another source.
+          const { id, path, target: task, revision, present } = rows[0]!;
+          if (rows.length > 1 || typeof path !== "string" || path.includes("\0") || present !== 1
+            || id !== hubImportRecordId(projectId, sourceId, path, "source") || task !== hubImportRecordId(projectId, sourceId, path, "task")) throw ownershipRefused();
+          target = task;
+          earlier.set(item.itemId, { id: task, revision });
+          sources.push({ sourcePath: path, targetKind: null, legacyId: null, itemId: null, links: [] });
+        }
+      }
       target ||= hubImportRecordId(projectId, sourceId, item.sourcePath, "task");
       if (item.legacyId) targets.set(item.legacyId, target);
       if (item.itemId) targets.set(item.itemId, target);
     }
+    // The bytes of each path, and no second row of it under another ID.
+    this.assertRecords(projectId, sourceId, sources);
+    return { targets, earlier };
+  }
+
+  /** The relations between tasks that the publication of these items would write, with `targets` from {@link taskTargets}. */
+  private *taskRelations(projectId: string, sourceId: string, items: readonly HubImportItem[], targets: ReadonlyMap<string, string>): Generator<ExpectedRelation> {
     for (const item of items) {
       const own = item.legacyId ? targets.get(item.legacyId) : undefined;
       if (!own) continue;
