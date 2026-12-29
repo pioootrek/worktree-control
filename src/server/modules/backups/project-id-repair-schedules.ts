@@ -2,11 +2,12 @@ import { createHash } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { BACKUP_RECORD_LIMIT, parseBackupRecord, readBoundedJson } from "@/server/infrastructure/sqlite";
+import { BACKUP_RECORD_LIMIT, parseBackupRecord, parseBoundedJsonBytes } from "@/server/infrastructure/sqlite";
 import { isKnowledgeProjectId } from "@/server/modules/identity";
 import { readPrivateBoundedFile, validateSensitivePath } from "@/server/private-storage";
 import { ledgerSchema } from "./user-schedule-ledger";
 import { legacyLedgerSchemas } from "./user-schedule-migration";
+import { recoveryJournalSchema } from "./user-export-recovery";
 
 /**
  * What the export schedule files beside a stopped database say about the
@@ -73,7 +74,7 @@ export interface ProjectIdScheduleInventory {
 }
 
 /**
- * - `mapping_invalid`: the mappings are not well-formed, sorted and unique pairs from outside the project ID grammar into it.
+ * - `mapping_invalid`: the mappings are not well-formed, sorted and unique pairs from 1 to 160 UTF-16 units outside the project ID grammar into it.
  * - `schedule_files_unsafe`: a path, link, owner, permission or size is not acceptable, or a read failed.
  * - `schedule_files_changed`: a file changed during this inspection.
  * - `schedule_file_invalid`: not a record of a supported format with its checksum.
@@ -103,19 +104,12 @@ function ledger(value: z.infer<typeof currentSchema>): Contents {
   return { format: value.format, references };
 }
 
-/** The journal of `UserExportRecovery`, whose schema is private to that class; a test keeps both in agreement. */
-const identity = z.strictObject({ dev: z.number(), ino: z.number(), uid: z.number(), mode: z.number(), size: z.number(), mtimeMs: z.number(), birthtimeMs: z.number() });
-const recoverySchema = z.strictObject({ format: z.literal(1), entries: z.array(z.strictObject({
-  executionId: z.uuid(), binding: z.string().length(64), directory: identity.pick({ dev: true, ino: true, uid: true, mode: true }), file: identity,
-  checksum: z.string().length(64), staging: z.boolean(), confirmation: z.string().length(64), phase: z.enum(["publication", "pending", "completed"]),
-})).max(2048) });
-
 const CONTENTS: Readonly<Record<ProjectIdScheduleFile, (record: unknown) => Contents>> = {
   "user-schedules.json": record => ledger(parseBackupRecord(record, currentSchema)),
   "user-schedules.format-1.json": record => ledger(parseBackupRecord(record, format1Schema)),
   "user-schedules.format-2.json": record => ledger(parseBackupRecord(record, format2Schema)),
   "user-export-recovery.json": record => {
-    const { format, entries } = parseBackupRecord(record, recoverySchema);
+    const { format, entries } = parseBackupRecord(record, recoveryJournalSchema);
     if (new Set(entries.map(entry => entry.executionId)).size !== entries.length) throw new Error("Ambiguous recovery journal.");
     return { format, references: [] };
   },
@@ -146,21 +140,21 @@ function read(directory: string, name: ProjectIdScheduleFile): Observed {
     return { seen: present, bytes: present === null ? null : readPrivateBoundedFile(path, BACKUP_RECORD_LIMIT) };
   });
   if (bytes === null) return { name, path, seen, record: null };
-  const contents = guarded("schedule_file_invalid", name, () => CONTENTS[name](readBoundedJson(path, BACKUP_RECORD_LIMIT, true)));
-  // The record was parsed from a second read. The digest speaks for it only if the bytes stayed the same.
-  const again = guarded("schedule_files_changed", name, () => readPrivateBoundedFile(path, BACKUP_RECORD_LIMIT));
-  if (!again.equals(bytes)) throw new ProjectIdScheduleError("schedule_files_changed", name);
+  // Parsed from the bytes the digest is taken of. A later change shows in the entry, checked after all four reads.
+  const contents = guarded("schedule_file_invalid", name, () => CONTENTS[name](parseBoundedJsonBytes(bytes)));
   return { name, path, seen, record: { bytes, contents } };
 }
 
 const conforms: (id: string) => boolean = isKnowledgeProjectId;
+/** Released versions stored any 1 to 160 UTF-16 units as a project ID. */
+const PRIOR_ID_UNITS = 160;
 /** The positions of the old and of the new IDs. */
 function positions(mappings: readonly ProjectIdMapping[]): { from: Map<string, number>; to: Map<string, number> } {
   const from = new Map<string, number>(), to = new Map<string, number>();
   let previous: Buffer | null = null;
   for (const [index, mapping] of mappings.entries()) {
     const bytes = Buffer.from(mapping.from, "utf8");
-    const valid = mapping.from !== "" && !conforms(mapping.from) && conforms(mapping.to) && !to.has(mapping.to)
+    const valid = mapping.from !== "" && mapping.from.length <= PRIOR_ID_UNITS && !conforms(mapping.from) && conforms(mapping.to) && !to.has(mapping.to)
       // A lone surrogate has no UTF-8 form: encoded, it would pass for another ID.
       && bytes.toString("utf8") === mapping.from && (previous === null || Buffer.compare(previous, bytes) < 0);
     if (!valid) throw new ProjectIdScheduleError("mapping_invalid", null, index);

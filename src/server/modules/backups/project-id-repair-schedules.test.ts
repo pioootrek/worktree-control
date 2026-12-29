@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -204,10 +204,16 @@ describe("files that cannot be verified", () => {
       return original(path, flags, mode);
     });
   }
-  it("refuses a file whose bytes change between the read that is parsed and the last one", () => {
-    const f = installation({ [CURRENT]: ledger([schedule("_x")]) }), other = Buffer.from(readFileSync(f.path(CURRENT)));
+  it("reads each file once, and parses and hashes those bytes", () => {
+    const f = installation({ [CURRENT]: ledger([schedule("_x")]), [FORMAT_2]: oldLedger(2, []), [RECOVERY]: journal() }), open = vi.spyOn(fs, "openSync");
+    f.inspect();
+    expect(open.mock.calls.map(([path]) => basename(String(path)))).toEqual([CURRENT, FORMAT_2, RECOVERY]);
+  });
+  it("refuses a file that changes after its only read", () => {
+    const f = installation({ [CURRENT]: ledger([schedule("_x")]), [RECOVERY]: journal() }), other = Buffer.from(readFileSync(f.path(CURRENT)));
     other[other.length - 1] = 0x20;
-    interfere(CURRENT, 3, () => writeFileSync(f.path(CURRENT), other));
+    // In place: the inode stays, so only the times of the entry tell the change.
+    interfere(RECOVERY, 1, () => { writeFileSync(f.path(CURRENT), other); utimesSync(f.path(CURRENT), new Date(0), new Date(0)); });
     expect(refusal(() => f.inspect())).toEqual({ code: "schedule_files_changed", file: CURRENT, mapping: null });
   });
   it("refuses a ledger that is replaced after it was read", () => {
@@ -245,6 +251,8 @@ describe("the mappings", () => {
   it.each<[string, ProjectIdMapping[], number]>([
     ["an empty old ID", [pair("")], 0],
     ["an old ID inside the grammar", [pair("a")], 0],
+    ["an old ID of 161 UTF-16 units", [pair(`_${"x".repeat(160)}`)], 0],
+    ["an old ID of 162 UTF-16 units in 81 code points", [pair("😀".repeat(81))], 0],
     ["an old ID with a lone surrogate", [pair("\ud800")], 0],
     ["a new ID outside the grammar", [pair("_x", "_y")], 0],
     ["a new ID with a space at its end", [pair("_x", "y ")], 0],
@@ -256,7 +264,7 @@ describe("the mappings", () => {
   });
 
   it("accepts old IDs of the released archive import: white space, U+FEFF and U+0000", () => {
-    const from = [" ", "a\0", "\ufeffa", "\uff5e", "😀"], f = installation({ [CURRENT]: ledger(from.map(id => schedule(id))) });
+    const from = [" ", `_${"x".repeat(159)}`, "a\0", "\ufeffa", "\uff5e", "😀".repeat(80)], f = installation({ [CURRENT]: ledger(from.map(id => schedule(id))) });
     expect(f.inspect(from.map((id, index) => pair(id, `new-${index}`))).projects.map(project => [project.mapping, project.current.schedules])).toEqual(from.map((_, index) => [index, 1]));
   });
 });

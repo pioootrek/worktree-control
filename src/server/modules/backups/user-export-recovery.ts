@@ -12,7 +12,8 @@ const identitySchema = z.object({ dev: z.number(), ino: z.number(), uid: z.numbe
 const directorySchema = identitySchema.pick({ dev: true, ino: true, uid: true, mode: true });
 const snapshotSchema = z.object({ executionId: z.uuid(), binding: z.string().length(64), directory: directorySchema, file: identitySchema, checksum: z.string().length(64), staging: z.boolean() }).strict();
 const recoverySchema = snapshotSchema.extend({ confirmation: z.string().length(64), phase: z.enum(["publication", "pending", "completed"]) }).strict();
-const ledgerSchema = z.object({ format: z.literal(1), entries: z.array(recoverySchema).max(2048) }).strict();
+/** Shared with the read-only inventory before a project ID repair. */
+export const recoveryJournalSchema = z.object({ format: z.literal(1), entries: z.array(recoverySchema).max(2048) }).strict();
 type Snapshot = z.infer<typeof snapshotSchema>;
 type Entry = z.infer<typeof recoverySchema>;
 const fileIdentity = (stat: Stats) => ({ dev: stat.dev, ino: stat.ino, uid: stat.uid, mode: stat.mode, size: stat.size, mtimeMs: stat.mtimeMs, birthtimeMs: stat.birthtimeMs });
@@ -26,11 +27,11 @@ function privateOwned(stat: Stats): boolean { return (!process.getuid || stat.ui
 /** Operator recovery journal, outside mutation receipts and SQLite restore. No independent locks. */
 export class UserExportRecovery {
   private readonly path: string;
-  private ledger: z.infer<typeof ledgerSchema>;
+  private ledger: z.infer<typeof recoveryJournalSchema>;
   unavailable = false;
   constructor(recordDirectory: string, private readonly policy: UserBackupPolicy, private readonly executions: () => readonly Execution[]) {
     this.path = join(recordDirectory, "user-export-recovery.json");
-    this.ledger = readRecord(this.path, ledgerSchema) ?? { format: 1, entries: [] };
+    this.ledger = readRecord(this.path, recoveryJournalSchema) ?? { format: 1, entries: [] };
     if (new Set(this.ledger.entries.map(value => value.executionId)).size !== this.ledger.entries.length) refuse();
   }
   private stagingPath(execution: Execution): string | null {
