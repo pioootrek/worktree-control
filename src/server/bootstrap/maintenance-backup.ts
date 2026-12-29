@@ -7,13 +7,14 @@ import type { MaintenanceBackup } from "../infrastructure/sqlite";
 /** Where the operator wants the maintenance backup and the version recorded in its manifest. */
 export interface MaintenanceBackupOptions { directory: string; applicationVersion: string }
 /** The name prefix of each maintenance backup, beside the historical `pre-migration-` (see `src/shared/contracts/backups.ts`). */
-export type MaintenanceBackupKind = "pre-upgrade" | "pre-establishment";
+export type MaintenanceBackupKind = "pre-upgrade" | "pre-establishment" | "pre-project-id-repair";
 
 /**
  * The one composition of the bound maintenance backup: the explicit
- * upgrade's pre-upgrade backup and fence establishment's pre-establishment
- * backup. The tree is written by the real
- * `createControllerBackup` into `<directory>/<kind>-v<source schema>-<UUID>`,
+ * upgrade's pre-upgrade backup, fence establishment's pre-establishment backup
+ * and the project ID repair's pre-project-id-repair backup. The tree is
+ * written by the real `createControllerBackup` into
+ * `<directory>/<kind>-v<source schema>-<UUID>`,
  * with the installation's Knowledge attachments, and accepted by the SQLite
  * layer only as this run's bound copy (`takeBoundBackup`).
  *

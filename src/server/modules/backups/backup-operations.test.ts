@@ -127,12 +127,14 @@ describe("service backup operations", () => {
     expect(f.operations.monitorMetadata().local).toMatchObject({ dataAt: null, error: "metadata_unavailable" });
     expect(scan).not.toHaveBeenCalled(); expect(hydrate).not.toHaveBeenCalled();
   });
-  it("distinguishes an unrecorded valid migration copy from a failed verification", async () => {
+  it.each(["pre-migration-v1", "pre-project-id-repair-v49"])("distinguishes an unrecorded valid %s copy from a failed verification", async kind => {
     const f = fixture(); const created = f.operations.create(INSTALLATION, "migration-fixture"); await f.operations.drain();
-    const id = `pre-migration-v1-${crypto.randomUUID()}`;
+    const id = `${kind}-${crypto.randomUUID()}`;
     renameSync(join(f.policy.directory!, created.backupId), join(f.policy.directory!, id));
     expect(f.operations.overview().copies).toEqual([expect.objectContaining({ id, compatibility: "supported", verification: "unverified", protected: true })]);
     await expect(f.operations.catalog.verifyAsync(id)).resolves.toMatchObject({ formatVersion: 1 });
+    // What the preview and the acceptance of a restore resolve and check.
+    await expect(f.operations.verifyCopy(id)).resolves.toMatchObject({ formatVersion: 1 });
     writeFileSync(join(f.policy.directory!, id, "manifest.json"), "corrupt", { mode: 0o600 });
     expect(f.operations.overview().copies[0]).toMatchObject({ verification: "failed", protected: true });
   });
@@ -215,32 +217,36 @@ describe("service backup operations", () => {
   });
   it("accepts, lists, protects and counts every maintenance prefix, and never offers one to retention, even through a scheduled ledger record", async () => {
     const f = fixture({ intervalSeconds: 60, retainCount: 1 });
-    const ids = [`pre-migration-v28-${crypto.randomUUID()}`, `pre-establishment-v28-${crypto.randomUUID()}`, `pre-upgrade-v52-${crypto.randomUUID()}`];
+    const ids = [`pre-migration-v28-${crypto.randomUUID()}`, `pre-establishment-v28-${crypto.randomUUID()}`, `pre-upgrade-v52-${crypto.randomUUID()}`, `pre-project-id-repair-v49-${crypto.randomUUID()}`];
     for (const [index, id] of ids.entries()) {
       const created = f.operations.create(INSTALLATION, `maintenance-${index}`); await f.operations.drain();
       renameSync(join(f.policy.directory!, created.backupId), join(f.policy.directory!, id));
     }
-    // A scheduled copy whose ledger record names a maintenance ID: the overlay must not lift the protection.
-    f.advance(60_000); f.operations.tick(); await f.operations.drain();
-    const scheduled = f.operations.overview().schedule.lastOperation!, overlaid = `pre-upgrade-v52-${crypto.randomUUID()}`;
-    await f.operations.close();
-    renameSync(join(f.policy.directory!, scheduled.backupId), join(f.policy.directory!, overlaid));
-    const path = join(f.operations.recordDirectory, "ledger.json"), envelope = JSON.parse(readFileSync(path, "utf8"));
-    const record = envelope.payload.operations.find((operation: { backupId: string }) => operation.backupId === scheduled.backupId);
-    Object.assign(record, { backupId: overlaid, destination: join(f.policy.directory!, overlaid) });
-    envelope.sha256 = recordHash(envelope.payload); writeFileSync(path, JSON.stringify(envelope), { mode: 0o600 });
-    const restarted = new BackupOperations(f.policy, f.deps);
+    // Scheduled copies whose ledger records name a maintenance ID: the overlay must not lift the protection.
+    const overlays = [`pre-upgrade-v52-${crypto.randomUUID()}`, `pre-project-id-repair-v64-${crypto.randomUUID()}`], path = join(f.operations.recordDirectory, "ledger.json");
+    let restarted = f.operations;
     try {
+      for (const overlaid of overlays) {
+        f.advance(60_000); restarted.tick(); await restarted.drain();
+        const scheduled = restarted.overview().schedule.lastOperation!;
+        await restarted.close();
+        renameSync(join(f.policy.directory!, scheduled.backupId), join(f.policy.directory!, overlaid));
+        const envelope = JSON.parse(readFileSync(path, "utf8"));
+        const record = envelope.payload.operations.find((operation: { backupId: string }) => operation.backupId === scheduled.backupId);
+        Object.assign(record, { backupId: overlaid, destination: join(f.policy.directory!, overlaid) });
+        envelope.sha256 = recordHash(envelope.payload); writeFileSync(path, JSON.stringify(envelope), { mode: 0o600 });
+        restarted = new BackupOperations(f.policy, f.deps);
+      }
       for (let round = 0; round < 3; round++) { f.advance(60_000); restarted.tick(); await restarted.drain(); }
       expect(restarted.overview().schedule.retention).toBe("succeeded");
       const copies = restarted.overview().copies;
-      for (const id of [...ids, overlaid]) {
+      for (const id of [...ids, ...overlays]) {
         expect(existsSync(join(f.policy.directory!, id)), id).toBe(true);
         expect(copies.find(copy => copy.id === id), id).toMatchObject({ compatibility: "supported", protected: true });
       }
       // Each one counts toward the catalogue's bytes, as every listed copy in the configured directory does.
       const listed = restarted.catalog.list();
-      for (const id of [...ids, overlaid]) expect(listed.find(copy => copy.id === id)?.sizeBytes, id).toBeGreaterThan(0);
+      for (const id of [...ids, ...overlays]) expect(listed.find(copy => copy.id === id)?.sizeBytes, id).toBeGreaterThan(0);
       // Only the scheduled copies beyond the retained count were removed.
       expect(copies.filter(copy => copy.id.startsWith("backup-"))).toHaveLength(1);
     } finally { await restarted.close(); }
