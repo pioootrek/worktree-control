@@ -176,6 +176,33 @@ test.describe("the first look", () => {
     await expect(page.getByText(en("backups.verdict.local", { age: "5 hours ago" }))).toBeVisible();
   });
 
+  // Both dashboards show the one view; an account reaches it through its own session.
+  for (const dashboard of ["installation", "account"] as const) for (const locale of ["en", "pl"] as const) {
+    test(`the copy from before a project ID repair is told apart from the others on the ${dashboard} dashboard, in ${locale}`, async ({ page }) => {
+      const repair = backupCopy(5, { id: "pre-project-id-repair-v49-00000000-0000-4000-8000-000000000005", createdAt: ago(1), verification: "unverified" });
+      const upgrade = backupCopy(6, { id: "pre-upgrade-v49-00000000-0000-4000-8000-000000000006", createdAt: ago(2), verification: "unverified" });
+      const copies = [repair, upgrade, backupCopy(2, { createdAt: ago(5) })];
+      const { backups, errors } = dashboard === "installation" ? await mount(page) : await mountAccount(page, { preAuthenticated: true, installationPermissions: ["backups:manage"] });
+      backups.copies = copies;
+      if (locale === "pl") await selectLanguage(page);
+      await openBackups(page, locale);
+      const label = (copyId: string, kind: "projectIdRepair" | "upgrade") => row(page, copyId).getByText(translate(locale, `backups.before.${kind}`), { exact: true });
+      await expect(label(repair.id, "projectIdRepair")).toBeVisible();
+      await expect(label(repair.id, "upgrade")).toHaveCount(0);
+      await expect(label(upgrade.id, "upgrade")).toBeVisible();
+      await expect(label(upgrade.id, "projectIdRepair")).toHaveCount(0);
+      await expect(label(id, "projectIdRepair")).toHaveCount(0);
+      // It is restored as any other copy, and without a verification it is not the newest good one.
+      await expect(row(page, repair.id).getByRole("button", { name: translate(locale, "backups.restore.of", { date: day(repair.createdAt!, locale) }), exact: true })).toBeVisible();
+      await expect(row(page, repair.id)).not.toContainText(translate(locale, "backups.newest"));
+      await expect(row(page, id)).toContainText(translate(locale, "backups.newest"));
+      expect(await accessibilityFaults(view(page))).toEqual([]);
+      await tab(page, "rules").click();
+      await expect(page.getByText(translate(locale, "backups.rules.manual"), { exact: true })).toBeVisible();
+      expect(errors).toEqual([]);
+    });
+  }
+
   test("a need that stands alone is named by the first sentence", async ({ page }) => {
     await mount(page, backups => { backups.remote = remoteOf([remoteTransfer(2, { state: "failed", error: "remote_failed", attempts: 3 })]); });
     await openBackups(page);

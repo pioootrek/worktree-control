@@ -40,8 +40,9 @@ export function filterCopies(copies: readonly BackupEntry[], filter: CopyFilter,
 }
 
 /** What a maintenance backup was taken before; null for an ordinary copy. */
-export function takenBefore(id: string): "migration" | "establishment" | "upgrade" | null {
+export function takenBefore(id: string): "migration" | "establishment" | "upgrade" | "projectIdRepair" | null {
   if (!isMaintenanceBackupId(id)) return null;
+  if (id.startsWith("pre-project-id-repair")) return "projectIdRepair";
   return id.startsWith("pre-migration") ? "migration" : id.startsWith("pre-establishment") ? "establishment" : "upgrade";
 }
 
