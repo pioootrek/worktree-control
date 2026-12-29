@@ -17,6 +17,7 @@ import { acquireControllerLock, type ControllerLock } from "../../controller-loc
 import { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } from "../../modules/backups";
 import { resolveAppPaths, type AppPaths } from "../../paths";
 import { ownedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { legacyOwnerActor, seedLegacyOwner } from "./fixtures/legacy-identity";
 import { openStoreAt49 } from "./fixtures/released-schema";
 import { tokenModeIdentity } from "./fixtures/token-mode-identity";
 import { hubImportRecordId } from "./hub-import-ownership";
@@ -110,6 +111,19 @@ const origins = (database: Database.Database) => database.prepare("SELECT projec
 /** One origin for each source the project had, none for one imported later. */
 const ORIGINS = [[NEW, HUB, OLD], [NEW, NOTES, OLD]];
 
+/** Who made an installation's imports: the author and method its batches record, and the writer of that author's rows. */
+interface Author { readonly recorded: Pick<HubImportBatch, "actorPrincipalId" | "authenticationMethod">; readonly seed: (store: SqliteStateStore) => CredentialAuthenticatedPrincipal }
+const INSTALLATION: Author = { recorded: { actorPrincipalId: "installation", authenticationMethod: "installation_token" }, seed: store => tokenModeIdentity(store, () => FIRST).installation };
+/** The owner of a released installation. Its offline import took the principal and the method from the owner's session. */
+const OWNER_ID = "3d1f6a52-8c0b-4e77-9a4d-5b2e90c7f118";
+const OWNER: Author = {
+  recorded: { actorPrincipalId: OWNER_ID, authenticationMethod: "owner_session" },
+  seed: store => {
+    tokenModeIdentity(store, () => FIRST);
+    return legacyOwnerActor(seedLegacyOwner(ownedFixtureDatabase(store), { principalId: OWNER_ID, at: FIRST }));
+  },
+};
+
 interface Original { readonly plan: HubImportPlan; readonly batch: HubImportBatch }
 interface History { readonly paths: AppPaths; readonly root: string; readonly author: CredentialAuthenticatedPrincipal; readonly originals: readonly [Original, Original] }
 
@@ -137,15 +151,16 @@ function resume(paths: AppPaths): void {
 /**
  * An installation of the shape whose project has an old ID and, of one source,
  * a published, a failed and a waiting import, and of another a published one
- * with a batch ID its author chose. All are the installation's.
+ * with a batch ID its author chose. All have one author, by default the
+ * installation.
  */
-function installation(shape: number): History {
+function installation(shape: number, { recorded, seed }: Author = INSTALLATION): History {
   // The canonical path, as the owner and the fence use it.
   const root = realpathSync(mkdtempSync(join(tmpdir(), "project-id-repair-hub-"))); roots.push(root);
   const paths = resolveAppPaths(join(root, "data"), join(root, "state")), store = openStoreAt49(paths.databasePath);
   let history: History;
   try {
-    const { installation: author } = tokenModeIdentity(store, () => FIRST);
+    const author = seed(store);
     store.saveKnowledgeProject({ id: OLD, name: NAME, status: "active", revision: 1, createdAt: FIRST, updatedAt: FIRST }, "fixture");
     knowledgeAuthority(store).saveKnowledgeProjectGrant({ principalId: author.principalId, projectId: OLD, permissions: ["knowledge:read", "knowledge:write"], revokedAt: null }, author.principalId);
     const hub = version(HUB, V1), notes = version(NOTES, V1);
@@ -153,7 +168,7 @@ function installation(shape: number): History {
       { plan: hub, batch: releasedImport(store, paths, author, hub, FIRST) },
       { plan: notes, batch: releasedImport(store, paths, author, notes, SECOND, { id: EXPLICIT }) },
     ] as const;
-    expect(originals.map(({ batch }) => batch)).toMatchObject([1, 2].map(expectedTargetRevision => ({ status: "published", expectedTargetRevision, actorPrincipalId: "installation", authenticationMethod: "installation_token" })));
+    expect(originals.map(({ batch }) => batch)).toMatchObject([1, 2].map(expectedTargetRevision => ({ status: "published", expectedTargetRevision, ...recorded })));
     expect(() => releasedImport(store, paths, author, failing(), LATER)).toThrowError(/no imported task/);
     expect(releasedImport(store, paths, author, waiting(), LATER, { items: 1 })).toMatchObject({ status: "staging", cursor: 1, totalItems: 2 });
     expect(store.getHubImport(derivedBatch(failing(), OLD))).toMatchObject({ status: "failed" });
@@ -264,11 +279,15 @@ function authority(database: Database.Database): Record<string, unknown[]> {
   expect(tables).toEqual(expect.arrayContaining(["account_grants", "knowledge_project_grants", "knowledge_role_bindings", "principal_credentials", "role_revisions"]));
   return Object.fromEntries(tables.map(table => [table, database.prepare(`SELECT * FROM ${table}`).all()]));
 }
-function expectNoNewAuthority(database: Database.Database): void {
+function expectOperatorHoldsNothing(database: Database.Database): Record<string, unknown[]> {
   const stored = authority(database);
   for (const [table, columns] of OPERATOR_AUTHORITY_COLUMNS) {
     for (const row of stored[table] ?? []) for (const column of columns) expect((row as Record<string, unknown>)[column], `${table}.${column}`).not.toBe(OPERATOR_PRINCIPAL_ID);
   }
+  return stored;
+}
+function expectNoNewAuthority(database: Database.Database): void {
+  const stored = expectOperatorHoldsNothing(database);
   expect(stored.account_grants).toEqual([]);
   // The one grant of the author moved with the project and was revoked by the upgrade.
   expect(stored.knowledge_project_grants).toEqual([expect.objectContaining({ principal_id: "installation", project_id: NEW, revoked_at: expect.any(String) })]);
@@ -378,5 +397,50 @@ describe.each(SHAPES)("the Hub imports of a project repaired at schema %i", shap
     read(paths, expectNoNewAuthority);
     expect(read(paths, origins)).toEqual(ORIGINS);
     expectListed(history, NEW, { state: "current", repair: "applied" });
+  }, CYCLE);
+});
+
+describe("the Hub imports of an owner whom the upgrade converts to a human account", () => {
+  const owner = (database: Database.Database) => ({
+    account: database.prepare("SELECT kind,status FROM remote_principals WHERE id=?").get(OWNER_ID),
+    sessions: database.prepare("SELECT kind,status FROM principal_credentials WHERE principal_id=?").all(OWNER_ID),
+  });
+  /** Only the recorded author gets a stored result back; the operator is refused it under the new project ID and the old one. Neither runs an import. */
+  function expectAuthorOnly(session: Session): void {
+    expectReplays(session);
+    for (const { plan: value, batch } of session.history.originals) {
+      const { expectedTargetRevision } = batch;
+      for (const batchId of [undefined, batch.id]) refused(session, byOperator, into(session, value, { expectedTargetRevision, batchId }), OTHER_AUTHOR);
+      refused(session, byOperator, into(session, value, { targetProjectId: OLD, expectedTargetRevision }), /^Target project ID must be/, "invalid_request");
+    }
+    expectResultsKept(session);
+  }
+
+  it("keeps the owner, the owner_session method and the results from schema 49 through the repair and the conversion, for the operator to read only", async () => {
+    const history = installation(49, OWNER), { paths } = history;
+    const before = read(paths, database => projectRows(database, OLD)), files = attachments(paths);
+    const unconverted = { account: { kind: "owner", status: "active" }, sessions: [{ kind: "owner_session", status: "active" }] };
+    expect(read(paths, owner)).toEqual(unconverted);
+    expectListed(history, OLD, { state: "upgrade_needed", schemaVersion: 49, repair: "none" });
+
+    await repair(history, 49);
+    expect(read(paths, owner)).toEqual(unconverted);
+    expect(read(paths, database => projectRows(database, NEW))).toEqual(renamed(before));
+    expectListed(history, NEW, { state: "upgrade_needed", schemaVersion: 49, repair: "applied" });
+    controller(history, expectAuthorOnly, () => openStoreAt49(paths.databasePath));
+
+    await upgrade(history);
+    // The same principal is a human account now, and its session is history. The batches still name the owner's method.
+    expect(read(paths, owner)).toEqual({ account: { kind: "human", status: "active" }, sessions: [{ kind: "owner_session", status: "revoked" }] });
+    expect(read(paths, database => database.prepare("SELECT principal_id,source_status FROM owner_continuity_members").all())).toEqual([{ principal_id: OWNER_ID, source_status: "active" }]);
+    controller(history, expectAuthorOnly);
+    const after = read(paths, database => projectRows(database, NEW)), expected = renamed(before);
+    for (const table of ["knowledge_import_batches", "knowledge_import_sources", ...RECORD_TABLES] as const) expect(after[table], table).toMatchObject(expected[table]);
+    expect(attachments(paths)).toEqual(files);
+    // The upgrade's one grant is the former owner's; the operator gets no right from the imports.
+    const stored = read(paths, expectOperatorHoldsNothing);
+    expect(stored.account_grants).toEqual([expect.objectContaining({ account_id: OWNER_ID, role: "admin", scope_kind: "installation", project_id: null })]);
+    expect(stored.knowledge_project_grants).toEqual([expect.objectContaining({ principal_id: OWNER_ID, project_id: NEW, revoked_at: expect.any(String) })]);
+    expectListed(history, NEW, { state: "current", schemaVersion: SUPPORTED_SCHEMA_VERSION, repair: "applied" });
   }, CYCLE);
 });
