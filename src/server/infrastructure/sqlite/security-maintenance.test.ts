@@ -201,14 +201,17 @@ describe("a failed resume or establishment", () => {
 
   it("reports the run's own failure when the database cannot be closed after it, and keeps the controller lock", () => {
     const paths = lostWitness(), expected = preflight(paths);
-    let owner: OwnedSqliteDatabase | undefined;
-    vi.spyOn(OwnedSqliteDatabase.prototype, "close").mockImplementation(function (this: OwnedSqliteDatabase) { owner = this; throw new Error("fixture close fault"); });
-    const error = failed(() => maintainSqliteSecurityFence(paths, { action: "resume", expect: expected, mode: "token" }, { ...HANDOFF, acknowledge: () => { throw new Error("fixture fault"); } }));
-    vi.restoreAllMocks();
+    const owners: OwnedSqliteDatabase[] = [];
+    vi.spyOn(OwnedSqliteDatabase.prototype, "close").mockImplementation(function (this: OwnedSqliteDatabase) { owners.push(this); throw new Error("fixture close fault"); });
     try {
+      const error = failed(() => maintainSqliteSecurityFence(paths, { action: "resume", expect: expected, mode: "token" }, { ...HANDOFF, acknowledge: () => { throw new Error("fixture fault"); } }));
+      vi.restoreAllMocks();
       expect(error).toMatchObject({ code: "security_fence_pending", committed: true, maintenanceCategory: "handoff", maintenanceCommit: "committed", cause: { message: "fixture fault" } });
-      expect(owner?.database.open).toBe(true);
+      expect(owners.at(-1)?.database.open).toBe(true);
       expect(failed(() => maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF)).code).toBe("security_fence_owner_running");
-    } finally { owner?.close(); }
+    } finally {
+      vi.restoreAllMocks();
+      for (const owner of owners) owner.close();
+    }
   }, CYCLE);
 });
