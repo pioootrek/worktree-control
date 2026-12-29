@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { AuthenticationProviderError, ProviderAdminError, providerAdminErrorBody } from "../server/modules/authentication";
 import type { AppPaths } from "../server/paths";
+import { isMaintenanceBackupCategory } from "../server/maintenance-backup-failure";
 import { OWNER_CONTINUITY_NEXT_STEP, OWNER_CONTINUITY_OPENING_GUIDANCE, readBoundedJson, UPGRADE_PLAN_LIMITS, UpgradeError, UpgradeOwnerContinuityOpeningError } from "../server/infrastructure/sqlite";
 import { applyUpgrade, inspectUpgrade, inspectUpgradeProjectIds, type ProjectIdInspection, type UpgradeInspection } from "../server/bootstrap/upgrade-maintenance";
 
@@ -172,7 +173,9 @@ export const UPGRADE_OWNER_CONTINUITY_OPENING_FAILED = Object.freeze({
 /**
  * The JSON error body of a thrown error. An `UpgradeError` gives its code,
  * message and next step, with its state, `committed: true` and bounded row
- * details when it has them; the owner continuity refusal of the opening gives
+ * details when it has them; a failed pre-upgrade backup adds
+ * `backupCategory`, one of a closed list, and never its cause. The owner
+ * continuity refusal of the opening gives
  * {@link UPGRADE_OWNER_CONTINUITY_OPENING_FAILED}; fence and provider errors
  * give the fixed body of `providerAdminErrorBody`; anything else is
  * {@link UPGRADE_FAILED}. No body carries a library message, path, secret or
@@ -181,7 +184,8 @@ export const UPGRADE_OWNER_CONTINUITY_OPENING_FAILED = Object.freeze({
 export function upgradeErrorBody(error: unknown): Record<string, unknown> {
   if (error instanceof UpgradeError) {
     return { code: error.code, error: error.message, nextStep: error.nextStep, ...(error.state ? { state: error.state } : {}),
-      ...(error.committed ? { committed: true as const } : {}), ...(error.details ? { details: error.details } : {}) };
+      ...(error.committed ? { committed: true as const } : {}), ...(error.details ? { details: error.details } : {}),
+      ...(error.code === "upgrade_backup_failed" && isMaintenanceBackupCategory(error.backupCategory) ? { backupCategory: error.backupCategory } : {}) };
   }
   if (error instanceof UpgradeOwnerContinuityOpeningError) return { ...UPGRADE_OWNER_CONTINUITY_OPENING_FAILED };
   if (error instanceof AuthenticationProviderError || error instanceof ProviderAdminError) return providerAdminErrorBody(error);

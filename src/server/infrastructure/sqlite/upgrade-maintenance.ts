@@ -4,6 +4,7 @@ import Database from "better-sqlite3";
 import { z } from "zod";
 import type { AppPaths } from "../../paths";
 import { acquireControllerLock, ControllerAlreadyRunningError, type ControllerLock } from "../../controller-lock";
+import { maintenanceBackupCategory } from "../../maintenance-backup-failure";
 import { ownerContinuityRefusal, SecurityFence, securityFenceBinding } from "./security-fence";
 import { OwnedSqliteDatabase, ReopenedDatabaseChangedError, UnfinishedRestoreError } from "./owned-database";
 import { assertDurability, configureDurability, OwnerContinuityInvariantError, validateDatabase } from "./database-validation";
@@ -462,7 +463,9 @@ async function applyUpgrade(paths: AppPaths, expect: string, backup: UpgradeBack
     // exactly the proposal for this database and the plan's decisions.
     validateUpgradeProposal(owner.database, plan, source);
     let bound: BoundBackup;
-    try { bound = await bindMaintenanceBackup(owner, path, source, version, backup); } catch { throw new UpgradeError("upgrade_backup_failed", "upgrade apply"); }
+    try { bound = await bindMaintenanceBackup(owner, path, source, version, backup); } catch (error) {
+      throw new UpgradeError("upgrade_backup_failed", "upgrade apply", false, undefined, undefined, { category: maintenanceBackupCategory(error), cause: error });
+    }
     // The same transaction on a disposable copy of that backup, with a receipt of its own:
     // a failure the database itself causes stops here, before the witness is pending.
     try { rehearseMaintenance(path, bound, version, copy => upgradeTransaction(copy, owner.inspection.fresh, plan, randomUUID(), hash)); }

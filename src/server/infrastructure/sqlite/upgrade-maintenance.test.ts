@@ -157,8 +157,8 @@ const apply = (paths: AppPaths, expect: string, backup: UpgradeBackup = backups(
 const ordinary = (paths: AppPaths) => { try { new SqliteStateStore(paths.databasePath).close(); return "opened"; } catch (error) { return (error as { code?: string }).code ?? (error as Error).message; } };
 async function failure(operation: () => Promise<unknown> | unknown) {
   try { await operation(); } catch (error) {
-    const { name, code, nextStep, committed, state } = error as { name: string; code: string; nextStep: string; committed: boolean; state?: string };
-    return { name, code, nextStep, committed, state };
+    const { name, code, nextStep, committed, state, backupCategory } = error as { name: string; code: string; nextStep: string; committed: boolean; state?: string; backupCategory?: string };
+    return { name, code, nextStep, committed, state, backupCategory };
   }
   throw new Error("expected a refusal");
 }
@@ -529,18 +529,26 @@ describe("explicit offline upgrade: apply refusals change nothing", () => {
   it("aborts with nothing changed when the backup fails or does not validate", async () => {
     const paths = installation(), noted = inspect(paths).planHash!;
     const throwing: UpgradeBackup = async () => { throw new Error("fixture backup fault"); };
-    expect((await refused(paths, () => apply(paths, noted, throwing))).result).toMatchObject({ code: "upgrade_backup_failed", nextStep: "upgrade apply", committed: false });
+    expect((await refused(paths, () => apply(paths, noted, throwing))).result).toMatchObject({ code: "upgrade_backup_failed", nextStep: "upgrade apply", committed: false, backupCategory: "unknown" });
     const corrupt: UpgradeBackup = async (source, context) => {
       const created = await backups(paths)(source, context);
       writeFileSync(join(created.root, "state.sqlite3"), Buffer.concat([readFileSync(join(created.root, "state.sqlite3")), Buffer.alloc(1)]));
       return created;
     };
-    expect((await refused(paths, () => apply(paths, noted, corrupt))).result).toMatchObject({ code: "upgrade_backup_failed" });
+    expect((await refused(paths, () => apply(paths, noted, corrupt))).result).toMatchObject({ code: "upgrade_backup_failed", backupCategory: "validation" });
     const other: UpgradeBackup = async (source, context) => {
       const created = await backups(paths)(source, context);
       return { ...created, manifest: { ...(created.manifest as Record<string, unknown>), applicationVersion: "other" } };
     };
-    expect((await refused(paths, () => apply(paths, noted, other))).result).toMatchObject({ code: "upgrade_backup_failed" });
+    expect((await refused(paths, () => apply(paths, noted, other))).result).toMatchObject({ code: "upgrade_backup_failed", backupCategory: "validation" });
+    // The first failure is the internal cause, as it was thrown; neither it nor its text is enumerable or in the message.
+    const fault = Object.assign(new Error("fixture-path /home/operator"), { code: "SQLITE_FULL" });
+    const refusal = await apply(paths, noted, async () => { throw fault; }).then(() => undefined, (error: unknown) => error as UpgradeError);
+    expect(refusal).toBeInstanceOf(UpgradeError);
+    expect(refusal).toMatchObject({ code: "upgrade_backup_failed", backupCategory: "capacity" });
+    expect(refusal!.cause).toBe(fault);
+    expect(Object.keys(refusal!)).not.toContain("cause");
+    expect(`${refusal!.message} ${JSON.stringify(refusal)}`).not.toContain("fixture-path");
     // The same plan still applies afterwards.
     expect(await apply(paths, noted)).toMatchObject({ alreadyApplied: false, planHash: noted });
   });
@@ -595,7 +603,7 @@ describe("explicit offline upgrade: apply refusals change nothing", () => {
     ];
     for (const [name, backup] of variants) {
       const { result } = await refused(paths, () => apply(paths, noted, backup));
-      expect(result, name).toMatchObject({ code: "upgrade_backup_failed", nextStep: "upgrade apply", committed: false });
+      expect(result, name).toMatchObject({ code: "upgrade_backup_failed", nextStep: "upgrade apply", committed: false, backupCategory: "validation" });
     }
     // The run's own backup, through createControllerBackup, is accepted.
     const result = await apply(paths, noted);
@@ -636,7 +644,7 @@ describe("explicit offline upgrade: apply refusals change nothing", () => {
     const paths = installation(true), noted = inspect(paths).planHash!, content = read(paths, all);
     const unfinished: { root?: string; completedAtReturn?: boolean } = {};
     const { result } = await refused(paths, () => apply(paths, noted, ownTree(false, unfinished)));
-    expect(result).toMatchObject({ code: "upgrade_backup_failed", nextStep: "upgrade apply", committed: false });
+    expect(result).toMatchObject({ code: "upgrade_backup_failed", nextStep: "upgrade apply", committed: false, backupCategory: "validation" });
     expect(unfinished.completedAtReturn).toBe(false);
     // The refusal drained the copy before refusing: the refused tree is now
     // complete and passes every later check. Its file is the one the snapshot

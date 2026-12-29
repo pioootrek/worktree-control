@@ -1,12 +1,14 @@
 // test-tier: heavy (durable SQLite backups)
 import { resumeFixtureSecurity } from "./infrastructure/sqlite/fixtures/protected-security";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import * as fs from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteStateStore } from "./sqlite-store";
 import { OwnedSqliteDatabase } from "./infrastructure/sqlite";
 import { createControllerBackup, restoreControllerBackup } from "./controller-backup";
+import { maintenanceBackupCategory } from "./maintenance-backup-failure";
 import Database from "better-sqlite3";
 import { initializeSchema } from "./infrastructure/sqlite/migrations";
 import { inspectSchema } from "./infrastructure/sqlite/schema-inspection";
@@ -16,9 +18,15 @@ import { applyRegistryMigration } from "./infrastructure/sqlite/migration-regist
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "./unmanaged-sqlite-fixture";
 import { ANONYMOUS_INSTALLATION_CREDENTIAL_ID, COORDINATION_SESSION_COLUMNS, COORDINATION_SESSION_LIMITS } from "./infrastructure/sqlite/coordination-session-migration";
 import { AuthenticationService } from "./modules/authentication";
-import { addRegistration } from "../../tests/support/stored-state";
+import { addKnowledgeProject, addRegistration } from "../../tests/support/stored-state";
+import { tokenModeIdentity } from "./infrastructure/sqlite/fixtures/token-mode-identity";
+import { KnowledgeAttachmentService } from "./modules/knowledge/legacy-attachment-fixture";
+import { LegacyKnowledgeContentService } from "./modules/knowledge/legacy-content-fixture";
 
-const cleanups: Array<() => void> = []; afterEach(() => cleanups.splice(0).reverse().forEach(fn => fn()));
+// Spyable `node:fs`, for the host faults below.
+vi.mock("node:fs", async original => ({ ...await original<typeof import("node:fs")>() }));
+
+const cleanups: Array<() => void> = []; afterEach(() => { vi.restoreAllMocks(); cleanups.splice(0).reverse().forEach(fn => fn()); });
 function root() { const value=mkdtempSync(join(tmpdir(),"controller-backup-")); cleanups.push(()=>rmSync(value,{recursive:true,force:true})); return value; }
 
 async function interruptedRestoreFixture(committed: boolean) {
@@ -228,4 +236,92 @@ describe("controller backup", () => {
     expect(() => validateSnapshot(join(backup, "state.sqlite3"), { ...manifest, database: { ...manifest.database } })).toThrow(/Unsupported or unrecognized database schema/);
     expect(() => restoreControllerBackup(backup, join(directory, "restored", "state.sqlite3"))).toThrow();
   }, 30_000);
+
+  describe("the category of a failure", () => {
+    /** A store, its options and a private backup directory; `failed` returns what a backup to `name` throws. */
+    function fixture() {
+      const directory = root(), backups = join(directory, "backups"), attachments = join(directory, "attachments");
+      mkdirSync(backups, { mode: 0o700 });
+      const store = new SqliteStateStore(join(directory, "state.sqlite3")); cleanups.push(() => store.close());
+      const options = { applicationVersion: "test", attachmentDirectory: attachments };
+      const backup = (destination: string, source: { backup(file: string): Promise<void> } = store, more = {}) => createControllerBackup(source, destination, { ...options, ...more });
+      const failed = async (...args: Parameters<typeof backup>): Promise<unknown> => { try { await backup(...args); } catch (error) { return error; } throw new Error("expected a failure"); };
+      return { directory, backups, attachments, store, backup, failed };
+    }
+    const coded = (code: string) => Object.assign(new Error(`${code}: fixture fault`), { code });
+
+    it("is the destination for an open directory, a file in its place, a path below a file and an existing entry, and changes none of them", async () => {
+      const { directory, backups, backup, failed } = fixture(), file = join(directory, "file");
+      writeFileSync(file, "operator file", { mode: 0o600 });
+      chmodSync(backups, 0o755);
+      const open = await failed(join(backups, "backup"));
+      expect(open).toMatchObject({ message: expect.stringContaining("Unsafe data path or permissions") });
+      expect(maintenanceBackupCategory(open)).toBe("destination");
+      expect(statSync(backups).mode & 0o777).toBe(0o755);
+      for (const destination of [join(file, "backup"), join(file, "below", "backup"), file]) expect(maintenanceBackupCategory(await failed(destination)), destination).toBe("destination");
+      expect(readFileSync(file, "utf8")).toBe("operator file");
+      expect(readdirSync(backups)).toEqual([]);
+      // The required mode is enough.
+      chmodSync(backups, 0o700);
+      expect(await backup(join(backups, "backup"))).toMatchObject({ formatVersion: 1 });
+      expect(maintenanceBackupCategory(await failed(join(backups, "backup")))).toBe("destination");
+      expect(readdirSync(backups)).toEqual(["backup"]);
+    }, 30_000);
+
+    it("is capacity or io by the host's code, unknown without evidence and validation for a refused snapshot, with the failure thrown as it was", async () => {
+      const { backups, backup, failed } = fixture(), destination = join(backups, "backup");
+      for (const [error, category] of [[coded("SQLITE_FULL"), "capacity"], [coded("EIO"), "io"], [new Error("ENOSPC in a message only"), "unknown"]] as const) {
+        const thrown = await failed(destination, { backup: async () => { throw error; } });
+        expect(thrown).toBe(error);
+        expect(maintenanceBackupCategory(thrown)).toBe(category);
+      }
+      expect(maintenanceBackupCategory(await failed(destination, { backup: async file => { writeFileSync(file, "not a database".repeat(100)); } }))).toBe("validation");
+      // The installation's schema is above this ceiling.
+      expect(maintenanceBackupCategory(await failed(destination, undefined, { schemaCeiling: 49 }))).toBe("validation");
+      // A host fault while the manifest is made durable or the tree is synchronised is not a verdict on the backup.
+      const fault = coded("EIO");
+      vi.spyOn(fs, "fsyncSync").mockImplementation(() => { throw fault; });
+      const thrown = await failed(destination);
+      vi.restoreAllMocks();
+      expect(thrown).toBe(fault);
+      expect(maintenanceBackupCategory(thrown)).toBe("io");
+      expect(readdirSync(backups)).toEqual([]);
+      expect(await backup(destination)).toMatchObject({ formatVersion: 1 });
+    }, 30_000);
+
+    it("keeps the first failure as the cause when the staging directory cannot be removed", async () => {
+      const { backups, backup, failed } = fixture(), destination = join(backups, "backup"), first = coded("SQLITE_FULL"), cleanup = coded("EIO"), remove = fs.rmSync;
+      vi.spyOn(fs, "rmSync").mockImplementation((path, options) => { if (String(path).includes(".partial-")) throw cleanup; remove(path, options); });
+      const thrown = await failed(destination, { backup: async () => { throw first; } });
+      vi.restoreAllMocks();
+      expect(thrown).toBeInstanceOf(AggregateError);
+      expect(thrown).toMatchObject({ cause: first, errors: [first, cleanup], message: expect.stringContaining(first.message) });
+      expect(maintenanceBackupCategory(thrown)).toBe("capacity");
+      // What stays is a hidden partial directory; the next backup is unaffected by it.
+      expect(readdirSync(backups)).toEqual([expect.stringMatching(/^\.backup\.partial-/)]);
+      expect(await backup(destination)).toMatchObject({ formatVersion: 1 });
+    }, 30_000);
+
+    it("is validation for a stored attachment that is missing or changed, and io for one that cannot be read", async () => {
+      const { backups, attachments, store, backup, failed } = fixture(), destination = join(backups, "backup");
+      const { installation } = tokenModeIdentity(store), project = addKnowledgeProject(store, "Attachments", installation);
+      const task = new LegacyKnowledgeContentService(store).createTask(project.id, { title: "Target", description: "Test" }, { idempotencyKey: "task" }, installation).value;
+      const data = Buffer.from("original");
+      new KnowledgeAttachmentService(store, attachments).upload(project.id, "task", task.id, { filename: "proof.txt", mediaType: "text/plain", data, idempotencyKey: "original" }, installation);
+      const sha256 = String(store.exportKnowledgeProject(project.id)!.attachments[0]!.sha256), object = join(attachments, sha256.slice(0, 2), sha256);
+      rmSync(object);
+      expect(maintenanceBackupCategory(await failed(destination))).toBe("validation");
+      writeFileSync(object, "0riginal", { mode: 0o600 });
+      expect(maintenanceBackupCategory(await failed(destination))).toBe("validation");
+      writeFileSync(object, data);
+      const denied = coded("EACCES");
+      vi.spyOn(fs, "writeSync").mockImplementation(() => { throw denied; });
+      const thrown = await failed(destination);
+      vi.restoreAllMocks();
+      expect(thrown).toBe(denied);
+      expect(maintenanceBackupCategory(thrown)).toBe("io");
+      expect(readdirSync(backups)).toEqual([]);
+      expect(await backup(destination)).toMatchObject({ attachments: [{ sha256, size: data.length }] });
+    }, 30_000);
+  });
 });

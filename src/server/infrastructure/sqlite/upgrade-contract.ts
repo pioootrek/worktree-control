@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
 import type { z } from "zod";
+import type { MaintenanceBackupCategory } from "../../maintenance-backup-failure";
 
 /**
  * The shared vocabulary of the explicit offline upgrade: its errors, canonical JSON, limits and the interface of an act
@@ -196,11 +197,17 @@ export function boundedFindings(findings: readonly UpgradeFinding[], count: numb
  * committed. Messages carry no secrets, paths or file contents. The unsupported
  * refusal keeps the text of `schemaTarget`, as every other target refusal does.
  * A refusal about rows carries them in `details` (IDs only), never in the message.
+ * A failed pre-upgrade backup (`upgrade_backup_failed`) names its fixed category in
+ * `backupCategory`; the first failure is the non-enumerable `cause` and stays internal.
  */
 export class UpgradeError extends Error {
-  constructor(readonly code: UpgradeErrorCode, readonly nextStep: UpgradeNextStep, readonly committed = false, readonly state?: UpgradeState, readonly details?: UpgradeFindings) {
-    super(code === "upgrade_unsupported" ? MESSAGES[code] : `${code}: ${MESSAGES[code]}${committed ? " The schema transaction committed." : ""} Next step: ${nextStep}.`);
+  readonly backupCategory?: MaintenanceBackupCategory;
+  constructor(readonly code: UpgradeErrorCode, readonly nextStep: UpgradeNextStep, readonly committed = false, readonly state?: UpgradeState, readonly details?: UpgradeFindings,
+    backup?: { readonly category: MaintenanceBackupCategory; readonly cause: unknown }) {
+    super(code === "upgrade_unsupported" ? MESSAGES[code] : `${code}: ${MESSAGES[code]}${committed ? " The schema transaction committed." : ""} Next step: ${nextStep}.`,
+      backup && { cause: backup.cause });
     this.name = "UpgradeError";
+    this.backupCategory = backup?.category;
   }
 }
 
