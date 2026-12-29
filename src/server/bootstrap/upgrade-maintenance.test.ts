@@ -175,25 +175,27 @@ describe("upgrade bootstrap composition", () => {
       expect(await applyUpgrade(paths, { expect: planHash }, OPTIONS(directory), TARGET)).toMatchObject({ state: "current", alreadyApplied: false });
     }, 2 * CYCLE);
 
-    it.each([
-      { category: "capacity", call: "mkdtempSync", code: "ENOSPC", reason: "the staging directory cannot be created for lack of space" },
-      { category: "io", call: "renameSync", code: "EIO", reason: "the finished tree cannot be published" },
-      { category: "destination", call: "mkdtempSync", code: "EACCES", reason: "the staging directory may not be created" },
-    ] as const)("reports $category when $call fails with $code ($reason), leaves no partial tree, and the same plan applies afterwards", async ({ category, call, code }) => {
-      const paths = installation(), directory = join(temporary(), "backups"), hits: string[] = [];
-      const spied = fs as unknown as Record<string, (...args: unknown[]) => unknown>, original = spied[call]!;
-      vi.spyOn(spied, call).mockImplementation((...args: unknown[]) => {
-        // The staging prefix, or the destination of the rename: only the backup's own path.
-        const target = basename(String(args.at(call === "renameSync" ? 1 : 0)));
-        if (!/^\.?pre-upgrade-v49-/.test(target)) return original(...args);
-        hits.push(target); throw Object.assign(new Error(`${code}: ${directory}`), { code });
-      });
-      const planHash = await refusedApply(paths, directory, category);
-      expect(hits).toHaveLength(1);
-      expect(readdirSync(directory)).toEqual([]);
-      expect(await applyUpgrade(paths, { expect: planHash }, OPTIONS(directory), TARGET)).toMatchObject({ state: "current", alreadyApplied: false, planHash });
-      expect(readdirSync(directory)).toEqual([expect.stringMatching(/^pre-upgrade-v49-[0-9a-f-]{36}$/)]);
-    }, 2 * CYCLE);
+    for (const [category, call, code, reason] of [
+      ["capacity", "mkdtempSync", "ENOSPC", "the staging directory cannot be created for lack of space"],
+      ["io", "renameSync", "EIO", "the finished tree cannot be published"],
+      ["destination", "mkdtempSync", "EACCES", "the staging directory may not be created"],
+    ] as const) {
+      it(`reports ${category} when ${call} fails with ${code} (${reason}), leaves no partial tree, and the same plan applies afterwards`, async () => {
+        const paths = installation(), directory = join(temporary(), "backups"), hits: string[] = [];
+        const spied = fs as unknown as Record<string, (...args: unknown[]) => unknown>, original = spied[call]!;
+        vi.spyOn(spied, call).mockImplementation((...args: unknown[]) => {
+          // The staging prefix, or the destination of the rename: only the backup's own path.
+          const target = basename(String(args.at(call === "renameSync" ? 1 : 0)));
+          if (!/^\.?pre-upgrade-v49-/.test(target)) return original(...args);
+          hits.push(target); throw Object.assign(new Error(`${code}: ${directory}`), { code });
+        });
+        const planHash = await refusedApply(paths, directory, category);
+        expect(hits).toHaveLength(1);
+        expect(readdirSync(directory)).toEqual([]);
+        expect(await applyUpgrade(paths, { expect: planHash }, OPTIONS(directory), TARGET)).toMatchObject({ state: "current", alreadyApplied: false, planHash });
+        expect(readdirSync(directory)).toEqual([expect.stringMatching(/^pre-upgrade-v49-[0-9a-f-]{36}$/)]);
+      }, 2 * CYCLE);
+    }
   });
 
   it.each([["the released schema 49", installation, 49], ["schema 63 with a pending marker", pendingAtTarget, 63]] as const)
