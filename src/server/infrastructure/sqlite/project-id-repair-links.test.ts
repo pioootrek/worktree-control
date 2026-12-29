@@ -1,3 +1,4 @@
+// test-tier: heavy (many copied SQLite databases, 64 MiB values)
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
@@ -72,6 +73,35 @@ function repair(database: Database.Database, schema: number, mappings: readonly 
     target: schema, acts: current => { reports.push(rewriteProjectIdLinks(current, schema, mappings)); then(); },
   });
   return reports[0]!;
+}
+/**
+ * `database` as the repair sees it, and what its statements handed to
+ * JavaScript: the bytes of the largest text or BLOB and the most rows at once.
+ * The catalog is left out: the inventory reads it whole.
+ */
+function watched(database: Database.Database): { database: Database.Database; seen: { bytes: number; rows: number } } {
+  const seen = { bytes: 0, rows: 0 };
+  const note = (row: unknown) => {
+    for (const value of typeof row === "object" && row !== null && !Buffer.isBuffer(row) ? Object.values(row) as unknown[] : [row]) {
+      if (typeof value === "string" || Buffer.isBuffer(value)) seen.bytes = Math.max(seen.bytes, Buffer.byteLength(value));
+    }
+    return row;
+  };
+  function* noted(rows: Iterable<unknown>) { for (const row of rows) yield note(row); }
+  const statement = (inner: Database.Statement): Database.Statement => {
+    const outer = {
+      get: (...values: unknown[]) => note(inner.get(...values)),
+      all: (...values: unknown[]) => { const rows = inner.all(...values); seen.rows = Math.max(seen.rows, rows.length); rows.forEach(note); return rows; },
+      iterate: (...values: unknown[]) => noted(inner.iterate(...values)),
+      run: (...values: unknown[]) => inner.run(...values),
+      pluck: (): unknown => { inner.pluck(); return outer; },
+      raw: (): unknown => { inner.raw(); return outer; },
+      safeIntegers: (): unknown => { inner.safeIntegers(); return outer; },
+    };
+    return outer as unknown as Database.Statement;
+  };
+  const view = { prepare: (sql: string) => /sqlite_master|^PRAGMA/.test(sql) ? database.prepare(sql) : statement(database.prepare(sql)) };
+  return { database: view as unknown as Database.Database, seen };
 }
 /** The parts of a refusal, or "accepted". Any other error is thrown on. */
 function refusal(operation: () => unknown): unknown {
@@ -317,14 +347,73 @@ describe.each(SCHEMAS)("repair at schema %i", schema => {
         mappings.push({ from, to: `many-${suffix}` });
         project(database, from);
         history(database, from, "project", from, JSON.stringify({ id: from }));
+        batch(database, from, "published", `source ${suffix}`);
       }
     })();
     mappings.push(...ONE);
+    const { database: view, seen } = watched(database);
+    inspectProjectIdLinks(view, schema, mappings);
+    expect(seen.rows).toBeGreaterThan(0);
+    expect(seen.rows).toBeLessThanOrEqual(100);
     const report = repair(database, schema, mappings);
     expect(report.mappings).toHaveLength(1_204);
-    expect(report.mappings.slice(0, -1).every(({ rows }) => rows["knowledge_history.project_id"] === 1 && rows["knowledge_history.record_id"] === 1 && rows["knowledge_history.previous_json"] === 1)).toBe(true);
+    expect(report.mappings.slice(0, -1).every(({ rows }) => rows["knowledge_history.project_id"] === 1 && rows["knowledge_history.record_id"] === 1 && rows["knowledge_history.previous_json"] === 1
+      && rows["knowledge_import_batches.target_project_id"] === 1)).toBe(true);
+    expect(report.mappings.slice(0, -1).every(({ importBatches, importSources }) => importBatches.published === 1 && importBatches.failed === 0 && importSources === 1)).toBe(true);
+    expect(report.mappings.at(-1)).toMatchObject({ importBatches: { published: 0 }, importSources: 0 });
     expect(database.prepare("SELECT id FROM knowledge_projects ORDER BY id").pluck().all()).toEqual(["kept", ...mappings.map(({ to }) => to)].sort());
     expect(database.prepare("SELECT count(*) FROM knowledge_history WHERE project_id=record_id AND previous_json=json_object('id',project_id)").pluck().get()).toBe(1_203);
+  });
+});
+
+/** The longest ID in bytes: 160 units of three bytes. Cut to that many bytes, each of `LONGER` would be it. */
+const LONGEST = "\u6F22".repeat(160), LONGEST_MAPPING: readonly ProjectIdMapping[] = [{ from: LONGEST, to: NEW }];
+const LONGER = [`${LONGEST}\u0000`, `${LONGEST}!`, LONGEST + "x".repeat(300_000)];
+
+describe.each(SCHEMAS)("values longer than an ID at schema %i", schema => {
+  const longest = () => at(schema, "longest", database => { project(database, "kept"); project(database, LONGEST); });
+
+  it("never takes one for the ID it starts with, counts it, and does not read it", () => {
+    for (const position of positions(schema, "project", "reserved", "refused")) {
+      const database = longest(), name = positionName(position);
+      for (const value of position.disposition === "project" ? [LONGEST, ...LONGER] : LONGER) plant(database, position.table, { [position.column]: value, ...condition(position) });
+      const { database: view, seen } = watched(database), report = inspectProjectIdLinks(view, schema, LONGEST_MAPPING);
+      expect(report.mappings[0]!.rows, name).toEqual(position.disposition === "project" ? { [name]: 1 } : {});
+      expect(report.unresolvedImportBatches, name).toBe(position.table === "knowledge_import_batches" ? LONGER.length : 0);
+      // Whatever a step packs together, it holds none of the three long values.
+      expect(seen.bytes, name).toBeLessThan(10_000);
+    }
+  });
+
+  it("leaves imports into such a target as they are", () => {
+    const database = longest();
+    for (const value of [LONGEST, ...LONGER]) batch(database, value, "failed");
+    const targets = () => database.prepare("SELECT target_project_id FROM knowledge_import_batches ORDER BY rowid").pluck().all();
+    expect(repair(database, schema, LONGEST_MAPPING)).toMatchObject({ unresolvedImportBatches: LONGER.length, mappings: [{ importBatches: { failed: 1 }, importSources: 1 }] });
+    expect(targets()).toEqual([NEW, ...LONGER]);
+  });
+
+  it("refuses one as a project ID or as a source of an affected import, without reading it", () => {
+    for (const value of LONGER) {
+      const projects = longest(), watchedProjects = watched(projects);
+      project(projects, value);
+      expect(inspected(watchedProjects.database, schema, LONGEST_MAPPING)).toEqual(["project_id_unreadable", null, null]);
+      const sources = longest(), watchedSources = watched(sources);
+      batch(sources, LONGEST, "failed", value);
+      expect(inspected(watchedSources.database, schema, LONGEST_MAPPING)).toEqual(["import_source_unreadable", null, 0]);
+      const other = longest();
+      batch(other, "kept", "failed", value);
+      expect(inspected(other, schema, LONGEST_MAPPING)).toBe("accepted");
+      for (const { seen } of [watchedProjects, watchedSources]) expect(seen.bytes).toBeLessThan(10_000);
+    }
+  });
+
+  it("does not read a long record kind of a snapshot, nor take it for a project's", () => {
+    const database = single(schema), kind = `project\u0000${"x".repeat(300_000)}`;
+    plant(database, "knowledge_history", { record_kind: kind, previous_json: JSON.stringify({ id: NEW }) });
+    const { database: view, seen } = watched(database);
+    expect(inspected(view, schema)).toBe("accepted");
+    expect(seen.bytes).toBeLessThan(10_000);
   });
 });
 
@@ -487,14 +576,17 @@ describe.each(SCHEMAS)("refused references at schema %i", schema => {
 /** Plants `document` in the column and answers what the inspection says, after a rewrite refused with the same words and changed nothing. */
 function planted(schema: number, { table, column }: { table: string; column: string }, document: unknown): unknown {
   const database = single(schema);
-  plant(database, table, { [column]: typeof document === "string" ? document : JSON.stringify(document) });
-  const answer = inspected(database, schema);
-  if (answer !== "accepted") {
-    const before = exact(database);
-    expect(database.transaction(() => refusal(() => rewriteProjectIdLinks(database, schema, ONE))).immediate()).toEqual(answer);
-    expect(exact(database)).toEqual(before);
-  }
-  return answer;
+  // Some tests plant dozens of documents; their databases are not kept until the test ends.
+  try {
+    plant(database, table, { [column]: typeof document === "string" ? document : JSON.stringify(document) });
+    const answer = inspected(database, schema);
+    if (answer !== "accepted") {
+      const before = exact(database);
+      expect(database.transaction(() => refusal(() => rewriteProjectIdLinks(database, schema, ONE))).immediate()).toEqual(answer);
+      expect(exact(database)).toEqual(before);
+    }
+    return answer;
+  } finally { database.close(); }
 }
 
 describe.each(SCHEMAS)("JSON of current records and of history at schema %i", schema => {
@@ -525,15 +617,18 @@ describe.each(SCHEMAS)("JSON of current records and of history at schema %i", sc
     expect(database.transaction(() => rewriteProjectIdLinks(database, schema, ONE)).immediate().mappings[0]!.retained).toEqual({ "controller_audit_events.details_json": 1 });
     expect(stored()).toEqual(before);
   });
+});
 
-  it("refuses JSON larger than any release could store, although it is valid", () => {
-    for (const [table, column] of [["knowledge_history", "previous_json"], ["knowledge_tasks", "current_state_json"]] as const) {
-      const database = single(schema);
-      plant(database, table, { [column]: "{}" });
-      database.exec(`UPDATE ${table} SET ${column}='{}'||printf('%${MAX_TRANSFER_DATA_BYTES - 1}s','')`);
-      expect(inspected(database, schema)).toEqual(["json_unreadable", `${table}.${column}`, null]);
-    }
-  });
+// The bound is one constant in the same statement at both schemas, so one is enough. Each database takes several times 64 MiB while it is filled: one at a time.
+it.each([["knowledge_history", "previous_json"], ["knowledge_tasks", "current_state_json"]] as const)("refuses valid JSON in %s.%s larger than any release could store", (table, column) => {
+  const database = single(49);
+  try {
+    plant(database, table, { [column]: "{}" });
+    database.exec(`UPDATE ${table} SET ${column}=printf('{}%${MAX_TRANSFER_DATA_BYTES - 1}s','')`);
+    const { database: view, seen } = watched(database);
+    expect(inspected(view, 49)).toEqual(["json_unreadable", `${table}.${column}`, null]);
+    expect(seen.bytes).toBeLessThan(10_000);
+  } finally { database.close(); }
 });
 
 /** The records of the operations store and of test runs, in the forms `modules/operations` and `test-run-origin.ts` write. */
@@ -591,6 +686,17 @@ describe("JSON that only the new authorization writes", () => {
       expect(planted(schema, position, padded(OPERATION_IDEMPOTENCY_RECORD_BYTES)), positionName(position)).toBe("accepted");
       expect(planted(schema, position, padded(OPERATION_IDEMPOTENCY_RECORD_BYTES + 1)), positionName(position)).toEqual(["json_unreadable", positionName(position), null]);
     }
+  });
+
+  it("reads every origin of a test run once, and no run ID, whose length nothing bounds", () => {
+    const database = single(schema);
+    for (let index = 0; index < 250; index++) plant(database, "test_run_origins", { run_id: `run-${index}`, origin_json: JSON.stringify({ projectId: "kept" }) });
+    plant(database, "test_run_origins", { run_id: "r".repeat(300_000), origin_json: JSON.stringify({ projectId: "kept" }) });
+    const { database: view, seen } = watched(database);
+    expect(inspected(view, schema)).toBe("accepted");
+    expect(seen.bytes).toBeLessThan(10_000);
+    plant(database, "test_run_origins", { run_id: "z", origin_json: JSON.stringify({ projectId: NEW }) });
+    expect(inspected(database, schema)).toEqual(["target_in_use", "test_run_origins.origin_json", 0]);
   });
 
   it("knows every kind of resource reference the operations store", () => {

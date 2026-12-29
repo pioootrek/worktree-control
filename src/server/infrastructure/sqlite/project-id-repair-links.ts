@@ -80,6 +80,8 @@ export interface ProjectIdLinkReport {
 
 /** What every release allowed for a project or source ID, and the most UTF-8 bytes of it (three for each unit; a pair of units takes four). */
 const ID_UNITS = 160, ID_BYTES = ID_UNITS * 3;
+/** Rows that one step of {@link grouped} returns, each with at most two IDs. */
+const STEP_ROWS = 256;
 /**
  * Rows of JSON read by one statement, and the largest value read with its page. The fence checks each statement and each step
  * of an iterator, so rows are read in pages; a larger value is read alone when its row is reached.
@@ -118,7 +120,7 @@ class MappedIds {
   }
   /** One character for each byte, so equal keys are equal bytes. */
   private static key(bytes: Buffer): string { return bytes.toString("latin1"); }
-  ofBytes(bytes: unknown): Named | undefined { return Buffer.isBuffer(bytes) ? this.#named.get(MappedIds.key(bytes)) : undefined; }
+  ofBytes(bytes: Buffer): Named | undefined { return this.#named.get(MappedIds.key(bytes)); }
   /** A string from parsed JSON. An unpaired surrogate is no stored ID, and must not become the U+FFFD of one. */
   ofText(text: string): Named | undefined {
     if (text.length > ID_UNITS) return undefined;
@@ -154,36 +156,61 @@ function assertSupported(database: Database.Database, schema: number): void {
   if (schema !== SECURITY_FENCE_SCHEMA_VERSION && readUpgradeMarker(database, schema).marker !== "pending") refuse("state_unsupported");
 }
 
-type Status = ProjectIdLinkMapping["status"];
-interface StoredProjects { readonly total: number; readonly from: ReadonlyMap<number, Status>; readonly to: ReadonlyMap<number, Status> }
-/** Every stored project ID against the mapping. Refuses an unreadable ID and one outside the grammar without an entry. */
-function storedProjects(database: Database.Database, ids: MappedIds): StoredProjects {
-  const rows = database.prepare(`SELECT typeof(id) AS type,substr(CAST(id AS BLOB),1,${ID_BYTES + 1}) AS bytes,status FROM knowledge_projects ORDER BY id,rowid`)
-    .all() as Array<{ type: string; bytes: unknown; status: Status }>;
-  const found = { from: new Map<number, Status>(), to: new Map<number, Status>() };
-  for (const { type, bytes, status } of rows) {
-    const id = storedId(type, bytes);
-    if (id === null) return refuse("project_id_unreadable");
-    const named = ids.ofBytes(bytes);
-    if (named) found[named.side].set(named.at, status);
-    else if (!PROJECT_ID_GRAMMAR.test(id)) return refuse("mapping_incomplete");
-  }
-  return { total: rows.length, ...found };
+/** Whether a column holds no more bytes than an ID can have. SQLite answers from the row's header, without reading the value. */
+const fits = (column: string) => `octet_length(${column})<=${ID_BYTES}`;
+/** The value of such a column, or NULL. */
+const bounded = (column: string) => `CASE WHEN ${fits(column)} THEN ${column} END`;
+const unhex = (hex: string): Buffer => Buffer.from(hex, "hex");
+
+/**
+ * The rows of the query `rows` in the order of `order`, each as its `fields`.
+ * The connection cannot write while they are read.
+ *
+ * The query runs once. The fence checks each step of an iterator, so a step
+ * returns {@link STEP_ROWS} rows as one text: every field is hexadecimal, a
+ * number or a name without `:` and `,`. No column of `rows` may hold more than
+ * {@link ID_BYTES}, which also bounds what SQLite sorts.
+ */
+function* grouped<Fields extends string[]>(database: Database.Database, fields: readonly string[], order: string, rows: string): Generator<Fields> {
+  const steps = database.prepare(`SELECT group_concat(${fields.join("||':'||")},',' ORDER BY place) FROM (SELECT *,row_number() OVER (ORDER BY ${order}) AS place FROM (${rows}))
+    GROUP BY (place-1)/${STEP_ROWS} ORDER BY (place-1)/${STEP_ROWS}`).pluck();
+  for (const step of steps.iterate() as IterableIterator<string>) for (const row of step.split(",")) yield row.split(":") as Fields;
 }
 
-/** What a position holds: rows for each mapping and side, all rows with a value, and the number of distinct values. */
+type Status = ProjectIdLinkMapping["status"];
+interface StoredProjects { readonly total: number; readonly from: ReadonlyMap<number, Status>; readonly to: ReadonlyMap<number, Status> }
+/** Every stored project ID against the mapping. Refuses an unreadable ID, which comes first when it is too long, and one outside the grammar without an entry. */
+function storedProjects(database: Database.Database, ids: MappedIds): StoredProjects {
+  const found = { from: new Map<number, Status>(), to: new Map<number, Status>() };
+  let total = 0;
+  // The table's CHECK allows no other status; a plan refuses the empty one.
+  for (const [type, value, status] of grouped<[type: string, value: string, status: string]>(database, ["typeof(value)", "hex(value)", "status"], "value",
+    `SELECT ${bounded("id")} AS value,CASE WHEN status IN ('active','archived') THEN status ELSE '' END AS status FROM knowledge_projects`)) {
+    total++;
+    const bytes = unhex(value), id = storedId(type, bytes);
+    if (id === null) return refuse("project_id_unreadable");
+    const named = ids.ofBytes(bytes);
+    if (named) found[named.side].set(named.at, status as Status);
+    else if (!PROJECT_ID_GRAMMAR.test(id)) return refuse("mapping_incomplete");
+  }
+  return { total, ...found };
+}
+
+/** What a position holds: rows for each mapping and side, all rows with a value, and the number of distinct values, of which each value too long for an ID counts as one. */
 interface Tally { readonly from: Map<number, number>; readonly to: Map<number, number>; rows: number; values: number }
 const count = (counts: Map<number, number>, at: number, rows = 1) => { counts.set(at, (counts.get(at) ?? 0) + rows); };
 
-/** A column whose whole value is an ID, in one pass whatever the number of mappings. */
+/** A column whose whole value is an ID, in one pass whatever the number of mappings. A longer value names no mapped project: it is counted, and never cut to an ID. */
 function tallyColumn(database: Database.Database, ids: MappedIds, position: ProjectIdPosition): Tally {
-  const { table, column, where } = position, tally: Tally = { from: new Map(), to: new Map(), rows: 0, values: 0 };
+  const { table, column, where } = position, held = `${column} IS NOT NULL${where ? ` AND ${where}` : ""}`;
+  const longer = database.prepare(`SELECT count(*) FROM ${table} WHERE ${held} AND NOT ${fits(column)}`).pluck().get() as number;
+  const tally: Tally = { from: new Map(), to: new Map(), rows: longer, values: longer };
   // Values are grouped under BINARY, which compares storage class and every byte.
-  for (const { type, bytes, total } of database.prepare(`SELECT typeof(${column}) AS type,CAST(${column} AS BLOB) AS bytes,count(*) AS total FROM ${table}
-    WHERE ${column} IS NOT NULL${where ? ` AND ${where}` : ""} GROUP BY ${column}`).all() as Array<{ type: string; bytes: unknown; total: number }>) {
+  for (const [type, value, rows] of grouped<[type: string, value: string, rows: string]>(database, ["typeof(value)", "hex(value)", "total"], "value",
+    `SELECT ${column} AS value,count(*) AS total FROM ${table} WHERE ${held} AND ${fits(column)} GROUP BY ${column}`)) {
+    const total = Number(rows), named = ids.ofBytes(unhex(value));
     tally.rows += total;
     tally.values++;
-    const named = ids.ofBytes(bytes);
     if (!named) continue;
     if (type !== "text") refuse("reference_unreadable", position, named.at);
     count(tally[named.side], named.at, total);
@@ -191,25 +218,30 @@ function tallyColumn(database: Database.Database, ids: MappedIds, position: Proj
   return tally;
 }
 
-type RowKey = bigint | Buffer;
-/** `bytes` is null for a value over the bound of its position (`oversized`), which is never read. */
-interface JsonRow { row: RowKey; kind: unknown; type: string; bytes: unknown; oversized: boolean }
-/** The non-null values of a JSON column by row, a page at a time. `kind` is the record kind of a history row. */
+/** `row` is the rowid, null in a table without one. `bytes` is null for a value over the bound of its position (`oversized`), which is never read. */
+interface JsonRow { row: bigint | null; project: unknown; type: string; bytes: unknown; oversized: boolean }
+/** The non-null values of a JSON column by row, a page at a time. `project` is 1n for a history row of a project's own record. */
 function* jsonRows(database: Database.Database, { table, column, disposition }: ProjectIdPosition): Generator<JsonRow> {
-  // `test_run_origins` has no rowid. Its key is compared as bytes: text that is not UTF-8 would come back as another key.
-  const key = table === "test_run_origins" ? "CAST(run_id AS BLOB)" : "rowid", bound = disposition === "refused_json" ? OPERATION_IDEMPOTENCY_RECORD_BYTES : DOCUMENT_BYTES;
+  const bound = disposition === "refused_json" ? OPERATION_IDEMPOTENCY_RECORD_BYTES : DOCUMENT_BYTES;
   // A value that is left out here never becomes a JavaScript value.
-  const page = (first: boolean) => database.prepare(`SELECT ${key} AS row,${table === "knowledge_history" ? "record_kind" : "NULL"} AS kind,typeof(${column}) AS type,octet_length(${column}) AS size,
-    CASE WHEN octet_length(${column})<=${PAGE_VALUE_BYTES} THEN CAST(${column} AS BLOB) END AS bytes
-    FROM ${table} WHERE ${column} IS NOT NULL${first ? "" : ` AND ${key}>?`}${disposition === "counted" ? ` AND instr(${column},'rojectId')>0` : ""} ORDER BY ${key} LIMIT ${PAGE_ROWS}`).safeIntegers(true);
-  const next = page(false), alone = database.prepare(`SELECT CAST(${column} AS BLOB) FROM ${table} WHERE ${key}=?`).pluck();
-  let rows = page(true).all() as Array<Omit<JsonRow, "oversized"> & { size: bigint }>;
+  const select = (row: string, most: number) => `SELECT ${row} AS row,${table === "knowledge_history" ? "record_kind='project'" : "NULL"} AS project,typeof(${column}) AS type,octet_length(${column}) AS size,
+    CASE WHEN octet_length(${column})<=${most} THEN CAST(${column} AS BLOB) END AS bytes FROM ${table} WHERE ${column} IS NOT NULL`;
+  type Page = Array<Omit<JsonRow, "oversized"> & { size: bigint }>;
+  if (table === "test_run_origins") {
+    // Without a rowid its key would mark a page, and nothing bounds that key. One cursor in key order reads the table once and leaves the key out.
+    for (const { size, ...row } of database.prepare(`${select("NULL", bound)} ORDER BY run_id`).safeIntegers(true).iterate() as Iterable<Page[number]>) yield { ...row, oversized: Number(size) > bound };
+    return;
+  }
+  const page = (first: boolean) => database.prepare(`${select("rowid", PAGE_VALUE_BYTES)}${first ? "" : " AND rowid>?"}${disposition === "counted" ? ` AND instr(${column},'rojectId')>0` : ""}
+    ORDER BY rowid LIMIT ${PAGE_ROWS}`).safeIntegers(true);
+  const next = page(false), alone = database.prepare(`SELECT CAST(${column} AS BLOB) FROM ${table} WHERE rowid=?`).pluck();
+  let rows = page(true).all() as Page;
   while (rows.length > 0) {
     for (const { size, bytes, ...row } of rows) {
       const oversized = Number(size) > bound;
       yield { ...row, oversized, bytes: oversized ? null : bytes ?? alone.get(row.row) };
     }
-    rows = rows.length < PAGE_ROWS ? [] : next.all(rows.at(-1)!.row) as typeof rows;
+    rows = rows.length < PAGE_ROWS ? [] : next.all(rows.at(-1)!.row) as Page;
   }
 }
 /** The text and value of stored JSON, or null when it is not read, or neither text in UTF-8 nor JSON. `strict` also refuses a repeated key and deep nesting. */
@@ -350,7 +382,7 @@ interface Span { readonly start: number; readonly end: number; readonly named: N
  * snapshot again would change one that a transfer brought with other spacing,
  * escapes, numbers or repeated keys.
  */
-function snapshotSpans(text: string, value: unknown, kind: unknown, ids: MappedIds): Span[] {
+function snapshotSpans(text: string, value: unknown, project: boolean, ids: MappedIds): Span[] {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return [];
   const spans: Span[] = [];
   let depth = 0, key: string | null = null;
@@ -360,7 +392,7 @@ function snapshotSpans(text: string, value: unknown, kind: unknown, ids: MappedI
       const end = stringEnd(text, at);
       if (depth === 1) {
         if (key === null) key = JSON.parse(text.slice(at, end)) as string;
-        else if (key === "projectId" || (key === "id" && kind === "project")) {
+        else if (key === "projectId" || (key === "id" && project)) {
           const named = ids.ofText(JSON.parse(text.slice(at, end)) as string);
           if (named) spans.push({ start: at, end, named });
         }
@@ -373,18 +405,18 @@ function snapshotSpans(text: string, value: unknown, kind: unknown, ids: MappedI
   return spans;
 }
 /** The snapshots that name a mapped project, each counted once per project. `rewrite` receives the text with every old ID replaced. */
-function tallyHistory(database: Database.Database, ids: MappedIds, position: ProjectIdPosition, rewrite?: (row: RowKey, text: string) => void): Tally {
+function tallyHistory(database: Database.Database, ids: MappedIds, position: ProjectIdPosition, rewrite?: (row: bigint, text: string) => void): Tally {
   const tally: Tally = { from: new Map(), to: new Map(), rows: 0, values: 0 };
   for (const row of jsonRows(database, position)) {
     tally.rows++;
     const json = parsedJson(row) ?? refuse("json_unreadable", position);
-    const spans = snapshotSpans(json.text, json.value, row.kind, ids);
+    const spans = snapshotSpans(json.text, json.value, row.project === 1n, ids);
     for (const side of ["from", "to"] as const) for (const at of new Set(spans.filter(({ named }) => named.side === side).map(({ named }) => named.at))) count(tally[side], at);
     const old = spans.filter(({ named }) => named.side === "from");
     if (!rewrite || old.length === 0) continue;
     let text = "", done = 0;
     for (const { start, end, named } of old) { text += json.text.slice(done, start) + JSON.stringify(ids.mappings[named.at]!.to); done = end; }
-    rewrite(row.row, text + json.text.slice(done));
+    rewrite(row.row!, text + json.text.slice(done));
   }
   return tally;
 }
@@ -393,21 +425,23 @@ interface Imports { readonly batches: Map<string, number>; readonly sources: Map
 const batchKey = (at: number, status: string) => `${at} ${status}`;
 /** The import batches and distinct sources of the mapped projects under their old or their new ID. */
 function storedImports(database: Database.Database, ids: MappedIds, side: Side): Imports {
-  const batches = new Map<string, number>(), sources = new Map<number, number>();
-  let unresolved = 0;
-  for (const { type, project, status, total } of database.prepare(`SELECT typeof(target_project_id) AS type,CAST(target_project_id AS BLOB) AS project,status,count(*) AS total
-    FROM knowledge_import_batches GROUP BY target_project_id,status`).all() as Array<{ type: string; project: unknown; status: string; total: number }>) {
-    const named = ids.ofBytes(project), id = storedId(type, project);
-    if (named?.side === side) batches.set(batchKey(named.at, status), total);
-    else if (!named && (id === null || !PROJECT_ID_GRAMMAR.test(id))) unresolved += total;
+  const batches = new Map<string, number>(), sources = new Map<number, number>(), target = "target_project_id", statuses = ["staging", "published", "failed"] as const;
+  // A target too long for an ID is outside the grammar and names no project.
+  let unresolved = database.prepare(`SELECT count(*) FROM knowledge_import_batches WHERE (${fits(target)}) IS NOT TRUE`).pluck().get() as number;
+  for (const [type, value, total, ...counts] of grouped<[type: string, value: string, total: string, ...counts: string[]]>(database, ["typeof(value)", "hex(value)", "total", ...statuses], "value",
+    `SELECT ${target} AS value,count(*) AS total,${statuses.map(status => `count(*) FILTER (WHERE status='${status}') AS ${status}`).join(",")} FROM knowledge_import_batches WHERE ${fits(target)} GROUP BY ${target}`)) {
+    const bytes = unhex(value), named = ids.ofBytes(bytes), id = storedId(type, bytes);
+    if (named?.side === side) statuses.forEach((status, index) => { if (counts[index] !== "0") batches.set(batchKey(named.at, status), Number(counts[index])); });
+    else if (!named && (id === null || !PROJECT_ID_GRAMMAR.test(id))) unresolved += Number(total);
   }
-  for (const { project, type, source } of database.prepare(`SELECT CAST(project AS BLOB) AS project,typeof(source) AS type,CAST(source AS BLOB) AS source FROM (
-      SELECT target_project_id AS project,source_id AS source FROM knowledge_import_batches UNION SELECT project_id,source_id FROM knowledge_import_sources)`)
-    .all() as Array<{ project: unknown; type: string; source: unknown }>) {
-    const named = ids.ofBytes(project);
+  // A source ID too long to store is NULL here, so it is refused like every other unreadable one. A longer project ID is none of the mapped.
+  const pairs = (table: string, project: string) => `SELECT ${project} AS project,${bounded("source_id")} AS source FROM ${table} WHERE ${fits(project)}`;
+  for (const [project, type, source] of grouped<[project: string, type: string, source: string]>(database, ["hex(project)", "typeof(source)", "hex(source)"], "project,source",
+    `${pairs("knowledge_import_batches", target)} UNION ${pairs("knowledge_import_sources", "project_id")}`)) {
+    const named = ids.ofBytes(unhex(project));
     if (named?.side !== side) continue;
     // The upgrade records the old project ID for each of these sources; one it cannot store would stop it after the repair.
-    if (storedId(type, source) === null) refuse("import_source_unreadable", null, named.at);
+    if (storedId(type, unhex(source)) === null) refuse("import_source_unreadable", null, named.at);
     count(sources, named.at);
   }
   return { batches, sources, unresolved };
