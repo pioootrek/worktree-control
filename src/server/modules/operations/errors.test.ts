@@ -91,6 +91,14 @@ describe("operation errors", () => {
       expect(beforeEffect(error)).toEqual(released("none"));
     });
 
+    it("offers no retry and releases nothing of a malformed diagnostic", () => {
+      for (const diagnostic of [{ value: null }, { value: { commit: "/secret/path" } }, { value: { ...unknown, commit: "none ", detail: "/secret/path" } },
+        { get: () => { throw new Error("/secret/path"); } }]) {
+        const error = Object.defineProperty(new SecurityFenceError("security_fence_pending", undefined, undefined, cause), "diagnostic", { configurable: true, ...diagnostic });
+        expect(beforeEffect(error)).toEqual(released("none"));
+      }
+    });
+
     it("still offers a retry before an observed effect after a proved rollback", () => {
       expect(beforeEffect(pending({ phase: "confirm", reason: "publication", commit: "not_committed", republished: true }))).toEqual(released("retry"));
     });

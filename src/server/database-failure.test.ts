@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { databaseFailure, databaseUnavailable } from "./database-admission";
 import { SecurityFenceError, SecurityFenceSpaceError, type FenceDiagnostic } from "./infrastructure/sqlite/security-fence";
 
@@ -34,6 +34,41 @@ describe("a security fence failure, by what is known of its COMMIT", () => {
     ["no transaction, but a recovery is needed", new SecurityFenceError("security_fence_recovery_required", undefined, { phase: "admission", reason: "witness_changed", commit: "none" }, cause), false],
   ])("keeps the answer for %s", (_, error, retryable) => {
     expect(databaseFailure(error)).toStrictEqual({ ...unavailable, retryable });
+  });
+
+  // Nothing in the controller makes these. A fact that cannot be read is no proof that a repeat is safe.
+  it.each<[string, () => PropertyDescriptor]>([
+    ["null", () => ({ value: null })],
+    ["text", () => ({ value: "none" })],
+    ["a number", () => ({ value: 1 })],
+    ["an empty object", () => ({ value: {} })],
+    ["an unlisted commit state", () => ({ value: { commit: "NONE /private/state" } })],
+    ["a list as commit state", () => ({ value: { commit: ["not_committed"] } })],
+    ["an inherited commit state", () => ({ value: Object.create({ commit: "not_committed" }) as unknown })],
+    ["a cycle", () => { const cycle: Record<string, unknown> = {}; cycle.commit = cycle; return { value: cycle }; }],
+    ["a throwing commit state", () => ({ value: Object.defineProperty({}, "commit", { get: () => { throw new Error("/private/state"); } }) })],
+    ["a throwing proxy", () => ({ value: new Proxy({}, { has: () => { throw new Error("/private/state"); } }) })],
+    ["a throwing accessor", () => ({ get: () => { throw new Error("/private/state"); } })],
+  ])("offers no retry on a malformed diagnostic: %s", (_, diagnostic) => {
+    for (const error of [new SecurityFenceError("security_fence_pending"), Object.assign(new Error("fixture"), { code: "SQLITE_IOERR" })]) {
+      Object.defineProperty(error, "diagnostic", { configurable: true, ...diagnostic() });
+      expect(databaseFailure(error)).toStrictEqual({ ...unavailable, retryable: false });
+    }
+  });
+
+  it("never runs an accessor to learn about the COMMIT, and trusts nothing inherited", () => {
+    const read = vi.fn(() => false), storage = () => Object.assign(new Error("fixture"), { code: "SQLITE_FULL" });
+    const accessors = [
+      Object.defineProperty(storage(), "committed", { get: read }),
+      Object.defineProperty(storage(), "diagnostic", { get: read }),
+      Object.assign(storage(), { diagnostic: Object.defineProperty({}, "commit", { get: read }) }),
+    ];
+    class Inherited extends Error { readonly code = "SQLITE_FULL"; }
+    Object.defineProperty(Inherited.prototype, "diagnostic", { value: { commit: "not_committed" } });
+    for (const error of [...accessors, new Inherited("fixture")]) expect(databaseFailure(error)).toStrictEqual({ ...unavailable, retryable: false });
+    expect(read).not.toHaveBeenCalled();
+    // Without either fact it stays the ordinary passing fault.
+    expect(databaseFailure(storage())).toStrictEqual({ ...unavailable, retryable: true });
   });
 
   it("still reports an unknown COMMIT as a database that could not answer", () => {

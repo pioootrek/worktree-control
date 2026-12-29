@@ -156,19 +156,41 @@ const STORAGE_FAULT = /^(?:security_fence_pending|SQLITE_(?:FULL|IOERR|CANTOPEN)
 const LASTING_STORAGE_FAULT = /^(?:security_fence_recovery_required|SQLITE_(?:READONLY|CORRUPT|NOTADB)(?:_[A-Z0-9_]+)?)$/;
 
 /**
+ * Whether the failed work committed or may have. A fence failure tells it by `committed` and, where that proves
+ * nothing, by the `commit` of its diagnostic. A failure without a diagnostic, such as the refusal of a later request at
+ * a latched fence, had no COMMIT to be uncertain about. Only own data properties count: a fact that is malformed,
+ * inherited or behind an accessor proves nothing, so the work may have committed. Never throws, never runs an accessor.
+ */
+function mayHaveCommitted(error: Error): boolean {
+  /** `undefined` if there is no such property, `null` if it cannot be trusted. */
+  const fact = (source: object, key: string): unknown => {
+    if (!(key in source)) return undefined;
+    const property = Object.getOwnPropertyDescriptor(source, key);
+    return property && "value" in property ? property.value : null;
+  };
+  try {
+    const committed = fact(error, "committed"), diagnostic = fact(error, "diagnostic");
+    if (committed !== undefined && committed !== false) return true;
+    if (diagnostic === undefined) return false;
+    const commit = fact(diagnostic as object, "commit");
+    return commit !== "not_committed" && commit !== "none";
+  } catch { return true; }
+}
+
+/**
  * What a caller is told about a failure of the database itself: `databaseAdmissionFailure`, or a storage fault as
- * `database_unavailable`, which may be tried again unless the fault lasts or the failed work had committed. Decided by
- * the code alone, so no path or message leaves here. It says nothing about the request, and never that a credential is
- * invalid. `null` for any other error. Never throws.
+ * `database_unavailable`, which may be tried again unless the fault lasts or the failed work committed or may have.
+ * Decided by the code and what is known of the COMMIT alone, so no path or message leaves here. It says nothing about
+ * the request, and never that a credential is invalid. `null` for any other error. Never throws.
  */
 export function databaseFailure(error: unknown): ReturnType<typeof databaseAdmissionFailure> {
   try {
     const admission = databaseAdmissionFailure(error);
     if (admission || !(error instanceof Error)) return admission;
-    const { code, committed } = error as { code?: unknown; committed?: unknown };
+    const { code } = error as { code?: unknown };
     if (typeof code !== "string") return null;
     const passing = STORAGE_FAULT.test(code);
-    return passing || LASTING_STORAGE_FAULT.test(code) ? { status: 503, code: "database_unavailable", retryable: passing && committed !== true } : null;
+    return passing || LASTING_STORAGE_FAULT.test(code) ? { status: 503, code: "database_unavailable", retryable: passing && !mayHaveCommitted(error) } : null;
   } catch { return null; }
 }
 
