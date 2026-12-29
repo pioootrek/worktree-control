@@ -375,7 +375,7 @@ describe("a storage that ran out of space while its owner lives", () => {
     const before = Date.now();
     expect(() => f.db.prepare(principal("tx-a")).run()).toThrowError(latched);
     for (let refused = 0; refused < 5; refused++) expect(() => read(f)).toThrowError(latched);
-    const latch = { code: "security_fence_pending", phase: "announce", outOfSpace: true, since: expect.any(String) };
+    const latch = { code: "security_fence_pending", phase: "announce", reason: "publication", commit: "not_committed", causeCode: "ENOSPC", outOfSpace: true, since: expect.any(String) };
     expect(told).toEqual([["latched", latch]]);
     const { since } = (told[0] as [string, { since: string }])[1];
     expect(Date.parse(since)).toBeGreaterThanOrEqual(before);
@@ -393,8 +393,68 @@ describe("a storage that ran out of space while its owner lives", () => {
     vi.restoreAllMocks();
     f.store.observeSecurityFence((state, latch) => { told.push([state, latch]); });
     expect(() => read(f)).toThrowError(latched);
-    expect(told).toEqual([["latched", { code: "security_fence_pending", phase: "announce", outOfSpace: false, since: expect.any(String) }]]);
+    expect(told).toEqual([["latched", { code: "security_fence_pending", phase: "announce", reason: "publication", commit: "not_committed", causeCode: "EIO", outOfSpace: false, since: expect.any(String) }]]);
     f.close();
+  });
+
+  /** Everything the observer of `f` is told from now on. */
+  const observed = (f: Installation) => { const told: unknown[] = []; f.store.observeSecurityFence((state, latch) => { told.push([state, latch]); }); return told; };
+  const report = (fault: Record<string, unknown>) => [["latched", { code: "security_fence_pending", reason: "publication", outOfSpace: false, since: expect.any(String), ...fault }]];
+
+  it("reports once the phase, the commit knowledge and the allowlisted code of the publication that failed", () => {
+    for (const [from, code, fault] of [
+      [1, "EIO", { phase: "announce", commit: "not_committed", causeCode: "EIO" }],
+      [2, "EROFS", { phase: "prepare", commit: "not_committed", causeCode: "EROFS" }],
+      [3, "EIO", { phase: "confirm", commit: "committed", causeCode: "EIO" }],
+      // A code outside the list is not repeated, however much it looks like one.
+      [1, "EFIXTURESECRET", { phase: "announce", commit: "not_committed", causeCode: null }],
+    ] as const) {
+      const f = installation(), told = observed(f);
+      fillWitnessStorage(f, from, code);
+      expect(() => f.db.prepare(principal("tx-a")).run(), code).toThrowError(latched);
+      for (let refused = 0; refused < 3; refused++) expect(() => read(f), code).toThrowError(latched);
+      vi.restoreAllMocks();
+      expect(() => read(f), code).toThrowError(latched);
+      expect(told, `${from} ${code}`).toEqual(report(fault));
+      f.close();
+    }
+  });
+
+  it("reports a COMMIT that found no space as unknown, and the same latch once it regained", () => {
+    const f = installation(), told = observed(f);
+    rollbackInsteadOfCommit(full("SQLITE_FULL"));
+    expect(() => f.db.prepare(principal("tx-a")).run()).toThrowError(waits);
+    vi.restoreAllMocks();
+    const [latch] = report({ phase: "commit", reason: "commit_unknown", commit: "unknown", causeCode: "SQLITE_FULL", outOfSpace: true });
+    expect(told).toEqual([latch]);
+    read(f);
+    expect(told).toEqual([latch, ["regained", (told[0] as unknown[])[1]]]);
+    // A later latch is described by its own first failure, not by the one it regained from.
+    fillWitnessStorage(f, 1, "EIO");
+    expect(() => f.db.prepare(principal("tx-b")).run()).toThrowError(latched);
+    vi.restoreAllMocks();
+    expect(told.slice(2)).toEqual(report({ phase: "announce", commit: "not_committed", causeCode: "EIO" }));
+    f.close();
+  });
+
+  it("reports the first failure when the body caught it, whether the body then fails otherwise or returns", () => {
+    for (const outcome of ["throws", "returns"] as const) {
+      const f = installation(), told = observed(f), application = Object.assign(new Error("fixture application failure"), { code: "ENOENT" });
+      fillWitnessStorage(f, 1, "EIO");
+      let error: unknown;
+      try {
+        f.db.transaction(() => {
+          expect(() => f.db.prepare(principal("tx-a")).run()).toThrowError(latched);
+          if (outcome === "throws") throw application;
+        })();
+      } catch (caught) { error = caught; }
+      vi.restoreAllMocks();
+      if (outcome === "throws") expect(error).toBe(application);
+      else expect(failure(error)).toEqual({ code: "security_fence_pending", diagnostic: { phase: "commit", reason: "publication", commit: "not_committed" }, cause: expect.objectContaining({ code: "EIO" }) });
+      expect(told, outcome).toEqual(report({ phase: "announce", commit: "not_committed", causeCode: "EIO" }));
+      f.close();
+      expect(rows(f.path, "tx-a"), outcome).toBe(0);
+    }
   });
 
   it("latches for good when putting the prepared witness back meets another fault than the confirmation did", () => {

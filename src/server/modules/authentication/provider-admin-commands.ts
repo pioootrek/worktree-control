@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { databaseAdmissionFailure } from "../../database-admission";
+import { MAINTENANCE_BACKUP_CATEGORIES } from "../../maintenance-backup-failure";
 import { AuthenticationProviderError } from "./provider-runtime";
 
 const text = z.string().min(1).max(1024);
@@ -73,9 +74,22 @@ const rehearsalSchema = z.object({
   backup: z.string().regex(/^pre-establishment-v\d{1,4}-[0-9a-f-]{36}$/).nullable(),
 });
 export type ProviderAdminRehearsal = z.infer<typeof rehearsalSchema>;
+/** Why a pre-establishment backup failed, and what an establish or resume was doing when it failed: closed lists, checked again before they are shown. */
+const backupCategorySchema = z.enum(MAINTENANCE_BACKUP_CATEGORIES);
+const maintenanceCategorySchema = z.enum(["transaction", "validation", "handoff", "publication", "capacity", "io", "unknown"]);
+export type ProviderAdminBackupCategory = z.infer<typeof backupCategorySchema>;
+export type ProviderAdminMaintenanceCategory = z.infer<typeof maintenanceCategorySchema>;
+/** An own data property that passes `schema`; an accessor, an inherited property or any other value is no category. */
+function category<T>(schema: z.ZodType<T>, error: object, key: string): T | undefined {
+  try { return schema.safeParse(Object.getOwnPropertyDescriptor(error, key)?.value).data; } catch { return undefined; }
+}
 export class ProviderAdminError extends Error {
   /** Only with `security_fence_rehearsal_failed`. */
   rehearsal?: ProviderAdminRehearsal;
+  /** Only with `security_fence_backup_failed`. */
+  backupCategory?: ProviderAdminBackupCategory;
+  /** Only with a fence refusal of an establish or resume, from the publication of its own pending witness on. */
+  maintenanceCategory?: ProviderAdminMaintenanceCategory;
   constructor(readonly code: ProviderAdminErrorCode, readonly committed?: true, readonly cleanupConfirmed?: false,
     readonly effect?: ProviderAdminUncertainEffect) {
     super(messages[code]); this.name = "ProviderAdminError";
@@ -96,6 +110,8 @@ export function providerAdminFailure(error: unknown): ProviderAdminError {
     // A fence that waits only for space on the disk has its own fixed advice; the code's would send to a recovery.
     if (code === "security_fence_pending" && (error as { waitsForSpace?: unknown }).waitsForSpace === true) failure.message = error.message;
     if (code === "security_fence_rehearsal_failed") failure.rehearsal = rehearsalSchema.safeParse((error as { rehearsal?: unknown }).rehearsal).data;
+    if (code === "security_fence_backup_failed") failure.backupCategory = category(backupCategorySchema, error, "backupCategory");
+    if (code === "security_fence_pending" || code === "security_fence_recovery_required") failure.maintenanceCategory = category(maintenanceCategorySchema, error, "maintenanceCategory");
     return failure;
   }
   const admission = databaseAdmissionFailure(error);
@@ -107,6 +123,8 @@ export function providerAdminErrorBody(error: unknown) {
   return { code: safe.code, error: safe.message, ...(safe.committed ? { committed: true as const } : {}),
     ...(safe.cleanupConfirmed === false ? { cleanupConfirmed: false as const } : {}),
     ...(safe.effect === "unknown" || safe.effect === "cleanup_unconfirmed" ? { effect: safe.effect } : {}),
+    ...(safe.backupCategory ? { backupCategory: safe.backupCategory } : {}),
+    ...(safe.maintenanceCategory ? { maintenanceCategory: safe.maintenanceCategory } : {}),
     ...(safe.rehearsal ? { rehearsal: { category: safe.rehearsal.category, guidance: safe.rehearsal.guidance,
       ...(safe.rehearsal.scratchRemains ? { scratchRemains: true as const } : {}), ...(safe.rehearsal.backup ? { backup: safe.rehearsal.backup } : {}) } } : {}) };
 }
