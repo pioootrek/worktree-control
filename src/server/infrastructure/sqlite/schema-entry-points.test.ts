@@ -96,6 +96,7 @@ const IMPORT_ORIGIN_STEP = `${SQLITE}/knowledge-import-origin-migration.ts`;
 const CUTOVER_STEP = `${SQLITE}/claim-cutover-migration.ts`;
 const CLAIM_STEP = `${SQLITE}/registration-claim-slot-migration.ts`, CLAIM_PORT = `${SQLITE}/claim-slot-queries.ts`;
 const AUTHORITY_RESET = `${SQLITE}/authority-reset.ts`, RECOVERY_PREDICTION = `${SQLITE}/test-run-recovery-prediction.ts`, STORED_TEXT = `${SQLITE}/stored-text.ts`;
+const HUB_OWNERSHIP = `${SQLITE}/hub-import-ownership.ts`, TRANSFER_QUERIES = `${SQLITE}/project-transfer-queries.ts`;
 const STEP_MODULES = Object.freeze([MARKER_STEP, COVERAGE, MAPPING_STEP, DIRECTORY, MAPPING_ACTS, GRANTS_STEP, GRANTS_READER, AUTHORITY_ACTS, AUTHORITY_RESET, RECOVERY_PREDICTION,
   STORED_TEXT, FENCE_EPOCH_STEP, IDEMPOTENCY_FENCE_STEP, OPERATOR_STEP, OPERATOR_ACTS, OWNER_STEP, ACCOUNT_ACTS, AUTHENTICATION_ACTS, ACCOUNT_ADMIN, ROLE_STEP, ROLE_ADMIN,
   SESSION_STEP, SESSION_PORT, CLAIM_STEP, CUTOVER_STEP, ORIGIN_STEP, REGISTRATION_STEP, IMPORT_ORIGIN_STEP, CLAIM_PORT]);
@@ -206,6 +207,8 @@ const STEP_IMPORTS: Readonly<Record<string, Readonly<Record<string, string>>>> =
     [OWNER_STEP]: "reads the step-57 version before refusing account IDs the account operations cannot use",
     [ACCOUNT_ACTS]: "refuses account IDs the account operations cannot use in inspect and apply before any plan, backup or write" },
   [RECOVERY_PREDICTION]: { [STORED_TEXT]: "refuses every identifier and ordered text it reads whose stored bytes do not read back exactly" },
+  [HUB_OWNERSHIP]: { [STORED_TEXT]: "refuses a stored batch's project or source ID, or a source path, whose stored bytes do not read back exactly, before IDs or ownership are derived from it" },
+  [TRANSFER_QUERIES]: { [STORED_TEXT]: "refuses a stored import origin whose historical source or derivation project ID does not read back exactly" },
   [`${SQLITE}/database-validation.ts`]: { [MAPPING_STEP]: "validates the step-51 clock, stamps, parents and journal at version 51",
     [GRANTS_STEP]: "validates the shape of the step-52 grants at version 52", [OPERATOR_STEP]: "validates the reserved operator row and its absence from authority at version 56",
     [OWNER_STEP]: "validates the owner continuity record, its members and the absence of usable owner sessions at version 57",
@@ -914,12 +917,16 @@ describe("schema entry points", () => {
     for (const file of [`${SQLITE}/test-run-queries.ts`, `${SQLITE}/test-summary-queries.ts`, AUTHORITY_RESET, `${SQLITE}/security-maintenance.ts`, `${SQLITE}/upgrade-plan.ts`, `${SQLITE}/sqlite-state-store.ts`, `${SQLITE}/example.ts`]) {
       expect(strip(stepFindings(file, prediction)), file).toEqual([`import of ${predictionModule} (${RECOVERY_PREDICTION})`]);
     }
-    // The exact-text check: the predictor and both act domains only; the recovery itself, the plan, the maintenance and every other file are reported.
+    // The exact-text check: the predictor, both act domains, the Hub import guard and the project transfer only; the recovery itself, the plan, the maintenance and every other file are reported.
     const textModule = "./stored-text";
     const text = `import { readsBack } from "${textModule}";`;
-    for (const file of [RECOVERY_PREDICTION, MAPPING_ACTS, AUTHORITY_ACTS]) expect(stepFindings(file, text), file).toEqual([]);
-    for (const file of [`${SQLITE}/test-run-queries.ts`, `${SQLITE}/upgrade-plan.ts`, `${SQLITE}/upgrade-maintenance.ts`, `${SQLITE}/security-maintenance.ts`, `${SQLITE}/database-validation.ts`, `${SQLITE}/example.ts`]) {
+    for (const file of [RECOVERY_PREDICTION, MAPPING_ACTS, AUTHORITY_ACTS, HUB_OWNERSHIP, TRANSFER_QUERIES]) expect(stepFindings(file, text), file).toEqual([]);
+    for (const file of [`${SQLITE}/test-run-queries.ts`, `${SQLITE}/upgrade-plan.ts`, `${SQLITE}/upgrade-maintenance.ts`, `${SQLITE}/security-maintenance.ts`, `${SQLITE}/database-validation.ts`, `${SQLITE}/sqlite-state-store.ts`, `${SQLITE}/project-creation-queries.ts`, `${SQLITE}/example.ts`]) {
       expect(strip(stepFindings(file, text)), file).toEqual([`import of ${textModule} (${STORED_TEXT})`]);
+    }
+    // The two listed for it may import no other step module.
+    for (const file of [HUB_OWNERSHIP, TRANSFER_QUERIES]) {
+      expect(strip(stepFindings(file, reset)), file).toEqual([`import of ${resetModule} (${AUTHORITY_RESET})`]);
     }
   });
 
