@@ -2128,6 +2128,9 @@ and database validation checks that and the shape of both stored IDs.
   different old IDs and source IDs can give one record ID. A new import is also
   refused if a record it would write belongs to another project or source, or
   has no matching source row. This check applies with or without origins.
+  Before a completion is written to an earlier imported task matched by legacy
+  ID, the guard verifies that task too: its source row ID and task ID must both
+  match the derivation for that exact project, source and path.
 
 ### Agent token replacement (integration branch only)
 
@@ -3036,7 +3039,9 @@ per displayed name.
 
 This section describes `integration/auth-unification`, not a release. The acts
 run through the mounted `upgrade` commands. The authority domain needs target
-52 or more. The supported version is 63. The code is in `authority-upgrade-acts.ts` (the pass, the review and
+52 or more. The current default target is
+[`SUPPORTED_SCHEMA_VERSION`](#upgrade-marker-schema-step-50-integration-branch-only).
+The code is in `authority-upgrade-acts.ts` (the pass, the review and
 the act kinds) and `authority-reset.ts` (the reset statements it shares with
 the quarantine), under `src/server/infrastructure/sqlite/`.
 
