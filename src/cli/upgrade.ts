@@ -2,18 +2,19 @@ import { resolve } from "node:path";
 import { AuthenticationProviderError, ProviderAdminError, providerAdminErrorBody } from "../server/modules/authentication";
 import type { AppPaths } from "../server/paths";
 import { OWNER_CONTINUITY_NEXT_STEP, OWNER_CONTINUITY_OPENING_GUIDANCE, readBoundedJson, UPGRADE_PLAN_LIMITS, UpgradeError, UpgradeOwnerContinuityOpeningError } from "../server/infrastructure/sqlite";
-import { applyUpgrade, inspectUpgrade, type UpgradeInspection } from "../server/bootstrap/upgrade-maintenance";
+import { applyUpgrade, inspectUpgrade, inspectUpgradeProjectIds, type ProjectIdInspection, type UpgradeInspection } from "../server/bootstrap/upgrade-maintenance";
 
 /*
- * The `upgrade` command's runner, registered in `src/cli/index.ts` before the
- * generic start parsing; only that entry imports it
- * (`schema-entry-points.test.ts` guards this). No secret arguments, no online
- * fallback, offline only; it does not pass the ordinary admission check.
+ * The runners of the `upgrade` and `project-ids` commands, registered in
+ * `src/cli/index.ts` before the generic start parsing; only that entry imports
+ * them (`schema-entry-points.test.ts` guards this). No secret arguments, no
+ * online fallback, offline only; they do not pass the ordinary admission check.
  *
  *   upgrade inspect [--decisions <file>]
  *   upgrade apply --expect <64 hex> --backup-dir <dir>
+ *   project-ids inspect [--offset <N> --expect <64 hex>]
  *
- * Both also accept `--data-dir` and `--state-dir` once each, which the caller
+ * Each also accepts `--data-dir` and `--state-dir` once each, which the caller
  * has already resolved into `paths`, as for `auth fence`.
  */
 
@@ -28,7 +29,24 @@ const FLAGS: Readonly<Record<UpgradeCliCommand["action"], readonly string[]>> = 
   inspect: ["--decisions", "--data-dir", "--state-dir"],
   apply: ["--expect", "--backup-dir", "--data-dir", "--state-dir"],
 };
+const PROJECT_IDS_FLAGS: readonly string[] = ["--offset", "--expect", "--data-dir", "--state-dir"];
+const HASH = /^[0-9a-f]{64}$/;
 const invalid = () => new UpgradeError("upgrade_invalid_input", "upgrade inspect");
+const invalidProjectIds = () => new UpgradeError("upgrade_invalid_input", "project-ids inspect");
+
+/** The positionals and the flags of `args`, each flag one of `allowed`, given once with a value that is not itself a flag; anything else throws `refusal`. */
+function splitArguments(args: readonly string[], allowed: readonly string[], refusal: () => UpgradeError): { positional: string[]; flags: Map<string, string> } {
+  const positional: string[] = [], flags = new Map<string, string>();
+  for (let index = 0; index < args.length; index++) {
+    const item = args[index]!;
+    if (!item.startsWith("-")) { positional.push(item); continue; }
+    if (flags.has(item) || !allowed.includes(item)) throw refusal();
+    const value = args[++index];
+    if (value === undefined || value === "" || value.startsWith("--") || value.includes("\0")) throw refusal();
+    flags.set(item, value);
+  }
+  return { positional, flags };
+}
 
 /**
  * Strict parsing, before any file, lock or database: `args` starts with
@@ -36,15 +54,7 @@ const invalid = () => new UpgradeError("upgrade_invalid_input", "upgrade inspect
  * not itself a flag. Anything else is `upgrade_invalid_input`.
  */
 export function parseUpgradeArguments(args: readonly string[]): UpgradeCliCommand {
-  const positional: string[] = [], flags = new Map<string, string>();
-  for (let index = 0; index < args.length; index++) {
-    const item = args[index]!;
-    if (!item.startsWith("-")) { positional.push(item); continue; }
-    if (flags.has(item) || ![...FLAGS.inspect, ...FLAGS.apply].includes(item)) throw invalid();
-    const value = args[++index];
-    if (value === undefined || value === "" || value.startsWith("--") || value.includes("\0")) throw invalid();
-    flags.set(item, value);
-  }
+  const { positional, flags } = splitArguments(args, [...FLAGS.inspect, ...FLAGS.apply], invalid);
   if (positional.length !== 2 || positional[0] !== "upgrade" || (positional[1] !== "inspect" && positional[1] !== "apply")) throw invalid();
   const action = positional[1];
   if ([...flags.keys()].some(flag => !FLAGS[action].includes(flag))) throw invalid();
@@ -54,10 +64,26 @@ export function parseUpgradeArguments(args: readonly string[]): UpgradeCliComman
     return decisions === undefined ? { action } : { action, decisions: resolve(decisions) };
   }
   const expect = flags.get("--expect"), directory = flags.get("--backup-dir");
-  if (!expect || !/^[0-9a-f]{64}$/.test(expect)) throw invalid();
+  if (!expect || !HASH.test(expect)) throw invalid();
   // As `--backup-dir` of start and service install (migration-backup-options.ts): one non-blank directory, no NUL, made absolute.
   if (!directory?.trim()) throw invalid();
   return { action, expect, backupDirectory: resolve(directory) };
+}
+
+/**
+ * Strict parsing of `project-ids inspect`, as {@link parseUpgradeArguments}.
+ * The first page takes neither continuation flag; a later one takes both:
+ * `--offset` as a canonical positive decimal safe integer and `--expect` as
+ * the preflight the first page printed. Anything else is
+ * `upgrade_invalid_input`, whose next step is this command.
+ */
+export function parseProjectIdsArguments(args: readonly string[]): { offset?: number; expect?: string } {
+  const { positional, flags } = splitArguments(args, PROJECT_IDS_FLAGS, invalidProjectIds);
+  if (positional.length !== 2 || positional[0] !== "project-ids" || positional[1] !== "inspect") throw invalidProjectIds();
+  const offset = flags.get("--offset"), expect = flags.get("--expect");
+  if (offset === undefined && expect === undefined) return {};
+  if (offset === undefined || expect === undefined || !/^[1-9][0-9]*$/.test(offset) || !Number.isSafeInteger(Number(offset)) || !HASH.test(expect)) throw invalidProjectIds();
+  return { offset: Number(offset), expect };
 }
 
 /**
@@ -73,12 +99,19 @@ export function readUpgradeDecisions(file: string): unknown {
 
 /**
  * What `upgrade inspect` prints: the status and, when an upgrade is needed, the plan's hash, decisions, operator lines and review; never the plan itself.
- * `projectIds` (Knowledge project IDs outside the contract grammar) follows in `upgrade_needed` and in `current`.
+ * `projectIds` (Knowledge project IDs outside the contract grammar) follows in `upgrade_needed` and in `current`. When there are any in
+ * `upgrade_needed`, the inspection has no plan, and so no hash, decisions, acts or review: its next step is `project-ids inspect`.
  */
 export function upgradeInspectionOutput(inspection: UpgradeInspection) {
   const { state, nextStep, schemaVersion, target, preflight, marker, appliedPlan, planHash, decisions, acts, review, projectIds } = inspection;
   return { state, nextStep, schemaVersion, target, preflight, marker, appliedPlan,
     ...(planHash === undefined ? {} : { planHash, decisions, acts, review }), ...(projectIds === undefined ? {} : { projectIds }) };
+}
+
+/** What `project-ids inspect` prints: exactly these fields of the inspection. */
+export function projectIdInspectionOutput(inspection: ProjectIdInspection) {
+  const { state, schemaVersion, target, preflight, totalProjects, listingLimitExceeded, offset, nextOffset, projectIds } = inspection;
+  return { state, schemaVersion, target, preflight, totalProjects, listingLimitExceeded, offset, nextOffset, projectIds };
 }
 
 /**
@@ -106,6 +139,17 @@ export async function runUpgradeCommand(args: readonly string[], paths: AppPaths
   }
   const result = await applyUpgrade(paths, { expect: command.expect }, { directory: command.backupDirectory, applicationVersion: options.applicationVersion }, options.target);
   write(JSON.stringify(result, null, 2));
+}
+
+/**
+ * Runs `project-ids inspect` and writes one JSON document. It reads the
+ * database offline and changes nothing; it takes no plan, decisions or backup.
+ * Errors are thrown; the caller prints them with {@link upgradeErrorBody}.
+ * `target` is for tests at an explicit lower target.
+ */
+export async function runProjectIdsCommand(args: readonly string[], paths: AppPaths, write: (line: string) => void, options: { target?: number } = {}): Promise<void> {
+  const request = parseProjectIdsArguments(args);
+  write(terminalSafeJson(JSON.stringify(projectIdInspectionOutput(inspectUpgradeProjectIds(paths, request, options.target)), null, 2)));
 }
 
 /** The fixed body of a failure no known error type describes. */

@@ -25,6 +25,7 @@ import { COORDINATION_USAGE, isCoordinationCommand, parseCoordinationCommand } f
 import { OPERATOR_SESSION_FILE_NAME, OPERATOR_SESSION_GUARD_NAME } from "./coordination-file";
 import { REMOTE_VERIFICATION_USAGE, WORKER_USAGE } from "./remote-operation-commands";
 import { TEST_RUN_WAIT_USAGE } from "./test-run-commands";
+import { parseProjectIdsArguments } from "./upgrade";
 
 const exec = promisify(execFile);
 const repositoryRoot = resolve(import.meta.dirname, "../..");
@@ -66,7 +67,7 @@ describe("CLI help and version", () => {
     const commands = CLI_HELP.split("\n").filter((line) => /^ {2}\S/.test(line)).map((line) => line.trim().split(/\s{2,}/)[0]);
     expect(commands).toEqual([
       "start", "service", "auth", "session describe", "session open|renew|close", "claim", "runtime", "configuration", "projects", "account", "role", "admin-role", "backup", "doctor", "test-run", "system", "knowledge", "vault", "user-backup", "transfer", "remote-verification", "worker",
-      "sandbox", "upgrade", "config mcp", "config path", "help, --help, -h", "--version, -v",
+      "sandbox", "upgrade", "project-ids", "config mcp", "config path", "help, --help, -h", "--version, -v",
     ]);
   });
 
@@ -159,6 +160,19 @@ describe("CLI help and version", () => {
     expect(removedCommandRefusal(["backup", "now", "--idempotency-key", "nightly"])).toBe("backup now was removed. Use: backup create");
     expect(removedCommandRefusal(["backup", "list"])).toBe("backup list was removed. Use: backup overview");
     for (const args of [["backup", "overview"], ["backup", "monitor"], ["backup", "remote", "status"], ["backup", "status", "now"], ["backup", "restore", "list"]]) expect(removedCommandRefusal(args), args.join(" ")).toBeNull();
+  });
+
+  it("describes project-ids inspect with the flags the CLI parses, as a read-only list that offers no repair", () => {
+    const lines = CLI_HELP.split("\n"), start = lines.findIndex(line => line.startsWith("  project-ids "));
+    const section = lines.slice(start, lines.findIndex((line, index) => index > start && /^ {2}\S/.test(line))).join("\n").replace(/\s+/g, " ");
+    expect(section).toContain("inspect [--offset N --expect PREFLIGHT] [--data-dir PATH] [--state-dir PATH]: offline and read-only");
+    expect([...new Set(section.match(/--[a-z-]+/g))].sort()).toEqual(["--data-dir", "--expect", "--offset", "--state-dir"]);
+    const preflight = "a".repeat(64);
+    expect(parseProjectIdsArguments(["project-ids", "inspect", "--offset", "100", "--expect", preflight, "--data-dir", "/data", "--state-dir", "/state"])).toEqual({ offset: 100, expect: preflight });
+    for (const text of ["stop the controller first", "idCut or a null id", "do not copy it", "No command changes an ID"]) expect(section).toContain(text);
+    expect(CLI_HELP).not.toMatch(/project-ids (?:apply|repair|rename|map)/);
+    // A new family, not the removed `project` command.
+    expect(removedCommandRefusal(["project-ids", "inspect"])).toBeNull();
   });
 
   it("lists as removed only identity commands the CLI really refuses, before any path or lock", () => {

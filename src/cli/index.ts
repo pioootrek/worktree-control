@@ -85,7 +85,7 @@ import type { GodotWebService } from "../server/modules/godot-web";
 import { createGodotWebRuntime } from "./godot-web-runtime";
 import { MIGRATION_BACKUP_DEPRECATION, openControllerStore } from "../server/controller-storage";
 import { UpgradeError } from "../server/infrastructure/sqlite";
-import { runUpgradeCommand, upgradeErrorBody } from "./upgrade";
+import { runProjectIdsCommand, runUpgradeCommand, terminalSafeJson, upgradeErrorBody } from "./upgrade";
 import { parseMigrationBackupOptions } from "./migration-backup-options";
 import { retiredMcpSessionFlags } from "./mcp-session-options";
 import { WorktreeStorageManager } from "../server/worktree-storage";
@@ -247,6 +247,12 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     // It does not pass the ordinary admission check: it is how a database becomes current.
     const raw = process.argv.slice(2);
     await runUpgradeCommand(raw, resolveAppPaths(option("--data-dir", raw), option("--state-dir", raw)), writeCliLine, { applicationVersion: packageJson.version });
+    return;
+  }
+  if (command === "project-ids") {
+    // Offline and read-only, beside the upgrade it explains; like it, without the ordinary admission check.
+    const raw = process.argv.slice(2);
+    await runProjectIdsCommand(raw, resolveAppPaths(option("--data-dir", raw), option("--state-dir", raw)), writeCliLine);
     return;
   }
   if (command === "auth" && process.argv[3] === "fence") {
@@ -894,9 +900,9 @@ main().catch((error) => {
     sessionOutput.reportError(line); return;
   }
   // Every family prints the upgrade refusals (upgrade_required at an ordinary opening, and
-  // the upgrade command's own errors) as the same JSON body, unchanged by its own translation.
-  if (error instanceof UpgradeError || process.argv[2] === "upgrade") {
-    console.error(JSON.stringify(upgradeErrorBody(error))); process.exitCode = 1; return;
+  // the errors of the upgrade and project-ids commands) as the same JSON body, unchanged by its own translation.
+  if (error instanceof UpgradeError || process.argv[2] === "upgrade" || process.argv[2] === "project-ids") {
+    console.error(terminalSafeJson(JSON.stringify(upgradeErrorBody(error)))); process.exitCode = 1; return;
   }
   if (process.argv[2] === "auth" && process.argv[3] === "fence") {
     console.error(JSON.stringify(providerAdminErrorBody(error))); process.exitCode=1; return;
