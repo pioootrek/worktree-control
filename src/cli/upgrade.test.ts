@@ -23,15 +23,18 @@ vi.mock("node:fs", async original => ({ ...await original<typeof import("node:fs
 // The real composition, observed: each test sees the parsed values it was called with.
 vi.mock("../server/bootstrap/upgrade-maintenance", async original => {
   const actual = await original<typeof import("../server/bootstrap/upgrade-maintenance")>();
-  return { ...actual, inspectUpgrade: vi.fn(actual.inspectUpgrade), applyUpgrade: vi.fn(actual.applyUpgrade), inspectUpgradeProjectIds: vi.fn(actual.inspectUpgradeProjectIds) };
+  return { ...actual, inspectUpgrade: vi.fn(actual.inspectUpgrade), applyUpgrade: vi.fn(actual.applyUpgrade), inspectUpgradeProjectIds: vi.fn(actual.inspectUpgradeProjectIds),
+    inspectProjectIdRepair: vi.fn(actual.inspectProjectIdRepair), applyProjectIdRepair: vi.fn(actual.applyProjectIdRepair), inspectProjectIdImports: vi.fn(actual.inspectProjectIdImports) };
 });
 const inspectUpgrade = vi.mocked(composition.inspectUpgrade), applyUpgrade = vi.mocked(composition.applyUpgrade);
 const inspectUpgradeProjectIds = vi.mocked(composition.inspectUpgradeProjectIds);
+/** Everything `project-ids` can reach. */
+const projectIdEntries = [inspectUpgradeProjectIds, vi.mocked(composition.inspectProjectIdRepair), vi.mocked(composition.applyProjectIdRepair), vi.mocked(composition.inspectProjectIdImports)];
 
 const TARGET = 64;
 const HASH = "a".repeat(64);
 const roots: string[] = [];
-beforeEach(() => { inspectUpgrade.mockClear(); applyUpgrade.mockClear(); inspectUpgradeProjectIds.mockClear(); });
+beforeEach(() => { inspectUpgrade.mockClear(); applyUpgrade.mockClear(); for (const entry of projectIdEntries) entry.mockClear(); });
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 const temporary = () => { const root = mkdtempSync(join(tmpdir(), "cli-upgrade-")); roots.push(root); return root; };
 /** Paths of a data directory that does not exist: any lock or database access would create something under it. */
@@ -45,7 +48,7 @@ async function run(args: readonly string[], paths: AppPaths) {
 /** As {@link run}, for `project-ids`. */
 async function runIds(args: readonly string[], paths: AppPaths) {
   const lines: string[] = [];
-  try { await runProjectIdsCommand(args, paths, line => lines.push(line), { target: TARGET }); return { body: null, lines }; } catch (error) { return { body: upgradeErrorBody(error), lines, error }; }
+  try { await runProjectIdsCommand(args, paths, line => lines.push(line), OPTIONS); return { body: null, lines }; } catch (error) { return { body: upgradeErrorBody(error), lines, error }; }
 }
 type SeededProject = readonly [id: string, status: "active" | "archived"];
 /** Stores Knowledge projects under exactly these IDs in a trusted installation at `schema`, through the product's own store. */
@@ -341,19 +344,25 @@ describe("upgrade CLI runner: through the composition", () => {
 
 describe("project-ids CLI runner: arguments", () => {
   it.each([
-    [["project-ids", "inspect"], {}],
-    [["project-ids", "inspect", "--data-dir", "/data", "--state-dir", "/state"], {}],
-    [["project-ids", "inspect", "--offset", "100", "--expect", HASH], { offset: 100, expect: HASH }],
-    [["project-ids", "--expect", HASH, "--data-dir", "/data", "--offset", "1", "inspect"], { offset: 1, expect: HASH }],
-    [["project-ids", "inspect", "--offset", String(Number.MAX_SAFE_INTEGER), "--expect", HASH], { offset: Number.MAX_SAFE_INTEGER, expect: HASH }],
+    [["project-ids", "inspect"], { action: "inspect", page: {} }],
+    [["project-ids", "inspect", "--data-dir", "/data", "--state-dir", "/state"], { action: "inspect", page: {} }],
+    [["project-ids", "inspect", "--offset", "100", "--expect", HASH], { action: "inspect", page: { offset: 100, expect: HASH } }],
+    [["project-ids", "--expect", HASH, "--data-dir", "/data", "--offset", "1", "inspect"], { action: "inspect", page: { offset: 1, expect: HASH } }],
+    [["project-ids", "inspect", "--offset", String(Number.MAX_SAFE_INTEGER), "--expect", HASH], { action: "inspect", page: { offset: Number.MAX_SAFE_INTEGER, expect: HASH } }],
+    [["project-ids", "inspect", "--mapping", "mapping.json", "--data-dir", "/data"], { action: "inspect", mapping: resolve("mapping.json") }],
+    [["project-ids", "apply", "--expect", HASH, "--backup-dir", "backups"], { action: "apply", expect: HASH, backupDirectory: resolve("backups") }],
+    [["project-ids", "--backup-dir", "/b", "--state-dir", "/state", "apply", "--expect", HASH], { action: "apply", expect: HASH, backupDirectory: "/b" }],
+    [["project-ids", "imports"], { action: "imports", page: {} }],
+    [["project-ids", "imports", "--expect", HASH, "--offset", "100", "--state-dir", "/state"], { action: "imports", page: { offset: 100, expect: HASH } }],
   ] as const)("parses %j", (args, expected) => {
     expect(parseProjectIdsArguments(args)).toEqual(expected);
   });
 
-  const page = (offset: string, preflight = HASH) => ["project-ids", "inspect", "--offset", offset, "--expect", preflight];
+  const page = (offset: string, preflight = HASH, action = "inspect") => ["project-ids", action, "--offset", offset, "--expect", preflight];
+  const apply = (...flags: string[]) => ["project-ids", "apply", ...flags];
   it.each([
     ["no action", ["project-ids"]],
-    ["an unknown action", ["project-ids", "apply"]],
+    ["an unknown action", ["project-ids", "repair"]],
     ["another command", ["upgrade", "inspect"]],
     ["an extra positional", ["project-ids", "inspect", "bad id"]],
     ["an unknown flag", ["project-ids", "inspect", "--force"]],
@@ -374,12 +383,26 @@ describe("project-ids CLI runner: arguments", () => {
     ["a fraction", page("1.5")], ["an exponent", page("1e2")], ["a hexadecimal offset", page("0x64")], ["a padded offset", page(" 100")], ["a trailing newline", page("100\n")],
     ["an offset beyond the safe integers", page("9007199254740993")], ["an offset that is not a number", page("next")],
     ["a short preflight", page("100", "a".repeat(63))], ["an upper-case preflight", page("100", "A".repeat(64))], ["a preflight with a newline", page("100", `${HASH}\n`)],
+    ["a mapping with a page", [...page("100"), "--mapping", "/m.json"]],
+    ["a mapping with a hash", ["project-ids", "inspect", "--mapping", "/m.json", "--expect", HASH]],
+    ["a mapping with an offset", ["project-ids", "inspect", "--mapping", "/m.json", "--offset", "100"]],
+    ["a repeated mapping", ["project-ids", "inspect", "--mapping", "/m.json", "--mapping", "/n.json"]],
+    ["a mapping without a file", ["project-ids", "inspect", "--mapping"]], ["a blank mapping file", ["project-ids", "inspect", "--mapping", "  "]],
+    ["a NUL in the mapping file", ["project-ids", "inspect", "--mapping", "/m\0.json"]],
+    ["apply without flags", apply()], ["apply without a hash", apply("--backup-dir", "/b")], ["apply without a backup directory", apply("--expect", HASH)],
+    ["apply with a short hash", apply("--expect", "a".repeat(63), "--backup-dir", "/b")], ["apply with an upper-case hash", apply("--expect", "A".repeat(64), "--backup-dir", "/b")],
+    ["apply with a blank backup directory", apply("--expect", HASH, "--backup-dir", " ")], ["apply with a repeated hash", apply("--expect", HASH, "--expect", HASH, "--backup-dir", "/b")],
+    ["apply with a mapping", apply("--expect", HASH, "--backup-dir", "/b", "--mapping", "/m.json")], ["apply with an offset", apply("--expect", HASH, "--backup-dir", "/b", "--offset", "100")],
+    ["apply with an unknown flag", apply("--expect", HASH, "--backup-dir", "/b", "--force")], ["apply with a project ID", [...apply("--expect", HASH, "--backup-dir", "/b"), "bad id"]],
+    ["imports with a mapping", ["project-ids", "imports", "--mapping", "/m.json"]], ["imports with a backup directory", ["project-ids", "imports", "--backup-dir", "/b"]],
+    ["imports with an offset only", ["project-ids", "imports", "--offset", "100"]], ["imports with a preflight only", ["project-ids", "imports", "--expect", HASH]],
+    ["imports at offset zero", page("0", HASH, "imports")], ["imports with a short preflight", page("100", "a".repeat(63), "imports")], ["imports with a batch ID", ["project-ids", "imports", "hub-import:1"]],
   ] as ReadonlyArray<readonly [string, readonly string[]]>)("refuses %s before any lock or database access", async (_name, args) => {
     const { root, paths } = absent();
     const { body, lines } = await runIds(args, paths);
     expect(body).toEqual(INVALID_IDS);
     expect(lines).toEqual([]);
-    expect(inspectUpgradeProjectIds).not.toHaveBeenCalled();
+    for (const entry of projectIdEntries) expect(entry).not.toHaveBeenCalled();
     expect(readdirSync(root)).toEqual([]);
   });
 
@@ -394,8 +417,9 @@ describe("project-ids CLI runner: arguments", () => {
     expect(lines).toHaveLength(1);
     expectInert(lines[0]!);
     expect(JSON.parse(lines[0]!)).toEqual(inspection);
-    // Neither half of the upgrade runs, and the runner itself touches no file.
+    // Neither the upgrade nor the repair runs, and the runner itself touches no file.
     expect(inspectUpgrade).not.toHaveBeenCalled(); expect(applyUpgrade).not.toHaveBeenCalled();
+    for (const entry of projectIdEntries.slice(1)) expect(entry).not.toHaveBeenCalled();
     expect(readdirSync(root)).toEqual([]);
   });
 });
@@ -495,28 +519,28 @@ describe("upgrade CLI runner: error bodies", () => {
       details: { findings: [{ table: "runtime_projects", id: "registration\\u{7}a", problem: "links to a missing project" }], count: 1, truncated: false } });
   });
 
-  it("gives a failed pre-upgrade backup its category from the closed list and never its cause", () => {
+  it.each(["upgrade_backup_failed", "project_ids_backup_failed"] as const)("gives %s its category from the closed list and never its cause", backupCode => {
     const cause = Object.assign(new Error("ENOSPC: /home/operator/secret-token.json"), { code: "ENOSPC", path: "/home/operator/secret-token.json" });
-    const failed = (code: "upgrade_backup_failed" | "upgrade_plan_storage", category: unknown) => new UpgradeError(code, "upgrade apply", false, undefined, undefined, { category: category as "io", cause });
-    const plain = { code: "upgrade_backup_failed", error: expect.any(String), nextStep: "upgrade apply" };
+    const failed = (code: typeof backupCode | "upgrade_plan_storage", category: unknown) => new UpgradeError(code, "upgrade apply", false, undefined, undefined, { category: category as "io", cause });
+    const plain = { code: backupCode, error: expect.any(String), nextStep: "upgrade apply" };
     for (const category of ["destination", "capacity", "io", "validation", "unknown"]) {
-      const error = failed("upgrade_backup_failed", category), body = upgradeErrorBody(error);
+      const error = failed(backupCode, category), body = upgradeErrorBody(error);
       expect(error.cause).toBe(cause);
       expect(body).toEqual({ ...plain, backupCategory: category });
       expect(`${JSON.stringify(body)} ${JSON.stringify(error)}`).not.toMatch(/ENOSPC|home|secret/);
     }
     // Anything outside the list is dropped, and no other refusal prints the field.
     for (const forged of ["/home/operator/secret-token.json", "constructor", "", null, ["io"], { toString: () => "io" }]) {
-      const body = upgradeErrorBody(failed("upgrade_backup_failed", forged));
+      const body = upgradeErrorBody(failed(backupCode, forged));
       expect(body).toEqual(plain); expect(body).not.toHaveProperty("backupCategory");
     }
     expect(upgradeErrorBody(failed("upgrade_plan_storage", "io"))).not.toHaveProperty("backupCategory");
-    expect(upgradeErrorBody(new UpgradeError("upgrade_backup_failed", "upgrade apply"))).not.toHaveProperty("backupCategory");
+    expect(upgradeErrorBody(new UpgradeError(backupCode, "upgrade apply"))).not.toHaveProperty("backupCategory");
     let reads = 0;
-    const accessor = Object.defineProperty(new UpgradeError("upgrade_backup_failed", "upgrade apply"), "backupCategory", { configurable: true, get() { reads++; return "io"; } });
+    const accessor = Object.defineProperty(new UpgradeError(backupCode, "upgrade apply"), "backupCategory", { configurable: true, get() { reads++; return "io"; } });
     expect(upgradeErrorBody(accessor)).toEqual(plain);
     expect(reads).toBe(0);
-    const inherited = new UpgradeError("upgrade_backup_failed", "upgrade apply");
+    const inherited = new UpgradeError(backupCode, "upgrade apply");
     Reflect.deleteProperty(inherited, "backupCategory");
     Object.setPrototypeOf(inherited, Object.create(UpgradeError.prototype, { backupCategory: { value: "io" } }));
     expect(upgradeErrorBody(inherited)).toEqual(plain);
