@@ -1,10 +1,14 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
+import { MAX_TRANSFER_DATA_BYTES } from "@/server/modules/knowledge";
 import { unmanagedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import { exact, plain } from "./fixtures/exact-rows";
 import { schemaAt49 } from "./fixtures/released-schema";
 import { SUPPORTED_SCHEMA_VERSION } from "./migration-registry";
 import { initializeSchema } from "./migrations";
+import { OPERATION_IDEMPOTENCY_RECORD_BYTES } from "./operation-idempotency-migration";
 import { inspectProjectIdLinks, ProjectIdLinkError, rewriteProjectIdLinks, type ProjectIdLinkReport, type ProjectIdMapping } from "./project-id-repair-links";
 import { inventoryDifference, positionName, PROJECT_ID_REPAIR_POSITIONS, projectIdPositions, type ProjectIdPosition } from "./project-id-repair-links-inventory";
 import { inspectSchema } from "./schema-inspection";
@@ -284,6 +288,14 @@ describe.each(SCHEMAS)("repair at schema %i", schema => {
     expect(database.prepare("SELECT previous_json FROM knowledge_history ORDER BY id").pluck().all()).toEqual(cases.map(([, , after]) => after));
   });
 
+  it("rewrites snapshots of every size in their order, those read with a page and those read alone", () => {
+    const database = single(schema), sizes = [10, 70_000, 65_536, 200_000, 20];
+    const snapshot = (id: string, size: number) => ` {"body":"${"x".repeat(size)}", "projectId" : "${id}"}`;
+    for (const size of sizes) history(database, "kept", "thread", "record", snapshot(OLD, size));
+    expect(repair(database, schema, ONE).mappings[0]!.rows).toEqual({ "knowledge_history.previous_json": sizes.length });
+    expect(database.prepare("SELECT previous_json FROM knowledge_history ORDER BY id").pluck().all()).toEqual(sizes.map(size => snapshot(NEW, size)));
+  });
+
   it("leaves a registration, a remote identity and free text that look like the old ID alone", () => {
     const database = single(schema);
     for (const position of positions(schema, "reserved")) plant(database, position.table, { [position.column]: OLD });
@@ -469,6 +481,124 @@ describe.each(SCHEMAS)("refused references at schema %i", schema => {
     const targets = () => database.prepare("SELECT hex(CAST(target_project_id AS BLOB)) FROM knowledge_import_batches ORDER BY rowid").pluck().all(), before = targets();
     expect(repair(database, schema, ONE).unresolvedImportBatches).toBe(2);
     expect(targets()).toEqual(before);
+  });
+});
+
+/** Plants `document` in the column and answers what the inspection says, after a rewrite refused with the same words and changed nothing. */
+function planted(schema: number, { table, column }: { table: string; column: string }, document: unknown): unknown {
+  const database = single(schema);
+  plant(database, table, { [column]: typeof document === "string" ? document : JSON.stringify(document) });
+  const answer = inspected(database, schema);
+  if (answer !== "accepted") {
+    const before = exact(database);
+    expect(database.transaction(() => refusal(() => rewriteProjectIdLinks(database, schema, ONE))).immediate()).toEqual(answer);
+    expect(exact(database)).toEqual(before);
+  }
+  return answer;
+}
+
+describe.each(SCHEMAS)("JSON of current records and of history at schema %i", schema => {
+  it("refuses a new or an old ID under a project key of a current record, also one that a repeated key hides", () => {
+    const named = [`{"projectId":"new-one"}`, `[{"deep":[{ "knowledge\\u0050rojectId" : "new\\u002done" }]}]`, `{"projectId":"new-one","projectId":"kept"}`, `{"projectId":null,"project\\u0049d":"new-one","projectId":null}`];
+    const old = [`{"projectId":"old one","projectId":"kept"}`, `{"a":{"projectId":"old one"},"a":{}}`];
+    for (const position of positions(schema, "live_json")) {
+      for (const document of named) expect(planted(schema, position, document), `${positionName(position)} ${document}`).toEqual(["target_in_use", positionName(position), 0]);
+      for (const document of old) expect(planted(schema, position, document), `${positionName(position)} ${document}`).toEqual(["reference_refused", positionName(position), 0]);
+    }
+  });
+
+  it("gives a new ID no meaning in the text, the record IDs or an unreadable value of a current record", () => {
+    const documents = [JSON.stringify([{ kind: "task", id: NEW, revision: 1 }, NEW]), JSON.stringify({ [NEW]: NEW, note: `{"projectId":"${NEW}"}` }), `[{"projectId":1},"new-one"]`,
+      `{"projectId":null,"title":"new-one"}`, `{"projectId":{},"title":"new-one"}`, `{"a":"\\"projectId\\":","b":"new-one"}`, `{"projectId":"new-one"`];
+    for (const position of positions(schema, "live_json")) for (const document of documents) expect(planted(schema, position, document), `${positionName(position)} ${document}`).toBe("accepted");
+  });
+
+  it("counts an old ID in history as before and never refuses a new one there", () => {
+    for (const position of positions(schema, "counted")) {
+      const database = single(schema), details = [{ projectId: OLD, note: NEW }, { knowledgeProjectId: OLD, projectId: NEW }, { projectId: NEW }, { note: OLD }];
+      for (const detail of details) plant(database, position.table, { [position.column]: JSON.stringify(detail) });
+      expect(inspectProjectIdLinks(database, schema, ONE).mappings[0]!.retained, positionName(position)).toEqual({ [positionName(position)]: 2 });
+    }
+    const database = single(schema);
+    plant(database, "controller_audit_events", { details_json: JSON.stringify({ projectId: OLD, target: { projectId: NEW } }) });
+    const stored = () => database.prepare("SELECT details_json FROM controller_audit_events ORDER BY id").pluck().all(), before = stored();
+    expect(database.transaction(() => rewriteProjectIdLinks(database, schema, ONE)).immediate().mappings[0]!.retained).toEqual({ "controller_audit_events.details_json": 1 });
+    expect(stored()).toEqual(before);
+  });
+
+  it("refuses JSON larger than any release could store, although it is valid", () => {
+    for (const [table, column] of [["knowledge_history", "previous_json"], ["knowledge_tasks", "current_state_json"]] as const) {
+      const database = single(schema);
+      plant(database, table, { [column]: "{}" });
+      database.exec(`UPDATE ${table} SET ${column}='{}'||printf('%${MAX_TRANSFER_DATA_BYTES - 1}s','')`);
+      expect(inspected(database, schema)).toEqual(["json_unreadable", `${table}.${column}`, null]);
+    }
+  });
+});
+
+/** The records of the operations store and of test runs, in the forms `modules/operations` and `test-run-origin.ts` write. */
+describe("JSON that only the new authorization writes", () => {
+  const schema = SUPPORTED_SCHEMA_VERSION, column = (name: string) => positions(schema, "refused_json").find(position => position.column === name)!;
+  const resolutions = ["resources_json", "transitions_json"].map(column);
+  const slot = (kind: string, id: unknown, projectId: unknown = "kept", relation: unknown = null) => ({ slot: { ref: { kind, id }, projectId, version: 1, relation } });
+  const intent = (projectId: string) => ({ kind: "test_intent", origin: { principal: { kind: "installation" }, credentialId: "c", credentialGeneration: 0, projectId, worktree: "/w", preset: "p", key: "k", digest: "d", digestVersion: 1 } });
+  const answers = (position: ProjectIdPosition, documents: readonly unknown[], expected: unknown) => {
+    for (const document of documents) expect(planted(schema, position, document), `${positionName(position)} ${JSON.stringify(document)}`).toEqual(expected);
+  };
+  const naming = (id: string) => [
+    slot("project", id), slot("registration", "registration", id), slot("test_intent", "k", "kept", intent(id)), { first: null, ...slot("project_claim", "registration", id) },
+    // References that hold the project inside their ID: a record, one in another spelling, a project's own record, and the place of a new schedule.
+    slot("knowledge_record", JSON.stringify([id, "task", "t"])), slot("knowledge_record", ` [ "${id.replace("e", "\\u0065")}" ,"task","t"]`), slot("knowledge_record", JSON.stringify(["kept", "project", id])), slot("schedule", `vacant:${id}`),
+  ];
+
+  it("refuses a new ID that a resolved resource names", () => {
+    const escaped = `{"slot":{"r\\u0065f":{"k\\u0069nd":"pro\\u006aect","\\u0069d":"new\\u002Done"},"projectId":null,"version":1,"relation":null}}`;
+    for (const position of resolutions) answers(position, [...naming(NEW), escaped, escaped.replace("new\\u002Done", "kept").replace("null", `"new\\u002Done"`)], ["target_in_use", positionName(position), 0]);
+  });
+
+  it("refuses an old ID there too, whether or not its reference has a known form", () => {
+    for (const position of resolutions) answers(position, [...naming(OLD), slot("later_kind", OLD), { slot: OLD }], ["reference_refused", positionName(position), 0]);
+  });
+
+  it("refuses a new ID as the project of a result or of a test run's origin", () => {
+    answers(column("result_json"), [{ projectId: NEW }, { items: [{ projectId: "kept" }, { projectId: NEW }] }, { link: { knowledgeProjectId: NEW } }], ["target_in_use", "operation_idempotency.result_json", 0]);
+    answers(column("origin_json"), [{ registrationId: "r", projectId: NEW, intent: null }, { registrationId: "r", projectId: null, intent: { projectId: NEW } }], ["target_in_use", "test_run_origins.origin_json", 0]);
+  });
+
+  it("accepts a new ID that is another thing's name: a registration, a record, an account, a role or text", () => {
+    const owner = { kind: "schedule", owner: { kind: "account", accountId: NEW } };
+    for (const position of resolutions) answers(position, [{}, { removed: null }, slot("registration", NEW), slot("project_claim", NEW, null), slot("claim", JSON.stringify([NEW, "claim"])),
+      slot("knowledge_record", JSON.stringify(["kept", "task", NEW])), slot("schedule", `schedule:${NEW}`, "kept", owner), slot("schedule", `execution:${NEW}`), slot("test_run", NEW)], "accepted");
+    answers(column("result_json"), [null, `"${NEW}"`, [NEW], { id: NEW, role: NEW, title: NEW, [NEW]: 1, projectId: "kept" }, { projectId: null, previousJson: JSON.stringify({ projectId: NEW }) }], "accepted");
+    answers(column("origin_json"), [{ registrationId: NEW, projectId: "kept", args: [NEW], intent: { projectId: null, preset: NEW, key: NEW } }], "accepted");
+  });
+
+  it("refuses a form that could name a project the check does not see", () => {
+    const known = JSON.stringify(slot("project", "kept"));
+    expect(planted(schema, resolutions[0]!, known)).toBe("accepted");
+    const repeated = [known.replace(`"id":"kept"`, `"id":"new-one","id":"kept"`), known.replace(`"projectId":"kept"`, `"projectId":"old one","project\\u0049d":"kept"`), `{"slot":${JSON.stringify(slot("project", OLD).slot)},${known.slice(1)}`];
+    const unknown = [[], "text", 1, { slot: 1 }, { slot: [] }, { slot: {} }, { slot: { ref: null, projectId: null } }, { slot: { ref: { kind: "project", id: "kept" } } }, slot("project", 1), slot("later_kind", "x"), slot("constructor", "x"),
+      slot("knowledge_record", "record"), slot("knowledge_record", JSON.stringify(["kept", "task"])), slot("knowledge_record", JSON.stringify([["kept"], "task", "t"])), slot("schedule", "later:x"), slot("project", "kept", 1), slot("project", "kept", [NEW])];
+    for (const position of resolutions) answers(position, [...repeated, ...unknown.map(document => JSON.stringify(document))], ["json_unreadable", positionName(position), null]);
+    for (const position of [column("result_json"), column("origin_json")]) {
+      answers(position, [`{"projectId":"old one","projectId":"kept"}`, `{"a":"old one","\\u0061":1}`, { projectId: [NEW] }, `${"[".repeat(33)}${"]".repeat(33)}`], ["json_unreadable", positionName(position), null]);
+    }
+  });
+
+  it("refuses a value over the store's record bound, and reads one at the bound", () => {
+    const padded = (bytes: number) => `{}${" ".repeat(bytes - 2)}`;
+    for (const position of positions(schema, "refused_json")) {
+      expect(planted(schema, position, padded(OPERATION_IDEMPOTENCY_RECORD_BYTES)), positionName(position)).toBe("accepted");
+      expect(planted(schema, position, padded(OPERATION_IDEMPOTENCY_RECORD_BYTES + 1)), positionName(position)).toEqual(["json_unreadable", positionName(position), null]);
+    }
+  });
+
+  it("knows every kind of resource reference the operations store", () => {
+    // Read as text: only listed files may import the operations module.
+    const [, list] = /resourceKinds: readonly ResourceKind\[\] = Object\.freeze\(\[([^\]]*)\]\)/.exec(readFileSync(join(process.cwd(), "src/server/modules/operations/requirements.ts"), "utf8"))!;
+    const kinds = [...list!.matchAll(/"(\w+)"/g)].map(match => match[1]!), ids: Readonly<Record<string, string>> = { knowledge_record: JSON.stringify(["kept", "task", "t"]), schedule: "schedule:s" };
+    expect(kinds).toEqual(expect.arrayContaining(["project", "knowledge_record", "schedule"]));
+    answers(resolutions[0]!, kinds.map(kind => slot(kind, ids[kind] ?? "kept")), "accepted");
   });
 });
 

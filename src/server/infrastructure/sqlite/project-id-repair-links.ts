@@ -1,5 +1,7 @@
 import type Database from "better-sqlite3";
+import { parseStrictProviderJson } from "../../modules/authentication";
 import { SECURITY_FENCE_SCHEMA_VERSION } from "./migration-registry";
+import { OPERATION_IDEMPOTENCY_RECORD_BYTES } from "./operation-idempotency-migration";
 import { inventoryDifference, positionName, PROJECT_ID_REPAIR_SCHEMAS, projectIdPositions, type ProjectIdPosition } from "./project-id-repair-links-inventory";
 import { PROJECT_ID_GRAMMAR } from "./upgrade-project-ids";
 import { readUpgradeMarker } from "./upgrade-state";
@@ -35,10 +37,11 @@ export interface ProjectIdMapping { readonly from: string; readonly to: string }
  * - `mapping_incomplete`: a stored ID outside the grammar has no entry. There is no partial repair.
  * - `mapping_unknown`: an old ID names no stored project.
  * - `project_id_unreadable`: a stored project ID no release could write (not text, not UTF-8, or not 1 to 160 UTF-16 units).
- * - `target_in_use`: a new ID already names a project, registration, remote identity or any reference.
+ * - `target_in_use`: a new ID already names a project, registration, remote identity or any reference, also one inside the JSON of a current record.
  * - `reference_refused`: an old ID stands where only the new authorization writes.
  * - `reference_unreadable`: an old or new ID stands in a reference as another storage class than text.
- * - `json_unreadable`: JSON that must be checked for a project ID is not valid.
+ * - `json_unreadable`: JSON that must be checked for a project ID is not valid or larger than a release could store, or, where only the new
+ *   authorization writes, repeats a key or holds a reference of no known form, so that it could name a project the check does not see.
  * - `import_source_unreadable`: a source ID of an affected import is not one a release could write.
  * - `verification_failed`: the database after the rewrite is not what the inspection promised.
  */
@@ -77,8 +80,15 @@ export interface ProjectIdLinkReport {
 
 /** What every release allowed for a project or source ID, and the most UTF-8 bytes of it (three for each unit; a pair of units takes four). */
 const ID_UNITS = 160, ID_BYTES = ID_UNITS * 3;
-/** Rows of JSON read by one statement. The fence checks each statement and each step of an iterator, so rows are read in pages. */
-const PAGE_ROWS = 100;
+/**
+ * Rows of JSON read by one statement, and the largest value read with its page. The fence checks each statement and each step
+ * of an iterator, so rows are read in pages; a larger value is read alone when its row is reached.
+ */
+const PAGE_ROWS = 100, PAGE_VALUE_BYTES = 64 * 1024;
+/** The largest JSON of any other record: what a project transfer carries (`MAX_TRANSFER_DATA_BYTES`), the widest writer of every release. */
+const DOCUMENT_BYTES = 64 * 1024 * 1024;
+/** The nesting the operations store accepts (`MAX_RELEASE_DEPTH`). An origin of a test run is flatter. */
+const RECORD_DEPTH = 32;
 /** The names under which stored JSON holds a Knowledge project ID. */
 const PROJECT_KEYS: ReadonlySet<string> = new Set(["projectId", "knowledgeProjectId"]);
 
@@ -182,52 +192,150 @@ function tallyColumn(database: Database.Database, ids: MappedIds, position: Proj
 }
 
 type RowKey = bigint | Buffer;
-interface JsonRow { row: RowKey; kind: unknown; type: string; bytes: unknown }
+/** `bytes` is null for a value over the bound of its position (`oversized`), which is never read. */
+interface JsonRow { row: RowKey; kind: unknown; type: string; bytes: unknown; oversized: boolean }
 /** The non-null values of a JSON column by row, a page at a time. `kind` is the record kind of a history row. */
 function* jsonRows(database: Database.Database, { table, column, disposition }: ProjectIdPosition): Generator<JsonRow> {
   // `test_run_origins` has no rowid. Its key is compared as bytes: text that is not UTF-8 would come back as another key.
-  const key = table === "test_run_origins" ? "CAST(run_id AS BLOB)" : "rowid";
-  const page = (first: boolean) => database.prepare(`SELECT ${key} AS row,${table === "knowledge_history" ? "record_kind" : "NULL"} AS kind,typeof(${column}) AS type,CAST(${column} AS BLOB) AS bytes
+  const key = table === "test_run_origins" ? "CAST(run_id AS BLOB)" : "rowid", bound = disposition === "refused_json" ? OPERATION_IDEMPOTENCY_RECORD_BYTES : DOCUMENT_BYTES;
+  // A value that is left out here never becomes a JavaScript value.
+  const page = (first: boolean) => database.prepare(`SELECT ${key} AS row,${table === "knowledge_history" ? "record_kind" : "NULL"} AS kind,typeof(${column}) AS type,octet_length(${column}) AS size,
+    CASE WHEN octet_length(${column})<=${PAGE_VALUE_BYTES} THEN CAST(${column} AS BLOB) END AS bytes
     FROM ${table} WHERE ${column} IS NOT NULL${first ? "" : ` AND ${key}>?`}${disposition === "counted" ? ` AND instr(${column},'rojectId')>0` : ""} ORDER BY ${key} LIMIT ${PAGE_ROWS}`).safeIntegers(true);
-  const next = page(false);
-  let rows = page(true).all() as JsonRow[];
+  const next = page(false), alone = database.prepare(`SELECT CAST(${column} AS BLOB) FROM ${table} WHERE ${key}=?`).pluck();
+  let rows = page(true).all() as Array<Omit<JsonRow, "oversized"> & { size: bigint }>;
   while (rows.length > 0) {
-    yield* rows;
-    rows = rows.length < PAGE_ROWS ? [] : next.all(rows.at(-1)!.row) as JsonRow[];
+    for (const { size, bytes, ...row } of rows) {
+      const oversized = Number(size) > bound;
+      yield { ...row, oversized, bytes: oversized ? null : bytes ?? alone.get(row.row) };
+    }
+    rows = rows.length < PAGE_ROWS ? [] : next.all(rows.at(-1)!.row) as typeof rows;
   }
 }
-/** The text and value of stored JSON, or null when it is neither text in UTF-8 nor JSON. */
-function parsedJson({ type, bytes }: JsonRow): { text: string; value: unknown } | null {
+/** The text and value of stored JSON, or null when it is not read, or neither text in UTF-8 nor JSON. `strict` also refuses a repeated key and deep nesting. */
+function parsedJson({ type, bytes }: JsonRow, strict = false): { text: string; value: unknown } | null {
   const text = type === "text" && Buffer.isBuffer(bytes) ? decoded(bytes) : null;
   if (text === null) return null;
-  try { return { text, value: JSON.parse(text) as unknown }; } catch { return null; }
+  try {
+    return { text, value: strict ? parseStrictProviderJson(text, { maxDepth: RECORD_DEPTH, maxFields: OPERATION_IDEMPOTENCY_RECORD_BYTES }) : JSON.parse(text) as unknown };
+  } catch { return null; }
+}
+/** The index after the string that starts at `at` in valid JSON. */
+function stringEnd(text: string, at: number): number {
+  let end = at + 1;
+  while (text[end] !== "\"") end += text[end] === "\\" ? 2 : 1;
+  return end + 1;
 }
 
-/** Every string in `value` that could name a project: all keys and strings, or only the strings under {@link PROJECT_KEYS}. Not recursive: stored JSON may be deep. */
-function* projectStrings(value: unknown, everywhere: boolean): Generator<string> {
-  const pending: unknown[] = [value];
-  while (pending.length > 0) {
-    const item = pending.pop();
-    if (everywhere && typeof item === "string") yield item;
-    if (item === null || typeof item !== "object") continue;
-    if (Array.isArray(item)) { for (const element of item) pending.push(element); continue; }
-    for (const [key, member] of Object.entries(item)) {
-      if (everywhere) yield key;
-      else if (typeof member === "string" && PROJECT_KEYS.has(key)) yield member;
-      pending.push(member);
-    }
+/**
+ * Every string under {@link PROJECT_KEYS} at any depth of valid JSON. Read from
+ * the text: of a key that an object repeats, `JSON.parse` keeps only the last
+ * value, and a transfer can bring such JSON into a memory or a task state.
+ */
+function* projectMembers(text: string): Generator<string> {
+  let named = false;
+  for (let at = 0; at < text.length; at++) {
+    const character = text[at]!;
+    if (character === "\"") {
+      const end = stringEnd(text, at), string = () => JSON.parse(text.slice(at, end)) as string;
+      let next = end;
+      while (text[next] === " " || text[next] === "\n" || text[next] === "\r" || text[next] === "\t") next++;
+      if (text[next] === ":") named = PROJECT_KEYS.has(string());
+      else { if (named) yield string(); named = false; }
+      at = end - 1;
+    } else if ("{[,]}".includes(character)) named = false;
   }
 }
-/** Rows of a JSON column that name an old ID, each row once per mapping. */
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+/** The project of a Knowledge record reference, `[projectId, kind, recordId]` as JSON in the ID, in any spelling. The record of a project's own history is the project. */
+function recordProjects(id: string): string[] | null {
+  let address: unknown;
+  try { address = JSON.parse(id); } catch { return null; }
+  if (!Array.isArray(address) || address.length !== 3 || !address.every(part => typeof part === "string")) return null;
+  const [project, kind, record] = address as [string, string, string];
+  return kind === "project" ? [project, record] : [project];
+}
+/** The project of a schedule reference: only the vacant place of a new schedule names one. */
+function scheduleProjects(id: string): string[] | null {
+  if (id.startsWith("vacant:")) return [id.slice("vacant:".length)];
+  return /^(?:schedule|execution):/.test(id) ? [] : null;
+}
+const noProject = (): string[] => [];
+/**
+ * The projects that the ID of a stored resource reference names, by its kind:
+ * every kind of `resourceKinds` (`modules/operations/requirements.ts`; a test
+ * compares them). Null for an ID the kind does not produce.
+ */
+const REFERENCED_PROJECTS: ReadonlyMap<string, (id: string) => string[] | null> = new Map<string, (id: string) => string[] | null>([
+  ["project", id => [id]], ["knowledge_record", recordProjects], ["schedule", scheduleProjects],
+  ["registration", noProject], ["claim", noProject], ["project_claim", noProject], ["profile", noProject],
+  ["test_run", noProject], ["test_intent", noProject], ["worker_attempt", noProject], ["remote_request", noProject],
+]);
+/** The columns that hold resolved resources by slot, `{ ref: { kind, id }, projectId, version, relation }`; a removed transition is null. */
+const RESOLUTION_COLUMNS: ReadonlySet<string> = new Set(["resources_json", "transitions_json"]);
+/** The projects that the references of resolved resources name, or null when one has another form. Their `projectId` is read with every other. */
+function resolvedProjects(value: unknown): string[] | null {
+  if (!isRecord(value)) return null;
+  const projects: string[] = [];
+  for (const slot of Object.values(value)) {
+    if (slot === null) continue;
+    if (!isRecord(slot) || !isRecord(slot.ref) || slot.projectId === undefined) return null;
+    const { kind, id } = slot.ref, named = typeof kind === "string" && typeof id === "string" ? REFERENCED_PROJECTS.get(kind)?.(id) : null;
+    if (!named) return null;
+    projects.push(...named);
+  }
+  return projects;
+}
+/** Every key and string of parsed JSON, and those under {@link PROJECT_KEYS}. `projects` is null when such a member is neither text nor null. Not recursive. */
+function recordStrings(value: unknown): { strings: string[]; projects: string[] | null } {
+  const strings: string[] = [], projects: string[] = [], pending: unknown[] = [value];
+  let readable = true;
+  while (pending.length > 0) {
+    const item = pending.pop();
+    if (typeof item === "string") strings.push(item);
+    else if (Array.isArray(item)) { for (const element of item) pending.push(element); }
+    else if (isRecord(item)) for (const [key, member] of Object.entries(item)) {
+      strings.push(key);
+      pending.push(member);
+      if (!PROJECT_KEYS.has(key) || member === null) continue;
+      if (typeof member === "string") projects.push(member); else readable = false;
+    }
+  }
+  return { strings, projects: readable ? projects : null };
+}
+
+/**
+ * Rows of a JSON column that name a mapped ID, each row once per project.
+ *
+ * An old ID counts in `refused_json` as any key or string, elsewhere only under
+ * a project key. A new one may be an ordinary word, such as a role, an account
+ * or a title, so it counts only where the JSON names a project, and never in
+ * history (`counted`), which gives no project anything.
+ */
 function tallyJson(database: Database.Database, ids: MappedIds, position: ProjectIdPosition): Tally {
-  const tally: Tally = { from: new Map(), to: new Map(), rows: 0, values: 0 }, everywhere = position.disposition === "refused_json";
+  const tally: Tally = { from: new Map(), to: new Map(), rows: 0, values: 0 }, { column, disposition } = position;
   for (const row of jsonRows(database, position)) {
-    const json = parsedJson(row);
-    // The product shows an unreadable task state as unreadable, and history is not read here: neither names a project to a reader.
-    if (json === null) { if (everywhere) refuse("json_unreadable", position); continue; }
-    const named = new Set<number>();
-    for (const text of projectStrings(json.value, everywhere)) { const found = ids.ofText(text); if (found?.side === "from") named.add(found.at); }
-    for (const at of named) count(tally.from, at);
+    const named = { from: new Set<number>(), to: new Set<number>() };
+    const note = (texts: Iterable<string>, side?: Side) => { for (const text of texts) { const found = ids.ofText(text); if (found && (side === undefined || found.side === side)) named[found.side].add(found.at); } };
+    if (disposition === "refused_json") {
+      const json = parsedJson(row, true) ?? refuse("json_unreadable", position);
+      const { strings, projects } = recordStrings(json.value), references = RESOLUTION_COLUMNS.has(column) ? resolvedProjects(json.value) : [];
+      note(strings, "from");
+      note(projects ?? []);
+      note(references ?? []);
+      // An old ID is the more useful refusal; without one, a form that could hide a project ID is refused by itself.
+      if (named.from.size === 0 && (projects === null || references === null)) refuse("json_unreadable", position);
+    } else {
+      const json = parsedJson(row);
+      if (json === null) {
+        // The product shows an unreadable task state as unreadable, and history is not read here: neither names a project to a reader.
+        if (row.oversized && disposition === "live_json") refuse("json_unreadable", position);
+        continue;
+      }
+      note(projectMembers(json.text), disposition === "live_json" ? undefined : "from");
+    }
+    for (const side of ["from", "to"] as const) for (const at of named[side]) count(tally[side], at);
   }
   return tally;
 }
@@ -249,9 +357,7 @@ function snapshotSpans(text: string, value: unknown, kind: unknown, ids: MappedI
   for (let at = 0; at < text.length; at++) {
     const character = text[at];
     if (character === "\"") {
-      let end = at + 1;
-      while (text[end] !== "\"") end += text[end] === "\\" ? 2 : 1;
-      end++;
+      const end = stringEnd(text, at);
       if (depth === 1) {
         if (key === null) key = JSON.parse(text.slice(at, end)) as string;
         else if (key === "projectId" || (key === "id" && kind === "project")) {

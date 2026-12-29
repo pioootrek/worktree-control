@@ -19,9 +19,9 @@ import { SECURITY_FENCE_SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSION } from "./migra
  *   mapping journal. A new ID may not occur there; an old one means something else.
  * - `refused`: the value is a project ID that only the new authorization
  *   writes, and it accepts no ID outside the grammar. An old ID there stops the repair.
- * - `refused_json`: the same for JSON; an old ID as any key or string stops it.
- * - `live_json`: JSON of a current record whose format has no project ID. One stops the repair.
- * - `counted`: history that keeps the old ID; the report counts its rows.
+ * - `refused_json`: the same for JSON; an old ID as any key or string stops it, and a new one where the JSON names a project.
+ * - `live_json`: JSON of a current record whose format has no project ID. An old or new one under a project key stops the repair.
+ * - `counted`: history that keeps the old ID; the report counts its rows. A new ID there stops nothing: history gives no project anything.
  */
 export type ProjectIdDisposition = "project" | "history" | "reserved" | "refused" | "refused_json" | "live_json" | "counted";
 
