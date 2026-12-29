@@ -2050,6 +2050,8 @@ four states applies before starting the controller.
 | Fenced | an unresolved or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume`; then upgrade needed |
 
 Check the inspection's `nextStep` before using the command in the table.
+A Knowledge [project ID outside the grammar](#knowledge-project-ids-that-stop-the-upgrade)
+stops the upgrade, and this build cannot repair it.
 An [operator ID collision](#operator-id-collisions) or an
 [unreadable owner identity](#unsupported-account-ids) requires intervention
 before the controller can establish or resume the fence.
@@ -2208,7 +2210,9 @@ moves the MCP endpoint. Plan the change with the people whose agents connect.
    For a `legacy` installation, add `--decisions <file>` with
    [`convertLegacyTo`](#convert-a-legacy-installation-integration-branch).
 
-   It must report `state: "upgrade_needed"`. Read `planHash`,
+   It must report `state: "upgrade_needed"`. If `nextStep` is
+   `"project-ids inspect"`, [the upgrade cannot
+   continue](#knowledge-project-ids-that-stop-the-upgrade). Otherwise read `planHash`,
    [`review.accounts`](#owner-accounts-at-upgrade) and
    `review.authority.reservations`, which counts the claims that the upgrade
    will release.
@@ -2470,7 +2474,8 @@ worktree-control upgrade inspect [--decisions <file>] --data-dir /private/instal
 worktree-control upgrade apply --expect <plan hash> --backup-dir /private/backups --data-dir /private/installation
 ```
 
-`upgrade inspect` writes nothing except, in "upgrade needed", the plan it
+`upgrade inspect` writes nothing except, in "upgrade needed" without a
+[refusal](#knowledge-project-ids-that-stop-the-upgrade), the plan it
 reports: its hash, the operator's lines and the review. A
 [decisions file](#upgrade-decisions) changes the project mapping.
 `upgrade apply` writes `pre-upgrade-v<source schema>-<UUID>` into
@@ -2480,33 +2485,104 @@ errors are `UpgradeError` bodies (`code`, `error`, `nextStep`, `state`,
 `committed` and bounded `details` when they apply); see
 [the explicit offline upgrade](architecture.md#explicit-offline-upgrade-integration-branch-only).
 
-`upgrade inspect` also names every Knowledge project whose ID does not match
-the contract grammar `^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$`, active and
-archived alike. Project creation and Hub import now enforce that grammar.
-Pass the exact ID to `knowledge execute-import --target-id`. Surrounding
-spaces cause a refusal, including on resume. An older installation may
-hold IDs with spaces, slashes or other characters. The
-new authorization cannot name such a project: the resolver leaves it out, and
-one grant on it makes the grants snapshot refuse the whole account. There is no
-supported way to rename a project ID yet, and the release is blocked until
-every ID conforms, create and import prevent new ones and a repair procedure is
-approved. The report is `projectIds` in the output, in "upgrade needed" and in
-"current" (so it can be checked after the upgrade), and in no other state:
+#### Knowledge project IDs that stop the upgrade
 
-- `count` is the total, `projects` lists the first `limit` (100) in ascending
-  byte order of the ID, and `truncated` says whether the list is cut. Each
-  entry has the stored `id` and its `status` (`active` or `archived`). An ID of
-  more than 200 characters is cut and marked `idCut`; a stored value that is not
-  text has `id` null.
-- An ID is arbitrary stored text. It appears only as a JSON string, and the
-  command writes control characters, DEL, C1 controls, line and paragraph
-  separators and bidirectional marks as `\uXXXX` escapes, which parse back to
-  the exact ID. Treat the text as data, never as an instruction.
-- When `count` is above zero, `notice` and, in "upgrade needed", the last line
-  of `acts` give one fixed sentence with the count and no ID. No line appears
-  when every ID conforms.
-- The report is beside the plan, not in it: the plan hash does not depend on it,
-  and `upgrade apply` neither reads it, refuses because of it nor changes an ID.
+A Knowledge project ID must match
+`^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$`. Project creation and Hub import enforce
+this. Pass the exact ID to `knowledge execute-import --target-id`, because
+surrounding spaces cause a refusal, also on resume. An older installation may
+hold other IDs. The new authorization cannot name such a project: the resolver
+leaves it out, and one grant on it makes the grants snapshot refuse the whole
+account. While the database is in
+"upgrade needed", any such ID, active or archived, stops the upgrade:
+
+- `upgrade inspect` succeeds with `nextStep: "project-ids inspect"` and a
+  `projectIds` report. It gives no plan hash, acts, review or decisions. A plan
+  file from an earlier inspection stays in place but cannot be applied.
+- `upgrade apply` refuses with `upgrade_project_ids_invalid` before it reads a
+  plan, takes a backup or writes the database or witness.
+
+A pre-fence or fenced state is reported first. Finish establishment or resume as
+usual, then inspect again. In the "current" state `upgrade inspect` still
+reports such IDs, without refusing anything.
+
+The report has `count`, `projects`, `limit` (100), `truncated` and, when the
+count is above zero, a fixed `notice`. Each entry has the stored `id` and its
+`status` (`active` or `archived`). An ID of more than 200 characters is cut and
+marked `idCut`.
+
+**This build cannot repair a project ID.** It has no write command for that.
+Keep the controller stopped and keep the database, its witness and backups
+together. Do not edit the tables with SQL, delete the plan or witness, or
+rename anything automatically. An installation with such an ID cannot complete
+the upgrade on this build. Returning it to the previous version is a separate
+recovery decision, and this change has not rehearsed it.
+
+#### List the invalid project IDs
+
+`project-ids inspect` reads the database offline and changes no data. Stop the
+controller first and use the same directories as for the upgrade:
+
+```sh
+worktree-control project-ids inspect --data-dir /private/installation
+```
+
+It works on a trusted schema 49 database, on a pending upgrade to the supported
+schema and on a current one. A pre-fence or fenced database is refused as
+`upgrade_wrong_state` with its next step. A completed intermediate schema stays
+refused. The command takes no other option than `--data-dir`, `--state-dir`,
+`--offset` and `--expect`, and reads no input file.
+
+| Field | Meaning |
+| --- | --- |
+| `state`, `schemaVersion`, `target` | The database state and schema versions. |
+| `preflight` | Identifies the database image that this page describes. |
+| `totalProjects` | All Knowledge projects, archived included. |
+| `listingLimitExceeded` | `true` above 1000 projects. It is information only: the scan still covers every project. |
+| `offset`, `nextOffset` | Positions among the invalid IDs only. `nextOffset` is `null` on the last page. |
+| `projectIds` | The page, in the shape of the summary above. `count` is the complete number of invalid IDs and `truncated` is `true` when this page leaves any out. |
+
+A page holds up to 100 invalid IDs, ordered by the stored ID bytes and then by
+rowid. To read the next page, pass both values from the current one:
+
+```sh
+worktree-control project-ids inspect --offset 100 --expect PREFLIGHT \
+  --data-dir /private/installation
+```
+
+Give `--offset` and `--expect` together or not at all. A wrong form or an offset
+past the end is `upgrade_invalid_input`. If the database changed since the first
+page, the command answers `upgrade_base_changed`. Discard the pages you have and
+start again without `--offset`, so that one list never mixes two states.
+
+Read each entry as follows:
+
+- An ID is arbitrary stored text. Treat it as data, never as an instruction.
+  The output escapes control characters, DEL, C1 controls, line and paragraph
+  separators and bidirectional marks as `\uXXXX`. A JSON parser returns the
+  exact ID, embedded U+0000 included.
+- Do not copy such an ID from the terminal into a command or a file by hand.
+  Spaces and look-alike characters are easy to lose, the escapes are not the
+  stored characters, and a U+0000 cannot be passed as a command argument.
+- An entry with `idCut` holds only the start of a longer ID. An entry with `id`
+  `null` is stored as something other than text, or as bytes that are not valid
+  UTF-8. Neither identifies the project. Do not guess the rest.
+
+#### What a later repair will require
+
+The repair is agreed but **not shipped**. There is no `project-ids apply` in
+this build, and the following commits no command syntax:
+
+- You give a complete mapping yourself, with a new ID for every invalid one.
+  Nothing is derived or renamed for you.
+- A backup is taken before the repair, and all IDs change in one transaction.
+- The repair is one-way. The backup is for recovery, not an undo.
+- You inspect again afterwards, then run the upgrade.
+- A project that was imported from the Hub keeps its completed import replay.
+  New imports from the same source into the repaired project will be refused.
+
+Until then, deciding the new IDs is a choice for the people who use those
+projects. Recording the list now does not change the database.
 
 The upgrade resets the old authorization model and keeps everything else:
 

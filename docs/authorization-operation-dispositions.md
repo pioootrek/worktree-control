@@ -1252,6 +1252,12 @@ bypass.
 | 14.6 | fence.establish | LOCAL: `auth fence establish` | |
 | 14.7 | fence.resume | LOCAL: `auth fence resume` | Resume still quarantines credentials, grants, sessions and pending work. |
 
+The integration branch's offline maintenance commands `upgrade inspect`,
+`upgrade apply` and
+[`project-ids inspect`](authentication.md#list-the-invalid-project-ids) are not
+registry operations and have no row or count here. `project-ids inspect` is
+read-only, runs under both controller locks and has no HTTP or MCP form.
+
 ## 6. Counts and reconciliation
 
 All numbers below were taken from the tables of this file by text extraction
