@@ -2617,9 +2617,11 @@ pending upgrade to schema 64. A pre-fence `0.1.1` database needs
 a completed intermediate build are refused. One database takes one repair.
 
 Stop the controller and the service, and keep them stopped until the upgrade is
-complete. This includes the previous version, which can still open a repaired
-schema 49 database: an import or other write between the repair and the upgrade
-can make the upgrade refuse the repair evidence, and no command resolves that.
+complete. **Never start an older version on a repaired installation**, although
+its database can still be at schema 49. The repair writes a format 2 security
+witness, which `0.2.0` does not accept. Do not delete or edit the witness to get
+past that. The only way back to an older version is
+[a backup from before the repair](#the-pre-repair-backup-and-rollback).
 Give every command the same `--data-dir` and `--state-dir`.
 
 Run these in order:
@@ -2635,7 +2637,11 @@ Run these in order:
    `worktree-control upgrade apply --expect <upgrade plan hash> --backup-dir /private/backups`.
    The two plan hashes differ. A `legacy` installation also needs its
    [conversion decision](#convert-a-legacy-installation-integration-branch) here.
-6. Start the controller or service.
+6. Before you start anything, run `worktree-control auth token generate` if the
+   upgrade converted a `legacy` installation, or if you ran
+   `auth fence resume --mode token` on the way. An ordinary upgrade of a `token`
+   installation keeps its token.
+7. Start the controller or service.
 
 The repair does not run the upgrade's other checks, so `upgrade inspect` or
 `upgrade apply` can still refuse afterwards.
@@ -2670,7 +2676,7 @@ prints `state`, `schemaVersion`, `preflight`, `planHash`, `review` and
 
 `review.mappings` shows, for each project, its status, the rows to rewrite by
 table and column, `completedImports`, unfinished imports, the number of import
-sources and the history rows that keep the old ID. `review.evidence` gives the
+sources and, under `retained`, the rows that keep the old ID. `review.evidence` gives the
 size of the record the repair stores, and `review.schedules` the references in
 the [export schedule files](#export-schedules-keep-the-old-id).
 
@@ -2686,9 +2692,13 @@ or schedule file is refused; inspect the mapping again. On success it reports
 - Rows that name the project move to the new ID, existing grant and role rows
   included. The repair creates no grant, role or credential. The upgrade then
   [revokes the old grants](#what-the-upgrade-resets-and-keeps) as usual.
-- Record IDs, batch IDs, authors, names and revisions stay. History keeps naming
-  the old ID, which opens nothing. Update your own scripts and clients to the
-  new ID.
+- Record history moves with its project: its project column, the record ID of
+  the project's own history and the project ID at the top level of each
+  previous-state snapshot.
+- The old ID stays in audit events, in stored results of earlier requests and in
+  text the repair does not interpret. It opens nothing. Record IDs, batch IDs,
+  authors, names and revisions also stay. Update your own scripts and clients to
+  the new ID.
 - A completed Hub import keeps its replay, subject to the existing checks: the
   same author and the same batch identity. The operator cannot run or replay
   another author's batch, such as one imported on `0.2.0`.
@@ -2725,7 +2735,7 @@ Stored text is not repeated in it.
 | `project_ids_schedule_refused` | The export schedule files, see above. |
 | `project_ids_evidence_refused` | The stored repair evidence does not verify or names another plan, or the data exceeds its bounds. |
 | `project_ids_plan_invalid`, `project_ids_plan_changed`, `upgrade_base_changed` | The plan is missing, unreadable, foreign, not the one named, or out of date. Inspect the mapping again. |
-| `project_ids_backup_failed` | No backup, no change. Check `backupCategory`, free space and directory permissions. |
+| `project_ids_backup_failed` | The database and witness are unchanged. Check `backupCategory`, free space and directory permissions. Files left by the attempt are not a usable backup. |
 | `project_ids_rehearsal_failed` | The rehearsal stopped; the live database and witness are unchanged and the backup is kept. |
 | `upgrade_wrong_state`, `upgrade_owner_running`, `upgrade_owner_changed`, `upgrade_restore_unfinished` | Follow `nextStep`. |
 
