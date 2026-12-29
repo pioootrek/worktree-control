@@ -110,9 +110,10 @@ export function parseProjectIdsArguments(args: readonly string[]): ProjectIdsCli
     if (!mapping.trim() || offset !== undefined || expect !== undefined) throw invalidProjectIds();
     return { action, mapping: resolve(mapping) };
   }
-  if (offset === undefined && expect === undefined) return { action, page: {} };
+  const listing = (page: ProjectIdsPage): ProjectIdsCliCommand => action === "inspect" ? { action: "inspect", page } : { action: "imports", page };
+  if (offset === undefined && expect === undefined) return listing({});
   if (offset === undefined || expect === undefined || !/^[1-9][0-9]*$/.test(offset) || !Number.isSafeInteger(Number(offset)) || !HASH.test(expect)) throw invalidProjectIds();
-  return { action, page: { offset: Number(offset), expect } };
+  return listing({ offset: Number(offset), expect });
 }
 
 /**
