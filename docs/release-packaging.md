@@ -339,7 +339,9 @@ settled; each is described in the
 [authorization contract](authorization-contract.md) and the changelog:
 
 - Knowledge project IDs outside the contract grammar: the hand migration,
-  prevention in create and import, and an approved repair procedure.
+  prevention in create and import, and the agreed repair procedure. The
+  integration build [refuses to upgrade](authentication.md#knowledge-project-ids-that-stop-the-upgrade)
+  such an installation and lists the IDs, but cannot repair them.
 
 For `0.2.0`:
 

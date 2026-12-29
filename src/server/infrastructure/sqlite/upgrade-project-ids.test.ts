@@ -96,6 +96,16 @@ describe("inspectProjectIds", () => {
     expect(report.projects).toEqual(expect.arrayContaining([{ id: null, status: "archived" }, { id: null, status: null }]));
   });
 
+  it("reports text that is not valid UTF-8 without a string, apart from a stored U+FFFD, which is exact", () => {
+    const database = table([["a\uFFFDb", "active"], ["\uFEFFbom", "active"]]);
+    const insert = database.prepare("INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES(CAST(? AS TEXT),'Malformed','archived',1,'t','t')");
+    // A stray byte, and a character cut at the end of the value: in byte order after and before the stored U+FFFD.
+    for (const bytes of [[0x61, 0xff, 0x62], [0x61, 0xc5]]) insert.run(Buffer.from(bytes));
+    const report = inspectProjectIds(database);
+    expect(report.count).toBe(4);
+    expect(report.projects).toEqual([{ id: null, status: "archived" }, { id: "a\uFFFDb", status: "active" }, { id: null, status: "archived" }, { id: "\uFEFFbom", status: "active" }]);
+  });
+
   it("changes nothing in the database", () => {
     const database = table([["bad id", "active"], ["good", "archived"]]);
     const before = database.prepare("SELECT * FROM knowledge_projects ORDER BY rowid").all();

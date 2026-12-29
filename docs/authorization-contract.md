@@ -113,7 +113,7 @@ Besides the browser's sign-in routes no other API path accepts a credential: `/a
 Recorded release blockers, with owners:
 
 - Knowledge project ID grammar: the owner owns the recorded hand migration;
-  the Knowledge create/Hub import implementation owns prevention and an approved
+  the Knowledge create/Hub import implementation owns prevention and the agreed
   repair procedure. Release remains blocked on conforming IDs, prevention and
   that procedure, as recorded under [Not implemented](#not-implemented).
 
@@ -4994,16 +4994,18 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   of an account before it answers. One grant on a non-conforming project
   therefore makes `accountKind` and `grantsFor` answer `internal`
   (`invalid_stored_grant`) for the whole account, which then reaches no
-  project at all. `upgrade inspect` now names such IDs, active and archived
-  alike, in "upgrade needed" and in "current" (see
-  [the explicit upgrade](authentication.md#the-explicit-upgrade-unreleased-integration-build));
-  `upgrade apply` neither refuses on them nor changes them. The
-  [project transfer](#project-transfer-d3-10b) refuses such an ID in a bundle. Repair still needs approval.
-  There is no supported way to rename a project ID. The
-  owner decided on 2026-11-19 that hand migration is due before the release,
-  not before the grants snapshot is mounted, and the release stays blocked on
-  conforming IDs, prevention and an approved repair procedure. The upgrade does
-  not remap them, and the grammar is not widened.
+  project at all. On the integration branch such an ID in "upgrade needed" now
+  [stops the upgrade](authentication.md#knowledge-project-ids-that-stop-the-upgrade):
+  `upgrade inspect` issues no plan and `upgrade apply` refuses with
+  `upgrade_project_ids_invalid`. The offline, read-only `project-ids inspect`
+  lists them all. A current database is still only reported. The
+  [project transfer](#project-transfer-d3-10b) refuses such an ID in a bundle.
+  No command repairs a project ID yet. The owner decided on 2026-11-19 that
+  hand migration is due before the release, not before the grants snapshot is
+  mounted, and the release stays blocked on conforming IDs, prevention and a
+  repair procedure. The agreed procedure is a separate offline operator tool
+  with an explicit mapping, a prior backup and a second inspection. It is not
+  implemented. The upgrade does not remap IDs, and the grammar is not widened.
 - The project resource views in row 1.R, the test queue and capacity are
   on the operations listener. The legacy endpoint has no resource left.
 - Moving the 204 current operations onto the registry, as decided in the

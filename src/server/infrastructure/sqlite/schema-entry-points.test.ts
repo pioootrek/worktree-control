@@ -13,7 +13,7 @@ import { OwnedSqliteDatabase } from "./owned-database";
 import { establishSqliteSecurityFence, maintainSqliteSecurityFence, quarantineAuthority } from "./security-maintenance";
 import { parseManifest } from "./backup-validation";
 import { cancelRemoteWork, interruptTestRuns, releaseReservations, revokeCredentials, revokeOldGrants } from "./authority-reset";
-import { applySqliteUpgrade, inspectSqliteUpgrade } from "./upgrade-maintenance";
+import { applySqliteUpgrade, inspectSqliteProjectIds, inspectSqliteUpgrade } from "./upgrade-maintenance";
 import { upgradeTarget } from "./upgrade-plan";
 import { rehearsalRoot, withScratchDatabase } from "./maintenance-scratch";
 import { SecurityFence } from "./security-fence";
@@ -54,7 +54,9 @@ import { schemaAt49 } from "./fixtures/released-schema";
  *    entry; each entry point of ENTRY_OCCURRENCES is written only in the file
  *    and context listed: the upgrade and the establishment with a backup only
  *    from their CLI commands, the admission check only from the constructor of
- *    `OwnedSqliteDatabase`. The maintenance rehearsal is confined the same way:
+ *    `OwnedSqliteDatabase`. The read-only project ID inspection has its own
+ *    functions from the CLI entry down, and the verified writable reopening is
+ *    written only in the upgrade's apply, so no inspection can reach it. The maintenance rehearsal is confined the same way:
  *    it runs only from the upgrade's apply and the fence's maintenance, on a
  *    copy only it can open, and the fence constructs its one-transaction epoch
  *    owner only in its three registrations. A string literal equal to an entry
@@ -433,6 +435,12 @@ const ENTRY_OCCURRENCES: Readonly<Record<string, Readonly<Record<string, readonl
   inspectSqliteUpgrade: { [SQLITE_UPGRADE]: ["declaration"], [SQLITE_API]: ["re-export"], [UPGRADE_COMPOSITION]: ["import", "body of inspectUpgrade"] },
   applySqliteUpgrade: { [SQLITE_UPGRADE]: ["declaration"], [SQLITE_API]: ["re-export"], [UPGRADE_COMPOSITION]: ["import", "body of applyUpgrade"] },
   runUpgradeCommand: { [UPGRADE_RUNNER]: ["declaration"], [CLI_ENTRY]: ["import", "body of main"] },
+  // The offline project ID inspection: one function per layer, none of them the upgrade's.
+  inspectSqliteProjectIds: { [SQLITE_UPGRADE]: ["declaration"], [SQLITE_API]: ["re-export"], [UPGRADE_COMPOSITION]: ["import", "body of inspectUpgradeProjectIds"] },
+  inspectUpgradeProjectIds: { [UPGRADE_COMPOSITION]: ["declaration"], [UPGRADE_RUNNER]: ["import", "body of runProjectIdsCommand"] },
+  runProjectIdsCommand: { [UPGRADE_RUNNER]: ["declaration"], [CLI_ENTRY]: ["import", "body of main"] },
+  // The writable reopening of an inspection-only owner: the upgrade's apply alone.
+  enableVerifiedWrites: { [OWNED]: ["signature of OwnedSqliteDatabase.enableVerifiedWrites"], [SQLITE_UPGRADE]: ["body of applyUpgrade"] },
   assertOrdinaryAdmission: { [SQLITE_ADMISSION]: ["declaration"], [OWNED]: ["import", "body of OwnedSqliteDatabase.constructor"] },
   // The rehearsal: from a bound backup to one armed transaction on a copy of it, each link used in one place.
   bindMaintenanceBackup: { [BINDING]: ["declaration", "body of takeBoundBackup"], [SQLITE_FENCE]: ["import", "body of establishSqliteSecurityFence"], [SQLITE_UPGRADE]: ["import", "body of applyUpgrade"] },
@@ -446,7 +454,7 @@ const ENTRY_OCCURRENCES: Readonly<Record<string, Readonly<Record<string, readonl
 });
 const ENTRY_NAMES: ReadonlySet<string> = new Set(Object.keys(ENTRY_OCCURRENCES));
 /** Modules that define or re-export an entry point: an `export *` of one would carry it without naming it. */
-const ENTRY_CARRIERS = Object.freeze([BOOTSTRAP_FENCE, SQLITE_FENCE, SQLITE_UPGRADE, SQLITE_API, SQLITE_ADMISSION, UPGRADE_RUNNER, BINDING, SCRATCH, REHEARSAL, FENCE]);
+const ENTRY_CARRIERS = Object.freeze([BOOTSTRAP_FENCE, SQLITE_FENCE, SQLITE_UPGRADE, SQLITE_API, SQLITE_ADMISSION, UPGRADE_COMPOSITION, UPGRADE_RUNNER, BINDING, SCRATCH, REHEARSAL, FENCE]);
 /**
  * The context of a name: `string literal`; `import` or `aliased import` (an
  * import specifier with `as`); `re-export`, `aliased export` or `local export`
@@ -539,7 +547,7 @@ const OPENINGS: ReadonlyArray<Opening & { class: OpeningClass; why: string }> = 
   { file: `${SQLITE}/sqlite-state-store.ts`, kind: "OwnedSqliteDatabase", context: "body of SqliteStateStore.constructor", args: "databasePath,true,undefined,{ordinary:true}", class: "ordinary", why: "the store's own owner" },
   { file: `${SQLITE}/sqlite-state-store.ts`, kind: "OwnedSqliteDatabase", context: "body of SqliteStateStore.open", args: "databasePath,true,undefined,{ordinary:true,recovery:{controllerLock}}", class: "ordinary", why: "the store's own owner, with prepared recovery under the caller's controller lock" },
   { file: `${SQLITE}/sqlite-state-store.ts`, kind: "SqliteStateStore", context: "body of SqliteStateStore.open", args: "databasePath,newOwnedSqliteDatabase(databasePath,true,undefined,{ordinary:true,recovery:{controllerLock}}),connectionOptions", class: "ordinary", why: "the lock-holding ordinary opening" },
-  { file: SQLITE_UPGRADE, kind: "OwnedSqliteDatabase", context: "body of ownership", args: "paths.databasePath,false,target,{inspectOnly:true}", class: "maintenance", why: "upgrade inspect and apply" },
+  { file: SQLITE_UPGRADE, kind: "OwnedSqliteDatabase", context: "body of ownership", args: "paths.databasePath,false,target,{inspectOnly:true}", class: "maintenance", why: "upgrade inspect and apply, project-ids inspect" },
   { file: "src/server/modules/backups/remote-rebind.ts", kind: "acquireDatabaseOwnership", context: "body of rebindRemoteBackup", args: "input.databasePath,{inspectOnly:true,inspect}", class: "maintenance", why: "remote rebind, which opens no SQLite connection" },
   { file: "src/server/restore-requests.ts", kind: "acquireDatabaseOwnership", context: "body of executeControllerRestoreRequest", args: "databasePath", class: "maintenance", why: "restore execution" },
   { file: `${SQLITE}/fixtures/attachment-crash-worker.ts`, kind: "OwnedSqliteDatabase", context: "module level", args: "database,true,undefined,{ordinary:true}", class: "test support", why: "crash worker" },
@@ -630,6 +638,7 @@ describe("schema entry points", () => {
         parseManifest: () => parseManifest({}, 64),
         upgradeTarget: () => upgradeTarget(64),
         inspectSqliteUpgrade: () => inspectSqliteUpgrade(paths, 64),
+        inspectSqliteProjectIds: () => inspectSqliteProjectIds(paths, {}, 64),
         applySqliteUpgrade: () => applySqliteUpgrade(paths, { expect: "0".repeat(64) }, UNUSED_BACKUP, 64),
         establishSqliteSecurityFence: () => establishSqliteSecurityFence(paths, { action: "establish", expect: "0".repeat(64) }, HANDOFF, UNUSED_BACKUP, 64),
       };
@@ -771,10 +780,28 @@ describe("schema entry points", () => {
     expect(names(CLI_ENTRY, ['import { runUpgradeCommand } from "./upgrade";', "async function main() { await runUpgradeCommand(args, paths, write, options); }"])).toEqual([]);
     expect(names(CLI_ENTRY, "async function handleServiceCommand() { await runUpgradeCommand(args, paths, write, options); }"))
       .toEqual(["runUpgradeCommand (body of handleServiceCommand)"]);
+    // The project ID inspection: its own runner, composition and entry point, one place each.
+    expect(names(CLI_ENTRY, ['import { runProjectIdsCommand } from "./upgrade";', "async function main() { await runProjectIdsCommand(args, paths, write); }"])).toEqual([]);
+    expect(names(CLI_ENTRY, "async function handleServiceCommand() { await runProjectIdsCommand(args, paths, write); }"))
+      .toEqual(["runProjectIdsCommand (body of handleServiceCommand)"]);
+    expect(names(UPGRADE_RUNNER, "export async function runUpgradeCommand() { return inspectUpgradeProjectIds(paths, request); }"))
+      .toEqual(["inspectUpgradeProjectIds (body of runUpgradeCommand)"]);
+    expect(names(UPGRADE_COMPOSITION, "export function inspectUpgrade() { return inspectSqliteProjectIds(paths, {}); }"))
+      .toEqual(["inspectSqliteProjectIds (body of inspectUpgrade)"]);
+    for (const file of ["src/server/http-server.ts", "src/cli/session-describe.ts", PROTECTED_FIXTURE]) {
+      expect(names(file, "export function other() { return inspectSqliteProjectIds(paths, {}); }"), file).toEqual(["inspectSqliteProjectIds (body of other)"]);
+      expect(names(file, "export function other() { return inspectUpgradeProjectIds(paths, {}); }"), file).toEqual(["inspectUpgradeProjectIds (body of other)"]);
+    }
+    // No inspection reopens the database for writing.
+    for (const inspection of ["inspectSqliteProjectIds", "inspectSqliteUpgrade"]) {
+      expect(names(SQLITE_UPGRADE, `export function ${inspection}() { owner.enableVerifiedWrites(verify); }`)).toEqual([`enableVerifiedWrites (body of ${inspection})`]);
+    }
     // A string of the same text is refused, and so is an `export *` of a carrier.
     expect(names("src/server/example.ts", 'const text = "assertOrdinaryAdmission";')).toEqual(["assertOrdinaryAdmission (string literal)"]);
     expect(names("src/server/example.ts", ['export * from "@/server/infrastructure/sqlite";', 'export * from "./modules/status";']))
       .toEqual([`export * of @/server/infrastructure/sqlite (${SQLITE_API})`]);
+    expect(names("src/server/example.ts", 'export * from "@/server/bootstrap/upgrade-maintenance";'))
+      .toEqual([`export * of @/server/bootstrap/upgrade-maintenance (${UPGRADE_COMPOSITION})`]);
   });
 
   it("reports every opening form, so that a new one cannot pass unclassified", () => {

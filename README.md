@@ -959,6 +959,9 @@ wait for `succeeded`. That copy is your way back.
    pending, also for a copy that was up to date, so run it before you create any
    credential. The resume sets the mode, so give `upgrade inspect` no
    `convertLegacyTo` decision, also when the copy was in `legacy` mode.
+   If `upgrade inspect` answers with `nextStep: "project-ids inspect"`, a
+   Knowledge project ID [stops the upgrade](docs/authentication.md#knowledge-project-ids-that-stop-the-upgrade),
+   and this build cannot repair it. Stop here.
    `auth token generate` is for `token` mode. In `better-auth` mode,
    [appoint an administrator](docs/authentication.md#appoint-an-installation-administrator)
    and [restore sign-in](docs/authentication.md#enroll-or-recover-a-human-account-integration-branch)

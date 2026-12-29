@@ -12,5 +12,5 @@ export { loadOperationKey, OperationKeyError, operationKeyPath } from "./operati
 export { OPERATION_IDEMPOTENCY_LIMITS, type OperationIdempotencyRepair } from "./operation-idempotency-queries";
 export { establishSqliteSecurityFence, maintainSqliteSecurityFence, type SecurityMaintenanceCommand, type SecurityMaintenanceResult } from "./security-maintenance";
 export type { MaintenanceBackup, MaintenanceBackupSource } from "./backup-binding";
-export { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeApplyResult, type UpgradeInspection, type UpgradeStatus } from "./upgrade-maintenance";
+export { applySqliteUpgrade, inspectSqliteProjectIds, inspectSqliteUpgrade, type ProjectIdInspection, type ProjectIdInspectionRequest, type UpgradeApplyResult, type UpgradeInspection, type UpgradeStatus } from "./upgrade-maintenance";
 export { OPERATOR_COLLISION_NEXT_STEP, OWNER_CONTINUITY_NEXT_STEP, OWNER_CONTINUITY_OPENING_GUIDANCE, UpgradeError, UpgradeOwnerContinuityOpeningError, UPGRADE_PLAN_LIMITS, type UpgradeErrorCode, type UpgradeFindings, type UpgradeNextStep, type UpgradeState } from "./upgrade-contract";
