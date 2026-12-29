@@ -4994,7 +4994,7 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   of an account before it answers. One grant on a non-conforming project
   therefore makes `accountKind` and `grantsFor` answer `internal`
   (`invalid_stored_grant`) for the whole account, which then reaches no
-  project at all. On the integration branch such an ID now
+  project at all. On the integration branch such an ID in "upgrade needed" now
   [stops the upgrade](authentication.md#knowledge-project-ids-that-stop-the-upgrade):
   `upgrade inspect` issues no plan and `upgrade apply` refuses with
   `upgrade_project_ids_invalid`. The offline, read-only `project-ids inspect`

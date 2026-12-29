@@ -2493,8 +2493,8 @@ this. Pass the exact ID to `knowledge execute-import --target-id`, because
 surrounding spaces cause a refusal, also on resume. An older installation may
 hold other IDs. The new authorization cannot name such a project: the resolver
 leaves it out, and one grant on it makes the grants snapshot refuse the whole
-account. While the database is in
-"upgrade needed", any such ID, active or archived, stops the upgrade:
+account. While the database is in "upgrade needed", any such ID, active or
+archived, stops the upgrade:
 
 - `upgrade inspect` succeeds with `nextStep: "project-ids inspect"` and a
   `projectIds` report. It gives no plan hash, acts, review or decisions. A plan
@@ -2502,14 +2502,18 @@ account. While the database is in
 - `upgrade apply` refuses with `upgrade_project_ids_invalid` before it reads a
   plan, takes a backup or writes the database or witness.
 
-A pre-fence or fenced state is reported first. Finish establishment or resume as
-usual, then inspect again. In the "current" state `upgrade inspect` still
+Other refusals can come first: a completed intermediate build, an
+[operator ID collision](#operator-id-collisions), an
+[unsupported account ID](#unsupported-account-ids) and, in `apply`, the owner
+continuity check. A pre-fence or fenced state is also reported first. Follow its
+`nextStep`, then inspect again. In the "current" state `upgrade inspect` still
 reports such IDs, without refusing anything.
 
 The report has `count`, `projects`, `limit` (100), `truncated` and, when the
 count is above zero, a fixed `notice`. Each entry has the stored `id` and its
-`status` (`active` or `archived`). An ID of more than 200 characters is cut and
-marked `idCut`.
+`status`: `active`, `archived`, or `null` for any other stored value. An ID of
+more than 200 characters is cut and marked `idCut`. `id` is `null` when the
+[stored value cannot be shown as text](#list-the-invalid-project-ids).
 
 **This build cannot repair a project ID.** It has no write command for that.
 Keep the controller stopped and keep the database, its witness and backups
@@ -2531,7 +2535,8 @@ It works on a trusted schema 49 database, on a pending upgrade to the supported
 schema and on a current one. A pre-fence or fenced database is refused as
 `upgrade_wrong_state` with its next step. A completed intermediate schema stays
 refused. The command takes no other option than `--data-dir`, `--state-dir`,
-`--offset` and `--expect`, and reads no input file.
+`--offset` and `--expect`, and reads no input file. A successful listing does not
+mean that the upgrade's other checks pass.
 
 | Field | Meaning |
 | --- | --- |
@@ -2571,18 +2576,22 @@ Read each entry as follows:
 #### What a later repair will require
 
 The repair is agreed but **not shipped**. There is no `project-ids apply` in
-this build, and the following commits no command syntax:
+this build. Its commands and options are not decided. The agreed rules are:
 
 - You give a complete mapping yourself, with a new ID for every invalid one.
   Nothing is derived or renamed for you.
 - A backup is taken before the repair, and all IDs change in one transaction.
 - The repair is one-way. The backup is for recovery, not an undo.
 - You inspect again afterwards, then run the upgrade.
-- A project that was imported from the Hub keeps its completed import replay.
-  New imports from the same source into the repaired project will be refused.
+- A completed Hub import keeps its replay, subject to the existing checks: the
+  same author and the same batch identity. The operator cannot replay another
+  author's batch, such as one imported on `0.2.0`. New imports from the same
+  source into the repaired project will be refused.
 
 Until then, deciding the new IDs is a choice for the people who use those
 projects. Recording the list now does not change the database.
+
+#### What the upgrade resets and keeps
 
 The upgrade resets the old authorization model and keeps everything else:
 
@@ -2592,8 +2601,11 @@ The upgrade resets the old authorization model and keeps everything else:
   revoked; runtime credential scopes stay as inert rows; active claims are
   released, pending remote work is cancelled, queued and running tests are
   interrupted.
-- **Kept.** The installation token and the mode, principals, provider
-  accounts, passwords and factors, projects, Knowledge and history.
+- **Kept.** Principals, provider accounts, passwords and factors, projects,
+  Knowledge and history. In `open`, `token` and `better-auth` mode, also the
+  mode and the installation token. A `legacy` installation instead needs a
+  [confirmed conversion](#convert-a-legacy-installation-integration-branch) to
+  `token` mode, which keeps no token.
 - **Converted.** Each owner becomes a human account. Check the
   [one-time admin decision](#owner-accounts-at-upgrade) before applying.
 

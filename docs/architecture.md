@@ -2196,9 +2196,9 @@ and refuses links and unknown entries.
    "already applied" and change nothing. An earlier plan for a lower target is
    not already applied at a higher one: it is not the plan inspect wrote there. Refuse
    every other state with its next step.
-3. Reject a completed intermediate build, a reserved operator ID collision,
-   an unsupported account ID or an invalid Knowledge project ID, then check
-   owner continuity.
+3. Reject a completed intermediate build, a reserved operator ID collision
+   or an unsupported account ID, then check owner continuity, then reject an
+   invalid Knowledge project ID.
 4. Read the plan. Refuse it when it is missing or malformed, when its hash
    differs from `--expect`, when its binding names another database, when its
    base differs from the current preflight, or when its steps differ from the
@@ -2466,8 +2466,9 @@ only the CLI entry imports the runner (`schema-entry-points.test.ts`).
 ### Knowledge project ID refusal and diagnostic
 
 This section describes `integration/auth-unification`, not a release. In
-"upgrade needed", after the intermediate-build, operator and account checks, a
-Knowledge project ID outside the grammar stops the upgrade. `inspect` succeeds
+"upgrade needed", a Knowledge project ID outside the grammar stops the upgrade.
+The intermediate-build, operator and account refusals come first, and in `apply`
+so does the owner continuity check. `inspect` succeeds
 with the summary report and `nextStep: "project-ids inspect"`, before any
 proposal or reuse of an earlier plan's IDs, and leaves a stale plan in place.
 `apply` refuses with `upgrade_project_ids_invalid` (state "upgrade needed")
@@ -2478,7 +2479,8 @@ journal is append-only, so an invalid ID must not reach it.
 `project-ids inspect [--offset N --expect <preflight>]` is the offline,
 read-only detail view. It uses the upgrade runner and composition, both locks and
 inspection-only ownership, never enables writes and touches no plan or provider.
-It accepts trusted schema 49, a pending supported target and a current database.
+It accepts trusted schema 49, a pending supported target and a current database,
+and does not check the upgrade's other preconditions.
 It pages the invalid entries 100 at a time, ordered by stored ID bytes and then
 rowid, with a bounded read of each value. A continuation is bound to the
 preflight hash, so pages of two database images are never combined. The count of
@@ -2489,7 +2491,9 @@ the result only flags. Operator steps are in
 Repair is not implemented. The owner decided that it takes an explicit complete
 mapping, a prior backup and one transaction, is one-way, keeps completed Hub
 import replay and forbids new imports from the same source into a repaired
-project. The technical prerequisites for enabling it, such as the reference
+project. Replay stays subject to the existing same-author and batch identity
+checks, so the operator cannot replay another author's batch, such as one made
+on `0.2.0`. The technical prerequisites for enabling it, such as the reference
 checks, recovery evidence, stored import origins and the import guard, are not
 built.
 
