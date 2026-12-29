@@ -1,4 +1,5 @@
 import type { ControllerLock } from "../controller-lock";
+import { diagnosticCodes } from "../diagnostic-code";
 
 interface Closer { close(): void | Promise<void> }
 
@@ -11,6 +12,18 @@ function restoreReport(error: unknown): string {
   const code = (error as { code?: unknown } | null)?.code;
   if (code === "security_fence_recovery_required") return "The controller stopped after the restore (security_fence_recovery_required). On this host, run auth fence inspect, then auth fence resume.";
   return typeof code === "string" && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(code) ? `Restore handoff failed (${code}).` : "Restore handoff failed.";
+}
+
+const SHUTDOWN_FAILED = "Controller shutdown did not complete cleanly.";
+/**
+ * The one line a failed shutdown after a signal prints: the fixed message, the known codes of the nested failures and
+ * what the process does next. A failure can name a host path, SQL or a credential, so its text is never repeated; a
+ * failure without a known code is only said to have none.
+ */
+export function shutdownFailureReport(error: unknown): string {
+  const codes = diagnosticCodes(error);
+  return `${SHUTDOWN_FAILED} ${codes.length > 0 ? `Known cause codes: ${codes.join(", ")}.` : "No known cause code."} `
+    + "The process keeps running and keeps the ownership it has not released.";
 }
 
 /** Restore failures must join the original handoff before releasing its owner. */
@@ -85,7 +98,7 @@ export function createControllerShutdown(deps: {
         if (!handoff) deps.controllerLock.release();
       } catch (error) {
         // Retain failure as well as ownership: later calls cannot report a false success.
-        throw new AggregateError([error], "Controller shutdown did not complete cleanly.");
+        throw new AggregateError([error], SHUTDOWN_FAILED);
       }
     })().then(resolve, reject);
     return completion;

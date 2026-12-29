@@ -6,7 +6,7 @@ import { runRuntimeCommand } from "./runtime-commands";
 import { buildOperationsRuntime } from "../server/bootstrap/operations-runtime";
 import { initializeOperationRetention, type OperationRetention } from "../server/bootstrap/operation-retention";
 import { activateCoordinationSessions } from "../server/bootstrap/coordination-activation";
-import { createControllerRestoreFailure, createControllerShutdown } from "../server/bootstrap/controller-shutdown";
+import { createControllerRestoreFailure, createControllerShutdown, shutdownFailureReport } from "../server/bootstrap/controller-shutdown";
 import { EventHub, projectMutationChange } from "../server/bootstrap/event-hub";
 import { testRunWrite, runTestRunCommand, runTestRunWait } from "./test-run-commands";
 import { testRunPorts } from "../server/bootstrap/test-runs";
@@ -680,9 +680,10 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   });
   const handleSignal = () => void shutdown().then(
     () => process.exit(0),
-    (error) => {
-      console.error(error instanceof Error ? error.message : String(error));
+    (error: unknown) => {
+      // Retained first: the report can never decide whether ownership survives.
       retainAuthenticationOwnership({ providerAdministration, store, controllerLock });
+      console.error(shutdownFailureReport(error));
     },
   );
   process.once("SIGINT", handleSignal);

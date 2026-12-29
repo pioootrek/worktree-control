@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -240,14 +240,23 @@ async function assertRetiredWriters(f: ControllerFixture, retired?: readonly Ret
   }
   expect({ accounts: accounts(f), authority: authorityRows(f), provider: providerRows(f) }).toEqual(before);
 }
-async function assertNoSecrets(f: ControllerFixture) {
-  const config = JSON.parse(await readFile(join(f.paths.data, "authentication-provider.json"), "utf8"));
-  let logs = f.diagnostics();
+async function logFiles(f: ControllerFixture) {
+  let logs = "";
   const files = await readdir(join(f.paths.state, "logs"), { recursive: true, withFileTypes: true });
   expect(files.length).toBeLessThan(100);
   for (const file of files) if (file.isFile()) logs += await readFile(join(file.parentPath, file.name), "utf8");
+  return logs;
+}
+async function assertNoSecrets(f: ControllerFixture) {
+  const config = JSON.parse(await readFile(join(f.paths.data, "authentication-provider.json"), "utf8"));
+  const logs = f.diagnostics() + await logFiles(f);
   for (const secret of [password, replacement, config.secret, "fixture-driver-close-private-sentinel"]) expect(logs.includes(secret), "Sensitive provider material must not appear in logs.").toBe(false);
 }
+
+const SHUTDOWN_FAILED = "Controller shutdown did not complete cleanly.";
+/** Every line of a failed shutdown after a signal, complete: a further word in one fails the comparison. */
+const shutdownFailures = (f: ControllerFixture) => f.diagnostics().split("\n").filter(line => line.includes(SHUTDOWN_FAILED));
+const shutdownFailure = (codes: string) => `${SHUTDOWN_FAILED} Known cause codes: ${codes}. The process keeps running and keeps the ownership it has not released.`;
 
 describe("actual built CLI provider administration (isolated controller, zero managed projects)", () => {
   it.each(["token", "open"] as const)("dispatches the complete private IPC workflow outside core admission from active %s through live better-auth accounts and back", async mode => {
@@ -465,12 +474,33 @@ describe("actual built CLI provider administration (isolated controller, zero ma
       // Earlier boots disposed their own provider; only this owner's disposal counts.
       const disposed = `fixture.provider_disposed pid=${f.processState().pid}`;
       f.signal("SIGTERM");
-      await waitFor(() => f.diagnostics().includes("Controller shutdown did not complete cleanly.") || null, 10_000, () => "Signal failure callback did not run.");
+      await waitFor(() => f.diagnostics().includes(SHUTDOWN_FAILED) || null, 10_000, () => "Signal failure callback did not run.");
       await pause(250); expect(f.processState().code).toBeNull(); expect(f.processState().signal).toBeNull();
       await assertOwners(f, true); await assertNoSecrets(f);
+      expect(shutdownFailures(f)).toEqual([shutdownFailure("SQLITE_IOERR_CLOSE")]);
       expect(f.diagnostics()).toContain("fixture.driver_close_refused");
       expect(f.diagnostics()).toContain(disposed);
       expect(f.diagnostics().indexOf(disposed)).toBeLessThan(f.diagnostics().indexOf("fixture.driver_close_refused"));
+      expect(existsSync(join(f.paths.state, "admin.sock"))).toBe(false);
+      await expect(fetch(`${f.endpoint}/api/auth/status`)).rejects.toThrow();
+    } finally { await f.terminateFailedController(); }
+  });
+
+  it("retains the actual SIGTERM process and both owners, and names the fence, when the security fence has latched", async () => {
+    const f = fixture = await startControllerFixture(0);
+    try {
+      // The witness of this fixture's own database leaves its place, which latches the live fence for good: only a
+      // lack of space ever regains. Nothing is written, and no fault is injected into the controller.
+      await rename(join(f.paths.data, "state.sqlite3.security", "witness.json"), join(f.paths.base, "moved-witness.json"));
+      expect((await f.operation("session.describe", {})).status).toBe(503);
+      await waitFor(async () => (await logFiles(f)).includes("security_fence.latched") || null, 10_000, () => "The live fence did not latch.");
+      expect(f.processState()).toMatchObject({ code: null, signal: null });
+      f.signal("SIGTERM");
+      await waitFor(() => f.diagnostics().includes(SHUTDOWN_FAILED) || null, 10_000, () => "Signal failure callback did not run.");
+      await pause(250); expect(f.processState()).toMatchObject({ code: null, signal: null });
+      // The test queue cannot read its pending runs, so the database is never closed; its refusal is the latch's own.
+      expect(shutdownFailures(f)).toEqual([shutdownFailure("security_fence_pending")]);
+      await assertOwners(f, true);
       expect(existsSync(join(f.paths.state, "admin.sock"))).toBe(false);
       await expect(fetch(`${f.endpoint}/api/auth/status`)).rejects.toThrow();
     } finally { await f.terminateFailedController(); }
