@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { AuthenticationProviderError, type AuthenticationProviderRuntime, type BrowserRelease } from "@/server/modules/authentication";
 import { directAdmission } from "@/server/database-admission";
-import { SecurityFenceError } from "@/server/infrastructure/sqlite/security-fence";
+import { SecurityFenceError, SecurityFenceSpaceError } from "@/server/infrastructure/sqlite/security-fence";
 import { describe, expect, it, vi } from "vitest";
 import { approvedAuthenticationCookies, AuthenticationHttp } from "./authentication-http";
 import { BoundaryError, COOKIE_POLICY, parseStrictJson, readBoundedBody, requestCookies, validateTransportLimits } from "./authentication-http-boundary";
@@ -105,6 +105,60 @@ describe("authentication request lifetime and socket peer", () => {
     expect([response.status, response.body, response.headers.get("retry-after")]).toEqual([503, { code: "database_unavailable" }, retryAfter]);
     expect(f.browser).not.toHaveBeenCalled();
     response.emit("finish");
+  });
+
+  /**
+   * G5: a POST whose provider work failed on the fence. The provider runtime passes a fence error through unchanged
+   * (`safeError`), so the adapter receives exactly the diagnostics the fence attaches to its own failures.
+   */
+  const cause = new Error("private commit failure"), pending = "security_fence_pending";
+  const uncertain = { phase: "commit", reason: "commit_unknown", commit: "unknown" } as const;
+  const signOut = async (f: ReturnType<typeof adapter>, error?: unknown) => {
+    if (error !== undefined) f.browser.mockImplementation(() => ({ result: Promise.reject(error), settled: Promise.resolve() }));
+    const response = outgoing();
+    await f.value.handle(incoming("127.0.0.1") as never, response as never);
+    response.emit("finish");
+    return { status: response.status, body: response.body, retryAfter: response.headers.get("retry-after"), headers: JSON.stringify([...response.headers]) };
+  };
+  it.each([
+    ["the outcome of COMMIT is unknown", new SecurityFenceError(pending, undefined, uncertain, cause)],
+    ["the transaction ended unobserved", new SecurityFenceError(pending, undefined, { ...uncertain, reason: "unobserved_end" }, cause)],
+    ["COMMIT found no space and its outcome is unknown", new SecurityFenceSpaceError(undefined, uncertain, cause)],
+    // The owner saw COMMIT succeed but could not read the checkpoint afterwards: `committed` stays false, only the diagnostic knows.
+    ["COMMIT succeeded and only the diagnostic says so", new SecurityFenceError(pending, undefined, { phase: "confirm", reason: "unreadable", commit: "committed" }, cause)],
+  ])("never offers a mutation for a retry when it may have committed: %s", async (_case, error) => {
+    const f = adapter(), answer = await signOut(f, error);
+    expect(error.committed).toBe(false);
+    expect(f.browser).toHaveBeenCalledOnce();
+    expect([answer.status, answer.body, answer.retryAfter]).toEqual([503, { code: "database_unavailable" }, undefined]);
+    expect(answer.headers).not.toMatch(/private|commit|unobserved/);
+  });
+  it.each([
+    ["the witness could not be announced, so nothing ran", new SecurityFenceError(pending, undefined, { phase: "announce", reason: "publication", commit: "not_committed" }, cause)],
+    ["there was no space to prepare the witness", new SecurityFenceSpaceError(undefined, { phase: "prepare", reason: "publication", commit: "not_committed" }, cause)],
+    ["the rollback was proved and only its witness failed", new SecurityFenceError(pending, undefined, { phase: "confirm", reason: "publication", commit: "not_committed", republished: true }, cause)],
+  ])("still offers a retry of a mutation that certainly did not commit: %s", async (_case, error) => {
+    const answer = await signOut(adapter(), error);
+    expect([answer.status, answer.body, answer.retryAfter]).toEqual([503, { code: "database_unavailable" }, "1"]);
+  });
+  it("answers the attempt after an uncertain one as a refused admission: the provider is not asked again", async () => {
+    let latched = false;
+    const f = adapter(() => { if (latched) throw new SecurityFenceError(pending); });
+    const first = await signOut(f, new SecurityFenceError(pending, undefined, uncertain, cause));
+    latched = true;
+    const second = await signOut(f);
+    expect(f.browser).toHaveBeenCalledOnce();
+    // This request never ran, so waiting and asking again is safe for it whatever happened to the first.
+    expect([second.status, second.body, second.retryAfter]).toEqual([503, { code: "database_unavailable" }, "1"]);
+    expect([first.status, first.body, first.retryAfter]).toEqual([503, { code: "database_unavailable" }, undefined]);
+  });
+  it("keeps the answers of a provider that proves its commit or reports its own uncertainty", async () => {
+    const proven = await signOut(adapter(), new SecurityFenceError(pending, true, { phase: "confirm", reason: "publication", commit: "committed", republished: true }, cause));
+    expect([proven.status, proven.body, proven.retryAfter]).toEqual([500, { code: "committed_notification_failed", committed: true }, undefined]);
+    const receipt = await signOut(adapter(), new AuthenticationProviderError("outcome_committed", "private detail", true));
+    expect([receipt.status, receipt.body]).toEqual([503, { code: "completion_unconfirmed", committed: true }]);
+    const unconfirmed = await signOut(adapter(), new AuthenticationProviderError("outcome_unconfirmed", "private detail"));
+    expect([unconfirmed.status, unconfirmed.body]).toEqual([503, { code: "completion_unconfirmed" }]);
   });
 
   it("closes a partially sent response without attempting a replacement error write", async () => {
