@@ -210,8 +210,25 @@ describe("schema step 64: knowledge import origins", () => {
     }
   });
 
+  it("accepts IDs the released project transfer stored untrimmed, and keeps their bytes", () => {
+    const database = memory();
+    project(database, "project-a");
+    // Each is one source of its own: nothing is trimmed, folded or cut.
+    const sources = ["hub", " hub", "hub ", "hub\n", "\thub", "\ufeffhub", "\u00a0hub", "hub\0", "hub\0 ", " ", "\t\r\n", " ".repeat(160), "\ufeff", "\0"];
+    // An ID that only its whitespace or U+FEFF keeps out of the current grammar is an old ID.
+    for (const derivation of [" old", "project-a ", "project-a\n", "\ufeffproject-a", "project-a\0", " ", " ".repeat(160), "\ufeff"]) {
+      database.exec("DELETE FROM knowledge_import_origins");
+      for (const source of sources) origin(database, "project-a", source, derivation);
+      expect(knowledgeImportOriginViolation(database), JSON.stringify(derivation)).toBeNull();
+      expect(() => validateDatabase(database, 64), JSON.stringify(derivation)).not.toThrow();
+      const bytes = (value: string) => Buffer.from(value, "utf8").toString("hex").toUpperCase();
+      expect(database.prepare("SELECT hex(source_id),hex(derivation_project_id) FROM knowledge_import_origins ORDER BY rowid").raw().all(), JSON.stringify(derivation))
+        .toEqual(sources.map(source => [bytes(source), bytes(derivation)]));
+    }
+  });
+
   it("refuses an ID no release could have written, an old ID inside the current grammar and two old IDs of one project", () => {
-    const bad: Array<[string, unknown]> = [["empty", ""], ["leading space", " a b"], ["trailing newline", "a b\n"], ["a leading U+FEFF", "\ufeffa b"], ["161 characters", `${"x".repeat(160)}/`],
+    const bad: Array<[string, unknown]> = [["empty", ""], ["161 characters", `${"x".repeat(160)}/`], ["161 spaces", " ".repeat(161)],
       ["161 units in pairs", `${"\u{1f600}".repeat(80)}x`], ["a BLOB", Buffer.from("a b")]];
     for (const column of ["source", "derivation"] as const) {
       const check = (label: string, insert: (database: Database.Database) => void) => {

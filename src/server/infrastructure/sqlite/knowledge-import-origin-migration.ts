@@ -52,13 +52,17 @@ const ID_UNITS = 160;
 /** The most UTF-8 bytes of that many units: three for each (a pair of units takes four). */
 const ID_BYTES = ID_UNITS * 3;
 
-/** The stored ID, or null unless it is text of 1 to 160 trimmed UTF-16 units in valid UTF-8. U+0000 is a character like any other. */
+/**
+ * The stored ID, or null unless it is text of 1 to 160 UTF-16 units in valid
+ * UTF-8. Nothing is trimmed: the released project transfer stored both IDs as
+ * given, so whitespace, U+FEFF and U+0000 are characters like any other.
+ */
 function storedId(type: unknown, bytes: unknown): string | null {
   if (type !== "text" || !Buffer.isBuffer(bytes) || bytes.length > ID_BYTES) return null;
   let id: string;
-  // `ignoreBOM` keeps a leading U+FEFF, which the trim check then refuses.
+  // `ignoreBOM` keeps a leading U+FEFF as part of the ID.
   try { id = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return null; }
-  return id.length >= 1 && id.length <= ID_UNITS && id.trim() === id ? id : null;
+  return id.length >= 1 && id.length <= ID_UNITS ? id : null;
 }
 
 /**
