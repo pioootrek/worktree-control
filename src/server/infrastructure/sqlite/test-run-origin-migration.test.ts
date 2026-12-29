@@ -67,8 +67,8 @@ function origin(saved: TestRun, key: string): TestRunOrigin {
 }
 
 describe("schema step 62: test run origins", () => {
-  it("is an explicit target below the supported 63, with its name, checksum, structural step and fence coverage", () => {
-    expect([TEST_RUN_ORIGIN_VERSION, SUPPORTED_SCHEMA_VERSION]).toEqual([62, 63]);
+  it("is an explicit target below the supported 64, with its name, checksum, structural step and fence coverage", () => {
+    expect([TEST_RUN_ORIGIN_VERSION, SUPPORTED_SCHEMA_VERSION]).toEqual([62, 64]);
     expect(testRunOriginMigration.name).toBe("test-run-origins");
     expect(testRunOriginChecksum).toBe(createHash("sha256").update(`62\0test-run-origins\0${testRunOriginMigration.sql}`).digest("hex"));
     expect(structuralSteps(61, 62)).toEqual([{ version: 62, name: "test-run-origins", checksum: testRunOriginChecksum }]);
@@ -151,7 +151,7 @@ describe("schema step 62 on durable installations", () => {
 
     const store = new SqliteStateStore(path);
     try {
-      expect(store.schemaVersion()).toBe(63);
+      expect(store.schemaVersion()).toBe(64);
       expect(store.getTestRun(legacy.id)).toMatchObject({ phase: "passed", exitCode: 0 });
       expect(store.findTestRunByIdempotency("local-user", "legacy-key")?.id).toBe(legacy.id);
       expect(store.getTestRun(pending.id)?.phase).toBe("interrupted");
@@ -178,14 +178,14 @@ describe("schema step 62 on durable installations", () => {
     try {
       expect(store.findTestRunIntents("anonymous-installation", 0, "kept")).toEqual([{ ...value, runId: saved.id }]);
       const manifest = await createControllerBackup(store, backup, { applicationVersion: "test", attachmentDirectory: join(root, "attachments") });
-      expect(manifest.database.schemaVersion).toBe(63);
+      expect(manifest.database.schemaVersion).toBe(64);
     } finally { store.close(); }
 
     restoreControllerBackup(backup, target);
     await resumeFixtureSecurity(target);
     const restored = new SqliteStateStore(target);
     try {
-      expect(restored.schemaVersion()).toBe(63);
+      expect(restored.schemaVersion()).toBe(64);
       expect(restored.getTestRun(saved.id)?.phase).toBe("passed");
       expect(restored.findTestRunIntents("anonymous-installation", 0, "kept")).toEqual([{ ...value, runId: saved.id }]);
       const repeated = run(project.id, root);

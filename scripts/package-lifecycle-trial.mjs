@@ -527,10 +527,10 @@ async function main() {
       check(authentication.configuredMode === "token" && Boolean(authentication.token?.prefix) && installationToken.startsWith(`${authentication.token.prefix}_`), "uninstall removed the installation token");
       check(((await stat(join(options.dataDirectory, "state.sqlite3"))).mode & 0o777) === 0o600, "the preserved credential store is not owner-only");
       check(!existsSync(join(options.dataDirectory, "mcp-token")), "the installation wrote an MCP credential file");
-      // The preserved fresh installation is current at schema 63 with a complete marker and no plan hash.
+      // The preserved fresh installation is current at schema 64 with a complete marker and no plan hash.
       const upgrade = JSON.parse((await run(cli, ["upgrade", "inspect", "--data-dir", options.dataDirectory, "--state-dir", options.stateDirectory], { env: serviceEnvironment })).stdout);
-      check(upgrade.state === "current" && upgrade.schemaVersion === 63 && upgrade.marker === "complete" && upgrade.appliedPlan === null && upgrade.planHash === undefined,
-        "the preserved installation is not current at schema 63 with a complete marker");
+      check(upgrade.state === "current" && upgrade.schemaVersion === 64 && upgrade.marker === "complete" && upgrade.appliedPlan === null && upgrade.planHash === undefined,
+        "the preserved installation is not current at schema 64 with a complete marker");
       serviceMayExist = false;
       report.retainedState = { database: true, installationToken: true, logs: existsSync(join(options.stateDirectory, "logs")) };
       report.cleanup = { graceful: true, serviceAbsent: true, dataPreserved: true };

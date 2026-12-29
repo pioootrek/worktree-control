@@ -58,8 +58,8 @@ describe("fence establishment with a pre-establishment backup", () => {
     const { backup, ...established } = result;
     const comparable = (value: Record<string, unknown>) => ({ ...value, preflight: "<preflight>", receipt: "<receipt>" });
     expect(comparable(established)).toEqual(comparable(plain));
-    // At the supported target a non-fresh source reaches 63 with the upgrade marker pending: the upgrade is next.
-    expect(established).toMatchObject({ code: "security_fence_current", trusted: true, changed: true, quarantined: false, schemaVersion: 63 });
+    // At the supported target a non-fresh source reaches 64 with the upgrade marker pending: the upgrade is next.
+    expect(established).toMatchObject({ code: "security_fence_current", trusted: true, changed: true, quarantined: false, schemaVersion: 64 });
     const live = new Database(paths.databasePath, { readonly: true, fileMustExist: true });
     try { expect(live.prepare("SELECT state, plan_hash FROM upgrade_marker").get()).toEqual({ state: "pending", plan_hash: null }); } finally { live.close(); }
     const entries = readdirSync(directory);
@@ -144,7 +144,7 @@ describe("fence establishment with a pre-establishment backup", () => {
     validateBackup(backup, parseManifest(readBoundedJson(join(backup, "manifest.json"), BACKUP_LIMITS.manifestBytes, true)), true);
     edit("UPDATE principal_credentials SET kind='agent_token' WHERE id='unmigratable-credential'");
     const result = await establish(paths, directory);
-    expect(result).toMatchObject({ trusted: true, changed: true, quarantined: false, schemaVersion: 63 });
+    expect(result).toMatchObject({ trusted: true, changed: true, quarantined: false, schemaVersion: 64 });
     expect(readdirSync(directory).sort()).toEqual([entries[0]!, result.backup!.slice(directory.length + 1)].sort());
   }, CYCLE);
 });

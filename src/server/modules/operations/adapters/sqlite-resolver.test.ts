@@ -219,6 +219,8 @@ describe("SQLite resolver: projects", () => {
     expect(files.sort()).toEqual([
       "src/server/infrastructure/sqlite/account-grants-migration.ts",
       "src/server/infrastructure/sqlite/identity-queries.ts",
+      // Step 64: a foreign key of the new origins table points at it; the step never writes, rebuilds or renames a project.
+      "src/server/infrastructure/sqlite/knowledge-import-origin-migration.ts",
       "src/server/infrastructure/sqlite/knowledge-queries.ts",
       "src/server/infrastructure/sqlite/knowledge-role-migration.ts",
       // D2b-2: reads a project's status before the thread write; it never writes the table.

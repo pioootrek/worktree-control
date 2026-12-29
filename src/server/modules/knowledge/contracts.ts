@@ -44,6 +44,16 @@ export interface KnowledgeRuntimeLinkResult {
   project: KnowledgeProject;
 }
 
+/**
+ * Where the imported records of one Hub source of a project come from: the ID
+ * the project had when the source was imported, from which the records' IDs
+ * are derived. Metadata, never authority: it opens nothing under the old ID.
+ */
+export type KnowledgeImportOrigin = {
+  project_id: string;
+  source_id: string;
+  derivation_project_id: string;
+};
 export interface KnowledgeProjectSnapshot {
   project: Record<string, unknown>;
   threads: Array<Record<string, unknown>>;
@@ -54,10 +64,12 @@ export interface KnowledgeProjectSnapshot {
   history: Array<Record<string, unknown>>;
   attachments: Array<Record<string, unknown>>;
   importSources: Array<Record<string, unknown>>;
+  /** Absent, never empty, when the project has none. A source without any record has an origin too. */
+  importOrigins?: KnowledgeImportOrigin[];
   requiredPrincipals: string[];
 }
 export interface KnowledgeProjectExportManifest {
-  /** 1, or 2 when the project names the reserved operator author (see `KNOWLEDGE_EXPORT_FORMAT_VERSIONS`). */
+  /** 1, or 2 when the project names the reserved operator author or has import origins (see `KNOWLEDGE_EXPORT_FORMAT_VERSIONS`). */
   formatVersion: 1 | 2;
   applicationVersion: string;
   schemaVersion: number;
@@ -65,6 +77,7 @@ export interface KnowledgeProjectExportManifest {
   projectId: string;
   data: { file: "project.json"; size: number; sha256: string };
   attachments: Array<{ file: string; size: number; sha256: string }>;
+  /** `importOrigins` is counted only when the project has any. */
   counts: Record<string, number>;
 }
 
@@ -121,5 +134,5 @@ export interface ProjectImportScope {
   at: string;
 }
 export type ProjectRecordCounts = Record<"threads" | "replies" | "tasks" | "memories" | "relations" | "attachments" | "importSources", number>;
-/** `present`: records the destination already held with the same content. */
+/** `present`: records the destination already held with the same content. Import origins are not records and are not counted. */
 export interface ProjectImportCounts { added: ProjectRecordCounts; present: ProjectRecordCounts }

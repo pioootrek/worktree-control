@@ -520,8 +520,10 @@ account, credential, role, registration, startup selection, schedule,
 session, claim or idempotency record.
 
 The logical export selects its manifest format from the project's authors.
-A project that names the reserved `operator` author uses format 2. Other
-projects keep format 1. The source schema version remains a separate
+A project that names the reserved `operator` author, or has
+[import origins](#knowledge-import-origins-schema-step-64-integration-branch-only),
+uses format 2. Other projects keep format 1, and an export without origins has
+no `importOrigins` field or count. The source schema version remains a separate
 compatibility check. A reader can reject a newer schema even when it
 understands the manifest format.
 
@@ -532,6 +534,25 @@ schema of at least 56. It pairs `local_socket` and `local_lock` exclusively
 with the reserved ID in history and in the `writtenBy` field of stored task
 states. Even a single task state with that author requires format 2 for
 the project. The task state's own format version remains 1.
+
+Format 2 can also carry `importOrigins`, one entry per source with exactly
+`project_id`, `source_id` and `derivation_project_id`, and
+`counts.importOrigins` in the manifest. Both are absent when there is no
+origin. A bundle that has them needs a source schema of at least 64; a format 2
+bundle without them still needs only 56. Format 1 carries neither. The importer
+reads a bundle from a schema no newer than its own, and a released reader
+accepts format 1 only, so it refuses every format 2 bundle.
+
+Export and import refuse, before any effect, an empty list, an entry for
+another project, a repeated source, two former project IDs in one project, a
+former ID inside the project ID grammar, an ID outside 1 to 160 UTF-16 units,
+and text that is not well-formed. Stored IDs are never trimmed: whitespace,
+U+FEFF and U+0000 are part of the ID. Adding to an
+existing project also refuses as a record conflict a former ID that differs
+from the stored one, records added to a source with a stored origin that the
+bundle does not carry, and a new origin for a source that already has records
+there. A local batch without records is no conflict. Origins are not records
+and are not in the result's counts. A bundle carries no import batch.
 
 The importer reads a directory only when every entry is declared in the
 manifest, a regular file and its file's only link. It follows no symbolic
@@ -1226,18 +1247,18 @@ migration remain release gates. The five historical factor negatives remain visi
 
 ### Upgrade marker, schema step 50 (integration branch only)
 
-On `integration/auth-unification`, steps 50 through 63 apply by default.
+On `integration/auth-unification`, steps 50 through 64 apply by default.
 They may change until the release candidate. Treat any database migrated by
 an unreleased build as disposable.
 
-`SUPPORTED_SCHEMA_VERSION` is 63. It sets the default schema target and
+`SUPPORTED_SCHEMA_VERSION` is 64. It sets the default schema target and
 recognition ceiling.
 `initializeSchema`, `inspectSchema`, the owned database, offline fence
 maintenance, the quarantine, the upgrade and backup manifest validation take an
 optional target or ceiling that defaults to it. Each target and ceiling passes
-through `schemaTarget`, which accepts 49 to 63 and refuses 64 and above,
+through `schemaTarget`, which accepts 49 to 64 and refuses 65 and above,
 whichever alias, re-export or wrapper passes the value. The provisional switch
-of earlier integration builds is gone. Explicit lower targets (49 to 62)
+of earlier integration builds is gone. Explicit lower targets (49 to 63)
 remain for the steps themselves and for versioned test fixtures and snapshots.
 
 `schemaTarget` also refuses any value below `SECURITY_FENCE_SCHEMA_VERSION`
@@ -1434,7 +1455,7 @@ malformed, behind a stamp, or at its maximum) refuses with
 `security_fence_recovery_required` and rolls back everything, schema steps
 included. At target 49 the quarantine runs exactly the statements it ran
 before step 50; target 50 adds only the marker reset. The default target is the
-supported schema 63, so a default resume also runs this mapping quarantine,
+supported schema 64, so a default resume also runs this mapping quarantine,
 deletes every account grant (step 52), invalidates every idempotency record
 (step 53), releases every active claim slot (step 60) and revokes every remote
 worker (step 63). The explicit offline upgrade lists step
@@ -2075,6 +2096,42 @@ At every controller start, an attempt in phase `preparing` or `running`, or one
 left by an earlier release, becomes `uncertain`. An assignment without a report
 stays assigned under its generation and is delivered again.
 
+### Knowledge import origins, schema step 64 (integration branch only)
+
+The Hub importer derives record IDs from the target project ID, the source ID
+and the source path. A project whose ID changes keeps its record IDs, so their
+derivation needs the former ID. Step 64 adds the table for it,
+`knowledge_import_origins`, with `project_id`, `source_id` and
+`derivation_project_id`, keyed by project and source. It is provisional until
+the release candidate. The step creates the table empty, on a new, upgraded,
+established or resumed database alike, and reads no import. No command writes a
+repaired origin yet; on an installation, rows arrive only with a format 2
+[project transfer](#knowledge-project-transfer-and-local-authorship).
+
+An origin is metadata. It grants nothing, gives the former ID no meaning for
+permissions, and the security fence does not cover the table. The IDs are stored
+and compared as whole values, including U+0000. A source can have an origin
+without any record or batch. One project has one former ID for all its origins,
+and database validation checks that and the shape of both stored IDs.
+
+- **Reads.** Where a reader recomputes an imported record's ID, a source with an
+  origin uses the former ID, and only for a source row whose own ID is the
+  importer's hash of that origin. Any other row of that source reads as
+  unverified. A source without an origin reads as before.
+- **New imports.** A source with an origin takes no new Hub import into the
+  project: a new, staging or failed batch is refused before the plan is read
+  again, staged or reset, and the store repeats the check inside each write
+  transaction. The refusal changes no batch, staged item or attachment.
+  Replay of a published batch is not affected and keeps its author and identity
+  checks. Other sources import as before.
+- **Ownership of derived IDs.** The hash input joins its parts with U+0000, so
+  different old IDs and source IDs can give one record ID. A new import is also
+  refused if a record it would write belongs to another project or source, or
+  has no matching source row. This check applies with or without origins.
+  Before a completion is written to an earlier imported task matched by legacy
+  ID, the guard verifies that task too: its source row ID and task ID must both
+  match the derivation for that exact project, source and path.
+
 ### Agent token replacement (integration branch only)
 
 The [agent token operations](authorization-contract.md#agent-tokens-d3-1c)
@@ -2112,7 +2169,7 @@ machinery is in `upgrade-plan.ts` and `upgrade-maintenance.ts` under
 `upgrade inspect [--decisions <file>]` and `upgrade apply --expect <plan hash>
 --backup-dir <dir>` (see [Composition and commands](#composition-and-commands)).
 Every entry point needs a schema target of at least 50 and at most the
-supported 63, and refuses others as unsupported before any lock or file. A
+supported 64, and refuses others as unsupported before any lock or file. A
 format-2 witness once written is read, verified and carried forward by ordinary
 fenced writes. The project mapping acts and the authority acts are described
 below.
@@ -2442,7 +2499,7 @@ the backup's schema ceiling (`createControllerBackup`'s optional
 `schemaCeiling`), so the backup recognises exactly the schemas the run
 recognises; a test run at a lower target cannot back up a newer source.
 Without the option every backup keeps the supported ceiling. Omitted, `target`
-is the supported schema 63. The commands use this default, and a step-63
+is the supported schema 64. The commands use this default, and a step-64
 database whose marker a resume set to `pending` is its ordinary
 source, beside the released 49.
 
@@ -2490,14 +2547,16 @@ invalid IDs is complete and independent of the 1000-project listing limit, which
 the result only flags. Operator steps are in
 [authentication](authentication.md#knowledge-project-ids-that-stop-the-upgrade).
 
-Repair is not implemented. The owner decided that it takes an explicit complete
+Repair is not implemented, and no command or upgrade act fills
+[import origins](#knowledge-import-origins-schema-step-64-integration-branch-only).
+The owner decided that it takes an explicit complete
 mapping, a prior backup and one transaction, is one-way, keeps completed Hub
 import replay and forbids new imports from the same source into a repaired
 project. Replay stays subject to the existing same-author and batch identity
 checks, so the operator cannot replay another author's batch, such as one made
-on `0.2.0`. The technical prerequisites for enabling it, such as the reference
-checks, recovery evidence, stored import origins and the import guard, are not
-built.
+on `0.2.0`. The origin table, the verified reads, the import guard and the
+origin transfer exist. The other prerequisites for enabling repair, such as the
+reference checks and recovery evidence, are not built.
 
 ### Legacy authentication conversion
 
@@ -2513,7 +2572,7 @@ mode, token and generation.
 The marker is private to the server. While it is set, startup, mode selection
 and account preparation refuse, and no credential is accepted. Only the offline
 `auth token generate` clears it, in the same save that stores the new token. A
-completed target-63 database that still holds `legacy` is refused as
+database completed at the supported schema that still holds `legacy` is refused as
 `upgrade_authentication_unsupported`. Operator steps are in
 [authentication](authentication.md#convert-a-legacy-installation-integration-branch).
 
@@ -2541,9 +2600,9 @@ The admission check then reads the following in order.
 1. The fence. Fence refusals (`security_fence_establishment_required`,
    `security_fence_recovery_required`) take precedence over the upgrade.
    A fresh, initialising database the fence accepts is admitted.
-2. The schema version must equal the target (the supported 63) and the upgrade
+2. The schema version must equal the target (the supported 64) and the upgrade
    marker must be `complete`; otherwise `UpgradeError("upgrade_required",
-   "upgrade inspect", false, "upgrade_needed")`. A schema-63 database without a
+   "upgrade inspect", false, "upgrade_needed")`. A schema-64 database without a
    marker row is corrupt and gets `validateDatabase`'s refusal, which ownership
    gave already.
 
@@ -2980,7 +3039,9 @@ per displayed name.
 
 This section describes `integration/auth-unification`, not a release. The acts
 run through the mounted `upgrade` commands. The authority domain needs target
-52 or more. The supported version is 63. The code is in `authority-upgrade-acts.ts` (the pass, the review and
+52 or more. The current default target is
+[`SUPPORTED_SCHEMA_VERSION`](#upgrade-marker-schema-step-50-integration-branch-only).
+The code is in `authority-upgrade-acts.ts` (the pass, the review and
 the act kinds) and `authority-reset.ts` (the reset statements it shares with
 the quarantine), under `src/server/infrastructure/sqlite/`.
 
@@ -3203,7 +3264,7 @@ NUL-free value, made absolute. Only the fence command calls the composition
 (`schema-entry-points.test.ts`). It shares the one implementation of
 `maintainSqliteSecurityFence`, which keeps its synchronous signature and
 behaviour for inspect and resume. At the supported target a non-fresh source
-reaches schema 63 with the upgrade marker `pending`. Every fence result carries
+reaches schema 64 with the upgrade marker `pending`. Every fence result carries
 `nextStep`. A trusted fence normally leads to `upgrade inspect`. A reserved
 ID collision requires a reviewed migration first, even on a trusted source.
 Establishment follows this order:

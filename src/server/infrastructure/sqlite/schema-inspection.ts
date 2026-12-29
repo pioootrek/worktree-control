@@ -1,3 +1,4 @@
+import { knowledgeImportOriginChecksum, knowledgeImportOriginMigration } from "./knowledge-import-origin-migration";
 import { REMOTE_HISTORY_INDEXES, REMOTE_REBUILT_TABLES, REMOTE_REGISTRATION_VERSION, remoteRegistrationChecksum, remoteRegistrationMigration } from "./remote-registration-migration";
 import { testRunOriginMigration, testRunOriginChecksum } from "./test-run-origin-migration";
 import { claimAuditIndex, claimCutoverChecksum, claimCutoverMigration } from "./claim-cutover-migration";
@@ -47,6 +48,7 @@ type ForeignKey = { table: string; from: string; to: string; on_delete: string; 
 // them only after their introducing migration, but validate any that are present.
 // A table introduced above the inspection ceiling is unknown at that ceiling.
 const tableVersions: Record<string, number> = {
+  knowledge_import_origins: 64,
   remote_worker_projects: 63,
   test_run_origins: 62,
   registration_claim_observations: 61, registration_claim_floor: 60, registration_claim_slots: 60,
@@ -262,6 +264,7 @@ export function inspectSchema(database: Database.Database, ceiling?: number): Sc
       : x.version === 42 ? x.name !== humanPrincipalMigration.name || x.checksum !== humanPrincipalChecksum
       : x.version === 43 ? x.name !== godotWebMigration.name || x.checksum !== godotWebChecksum
       : x.version === 44 ? x.name !== testRunRequesterMigration.name || x.checksum !== testRunRequesterChecksum
+      : x.version === 64 ? x.name !== knowledgeImportOriginMigration.name || x.checksum !== knowledgeImportOriginChecksum
       : x.version === 63 ? x.name !== remoteRegistrationMigration.name || x.checksum !== remoteRegistrationChecksum
       : x.version === 62 ? x.name !== testRunOriginMigration.name || x.checksum !== testRunOriginChecksum
       : x.version === 61 ? x.name !== claimCutoverMigration.name || x.checksum !== claimCutoverChecksum

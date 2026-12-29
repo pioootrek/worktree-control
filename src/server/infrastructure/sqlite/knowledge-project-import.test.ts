@@ -3,13 +3,18 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { assessTaskState, DEFAULT_ATTACHMENT_LIMITS, exportKnowledgeProject, prepareProjectImport, type KnowledgeTask, type KnowledgeThread } from "@/server/modules/knowledge";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { acquireControllerLock } from "@/server/controller-lock";
+import { assessTaskState, calculateHubImportPlanHash, DEFAULT_ATTACHMENT_LIMITS, executeLocalHubImport, exportKnowledgeProject, MAX_TRANSFER_DATA_BYTES, prepareProjectImport, type HubImportMapping, type HubImportPlan, type KnowledgeTask, type KnowledgeThread } from "@/server/modules/knowledge";
 import { taskCurrentStateSchema } from "@/shared/contracts/knowledge-task-state";
-import { ownedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { createAttachment } from "./fixtures/attachment-content-fixture";
 import { rowOrder } from "./fixtures/exact-rows";
 import { knowledgeContent, type ContentAuthor } from "./fixtures/knowledge-content-fixture";
+import { hubImportRecordId } from "./hub-import-ownership";
+import { initializeSchema } from "./migrations";
+import { OwnedSqliteDatabase } from "./owned-database";
+import { ProjectTransferQueries } from "./project-transfer-queries";
 import { SqliteStateStore } from "./sqlite-state-store";
 
 /** An import into a project the installation already has, and what no import ever writes. The format's own checks are in `knowledge-project-transfer.test.ts`. */
@@ -23,9 +28,10 @@ const IMPORTER: ContentAuthor = { principalId: "importer", authenticationMethod:
 const OWNER: ContentAuthor = { principalId: "installation", authenticationMethod: "installation_token" };
 type Row = Record<string, unknown>;
 
-function installation(name: string) {
+/** `schema` opens the store at an explicit lower target. */
+function installation(name: string, schema?: number) {
   const root = mkdtempSync(join(tmpdir(), "knowledge-import-")); roots.push(root);
-  const store = new SqliteStateStore(join(root, "state.sqlite3")); stores.push(store);
+  const path = join(root, "state.sqlite3"), store = new SqliteStateStore(path, schema === undefined ? undefined : new OwnedSqliteDatabase(path, true, schema, { ordinary: true })); stores.push(store);
   for (const id of ["writer", "importer"]) store.savePrincipal({ id, kind: "agent", status: "active" }, "fixture");
   const objects = join(root, "objects"), database = ownedFixtureDatabase(store);
   const rows = (table: string) => database.prepare(`SELECT * FROM "${table}" ORDER BY ${rowOrder(database, table)}`).all() as Row[];
@@ -58,10 +64,10 @@ function source() {
   i.attach(thread.id, "one");
   return i;
 }
-const rewrite = (directory: string, change: (snapshot: Record<string, Row[]>, counts: Record<string, number>) => void) => {
+const rewrite = (directory: string, change: (snapshot: Record<string, Row[]>, counts: Record<string, number>, manifest: Row) => void) => {
   const data = join(directory, "project.json"), file = join(directory, "manifest.json");
   const snapshot = JSON.parse(readFileSync(data, "utf8")), manifest = JSON.parse(readFileSync(file, "utf8"));
-  change(snapshot, manifest.counts);
+  change(snapshot, manifest.counts, manifest);
   const bytes = Buffer.from(JSON.stringify(snapshot));
   writeFileSync(data, bytes);
   manifest.data = { ...manifest.data, size: bytes.byteLength, sha256: createHash("sha256").update(bytes).digest("hex") };
@@ -288,5 +294,381 @@ describe("imported history is attribution", () => {
     // Only a number is a count: SQLite orders any text after every number.
     merged.database.prepare("UPDATE knowledge_history SET previous_json=? WHERE id=(SELECT max(id) FROM knowledge_history WHERE record_kind='project')").run(JSON.stringify({ import: { historyRows: "0" } }));
     expect(consent(merged)).toBe("approved");
+  });
+});
+
+/**
+ * A project whose ID was repaired: its Hub records keep IDs derived from the
+ * former ID, and an import origin (step 64) names that ID per source. The rows
+ * are synthetic, as a repair or an earlier transfer would leave them.
+ */
+describe("import origins", () => {
+  const FORMER = "former project\0\u00e9", SOURCE = "hub\0one", EMPTY = "\u00e9".repeat(160), PATH = "tasks/one.json";
+  type Origin = { project_id: string; source_id: string; derivation_project_id: string };
+  const origin = (source_id = SOURCE, derivation_project_id = FORMER): Origin => ({ project_id: PROJECT, source_id, derivation_project_id });
+  const derived = (path: string, kind: string, source = SOURCE, project = FORMER) => createHash("sha256").update(`${project}\0${source}\0${path}\0${kind}`).digest("hex").slice(0, 32);
+  const insert = (i: Installation, table: string, row: Row) => {
+    i.database.prepare(`INSERT INTO ${table}(${Object.keys(row).join(",")}) VALUES(${Object.keys(row).map(() => "?").join(",")})`).run(...Object.values(row));
+  };
+  const store = (i: Installation, ...origins: Origin[]) => { for (const row of origins) insert(i, "knowledge_import_origins", row); };
+  const sourceRow = (change: Row = {}): Row => ({ id: derived(PATH, "source"), project_id: PROJECT, source_id: SOURCE, source_repository: "/hub", source_commit: "a".repeat(40), source_path: PATH, legacy_id: "one",
+    source_sha256: "b".repeat(64), mapping_version: 2, target_kind: "task", target_id: derived(PATH, "task"), target_revision: 1, original_payload_json: JSON.stringify({ title: "Old topic" }), created_at: T0, ...change });
+  /** The records of `source()` and one imported task with its discussion, plus a source whose import left no record. */
+  function repaired() {
+    const i = source(), task = derived(PATH, "task"), thread = derived(PATH, "thread"), note = `${PATH}#notes/1`, reply = derived(note, "reply");
+    i.content(WRITER, T0, task).run("create_task", { projectId: PROJECT, title: "Old topic", description: "Imported" });
+    i.content(WRITER, T0, thread).thread({ projectId: PROJECT, title: "Imported discussion: one", body: `Historical comments imported from ${PATH}` });
+    i.content(WRITER, T0, reply).run("create_reply", { projectId: PROJECT, threadId: thread, body: "Old note" });
+    insert(i, "knowledge_relations", { id: derived(PATH, "task-thread"), project_id: PROJECT, type: "derived_from", source_kind: "task", source_id: task, target_kind: "thread", target_id: thread, revision: 1, created_by: "writer", created_at: T0 });
+    insert(i, "knowledge_import_sources", sourceRow());
+    insert(i, "knowledge_import_sources", sourceRow({ id: derived(note, "source"), source_path: note, legacy_id: "one:note:1", target_kind: "historical_comment", target_id: reply,
+      original_payload_json: JSON.stringify({ text: "Old note", author: "Ada", date: "2026-01-02" }) }));
+    // A record that its origin does not verify travels as it is.
+    insert(i, "knowledge_import_sources", sourceRow({ id: "unproven", source_path: "tasks/two.json", legacy_id: null, target_id: "task-1", original_payload_json: null }));
+    store(i, origin(), origin(EMPTY));
+    return i;
+  }
+  const manifestOf = (directory: string) => JSON.parse(readFileSync(join(directory, "manifest.json"), "utf8")) as { formatVersion: number; schemaVersion: number; counts: Record<string, number> };
+  const dataOf = (directory: string) => JSON.parse(readFileSync(join(directory, "project.json"), "utf8")) as Record<string, Row[]>;
+  /** What an installation without origins would have exported. */
+  const withoutOrigins = (directory: string) => { rewrite(directory, (snapshot, counts, manifest) => { delete snapshot.importOrigins; delete counts.importOrigins; manifest.formatVersion = 1; }); return directory; };
+  const withoutSources = (directory: string) => { rewrite(directory, (snapshot, counts) => { snapshot.importSources = []; counts.importSources = 0; }); return directory; };
+  const destination = { projectId: PROJECT };
+
+  it("round-trips origins as metadata in format 2: IDs, authors, attachments and readings stay, and nothing gains authority", async () => {
+    const from = repaired(), directory = await from.exported(), manifest = manifestOf(directory);
+    expect(manifest.formatVersion).toBe(2);
+    expect(manifest.schemaVersion).toBeGreaterThanOrEqual(64);
+    expect(manifest.counts).toMatchObject({ importSources: 3, importOrigins: 2 });
+    expect(dataOf(directory).importOrigins).toEqual([origin(), origin(EMPTY)]);
+
+    const to = installation("Target"), before = to.everything();
+    const result = await to.run(directory, null);
+    // The public record counts have no origins.
+    expect(result.added).toEqual({ threads: 2, replies: 2, tasks: 2, memories: 1, relations: 2, attachments: 1, importSources: 3 });
+    for (const table of ["knowledge_threads", "knowledge_replies", "knowledge_tasks", "knowledge_relations", "knowledge_attachments", "knowledge_import_sources", "knowledge_import_origins"]) {
+      const sorted = (rows: Row[]) => rows.map(row => JSON.stringify(row)).sort();
+      expect(sorted(to.rows(table)), table).toEqual(sorted(from.rows(table)));
+    }
+    expect(to.objectCount()).toBe(1);
+    expect(to.store.listThreads(PROJECT, 25, 0)).toEqual(from.store.listThreads(PROJECT, 25, 0));
+    expect(to.store.listReplies(PROJECT, derived(PATH, "thread"), 25, 0)).toEqual(from.store.listReplies(PROJECT, derived(PATH, "thread"), 25, 0));
+    for (const table of ["account_grants", "knowledge_project_grants", "remote_principals", "projects", "remote_project_identities", "knowledge_import_batches", "knowledge_import_staging"]) expect(to.rows(table), table).toEqual(before[table]);
+
+    // The same content again is present and writes nothing; a second transfer carries the same origins.
+    const after = to.everything(), again = await to.run(directory, destination);
+    expect(again.added).toMatchObject({ threads: 0, importSources: 0 });
+    expect(again.present).toMatchObject({ threads: 2, importSources: 3 });
+    expect(to.everything()).toEqual(after);
+    expect(dataOf(await to.exported()).importOrigins).toEqual([origin(), origin(EMPTY)]);
+  });
+
+  it("keeps white space, U+FEFF and U+0000 of the historical IDs exactly as a release stored them", async () => {
+    const ids = [" ", "  ", "\t\n", "\0", "\ufeff", " hub", "hub ", "hub", "\ufeffhub", "hub\ufeff", "hub\0", "\u00a0hub"];
+    for (const former of [" ", "\ufeffportable", "portable\0", "portable\n"]) {
+      const from = source();
+      ids.forEach((source_id, index) => {
+        insert(from, "knowledge_import_sources", sourceRow({ id: derived(PATH, "source", source_id, former), source_id, legacy_id: `legacy-${index}`, target_id: "task-1" }));
+        store(from, origin(source_id, former));
+      });
+      const bytes = (i: Installation) => i.database.prepare(`SELECT hex(CAST(source_id AS BLOB)) AS source, hex(CAST(derivation_project_id AS BLOB)) AS former FROM knowledge_import_origins ORDER BY source_id`).all();
+      const to = installation("Target"), name = JSON.stringify(former), directory = await from.exported();
+      expect((await to.run(directory, null)).added.importSources, name).toBe(ids.length);
+      expect(bytes(to), name).toEqual(bytes(from));
+      expect(new Set(bytes(to).map(row => (row as { source: string }).source)).size, name).toBe(ids.length);
+      const stored = (i: Installation) => i.rows("knowledge_import_sources").map(row => [row.id, row.source_id]).sort();
+      expect(stored(to), name).toEqual(stored(from));
+      const after = to.everything();
+      await to.run(directory, destination);
+      expect(to.everything(), name).toEqual(after);
+    }
+    // IDs that differ only in white space are different IDs, in a conflict as well.
+    const to = installation("Target"); to.project(PROJECT); store(to, origin(SOURCE, `${FORMER} `));
+    await refusedWithoutTrace(to, await repaired().exported(), destination, "bundle_record_conflict");
+  });
+
+  it("leaves the export of a project without origins in format 1, whatever another project holds", async () => {
+    const from = source(); from.project("elsewhere"); store(from, { ...origin(), project_id: "elsewhere" });
+    const directory = await from.exported(), manifest = manifestOf(directory);
+    expect(manifest.formatVersion).toBe(1);
+    expect(Object.keys(manifest.counts).sort()).toEqual(["attachments", "history", "importSources", "memories", "relations", "replies", "tasks", "threads"]);
+    expect(dataOf(directory)).not.toHaveProperty("importOrigins");
+  });
+
+  it("refuses malformed, repeated, inconsistent, miscounted and mislabelled origins before anything is written", async () => {
+    const from = repaired(), fresh = installation("Fresh"), existing = installation("Existing"); existing.project(PROJECT);
+    type Change = (snapshot: Record<string, Row[]>, counts: Record<string, number>, manifest: Row) => void;
+    const invalid = "Knowledge project snapshot is invalid.", badManifest = "Invalid knowledge export manifest.", mismatch = "Knowledge export count mismatch: importOrigins";
+    const first = (change: Row): Change => snapshot => { snapshot.importOrigins![0] = { ...snapshot.importOrigins![0], ...change }; };
+    const refused: ReadonlyArray<readonly [string, string, Change]> = [
+      ["format 1 with the count", badManifest, (_snapshot, _counts, manifest) => { manifest.formatVersion = 1; }],
+      ["format 1 with the list alone", invalid, (_snapshot, counts, manifest) => { manifest.formatVersion = 1; delete counts.importOrigins; }],
+      ["a source schema before the origins", "Knowledge import origins require source schema 64 or later.", (_snapshot, _counts, manifest) => { manifest.schemaVersion = 63; }],
+      ["no count", mismatch, (_snapshot, counts) => { delete counts.importOrigins; }],
+      ["a wrong count", mismatch, (_snapshot, counts) => { counts.importOrigins = 1; }],
+      ["a count without the list", mismatch, snapshot => { delete snapshot.importOrigins; }],
+      ["a count of none", badManifest, (snapshot, counts) => { snapshot.importOrigins = []; counts.importOrigins = 0; }],
+      ["an empty list", mismatch, (snapshot, counts) => { snapshot.importOrigins = []; delete counts.importOrigins; }],
+      ["no list at all", invalid, snapshot => { (snapshot as Record<string, unknown>).importOrigins = null; }],
+      ["a further key", invalid, first({ batch_id: "batch" })],
+      ["a missing key", invalid, snapshot => { delete snapshot.importOrigins![0]!.derivation_project_id; }],
+      ["another project", "Knowledge export import origins name another project.", first({ project_id: "elsewhere" })],
+      ["an empty source", invalid, first({ source_id: "" })],
+      ["a source over 160 units", invalid, first({ source_id: "x".repeat(161) })],
+      ["an unpaired surrogate", invalid, first({ source_id: "\ud800" })],
+      ["a former ID inside the grammar", invalid, first({ derivation_project_id: "conforming" })],
+      ["an empty former ID", invalid, first({ derivation_project_id: "" })],
+      ["a former ID over 160 units", invalid, first({ derivation_project_id: "\u00e9".repeat(161) })],
+      ["a repeated source", "Knowledge export import origins repeat a source.", first({ source_id: EMPTY })],
+      ["a second former ID", "Knowledge export import origins name more than one former project ID.", first({ derivation_project_id: "former project\0e" })],
+    ];
+    for (const [name, message, change] of refused) {
+      const directory = await from.exported(); rewrite(directory, change);
+      for (const [to, target] of [[fresh, null], [existing, destination]] as const) {
+        const before = to.everything();
+        await expect(prepareProjectImport(to.store, directory, to.objects, target), name).rejects.toMatchObject({ code: "invalid_request", message });
+        expect(to.everything(), name).toEqual(before);
+        expect(to.objectCount(), name).toBe(0);
+      }
+    }
+    expect((await existing.run(await from.exported(), destination)).added.importSources).toBe(3);
+  });
+
+  it("refuses contradictory origins in either direction, also where neither side holds a record or a batch of the source", async () => {
+    const from = repaired(), full = await from.exported(), originsOnly = withoutSources(await from.exported());
+    const target = (...origins: Origin[]) => { const i = installation("Target"); i.project(PROJECT); store(i, ...origins); return i; };
+    // Another former ID, for the same source and for one the bundle does not name.
+    for (const directory of [full, originsOnly]) for (const source_id of [SOURCE, "unrelated"]) {
+      await refusedWithoutTrace(target(origin(source_id, "other former")), directory, destination, "bundle_record_conflict");
+    }
+    // Records for a source whose stored origin the bundle does not carry.
+    const plain = withoutOrigins(await from.exported());
+    await refusedWithoutTrace(target(origin()), plain, destination, "bundle_record_conflict");
+    // The stored origin is of exactly one source: a prefix up to U+0000 is another one.
+    const other = target(origin("hub"));
+    expect((await other.run(plain, destination)).added.importSources).toBe(3);
+    expect(other.rows("knowledge_import_origins")).toEqual([origin("hub")]);
+    // The same origin admits the records, and a bundle that names no record of the source leaves the origin alone.
+    const same = target(origin());
+    expect((await same.run(full, destination)).added.importSources).toBe(3);
+    expect(same.rows("knowledge_import_origins")).toEqual([origin(), origin(EMPTY)]);
+    const untouched = target(origin());
+    await untouched.run(withoutSources(withoutOrigins(await from.exported())), destination);
+    expect(untouched.rows("knowledge_import_origins")).toEqual([origin()]);
+    // Records the project already holds are present, also in a bundle from before the origins.
+    expect((await same.run(plain, destination)).present.importSources).toBe(3);
+  });
+
+  it("never gives a record the project already holds an origin it did not have", async () => {
+    const from = repaired(), to = installation("Target");
+    await to.run(withoutOrigins(await from.exported()), null);
+    expect(to.rows("knowledge_import_origins")).toEqual([]);
+    // Neither with the same records in the bundle nor with the origins alone.
+    await refusedWithoutTrace(to, await from.exported(), destination, "bundle_record_conflict");
+    await refusedWithoutTrace(to, withoutSources(await from.exported()), destination, "bundle_record_conflict");
+  });
+
+  it("adds origins alone as a change of the project, and leaves a local batch without records as it is", async () => {
+    const from = repaired(), to = installation("Target");
+    await to.run(withoutSources(withoutOrigins(await from.exported())), null);
+    insert(to, "knowledge_import_batches", { id: "batch", plan_id: "plan", plan_hash: "hash", source_id: SOURCE, source_repository: "/hub", source_commit: "a".repeat(40), target_project_id: PROJECT, target_project_name: "Source",
+      expected_target_revision: 1, actor_principal_id: "writer", status: "staging", cursor: 0, total_items: 1, created_at: T0, updated_at: T0, published_at: null, error: null });
+    const batches = to.rows("knowledge_import_batches"), revision = to.store.getKnowledgeProject(PROJECT)!.revision, directory = withoutSources(await from.exported());
+    const { added } = await to.run(directory, destination);
+    expect(Object.values(added).every(count => count === 0)).toBe(true);
+    expect(to.rows("knowledge_import_origins")).toEqual([origin(), origin(EMPTY)]);
+    expect(to.store.getKnowledgeProject(PROJECT)!.revision).toBe(revision + 1);
+    expect(to.rows("knowledge_history").at(-1)).toMatchObject({ record_kind: "project", operation: "updated", principal_id: "importer", revision: revision + 1 });
+    expect(to.rows("knowledge_import_batches")).toEqual(batches);
+    const before = to.everything();
+    await to.run(directory, destination);
+    expect(to.everything()).toEqual(before);
+  });
+
+  it("refuses a record whose ID another project already derived through U+0000 in its source ID", async () => {
+    const id = derived(PATH, "source", "c", "a\0b");
+    expect(id).toBe(derived(PATH, "source", "b\0c", "a"));
+    const from = source();
+    insert(from, "knowledge_import_sources", sourceRow({ id, source_id: "c", target_id: "task-1" })); store(from, origin("c", "a\0b"));
+    const to = installation("Target"); to.project("a");
+    insert(to, "knowledge_import_sources", sourceRow({ id, project_id: "a", source_id: "b\0c", target_kind: null, target_id: null, target_revision: null }));
+    await refusedWithoutTrace(to, await from.exported(), null, "bundle_record_conflict");
+  });
+
+  it("decides on the stored origins again in the transaction, and on the incoming ones too", async () => {
+    const from = repaired(), directory = await from.exported(), scope = { destination, limits: DEFAULT_ATTACHMENT_LIMITS, author: IMPORTER, at: T2 };
+    const to = installation("Target"); to.project(PROJECT);
+    const { snapshot } = await prepareProjectImport(to.store, directory, to.objects, destination);
+    store(to, origin("raced", "other former"));
+    const before = to.everything();
+    expect(() => to.store.importKnowledgeProject(snapshot, scope)).toThrowError(expect.objectContaining({ reason: "bundle_record_conflict" }));
+    expect(to.everything()).toEqual(before);
+    const clean = installation("Clean"); clean.project(PROJECT);
+    const untouched = clean.everything();
+    for (const importOrigins of [[], [origin(), origin()], [origin(), origin(EMPTY, "other former")], [origin(SOURCE, "conforming")], [{ ...origin(), project_id: "elsewhere" }], [origin("\ud800")]]) {
+      expect(() => clean.store.importKnowledgeProject({ ...snapshot, importOrigins }, scope)).toThrowError(expect.objectContaining({ code: "invalid_request" }));
+      expect(clean.everything()).toEqual(untouched);
+    }
+  });
+
+  /** Inserts `row` with the bytes of its `column` as text. */
+  const insertBytes = (i: Installation, table: string, row: Row, column: string) => {
+    const columns = Object.keys(row);
+    i.database.prepare(`INSERT INTO ${table}(${columns.join(",")}) VALUES(${columns.map(name => name === column ? "CAST(? AS TEXT)" : "?").join(",")})`).run(...Object.values(row));
+  };
+
+  it("exports no origin, source ID or path of a source with an origin whose stored bytes do not read back", async () => {
+    const bytes = Buffer.from([0x68, 0xff]), decoded = "h\ufffd";
+    const badOrigin = source(); insertBytes(badOrigin, "knowledge_import_origins", { ...origin(), source_id: bytes }, "source_id");
+    const badSource = source(); insertBytes(badSource, "knowledge_import_sources", sourceRow({ target_id: "task-1", source_id: bytes }), "source_id"); store(badSource, origin(decoded));
+    // The record's ID is the hash of the path as it reads back, so the exported path would prove an origin that the stored one does not.
+    const path = sourceRow({ id: derived(decoded, "source"), target_id: "task-1", source_path: bytes });
+    const badPath = source(); insertBytes(badPath, "knowledge_import_sources", path, "source_path"); store(badPath, origin());
+    for (const i of [badOrigin, badSource, badPath]) {
+      const entries = readdirSync(i.root);
+      await expect(i.exported()).rejects.toMatchObject({ code: "invalid_request" });
+      expect(readdirSync(i.root)).toEqual(entries);
+    }
+    // No origin reads the path of another source, and U+FFFD itself is ordinary text.
+    const other = source(); insertBytes(other, "knowledge_import_sources", path, "source_path"); store(other, origin("other"));
+    expect(dataOf(await other.exported()).importSources).toHaveLength(1);
+    const exact = source(); insert(exact, "knowledge_import_sources", sourceRow({ source_id: decoded, source_path: decoded, target_id: "task-1" })); store(exact, origin(decoded));
+    expect(dataOf(await exact.exported()).importSources).toMatchObject([{ source_id: decoded, source_path: decoded }]);
+  });
+
+  it("checks every stored origin on an import that names none of them, past the first page of rows", async () => {
+    const plain = withoutOrigins(await repaired().exported());
+    const target = () => { const i = installation("Target"); i.project(PROJECT); store(i, ...Array.from({ length: 200 }, (_, index) => origin(`a${String(index).padStart(3, "0")}`))); return i; };
+    const sound = target(), stored = sound.rows("knowledge_import_origins");
+    expect((await sound.run(plain, destination)).added.importSources).toBe(3);
+    expect(sound.rows("knowledge_import_origins")).toEqual(stored);
+    expect(dataOf(await sound.exported()).importOrigins).toEqual(stored);
+    const damage: Array<(i: Installation) => void> = [
+      i => store(i, origin("z", "other former")), i => store(i, origin("")),
+      i => insertBytes(i, "knowledge_import_origins", { ...origin(), source_id: Buffer.from([0x7a, 0xff]) }, "source_id"),
+    ];
+    for (const apply of damage) {
+      const to = target(); apply(to);
+      const before = to.everything();
+      await expect(to.run(plain, destination)).rejects.toMatchObject({ code: "invalid_request" });
+      expect(to.everything()).toEqual(before);
+    }
+    // An origin past the first page still refuses the records of its source.
+    const held = target(); store(held, origin());
+    await refusedWithoutTrace(held, plain, destination, "bundle_record_conflict");
+  });
+
+  it("counts the origins' bytes, U+0000 and structure included, before it reads one", () => {
+    // A view gives the size without a large file. Its IDs are over 160 units, so reading one fails with another error.
+    const rows = MAX_TRANSFER_DATA_BYTES / 1024 ** 2, database = unmanagedFixtureDatabase();
+    try {
+      initializeSchema(database, true);
+      database.prepare("INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES(?,'Large','active',1,?,?)").run(PROJECT, T0, T0);
+      database.exec("DROP TABLE knowledge_import_origins");
+      // The values of a row are 8 bytes short of 1 MiB; only its structure takes the export over the limit.
+      database.exec(`CREATE VIEW knowledge_import_origins AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<${rows})
+        SELECT '${PROJECT}' AS project_id, CAST(zeroblob(${1024 ** 2 - 8 - PROJECT.length - "former project".length}) AS TEXT) AS source_id, 'former project' AS derivation_project_id FROM n`);
+      expect(() => new ProjectTransferQueries(database).snapshot(PROJECT)).toThrowError(expect.objectContaining({ code: "limit_exceeded" }));
+    } finally { database.close(); }
+  });
+
+  it("transfers a project without origins at schema 63, refuses origins there, and never reads a damaged schema 64 as an older one", async () => {
+    const from = repaired(), older = installation("Older", 63);
+    expect(older.store.schemaVersion()).toBe(63);
+    expect(older.tables).not.toContain("knowledge_import_origins");
+    const directory = await from.exported();
+    await refusedWithoutTrace(older, directory, null, "bundle_unsupported");
+    const { snapshot } = await prepareProjectImport(installation("Reader").store, directory, older.objects, null), before = older.everything();
+    expect(() => older.store.importKnowledgeProject(snapshot, { destination: null, limits: DEFAULT_ATTACHMENT_LIMITS, author: IMPORTER, at: T2 })).toThrowError(expect.objectContaining({ reason: "bundle_unsupported" }));
+    expect(older.everything()).toEqual(before);
+    const plain = withoutOrigins(directory);
+    rewrite(plain, (_snapshot, _counts, manifest) => { manifest.schemaVersion = 63; });
+    expect((await older.run(plain, null)).added.importSources).toBe(3);
+    expect(manifestOf(await older.exported())).toMatchObject({ formatVersion: 1, schemaVersion: 63 });
+
+    const damaged = unmanagedFixtureDatabase();
+    try {
+      initializeSchema(damaged, true);
+      damaged.prepare("INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES(?,'Damaged','active',1,?,?)").run(PROJECT, T0, T0);
+      expect(new ProjectTransferQueries(damaged).snapshot(PROJECT)).not.toHaveProperty("importOrigins");
+      damaged.exec("DROP TABLE knowledge_import_origins");
+      expect(() => new ProjectTransferQueries(damaged).snapshot(PROJECT)).toThrow("no such table");
+    } finally { damaged.close(); }
+  });
+});
+
+/**
+ * A later Hub import completes a task that arrived with a transfer: its
+ * `item_id` finds the task only through the transferred source row. Neither
+ * source has an import origin.
+ */
+describe("a Hub completion of a transferred task", () => {
+  const [A, B] = ["hub-a", "hub-b"], PATH = "docs/backlog/feature/one.json", PROOF = Buffer.from("proof");
+  const mapping = (sourcePath: string, sourceKind: HubImportMapping["sourceKind"], targetKind: HubImportMapping["targetKind"], originalPayload: Row): HubImportMapping =>
+    ({ sourcePath, sourceKind, targetKind, legacyId: String(originalPayload.id), disposition: "mapped", sourceSha256: "a".repeat(64), size: 10, mappedFields: [], sourceOnlyFields: [], originalPayload });
+  function plan(sourceId: string, commit: string, mappings: HubImportMapping[]): HubImportPlan {
+    const value: HubImportPlan = { formatVersion: 1, mappingVersion: 2, planId: "", planHash: "", source: { sourceId, repository: "/source", commit, backlogPath: "docs/backlog" },
+      validator: { repository: "/validator", commit: "e".repeat(40), command: ["validate"], valid: true, diagnostics: [] },
+      counts: { files: mappings.length, bytes: 0, tasks: 0, embeddedNotes: 0, done: 0, notes: 0, attachments: 0, documents: 0, configurations: 0, schemas: 0, derived: 0, unclassified: 0, mapped: mappings.length, sourceOnly: 0, skipped: 0, missing: 0, conflicts: 0, unresolvedRelations: 0 },
+      mappings, missing: [], conflicts: [], unresolvedRelations: [], guarantees: { dataWritten: false, sourceReadFromCommit: true, importedRepositoryScriptsExecuted: false } };
+    value.planHash = calculateHubImportPlanHash(value);
+    value.planId = `hub:${sourceId}:${commit}:${value.planHash.slice(0, 16)}`;
+    return value;
+  }
+  const verify = vi.fn((value: HubImportPlan) => value), read = vi.fn(() => PROOF);
+  /** The production import into the stored project, as the CLI runs it. */
+  function hub(i: Installation, value: HubImportPlan) {
+    const { name, revision } = i.store.getKnowledgeProject(PROJECT)!, lock = acquireControllerLock(join(i.root, "state", "controller.lock"));
+    try {
+      return executeLocalHubImport(i.store, lock, { plan: value, targetProjectId: PROJECT, targetProjectName: name, expectedTargetRevision: revision, attachmentDirectory: i.objects }, () => T2, verify, read);
+    } finally { lock.release(); }
+  }
+  /** Completes A's task "one", which the plan itself does not contain, and brings a note with a file. */
+  const completion = () => plan(A, "2".repeat(40), [
+    mapping("docs/backlog/done/one.json", "done", "task_completion", { id: "DONE-one", item_id: "one", title: "One", summary: "Shipped" }),
+    mapping("docs/backlog/notes/N/note.json", "note", "memory", { id: "N", title: "Note", body: "Body" }),
+    { ...mapping("docs/backlog/notes/N/proof.txt", "attachment", "attachment", {}), legacyId: null, originalPayload: undefined, sourceSha256: createHash("sha256").update(PROOF).digest("hex"), size: PROOF.byteLength },
+  ]);
+  const TASK_A = hubImportRecordId(PROJECT, A, PATH, "task"), TASK_B = hubImportRecordId(PROJECT, B, PATH, "task");
+  const taskRow = (i: Installation, id: string) => i.rows("knowledge_tasks").find(row => row.id === id);
+
+  /** A project into which both sources imported their task "one", transferred with `change` to its bundle; `target` is the task that A's source row then names. */
+  async function transferred(target: string, change: Parameters<typeof rewrite>[1] = () => undefined) {
+    const from = source(), to = installation("Target");
+    for (const id of [A, B]) expect(hub(from, plan(id, "1".repeat(40), [mapping(PATH, "task", "task", { id: "one", title: `One of ${id}` })])).status).toBe("published");
+    const directory = await from.exported();
+    rewrite(directory, (snapshot, counts, manifest) => {
+      // The operator's authorship selects format 2, not an origin.
+      expect(manifest.formatVersion).toBe(2); expect(snapshot).not.toHaveProperty("importOrigins");
+      change(snapshot, counts, manifest);
+    });
+    expect((await to.run(directory, null)).added).toMatchObject({ tasks: 3, importSources: 2 });
+    // Both tasks and both source rows are here, with IDs their source and path derive and the current revision, and no origin or batch.
+    const records = to.rows("knowledge_import_sources").map(row => [row.source_id, row.id, row.source_path, row.legacy_id, row.target_id, row.target_revision]);
+    expect(records.sort()).toEqual([[A, hubImportRecordId(PROJECT, A, PATH, "source"), PATH, "one", target, 1], [B, hubImportRecordId(PROJECT, B, PATH, "source"), PATH, "one", TASK_B, 1]]);
+    for (const [id, title] of [[TASK_A, `One of ${A}`], [TASK_B, `One of ${B}`]] as const) expect(taskRow(to, id)).toMatchObject({ project_id: PROJECT, title, status: "open", revision: 1 });
+    for (const table of ["knowledge_import_origins", "knowledge_import_batches", "knowledge_import_staging"]) expect(to.rows(table), table).toEqual([]);
+    verify.mockClear(); read.mockClear();
+    return to;
+  }
+
+  it("is refused before any effect when the transferred source row names the task of another source", async () => {
+    const to = await transferred(TASK_B, snapshot => { snapshot.importSources!.find(row => row.source_id === A)!.target_id = TASK_B; });
+    const before = to.everything(), objects = to.objectCount();
+    expect(() => hub(to, completion())).toThrowError(expect.objectContaining({ code: "revision_conflict", message: expect.stringMatching(/belongs to another project or import source/) }));
+    expect(verify).not.toHaveBeenCalled(); expect(read).not.toHaveBeenCalled();
+    expect(to.everything()).toEqual(before);
+    expect(to.objectCount()).toBe(objects);
+  });
+
+  it("completes the source's own transferred task, adds no other task and leaves the other source's alone", async () => {
+    const to = await transferred(TASK_A), other = taskRow(to, TASK_B), ids = to.rows("knowledge_tasks").map(row => row.id);
+    expect(hub(to, completion()).status).toBe("published");
+    expect(verify).toHaveBeenCalledOnce(); expect(read).toHaveBeenCalledOnce();
+    expect(taskRow(to, TASK_A)).toMatchObject({ status: "done", revision: 2, description: expect.stringMatching(/\n\nCompletion summary\nShipped$/) });
+    expect(taskRow(to, TASK_B)).toEqual(other);
+    expect(to.rows("knowledge_tasks").map(row => row.id)).toEqual(ids);
+    expect(to.rows("knowledge_import_sources").find(row => row.legacy_id === "DONE-one")).toMatchObject({ source_id: A, target_kind: "task_completion", target_id: TASK_A, target_revision: 2 });
+    expect(to.objectCount()).toBe(2);
   });
 });

@@ -45,10 +45,11 @@ const temporary = () => { const root = mkdtempSync(join(tmpdir(), "remote-regist
 const refusal = (operation: () => unknown) => { try { operation(); } catch (error) { return (error as Error).message; } return "accepted"; };
 const run = (database: Database.Database, sql: string, ...values: unknown[]) => refusal(() => database.prepare(sql).run(...values));
 
-function memory(target?: number): Database.Database {
+/** A database at step 63, or at an earlier target; later steps have their own tests. */
+function memory(target = 63): Database.Database {
   const database = unmanagedFixtureDatabase(":memory:");
   databases.push(database);
-  initializeSchema(database, true, current => { inspectSchema(current, target); }, target === undefined ? {} : { target });
+  initializeSchema(database, true, current => { inspectSchema(current, target); }, { target });
   return database;
 }
 const triggers = (database: Database.Database) => new Map((database.prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger'").all() as Array<{ name: string; sql: string }>).map(row => [row.name, row.sql]));
@@ -108,8 +109,8 @@ function expectedRows(before: ReturnType<typeof exact>): ReturnType<typeof exact
 const withoutSteps = (rows: ReturnType<typeof exact>) => Object.fromEntries(Object.entries(rows).filter(([table]) => table !== "schema_migrations"));
 
 describe("schema step 63: worker registrations and requests for projects", () => {
-  it("is the supported version with its name, checksum, structural step and fence coverage", () => {
-    expect([REMOTE_REGISTRATION_VERSION, SUPPORTED_SCHEMA_VERSION]).toEqual([63, 63]);
+  it("is an explicit target below the supported 64, with its name, checksum, structural step and fence coverage", () => {
+    expect([REMOTE_REGISTRATION_VERSION, SUPPORTED_SCHEMA_VERSION]).toEqual([63, 64]);
     expect(remoteRegistrationMigration.name).toBe("remote-worker-registrations");
     expect(remoteRegistrationChecksum).toBe(createHash("sha256").update(`63\0remote-worker-registrations\0${remoteRegistrationMigration.sql}`).digest("hex"));
     expect(structuralSteps(62, 63)).toEqual([{ version: 63, name: "remote-worker-registrations", checksum: remoteRegistrationChecksum }]);
@@ -135,7 +136,7 @@ describe("schema step 63: worker registrations and requests for projects", () =>
     const others = () => database.prepare(`SELECT type,name,tbl_name,sql FROM sqlite_master WHERE type='table' AND name NOT IN ('remote_worker_projects',${REMOTE_REBUILT_TABLES.map(table => `'${table}'`).join(",")}) ORDER BY name`).all();
     const othersBefore = others();
 
-    initializeSchema(database, false, inspectSchema);
+    initializeSchema(database, false, inspectSchema, { target: 63 });
 
     const after = exact(database);
     expect(withoutSteps(after)).toEqual(withoutSteps(expectedRows(before)));
@@ -159,7 +160,7 @@ describe("schema step 63: worker registrations and requests for projects", () =>
     expect(() => validateDatabase(database, 63)).not.toThrow();
 
     const once = exact(database), structure = objects(database);
-    initializeSchema(database, false, inspectSchema);
+    initializeSchema(database, false, inspectSchema, { target: 63 });
     expect([exact(database), objects(database)]).toEqual([once, structure]);
   });
 
@@ -167,7 +168,7 @@ describe("schema step 63: worker registrations and requests for projects", () =>
     const database = memory(62);
     populate(database);
     const before = exact(database), structure = objects(database);
-    expect(() => initializeSchema(database, false, () => { throw new Error("interrupted 63"); })).toThrow("interrupted 63");
+    expect(() => initializeSchema(database, false, () => { throw new Error("interrupted 63"); }, { target: 63 })).toThrow("interrupted 63");
     expect([exact(database), objects(database)]).toEqual([before, structure]);
     const ordered = "Migration 63 requires the ordered schema transaction with FK enforcement disabled.";
     database.pragma("foreign_keys=OFF");
@@ -199,7 +200,7 @@ describe("schema step 63: worker registrations and requests for projects", () =>
       INSERT INTO remote_verification_requests(rowid,id,project_id,worker_id,requested_by,commit_sha,preset_id,idempotency_key,phase,created_at,updated_at)
         VALUES(5,'request-old','remote-old','worker-old','agent-old','${"a".repeat(40)}','node:test','key-old','assigned','${AT}','${AT}');
       INSERT INTO remote_verification_attempts(rowid,id,request_id,worker_id,sequence,phase,version,accepted_at,last_reported_at) VALUES(9,'attempt-old','request-old','worker-old',1,'running',3,'${AT}','${AT}');`);
-    initializeSchema(database, false, inspectSchema);
+    initializeSchema(database, false, inspectSchema, { target: 63 });
     expect(inspectSchema(database)).toEqual({ version: 63, fresh: false });
     expect(database.prepare("SELECT rowid,id,project_id,identity_project_id,requested_by,idempotency_key,phase FROM remote_verification_requests").all())
       .toEqual([{ rowid: 5, id: "request-old", project_id: null, identity_project_id: "remote-old", requested_by: "agent-old", idempotency_key: "key-old", phase: "assigned" }]);
@@ -312,7 +313,7 @@ describe("schema step 63: worker registrations and requests for projects", () =>
     const database = memory(62), reference = memory(62);
     populate(database);
     const before = exact(database);
-    initializeSchema(database, false, inspectSchema);
+    initializeSchema(database, false, inspectSchema, { target: 63 });
     rewindRemoteRegistrations(database);
     rewindRemoteRegistrations(database);
     expect(inspectSchema(database)).toEqual({ version: 62, fresh: false });
@@ -415,7 +416,7 @@ describe("schema step 63 on durable installations", () => {
 
     const store = new SqliteStateStore(path);
     try {
-      expect(store.schemaVersion()).toBe(63);
+      expect(store.schemaVersion()).toBe(64);
       expect(store.getRemoteWorker("worker-a")).toEqual({ id: "worker-a", name: "Worker A", status: "revoked", accountId: null, generation: 0, registeredAt: null, registeredBy: null, lastContactAt: null });
       const mapped = (store as unknown as { database: Database.Database }).database.prepare("SELECT parent_project_id FROM remote_project_identities WHERE id='remote-a'").pluck().get();
       expect(mapped).toEqual(expect.any(String));

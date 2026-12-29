@@ -78,6 +78,15 @@ export type NewHubImportBatch = Omit<HubImportBatch, "status" | "cursor" | "crea
  */
 export interface HubImportExecutionStore {
   findHubImport(input: Pick<NewHubImportBatch, "id" | "sourceId" | "sourceCommit" | "planHash" | "targetProjectId">): HubImportBatch | null;
+  /**
+   * Refuses, without any write, a new import of a source that the project
+   * imported under an earlier ID, and one that would write a record of another
+   * project or source. For a batch that is not published, every write method
+   * below refuses such a source again inside its transaction; staging checks
+   * its chunk's records too, and publication the whole plan. A refusal changes
+   * nothing: the batch is not marked failed and keeps its staged items.
+   */
+  assertHubImportAllowed(input: Pick<NewHubImportBatch, "sourceId" | "targetProjectId">, mappings: readonly HubImportMapping[]): void;
   beginHubImport(input: NewHubImportBatch, now: string, guard?: HubImportWriteGuard): HubImportBatch;
   getHubImport(batchId: string): HubImportBatch | null;
   resetHubImport(batchId: string, expectedTargetRevision: number | null, now: string, guard?: HubImportWriteGuard): HubImportBatch;
@@ -238,6 +247,8 @@ export function runHubImportAsAuthor(
     check();
     return existing;
   }
+  // Before the source is planned again, read, staged or reset.
+  store.assertHubImportAllowed(requested, input.plan.mappings);
   const files = input.plan.mappings.filter(item => item.targetKind === "attachment");
   assertAttachmentCapacity(limits, { bytes: 0, files: 0 }, { bytes: files.reduce((sum, file) => sum + file.size, 0), files: files.length }, files.map(file => ({ filename: file.sourcePath, size: file.size })));
   const verified = verifyPlan(input.plan);

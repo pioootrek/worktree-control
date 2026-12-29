@@ -11,6 +11,7 @@ import { ownerContinuityViolation } from "./owner-continuity-migration";
 import { roleRevisionViolation } from "./role-revision-migration";
 import { coordinationSessionViolation } from "./coordination-session-migration";
 import { claimSlotViolation } from "./registration-claim-slot-migration";
+import { knowledgeImportOriginViolation } from "./knowledge-import-origin-migration";
 
 /** The text of every application invariant refusal; the rule is a fixed name, never a stored value. */
 const invariantMessage = (rule: string) => `SQLite application invariant failed (${rule}); startup stopped.`;
@@ -105,6 +106,12 @@ export function validateDatabase(database: Database.Database, version: number): 
   // registration-claim-slot-migration.ts). Elapsed active slots are ordinary. Nothing is repaired here.
   if (version >= 60) {
     const rule = claimSlotViolation(database);
+    if (rule) fail(rule);
+  }
+  // Step 64: every import origin has IDs a release could have written, and a project has one old ID
+  // for all of them (see knowledge-import-origin-migration.ts). An absent origin is ordinary.
+  if (version >= 64) {
+    const rule = knowledgeImportOriginViolation(database);
     if (rule) fail(rule);
   }
   if (version >= 4 && database.prepare(`SELECT 1 FROM reservations WHERE released_at IS NULL AND NOT (

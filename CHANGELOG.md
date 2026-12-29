@@ -42,6 +42,17 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ### Changed
 
+- **Knowledge import origins on the authorization integration branch.**
+  Provisional schema step 64 stores, for a project and a Hub source, the former
+  project ID from which record IDs were derived. That source takes no new Hub
+  import into the project, so a changed project ID does not import it twice.
+  Replay of a published batch keeps its author and identity checks, and other
+  sources import as before. A project transfer carries origins in format 2,
+  which needs a destination at schema 64 or later, and the same protection
+  applies there. The step creates the store empty and no command records an
+  origin yet; rows arrive only with such a transfer. See
+  [import origins](docs/architecture.md#knowledge-import-origins-schema-step-64-integration-branch-only).
+
 - **Breaking: the authorization integration branch has no `legacy`
   authentication mode.** The explicit upgrade converts such an installation
   only to `token`, and only with `{"convertLegacyTo":"token"}` in the decisions
@@ -94,7 +105,8 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   Submitting needs `tests:run`, and only the submitter can cancel. Worker
   protocol 2 (`worker.poll`, `worker.report`) replaces
   `/remote-verification/v1/`, so upgrade broker and worker together and register
-  each worker again; the upgrade to schema 63 cancels pending remote work.
+  each worker again; schema step 63 of the explicit upgrade cancels pending
+  remote work.
   `remote-verification submit|status|logs|cancel` and the
   `remote_verification_*` tools on `/mcp/operations` replace the remote tools on
   `/mcp`. `remote-verification provision` and `revoke-token` are removed. See
@@ -242,8 +254,8 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   `upgrade_intermediate_schema`; such databases are disposable. See
   [authentication](docs/authentication.md#operation-idempotency-records-and-their-key-integration-branch).
 
-- **Explicit offline upgrade to schema 57 (unreleased integration branch).**
-  This build runs schema 57 and no longer migrates an existing
+- **Explicit offline upgrade (unreleased integration branch).** This build
+  targets schema 64, still provisional, and no longer migrates an existing
   database at start. Every ordinary opening of the store (the controller, the
   service and `service install`, and the offline `auth`, `identity`,
   `knowledge`, `project`, `doctor`, `config mcp`, `remote-verification` and
@@ -264,7 +276,7 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   prints a notice. The backup catalogue accepts and protects
   `pre-upgrade-v<n>-<UUID>` and `pre-establishment-v<n>-<UUID>`; operators
   remove them. See
-  [the unreleased upgrade procedure](docs/package-trial.md#unreleased-integration-build-the-explicit-upgrade-to-schema-63).
+  [the unreleased upgrade procedure](docs/package-trial.md#unreleased-integration-build-the-explicit-upgrade-to-schema-64).
 
 - In a Node.js project, an invalid `scripts/worktree-control-presets.json` now
   fails Node.js preset discovery. Before, only Godot projects read the file.

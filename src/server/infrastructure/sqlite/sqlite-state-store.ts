@@ -51,6 +51,7 @@ import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
 import { configureDurability, assertDurability } from "./database-validation";
 import { OwnedSqliteDatabase, type DatabaseProvenance } from "./owned-database";
+import { HubImportOwnershipQueries, hubImportFollowupId, hubImportItem, hubImportRecordId, hubImportRelatesToId, type HubImportItem } from "./hub-import-ownership";
 import { IdentityQueries } from "./identity-queries";
 import { MachineCredentialQueries } from "./machine-credential-queries";
 import { AccountGrantsQueries } from "./account-grants-queries";
@@ -80,6 +81,7 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
   private readonly identity: IdentityQueries;
   private readonly authentication: AuthenticationQueries;
   private readonly knowledge: KnowledgeQueries;
+  private readonly hubImportOwnership: HubImportOwnershipQueries;
 
   private readonly ownedDatabase: OwnedSqliteDatabase;
   /** Every query module receives `connection.core`; the raw handle stays here. */
@@ -124,6 +126,7 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       this.identity = new IdentityQueries(this.database);
       this.authentication = new AuthenticationQueries(this.database);
       this.knowledge = new KnowledgeQueries(this.database);
+      this.hubImportOwnership = new HubImportOwnershipQueries(this.database);
       if (connectionOptions?.admission === "strict") this.connection.requireAdmission();
     } catch (error) {
       this.ownedDatabase.close();
@@ -203,11 +206,18 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     return row ? this.mapHubImportBatch(row) : null;
   }
 
+  assertHubImportAllowed(input: Pick<NewHubImportBatch, "sourceId" | "targetProjectId">, mappings: readonly HubImportMapping[]): void {
+    this.hubImportOwnership.assertSource(input.targetProjectId, input.sourceId);
+    this.hubImportOwnership.assertPlan(input.targetProjectId, input.sourceId, mappings.map(hubImportItem));
+  }
+
   beginHubImport(input: NewHubImportBatch, now: string, guard?: HubImportWriteGuard): HubImportBatch {
     return this.database.transaction(() => {
       guard?.();
       const existing = this.findHubImport(input);
-      if (existing) return existing;
+      if (existing?.status === "published") return existing;
+      this.hubImportOwnership.assertSource(input.targetProjectId, input.sourceId);
+      if (existing) { this.hubImportOwnership.assertBatch(existing.id); return existing; }
       // A new batch only for a target ID inside the contract's grammar, checked before any write; stored batches stay as they are.
       if (!isKnowledgeProjectId(input.targetProjectId)) throw new KnowledgeError("invalid_request", "Import target project ID is outside the project ID grammar.");
       const target=this.database.prepare("SELECT name,revision FROM knowledge_projects WHERE id = ?").get(input.targetProjectId) as {name:string;revision:number}|undefined;
@@ -229,6 +239,7 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       guard?.();
       const batch=this.getHubImport(batchId);if(!batch) throw new KnowledgeError("not_found","Import batch not found.");
       if(batch.status!=="failed") throw new KnowledgeError("revision_conflict","Only a failed import batch can be reset.");
+      this.hubImportOwnership.assertBatch(batchId);
       const target=this.database.prepare("SELECT name,revision FROM knowledge_projects WHERE id = ?").get(batch.targetProjectId) as {name:string;revision:number}|undefined;
       if(expectedTargetRevision===null ? Boolean(target) : !target||target.revision!==expectedTargetRevision||target.name!==batch.targetProjectName) throw new KnowledgeError("revision_conflict", "Import target revision or identity changed.");
       this.database.prepare("DELETE FROM knowledge_import_staging WHERE batch_id=?").run(batchId);
@@ -242,6 +253,8 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       guard?.();
       const batch=this.getHubImport(batchId); if(!batch||batch.status!=="staging"||batch.cursor!==expectedCursor) throw new KnowledgeError("revision_conflict","Import cursor changed.");
       if(expectedCursor+mappings.length>batch.totalItems) throw new KnowledgeError("invalid_request","Import chunk exceeds its plan.");
+      this.hubImportOwnership.assertBatch(batchId);
+      this.hubImportOwnership.assertRecords(batch.targetProjectId,batch.sourceId,mappings.map(hubImportItem));
       const statement=this.database.prepare("INSERT INTO knowledge_import_staging(batch_id,ordinal,mapping_json) VALUES (?,?,?)");
       mappings.forEach((mapping,index)=>statement.run(batchId,expectedCursor+index,JSON.stringify(mapping)));
       this.database.prepare("UPDATE knowledge_import_batches SET cursor = ?, updated_at = ? WHERE id = ?").run(expectedCursor+mappings.length,now,batchId);
@@ -250,12 +263,14 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
   }
 
   publishHubImport(batchId: string, now: string, attachmentDirectory?: string, limits: KnowledgeAttachmentLimits = DEFAULT_ATTACHMENT_LIMITS, guard?: HubImportWriteGuard): HubImportBatch {
-    // A guard refusal (a lost offline lock) is not a publication failure: it records nothing and leaves the batch staging.
+    // A guard refusal (a lost offline lock, a source or record the import must not write) is not a publication failure: it records nothing and leaves the batch as it was.
     let refused: unknown;
-    const admit = () => { if (!guard) return; try { guard(); } catch (cause) { refused = cause; throw cause; } };
+    const refuse = <T>(check: () => T): T => { try { return check(); } catch (cause) { refused = cause; throw cause; } };
+    const admit = () => { if (guard) refuse(guard); };
     try{return this.database.transaction(() => {
       admit();
       const batch=this.getHubImport(batchId); if(!batch) throw new KnowledgeError("not_found","Import batch not found.");
+      if(batch.status!=="published") refuse(()=>this.hubImportOwnership.assertBatch(batchId));
       if(this.identity.getPrincipal(batch.actorPrincipalId)?.kind === "human") throw new KnowledgeError("invalid_request", "Human imports are unavailable.");
       // The reserved operator authors only with the offline lock method, and only while its stored row is the active operator.
       const operatorAuthor=batch.actorPrincipalId===OPERATOR_PRINCIPAL_ID;
@@ -268,16 +283,18 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       if(batch.expectedTargetRevision===null ? Boolean(target) : !target||target.revision!==batch.expectedTargetRevision||target.name!==batch.targetProjectName) throw new KnowledgeError("revision_conflict","Import target changed before publication.");
       const staged=this.database.prepare("SELECT mapping_json FROM knowledge_import_staging WHERE batch_id = ? AND ordinal = ?");
       const readMapping=(ordinal:number)=>{const row=staged.get(batchId,ordinal) as {mapping_json:string}|undefined;if(!row) throw new KnowledgeError("invalid_request","Import staging is incomplete.");return JSON.parse(row.mapping_json) as HubImportMapping;};
-      const mappings:HubImportMapping[]=[];
-      for(let ordinal=0;ordinal<batch.totalItems;ordinal++){const parsed=readMapping(ordinal);const {originalPayload,...metadata}=parsed;void originalPayload;mappings.push(metadata);}
+      const mappings:HubImportMapping[]=[],items:HubImportItem[]=[];
+      for(let ordinal=0;ordinal<batch.totalItems;ordinal++){const parsed=readMapping(ordinal);const {originalPayload,...metadata}=parsed;void originalPayload;mappings.push(metadata);items.push(hubImportItem(parsed));}
       const stagedCount=(this.database.prepare("SELECT count(*) count FROM knowledge_import_staging WHERE batch_id=?").get(batchId) as {count:number}).count;
       if(stagedCount!==batch.totalItems) throw new KnowledgeError("invalid_request","Import staging is incomplete.");
+      // Before any row or attachment file: the upserts below are keyed by ID alone.
+      const earlierTasks=refuse(()=>this.hubImportOwnership.assertPlan(batch.targetProjectId,batch.sourceId,items));
       if(batch.expectedTargetRevision===null&&!isKnowledgeProjectId(batch.targetProjectId)) throw new KnowledgeError("invalid_request","Import target project ID is outside the project ID grammar.");
       if(batch.expectedTargetRevision===null){this.database.prepare("INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES (?,?,'active',1,?,?)").run(batch.targetProjectId,batch.targetProjectName,now,now);
         // Historical authors receive their legacy grant; the reserved operator is provenance only and receives none.
         if(!operatorAuthor) this.database.prepare("INSERT INTO knowledge_project_grants(principal_id,project_id,permissions_json,revoked_at) VALUES (?,?,?,NULL)").run(batch.actorPrincipalId,batch.targetProjectId,JSON.stringify(["attachments:read","attachments:write","knowledge:approve","knowledge:export","knowledge:import","knowledge:read","knowledge:write"]));
       }else this.database.prepare("UPDATE knowledge_projects SET revision=revision+1,updated_at=? WHERE id=? AND revision=?").run(now,batch.targetProjectId,batch.expectedTargetRevision);
-      const stable=(kind:string,mapping:HubImportMapping)=>createHash("sha256").update(`${batch.targetProjectId}\0${batch.sourceId}\0${mapping.sourcePath}\0${kind}`).digest("hex").slice(0,32);
+      const stable=(kind:string,mapping:HubImportMapping)=>hubImportRecordId(batch.targetProjectId,batch.sourceId,mapping.sourcePath,kind);
       // Evaluate the final logical records, including replaced imports, under the publication transaction.
       const incomingAttachments = mappings.filter(mapping => mapping.targetKind === "attachment");
       let replacedBytes = 0, replacedFiles = 0;
@@ -362,7 +379,9 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
           VALUES (?,?,?,?,?,?,?,?,?,2,?,?,?,?) ON CONFLICT(id) DO UPDATE SET batch_id=excluded.batch_id,source_repository=excluded.source_repository,source_commit=excluded.source_commit,source_sha256=excluded.source_sha256,mapping_version=excluded.mapping_version,target_kind=excluded.target_kind,target_id=excluded.target_id,original_payload_json=excluded.original_payload_json,created_at=excluded.created_at`).run(sourceId,batch.targetProjectId,batch.id,batch.sourceId,batch.sourceRepository,batch.sourceCommit,mapping.sourcePath,mapping.legacyId,mapping.sourceSha256,mapping.targetKind,targetId,mapping.targetKind==="attachment"||mapping.originalPayload===undefined?null:JSON.stringify(mapping.originalPayload),now);
       }
       for(let ordinal=0;ordinal<batch.totalItems;ordinal++){const mapping=readMapping(ordinal);if(mapping.targetKind!=="task_completion") continue;const payload=(mapping.originalPayload??{}) as Record<string,unknown>,itemId=typeof payload.item_id==="string"?payload.item_id:null;let targetId=itemId?taskTargets.get(itemId)??null:null;
-        if(!targetId&&itemId){const previous=this.database.prepare("SELECT target_id,target_revision FROM knowledge_import_sources WHERE project_id=? AND source_id=? AND legacy_id=? AND target_kind='task'").get(batch.targetProjectId,batch.sourceId,itemId) as {target_id:string|null;target_revision:number|null}|undefined;if(previous?.target_id){const current=this.database.prepare("SELECT revision FROM knowledge_tasks WHERE id=? AND project_id=?").get(previous.target_id,batch.targetProjectId) as {revision:number}|undefined;if(!current||current.revision!==previous.target_revision) throw new KnowledgeError("revision_conflict",`Locally changed completion target blocks publication: ${mapping.sourcePath}`);targetId=previous.target_id;}}
+        // Only the task proven above, never a new lookup: the source rows have changed since.
+        const earlier=!targetId&&itemId?earlierTasks.get(itemId):undefined;
+        if(earlier){const current=this.database.prepare("SELECT revision FROM knowledge_tasks WHERE id=? AND project_id=?").get(earlier.id,batch.targetProjectId) as {revision:number}|undefined;if(!current||current.revision!==earlier.revision) throw new KnowledgeError("revision_conflict",`Locally changed completion target blocks publication: ${mapping.sourcePath}`);targetId=earlier.id;}
         const summary=completionSummary(payload.summary,mapping.sourcePath);
         if(targetId){const current=this.database.prepare("SELECT description FROM knowledge_tasks WHERE id=? AND project_id=?").get(targetId,batch.targetProjectId) as {description:string}|undefined;if(!current) throw new KnowledgeError("revision_conflict",`Completion target is missing: ${mapping.sourcePath}`);const base=withoutPreviousCompletionSummary(current.description,targetId),description=`${base}\n\nCompletion summary\n${summary}`;if(description.length>65536) throw new KnowledgeError("limit_exceeded","Completion description exceeds 65536 characters.");this.database.prepare("UPDATE knowledge_tasks SET description=?, status='done', revision=revision+1, updated_at=? WHERE id=? AND project_id=?").run(description,now,targetId,batch.targetProjectId);}
         else{targetId=stable("task",mapping);assertImportTargetUnmodified(mapping,"task",targetId,"task_completion");this.database.prepare("INSERT INTO knowledge_tasks(id,project_id,title,description,status,priority,revision,created_by,created_at,updated_at) VALUES (?,?,?,?,'done','later',1,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,description=excluded.description,status='done',priority=excluded.priority,revision=knowledge_tasks.revision+1,updated_at=excluded.updated_at").run(targetId,batch.targetProjectId,text(payload.title,mapping.legacyId??mapping.sourcePath,200,"Completion title"),summary,batch.actorPrincipalId,now,now);}
@@ -371,8 +390,8 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       }
       const importedTaskIds=new Set((this.database.prepare("SELECT DISTINCT target_id FROM knowledge_import_sources WHERE project_id=? AND source_id=? AND target_kind IN ('task','task_completion') AND target_id IS NOT NULL").all(batch.targetProjectId,batch.sourceId) as Array<{target_id:string}>).map(row=>row.target_id));
       for(const targetId of taskTargets.values()) importedTaskIds.add(targetId);
-      const relationId=(source:string,target:string)=>{const key=[source,target].sort().join("\0");return createHash("sha256").update(`${batch.targetProjectId}\0${batch.sourceId}\0relates_to\0${key}`).digest("hex").slice(0,32);};
-      const followupRelationId=(followup:string,completed:string)=>createHash("sha256").update(`${batch.targetProjectId}\0${batch.sourceId}\0followup\0${followup}\0${completed}`).digest("hex").slice(0,32);
+      const relationId=(source:string,target:string)=>hubImportRelatesToId(batch.targetProjectId,batch.sourceId,source,target);
+      const followupRelationId=(followup:string,completed:string)=>hubImportFollowupId(batch.targetProjectId,batch.sourceId,followup,completed);
       const desiredRelationIds=new Set<string>();
       for(let ordinal=0;ordinal<batch.totalItems;ordinal++){const mapping=readMapping(ordinal);if(!mapping.legacyId) continue;const payload=(mapping.originalPayload??{}) as Record<string,unknown>;
         if(mapping.targetKind==="task"){const links=payload.links&&typeof payload.links==="object"&&!Array.isArray(payload.links)?payload.links as Record<string,unknown>:null,related=Array.isArray(links?.related_ids)?links.related_ids.filter((value):value is string=>typeof value==="string"):[];

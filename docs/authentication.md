@@ -750,6 +750,12 @@ worktree-control transfer import PROJECT_ID /private/exports/example
   `present`. A record with the same ID and other content, or in another
   project, stops the whole import. The project keeps its name.
 
+A project's
+[import origins](architecture.md#knowledge-import-origins-schema-step-64-integration-branch-only)
+travel with it, so the destination also refuses a new import of those sources.
+Such an export uses format 2 and needs a destination at schema 64 or later.
+They are not counted among the records.
+
 A relative directory is resolved where you run the command. The answer holds
 the project ID, format, record counts and bytes. An online command can take up
 to about ten minutes and accepts `--idempotency-key KEY`. Offline a key is
@@ -760,13 +766,13 @@ refused before anything is written. The controller runs one transfer at a time.
 | `transfer_directory_unusable` | The directory, or for an export its parent, is missing or not a directory, or an export would lie in the controller's own data or state directory |
 | `export_destination_exists` | Something already has the export's name |
 | `project_not_exportable` | A stored record would not pass the importer's checks |
-| `bundle_unsupported` | The format is unknown or comes from a newer schema |
+| `bundle_unsupported` | The format is unknown or comes from a newer schema, or import origins come from a schema below 64 |
 | `bundle_integrity` | A size or SHA-256 differs from the manifest, or a file changed while it was read |
 | `bundle_unexpected_entry` | The directory holds something the manifest does not declare |
 | `bundle_invalid` | Any other defect: a missing or linked file, a bad record or project ID, a record or history entry of another project, or text that is not valid Unicode |
 | `bundle_author_missing` | An author of the project does not exist here |
 | `bundle_project_mismatch` | The export belongs to another project than the one named |
-| `bundle_record_conflict` | A record exists with other content or in another project |
+| `bundle_record_conflict` | A record exists with other content or in another project, or the bundle contradicts the project's import origins |
 | `project_exists`, `project_archived`, `project_limit`, `revision_exhausted` | The state of the destination, or of the exported project, rules it out |
 | `transfer_limit_exceeded` | More than 64 MiB of project data, or more attachments than this installation allows |
 | `transfer_in_progress` | Another transfer runs. Try again later |
@@ -1199,6 +1205,16 @@ under another identity. A new batch ID still finds the original batch
 when the source ID, commit, plan hash and target project all match.
 Inspect its state before planning another import.
 
+On the integration branch, a new import is refused with `revision_conflict`,
+and changes nothing, in two cases. The source has a recorded
+[import origin](architecture.md#knowledge-import-origins-schema-step-64-integration-branch-only)
+in the project, because it was imported under an earlier project ID and a new
+import would duplicate its records. This also stops a staging or failed batch,
+at every later commit of that source. Or the import would write a record that
+belongs to another project or source, or whose origin is not proven. A
+published batch still replays under the checks above, and other sources import
+as before.
+
 New batches record `operator` and `local_lock`. Publication grants
 no project role to the operator. [Assign roles](#manage-roles-integration-branch)
 to the people and agents who need access to the new project.
@@ -1238,9 +1254,12 @@ The reserved author cannot sign in, receive a token or hold a project role.
 The project role named `operator` still grants its usual project permissions
 to an account. A write using that account records the account's own ID.
 
-When you transfer a project with local authorship, use a reader that supports
+When you transfer a project with local authorship or
+[import origins](architecture.md#knowledge-import-origins-schema-step-64-integration-branch-only),
+use a reader that supports
 [Knowledge export format 2](architecture.md#knowledge-project-transfer-and-local-authorship).
-Format 2 requires a source database at schema 56 or later. A format 1
+Format 2 requires a source database at schema 56 or later, and 64 or later when
+it carries import origins. A format 1
 project that uses the now-reserved ID `operator` for a historical principal
 is ambiguous. Import refuses it before copying attachments. For either
 format, the destination must already have every historical author,
@@ -1980,7 +1999,7 @@ prefix. Rotate the token if it may have leaked.
 These notes describe `0.2.0` and the move from installations created before
 modes existed (schema 25). For `0.1.1` to `0.2.0`, follow
 [Upgrade from 0.1.1 to 0.2.0](package-trial.md#upgrade-from-011-to-020). The
-unreleased integration build's explicit upgrade to schema 63 is described in
+unreleased integration build's explicit upgrade to schema 64 is described in
 [The explicit upgrade (unreleased integration build)](#the-explicit-upgrade-unreleased-integration-build).
 
 Upgrading an existing installation keeps it in `legacy` mode. The pairing link,
@@ -2038,15 +2057,15 @@ Existing routes retain their authentication. Responses describe authority as
 an informational hint; every later operation must authorize again.
 
 
-The unreleased `integration/auth-unification` build runs schema 63. An
+The unreleased `integration/auth-unification` build runs schema 64. An
 ordinary start never migrates an existing database. Check which of these
 four states applies before starting the controller.
 
 | State | Recognised by | Ordinary opening | Operator runs |
 | --- | --- | --- | --- |
-| Current | trusted fence, schema 63, upgrade marker `complete` | admitted | ordinary start |
-| Upgrade needed | trusted fence, and schema below 63 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
-| Pre-fence (the public `0.1.1` package) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish --expect <hash> --backup-dir <dir>` to reach structure 63 with a pending marker. Continue with the upgrade. |
+| Current | trusted fence, schema 64, upgrade marker `complete` | admitted | ordinary start |
+| Upgrade needed | trusted fence, and schema below 64 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
+| Pre-fence (the public `0.1.1` package) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish --expect <hash> --backup-dir <dir>` to reach structure 64 with a pending marker. Continue with the upgrade. |
 | Fenced | an unresolved or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume`; then upgrade needed |
 
 Check the inspection's `nextStep` before using the command in the table.
@@ -2065,10 +2084,10 @@ before admitting a current installation. Until then, `upgrade inspect` reports
 with the same paths. Running `upgrade apply` would fail with
 `upgrade_wrong_state`. Confirmation never changes the schema.
 
-A fresh installation is created at schema 63 with the marker `complete`. A
-schema-63 database without a marker row is corrupt and refused by the database
+A fresh installation is created at schema 64 with the marker `complete`. A
+schema-64 database without a marker row is corrupt and refused by the database
 validation, never treated as needing the upgrade. A database an earlier
-integration build completed at schema 50 through 62 is upgrade needed, but
+integration build completed at schema 50 through 63 is upgrade needed, but
 `upgrade inspect` and `upgrade apply` refuse it as `upgrade_intermediate_schema`
 before any plan or backup: such a database is disposable.
 
@@ -2149,8 +2168,8 @@ installation needs no conversion either.
 ### Upgrade an installation from 0.2.0
 
 This is the whole path from a `0.2.0` user service (schema 49) to the
-integration build (schema 63). The build is unreleased and schema steps 50 to
-63 may still change. Use disposable test data in isolated directories, and
+integration build (schema 64). The build is unreleased and schema steps 50 to
+64 may still change. Use disposable test data in isolated directories, and
 treat the upgraded database as disposable.
 
 Run the commands as the installation's OS user. If you use custom directories,
@@ -2224,7 +2243,7 @@ moves the MCP endpoint. Plan the change with the people whose agents connect.
      --backup-dir "$HOME/worktree-control-backups/upgrade"
    ```
 
-   It reports `state: "current"` and `schemaVersion: 63`, after writing its own
+   It reports `state: "current"` and `schemaVersion: 64`, after writing its own
    `pre-upgrade-v49-<UUID>` backup into that directory and
    [rehearsing](#rehearsal-before-the-database-is-fenced) the upgrade on a copy.
 
@@ -2603,6 +2622,10 @@ this build. Its commands and options are not decided. The agreed rules are:
   same author and the same batch identity. The operator cannot replay another
   author's batch, such as one imported on `0.2.0`. New imports from the same
   source into the repaired project will be refused.
+
+The build already has the storage for the former ID, the
+[reads, import guard and transfer](architecture.md#knowledge-import-origins-schema-step-64-integration-branch-only)
+that use it. Nothing records it for an installation's own imports yet.
 
 Until then, deciding the new IDs is a choice for the people who use those
 projects. Recording the list now does not change the database.
@@ -3944,7 +3967,7 @@ is required (one non-blank directory, made absolute; refused for `inspect` and
 `resume`): establishment first writes `pre-establishment-v<source schema>-<UUID>`
 there and accepts it only as this run's copy of this source,
 [rehearses](#rehearsal-before-the-database-is-fenced) the migration on a private
-copy of it, then migrates the structure to schema 63 with the upgrade marker
+copy of it, then migrates the structure to schema 64 with the upgrade marker
 `pending`. For a trusted fence,
 the command checks for an [operator ID collision](#operator-id-collisions)
 before returning `changed: false`. It takes no backup and writes nothing to
@@ -4295,12 +4318,12 @@ Release-candidate evidence, Linux x64 only:
   baseline runs the same account flow on a new installation. Both passed on the
   candidate. See [release packaging](release-packaging.md).
   On the integration branch the `public-0.1.1` fixture needs fence establishment
-  first. At schema 63 with a pending marker, ordinary openings fail with
+  first. At schema 64 with a pending marker, ordinary openings fail with
   `upgrade_required`. The explicit upgrade converts its sole active owner to
   a human admin. The harness checks refusal of the old credentials and uses
   provider enrollment for that human. After quarantine of the converted
   database, the next upgrade must leave the admin grant absent. The `fresh`
-  fixture starts at schema 63 with a complete marker and checks that the
+  fixture starts at schema 64 with a complete marker and checks that the
   first enrolled human has no implicit admin grant.
 - **Production composition and browser.** The production-composition suite
   passed on the candidate. The account browser tests (fixture UI and a real

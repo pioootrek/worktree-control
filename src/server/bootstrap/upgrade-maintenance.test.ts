@@ -26,11 +26,11 @@ vi.mock("node:fs", async original => ({ ...await original<typeof import("node:fs
 /*
  * The upgrade through its bootstrap composition: the real createControllerBackup
  * writes the pre-upgrade backup into the operator's directory, at the
- * supported target 63 (named explicitly, as the composition's tests do). A full
+ * supported target 64 (named explicitly, as the composition's tests do). A full
  * upgrade cycle flushes files several times: each such test has an explicit
  * 30 s timeout, since the hosted runner is about twice as slow as a workstation.
  */
-const TARGET = 63;
+const TARGET = 64;
 const CYCLE = 30_000;
 const roots: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -64,12 +64,12 @@ function installation() {
   createFencedAt49(paths.databasePath);
   return paths;
 }
-/** Schema 63 with the marker pending, as an operator reaches it: `auth fence resume` at target 63. */
+/** Schema 64 with the marker pending, as an operator reaches it: `auth fence resume` at target 64. */
 function pendingAtTarget() {
   const paths = installation();
   rmSync(witnessFile(paths));
   const preflight = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, TARGET).preflight;
-  expect(maintainSqliteSecurityFence(paths, { action: "resume", expect: preflight, mode: "token" }, HANDOFF, TARGET)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 63 });
+  expect(maintainSqliteSecurityFence(paths, { action: "resume", expect: preflight, mode: "token" }, HANDOFF, TARGET)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 64 });
   return paths;
 }
 /** The tree is a valid private backup at the target ceiling holding `schemaVersion`; returns its manifest. */
@@ -104,14 +104,14 @@ describe("upgrade bootstrap composition", () => {
     expect(files(paths)).toEqual(before);
   }, CYCLE);
 
-  it("backs up a schema-63 source whose marker a resume set to pending, at the target ceiling", async () => {
+  it("backs up a schema-64 source whose marker a resume set to pending, at the target ceiling", async () => {
     const paths = pendingAtTarget(), directory = join(temporary(), "backups");
     const inspection = inspectUpgrade(paths, undefined, TARGET);
-    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 63, marker: "pending", planHash: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 64, marker: "pending", planHash: expect.stringMatching(/^[0-9a-f]{64}$/) });
     const result = await applyUpgrade(paths, { expect: inspection.planHash! }, OPTIONS(directory), TARGET);
-    expect(result).toMatchObject({ state: "current", alreadyApplied: false, schemaVersion: 63 });
-    expect(readdirSync(directory)).toEqual([expect.stringMatching(/^pre-upgrade-v63-[0-9a-f-]{36}$/)]);
-    validTree(result.backup!, 63);
+    expect(result).toMatchObject({ state: "current", alreadyApplied: false, schemaVersion: 64 });
+    expect(readdirSync(directory)).toEqual([expect.stringMatching(/^pre-upgrade-v64-[0-9a-f-]{36}$/)]);
+    validTree(result.backup!, 64);
   }, CYCLE);
 
   describe("a failed pre-upgrade backup", () => {
@@ -198,7 +198,7 @@ describe("upgrade bootstrap composition", () => {
     }
   });
 
-  it.each([["the released schema 49", installation, 49], ["schema 63 with a pending marker", pendingAtTarget, 63]] as const)
+  it.each([["the released schema 49", installation, 49], ["schema 64 with a pending marker", pendingAtTarget, 64]] as const)
   ("a transaction refused for %s stops at its rehearsal: the refusal names the kept backup, everything is as it was, and the same plan applies", async (_name, build, source) => {
     const paths = build(), directory = join(temporary(), "backups"), scratch = rehearsalRoot(canonical(paths));
     const planHash = inspectUpgrade(paths, undefined, TARGET).planHash!, before = files(paths), prepare = Database.prototype.prepare, refusedOn: string[] = [];

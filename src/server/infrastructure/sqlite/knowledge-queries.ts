@@ -22,6 +22,7 @@ import type { KnowledgeProject, KnowledgeProjectRuntimeLink } from "@/server/mod
 import type { KnowledgeAttachment } from "@/shared/contracts/knowledge-attachments";
 import { readingFromImport } from "./knowledge-memory-reading";
 import { memoryHistoryComparison } from "./knowledge-history-projection";
+import { hasImportOrigins, importDerivationSql, importUtf8 } from "./knowledge-origin-reads";
 import { searchExcerpt } from "./knowledge-search-snippet";
 import { compactPreview, importedRecordId, importedTaskPreview, importedTaskTopic, verifiedThreadSourceSql } from "./knowledge-thread-presentation";
 import type { KnowledgeTaskStateView, TaskCurrentState } from "@/shared/contracts/knowledge-task-state";
@@ -88,15 +89,19 @@ const mapReply = (row: ReplyRow): KnowledgeReply => ({ id: row.id, projectId: ro
 // provenance lookup exact, including extra rows with unrelated source paths.
 // A source ordinal is trusted only with a unique source, its deterministic
 // imported identity, and the matching parent task/thread relation.
+// `derivation` is the project ID those identities were derived from. With the
+// import origins (schema 64 on) the candidates are materialized, so each row's
+// origin is looked up once.
 const replyOrderSql = "ORDER BY CASE WHEN source_ordinal IS NOT NULL THEN 0 WHEN source_count>0 THEN 1 ELSE 2 END, source_ordinal, created_at, id";
-export const replyReadSql = (byId: boolean, locateTarget = false): string => `WITH reply_rows AS MATERIALIZED (
+export const replyReadSql = (byId: boolean, locateTarget = false, origins = true): string => `WITH reply_rows AS MATERIALIZED (
   SELECT * FROM knowledge_replies r WHERE r.project_id=@projectId AND ${byId ? "r.id=@replyId" : "r.thread_id=@threadId"}
-), candidates AS (
+), candidates AS ${origins ? "MATERIALIZED " : ""}(
   SELECT r.*, s.id provenance_id, s.source_path, s.legacy_id, s.source_id,
     s.source_repository, s.source_commit, s.mapping_version, s.target_revision,
     s.original_payload_json, p.id parent_id, p.legacy_id parent_legacy_id,
     p.source_path parent_path, p.mapping_version parent_mapping_version, p.target_revision parent_revision,
     task.revision task_revision, relation.id relation_id,
+    ${importDerivationSql(origins, "s", "r.project_id")} derivation,
     substr(s.legacy_id,length(p.legacy_id)+7) note_ordinal
   FROM reply_rows r
   LEFT JOIN knowledge_import_sources s INDEXED BY knowledge_import_sources_target
@@ -106,14 +111,14 @@ export const replyReadSql = (byId: boolean, locateTarget = false): string => `WI
       AND p.target_kind='task' AND p.source_id=s.source_id
       AND p.source_repository=s.source_repository AND p.source_commit=s.source_commit
   LEFT JOIN knowledge_tasks task ON task.project_id=r.project_id AND task.id=p.target_id
-    AND task.id=knowledge_import_record_id(r.project_id,p.source_id,p.source_path,'task')
-  LEFT JOIN knowledge_relations relation ON relation.id=knowledge_import_record_id(r.project_id,p.source_id,p.source_path,'task-thread')
+    AND task.id=knowledge_import_record_id(${importDerivationSql(origins, "p", "r.project_id")},p.source_id,p.source_path,'task')
+  LEFT JOIN knowledge_relations relation ON relation.id=knowledge_import_record_id(${importDerivationSql(origins, "p", "r.project_id")},p.source_id,p.source_path,'task-thread')
     AND relation.project_id=r.project_id AND relation.type='derived_from'
     AND relation.source_kind='task' AND relation.source_id=task.id
     AND relation.target_kind='thread' AND relation.target_id=r.thread_id
 ), scored AS (
   SELECT *, CASE WHEN provenance_id IS NOT NULL
-    AND id=knowledge_import_record_id(project_id,source_id,source_path,'reply')
+    AND id=knowledge_import_record_id(derivation,source_id,source_path,'reply')
     AND mapping_version IN (1,2)
     AND (target_revision IS NULL OR target_revision<=revision)
     AND CASE WHEN json_valid(original_payload_json)
@@ -123,8 +128,8 @@ export const replyReadSql = (byId: boolean, locateTarget = false): string => `WI
     THEN 1 ELSE 0 END verified_attribution,
     CASE WHEN provenance_id IS NOT NULL AND parent_id IS NOT NULL
     AND task_revision IS NOT NULL AND relation_id IS NOT NULL
-    AND id=knowledge_import_record_id(project_id,source_id,source_path,'reply')
-    AND thread_id=knowledge_import_record_id(project_id,source_id,parent_path,'thread')
+    AND id=knowledge_import_record_id(derivation,source_id,source_path,'reply')
+    AND thread_id=knowledge_import_record_id(derivation,source_id,parent_path,'thread')
     AND parent_legacy_id IS NOT NULL AND parent_legacy_id<>''
     AND legacy_id=parent_legacy_id || ':note:' || note_ordinal
     AND source_path=parent_path || '#notes/' || note_ordinal
@@ -155,9 +160,16 @@ const mapTask = (row: TaskRow): KnowledgeTask => ({ id: row.id, projectId: row.p
 
 /** Borrows the controller's singleton connection and owns no lifecycle. */
 export class KnowledgeQueries implements KnowledgeStore {
+  /** Whether this database has the import origins. The connection's schema is final before the store builds its queries. */
+  private readonly importOrigins: boolean;
+
   constructor(private readonly database: Database.Database) {
+    this.importOrigins = hasImportOrigins(database);
     database.function("knowledge_fold", { deterministic: true }, value => String(value).normalize("NFC").toLowerCase());
-    database.function("knowledge_import_record_id", { deterministic: true }, importedRecordId);
+    // No derivation gives no ID: the text "null" would otherwise be hashed as a project's.
+    database.function("knowledge_import_record_id", { deterministic: true }, (derivation, sourceId, sourcePath, kind) =>
+      derivation === null ? null : importedRecordId(derivation, sourceId, sourcePath, kind));
+    database.function("knowledge_import_utf8", { deterministic: true }, importUtf8);
     database.function("knowledge_import_topic", { deterministic: true }, importedTaskTopic);
     database.function("knowledge_import_preview", { deterministic: true }, importedTaskPreview);
     database.function("knowledge_import_trim", { deterministic: true }, value => typeof value === "string" ? value.trim() : null);
@@ -252,7 +264,7 @@ export class KnowledgeQueries implements KnowledgeStore {
   }
 
   getReply(projectId: string, id: string): KnowledgeReply | null {
-    const row = this.database.prepare(replyReadSql(true)).get({projectId,replyId:id}) as ReplyRow | undefined;
+    const row = this.database.prepare(replyReadSql(true, false, this.importOrigins)).get({projectId,replyId:id}) as ReplyRow | undefined;
     return row ? mapReply(row) : null;
   }
 
@@ -344,9 +356,11 @@ export class KnowledgeQueries implements KnowledgeStore {
     // Keep provenance out of unfiltered search, including its text matching.
     const needsLegacy = options.legacyId !== undefined && (kinds.includes("task") || kinds.includes("thread"));
     const legacyMatches = needsLegacy ? `legacy_sources AS MATERIALIZED (
-        SELECT project_id,source_id,source_path,target_kind,target_id FROM knowledge_import_sources
-        WHERE project_id=@projectId AND legacy_id=@legacyId
-          AND target_kind IN ('task','task_completion','thread') AND target_id IS NOT NULL
+        SELECT s.project_id,s.source_id,s.source_path,s.target_kind,s.target_id,
+          ${importDerivationSql(this.importOrigins, "s", "s.project_id")} derivation
+        FROM knowledge_import_sources s
+        WHERE s.project_id=@projectId AND s.legacy_id=@legacyId
+          AND s.target_kind IN ('task','task_completion','thread') AND s.target_id IS NOT NULL
       ), legacy_matches(kind,id) AS MATERIALIZED (
         SELECT CASE WHEN target_kind='task_completion' THEN 'task' ELSE target_kind END,target_id
         FROM legacy_sources
@@ -354,12 +368,12 @@ export class KnowledgeQueries implements KnowledgeStore {
         SELECT 'thread',relation.target_id FROM legacy_sources s
         JOIN knowledge_tasks task ON task.project_id=s.project_id AND task.id=s.target_id
         JOIN knowledge_relations relation ON relation.project_id=s.project_id
-          AND relation.id=knowledge_import_record_id(s.project_id,s.source_id,s.source_path,'task-thread')
+          AND relation.id=knowledge_import_record_id(s.derivation,s.source_id,s.source_path,'task-thread')
           AND relation.type='derived_from' AND relation.source_kind='task' AND relation.source_id=task.id
           AND relation.target_kind='thread'
-          AND relation.target_id=knowledge_import_record_id(s.project_id,s.source_id,s.source_path,'thread')
+          AND relation.target_id=knowledge_import_record_id(s.derivation,s.source_id,s.source_path,'thread')
         WHERE s.target_kind='task'
-          AND task.id=knowledge_import_record_id(s.project_id,s.source_id,s.source_path,'task')` : ""}
+          AND task.id=knowledge_import_record_id(s.derivation,s.source_id,s.source_path,'task')` : ""}
       ),` : "";
     const arms = [] as string[];
     if (kinds.includes("thread")) arms.push(`SELECT t.id, t.project_id, 'thread' AS kind, coalesce(v.display_title,t.title) title, t.title raw_title, t.body, t.revision, 'active' AS status, t.updated_at, NULL AS thread_id, '[]' AS tags_json, NULL AS legacy_id
@@ -369,7 +383,7 @@ export class KnowledgeQueries implements KnowledgeStore {
       LEFT JOIN verified v ON v.thread_id=t.id WHERE r.project_id=@projectId`);
     if (kinds.includes("task")) arms.push("SELECT id, project_id, 'task', title, title, description, revision, status, updated_at, NULL, '[]', NULL FROM knowledge_tasks WHERE project_id = @projectId");
     if (kinds.includes("memory")) arms.push("SELECT id, project_id, 'memory', title, title, body, revision, status, updated_at, NULL, tags_json, legacy_id FROM knowledge_memories WHERE project_id = @projectId");
-    const rows = this.database.prepare(`WITH ${legacyMatches} ${needsTopic ? `verified AS (${verifiedThreadSourceSql(false)}),` : ""}
+    const rows = this.database.prepare(`WITH ${legacyMatches} ${needsTopic ? `verified AS (${verifiedThreadSourceSql(false, "", this.importOrigins)}),` : ""}
       records(id,project_id,kind,title,raw_title,body,revision,status,updated_at,thread_id,tags_json,legacy_id)
       AS (${arms.join(" UNION ALL ")})
       SELECT id, project_id AS projectId, kind, title, body, raw_title AS rawTitle, revision, status, updated_at AS updatedAt, thread_id AS threadId FROM records
@@ -416,7 +430,7 @@ export class KnowledgeQueries implements KnowledgeStore {
   }
 
   listThreads(projectId: string, limit: number, offset: number, filters: KnowledgeFilters = {}): KnowledgePage<KnowledgeThread> {
-    const rows = this.database.prepare(`WITH verified AS (${verifiedThreadSourceSql(false)}), matched AS (
+    const rows = this.database.prepare(`WITH verified AS (${verifiedThreadSourceSql(false, "", this.importOrigins)}), matched AS (
       SELECT t.*, v.display_title, v.source_preview FROM knowledge_threads t
       LEFT JOIN verified v ON v.thread_id=t.id WHERE t.project_id=@projectId
         AND (instr(knowledge_fold(coalesce(v.display_title,t.title)),knowledge_fold(@query))>0
@@ -428,7 +442,7 @@ export class KnowledgeQueries implements KnowledgeStore {
     return this.page(rows.map(mapThread), limit, offset);
   }
   getThread(projectId: string, id: string): KnowledgeThread | null {
-    const row = this.database.prepare(`WITH verified AS (${verifiedThreadSourceSql(true)})
+    const row = this.database.prepare(`WITH verified AS (${verifiedThreadSourceSql(true, "", this.importOrigins)})
       SELECT t.*,v.display_title,v.source_preview,
         (SELECT count(*) FROM knowledge_replies r WHERE r.project_id=t.project_id AND r.thread_id=t.id) reply_count
       FROM knowledge_threads t LEFT JOIN verified v ON v.thread_id=t.id WHERE t.project_id=@projectId AND t.id=@id`)
@@ -436,9 +450,9 @@ export class KnowledgeQueries implements KnowledgeStore {
     return row ? mapThread(row) : null;
   }
   listReplies(projectId: string, threadId: string, limit: number, offset: number, targetReplyId?: string): KnowledgeReplyPage {
-    const location = targetReplyId ? this.database.prepare(replyReadSql(false, true)).get({projectId,threadId,targetReplyId}) as {offset:number}|undefined : undefined;
+    const location = targetReplyId ? this.database.prepare(replyReadSql(false, true, this.importOrigins)).get({projectId,threadId,targetReplyId}) as {offset:number}|undefined : undefined;
     const actualOffset = targetReplyId && location ? Math.floor(location.offset / limit) * limit : offset;
-    const page = this.page((this.database.prepare(replyReadSql(false)).all({projectId,threadId,limit:limit+1,offset:actualOffset}) as ReplyRow[]).map(mapReply), limit, actualOffset);
+    const page = this.page((this.database.prepare(replyReadSql(false, false, this.importOrigins)).all({projectId,threadId,limit:limit+1,offset:actualOffset}) as ReplyRow[]).map(mapReply), limit, actualOffset);
     return {...page,offset:actualOffset,...(targetReplyId ? {targetFound:Boolean(location)} : {})};
   }
   listRelations(projectId: string, recordKind: KnowledgeRelation["sourceKind"], recordId: string, limit: number, offset: number): KnowledgePage<KnowledgeRelation> {
@@ -452,7 +466,7 @@ export class KnowledgeQueries implements KnowledgeStore {
     ), thread_ids AS (
       SELECT id FROM requested WHERE kind='thread'
       UNION SELECT r.thread_id FROM knowledge_replies r JOIN requested q ON q.kind='reply' AND q.id=r.id WHERE r.project_id=@projectId
-    ), verified AS (${verifiedThreadSourceSql(false, "AND t.id IN (SELECT id FROM thread_ids)")})
+    ), verified AS (${verifiedThreadSourceSql(false, "AND t.id IN (SELECT id FROM thread_ids)", this.importOrigins)})
     SELECT q.kind, q.id,
       CASE q.kind WHEN 'task' THEN task.title WHEN 'memory' THEN memory.title
         WHEN 'thread' THEN coalesce(v.display_title,thread.title)

@@ -86,7 +86,7 @@ describe("configuration revision migration 37", () => {
     await resumeFixtureSecurity(path);
     const restored = new SqliteStateStore(path);
     try {
-      expect(restored.schemaVersion()).toBe(63);
+      expect(restored.schemaVersion()).toBe(64);
       expect(restored.getProjectConfigurationRevision(f.project.id)).toBe(3);
     } finally { restored.close(); }
   });

@@ -81,9 +81,9 @@ const applyStep = (database: Database.Database, fresh = false) => {
 };
 
 describe("schema step 56: the reserved operator author", () => {
-  it("is step 56, an explicit target and upgrade target below the supported 63, with its name, checksum and structural step", () => {
-    // Step 63 is the supported version.
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(63);
+  it("is step 56, an explicit target and upgrade target below the supported 64, with its name, checksum and structural step", () => {
+    // Step 64 is the supported version.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(64);
     expect(OPERATOR_PRINCIPAL_VERSION).toBe(56);
     expect(schemaTarget(56)).toBe(56);
     expect(upgradeTarget(56)).toBe(56);
