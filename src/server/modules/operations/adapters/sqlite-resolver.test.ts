@@ -167,6 +167,13 @@ describe("SQLite resolver: projects", () => {
    * replaces or renames a `knowledge_projects` row, so a project ID is never
    * recreated within one linear history. Test fixtures under `fixtures/`
    * directories are not production paths.
+   *
+   * One statement is allowed: the offline repair renames a project whose ID is
+   * outside the contract grammar, before the installation admits any operation.
+   * No resolution ever returned such an ID, and the new one must be unused, so
+   * no version of a project the resolver has named changes its meaning.
+   * `project-id-repair-links.test.ts` proves both conditions and that the
+   * supported schema with a complete upgrade is refused.
    */
   it("finds no production path that deletes, replaces or renames a knowledge project", () => {
     // The table name, optionally schema-qualified (`main.`, `"main".`, `[main].`) and quoted in any SQLite style.
@@ -186,7 +193,12 @@ describe("SQLite resolver: projects", () => {
     };
     walk(join(process.cwd(), "src"));
     const hits = files.filter(file => patterns.some(pattern => pattern.test(readFileSync(file, "utf8")))).map(file => relative(process.cwd(), file).split(sep).join("/"));
-    expect(hits.filter(file => !file.split("/").includes("fixtures"))).toEqual([]);
+    const repair = "src/server/infrastructure/sqlite/project-id-repair-links.ts", rename = "UPDATE knowledge_projects SET id=? WHERE id=?";
+    expect(hits.filter(file => !file.split("/").includes("fixtures"))).toEqual([repair]);
+    // Exactly that statement, once, and nothing else in its file.
+    const [head, tail, ...more] = readFileSync(join(process.cwd(), repair), "utf8").split(`"${rename}"`);
+    expect(more).toEqual([]);
+    expect(patterns.some(pattern => pattern.test(`${head}""${tail}`))).toBe(false);
     // The scan sees the fixture that does delete projects (a crash-test worker), so it reads what it should.
     expect(hits).toContain("src/server/infrastructure/sqlite/fixtures/attachment-crash-worker.ts");
     // The patterns would catch each form, schema-qualified and quoted ones included.
@@ -234,6 +246,12 @@ describe("SQLite resolver: projects", () => {
       // and reads ids, count and status for its refusals; it never deletes, replaces or renames a project.
       "src/server/infrastructure/sqlite/project-creation-queries.ts",
       "src/server/infrastructure/sqlite/project-directory-queries.ts",
+      // F-ID3: the evidence of a repair looks a project up by ID (`SELECT 1`); it writes only the receipt setting and audit events.
+      "src/server/infrastructure/sqlite/project-id-repair-evidence.ts",
+      // F-ID3: the inventory names every table's columns as text and runs no statement on a project.
+      "src/server/infrastructure/sqlite/project-id-repair-links-inventory.ts",
+      // F-ID3: the offline repair, with the one rename the test above allows.
+      "src/server/infrastructure/sqlite/project-id-repair-links.ts",
       // D3-10b: an import creates a project with one plain INSERT of a new ID (refused when any project, registration or remote identity
       // holds it) or advances the revision of the active one it adds to; it never deletes, replaces or renames a project.
       "src/server/infrastructure/sqlite/project-transfer-queries.ts",

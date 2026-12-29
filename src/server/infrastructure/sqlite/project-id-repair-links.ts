@@ -1,0 +1,404 @@
+import type Database from "better-sqlite3";
+import { SECURITY_FENCE_SCHEMA_VERSION } from "./migration-registry";
+import { inventoryDifference, positionName, PROJECT_ID_REPAIR_SCHEMAS, projectIdPositions, type ProjectIdPosition } from "./project-id-repair-links-inventory";
+import { PROJECT_ID_GRAMMAR } from "./upgrade-project-ids";
+import { readUpgradeMarker } from "./upgrade-state";
+
+/**
+ * The SQLite part of the offline repair of Knowledge project IDs outside the
+ * contract grammar: a read-only inspection of an operator's mapping against
+ * every place that names a project, and the rewrite of those places in the
+ * caller's transaction. It opens nothing, writes no receipt, audit event or
+ * import origin, and never touches the fence or the upgrade marker.
+ *
+ * Old IDs are exact. Released versions stored any 1 to 160 UTF-16 units, so
+ * white space, U+FEFF and U+0000 are characters of an ID. Values are compared
+ * by their stored bytes, never through SQLite's text functions, which stop at
+ * U+0000, and never after a decoding that could make two IDs equal.
+ *
+ * What stays as it is: the project's name, status, revision and times, every
+ * record ID (also those derived from the old project ID), batch IDs, authors,
+ * and the history counted in {@link ProjectIdLinkMapping.retained}.
+ */
+
+/** One project: its exact stored ID and its new one. */
+export interface ProjectIdMapping { readonly from: string; readonly to: string }
+
+/**
+ * Why the repair refuses. Each is found before the first write, except
+ * `verification_failed`; the caller rolls the transaction back on any of them.
+ * - `schema_unsupported`: the schema is neither the released one nor the supported version, or not the one the caller named.
+ * - `state_unsupported`: the supported version without a pending upgrade; a completed one is never repaired.
+ * - `inventory_mismatch`: the database has a table or column the inventory does not classify, or lacks one.
+ * - `transaction_required`: the rewrite runs outside a transaction or with foreign keys enforced.
+ * - `mapping_invalid`: an entry is malformed, repeats an ID, is out of byte order, or names an old ID that conforms or a new one that does not.
+ * - `mapping_incomplete`: a stored ID outside the grammar has no entry. There is no partial repair.
+ * - `mapping_unknown`: an old ID names no stored project.
+ * - `project_id_unreadable`: a stored project ID no release could write (not text, not UTF-8, or not 1 to 160 UTF-16 units).
+ * - `target_in_use`: a new ID already names a project, registration, remote identity or any reference.
+ * - `reference_refused`: an old ID stands where only the new authorization writes.
+ * - `reference_unreadable`: an old or new ID stands in a reference as another storage class than text.
+ * - `json_unreadable`: JSON that must be checked for a project ID is not valid.
+ * - `import_source_unreadable`: a source ID of an affected import is not one a release could write.
+ * - `verification_failed`: the database after the rewrite is not what the inspection promised.
+ */
+export type ProjectIdLinkRefusal =
+  | "schema_unsupported" | "state_unsupported" | "inventory_mismatch" | "transaction_required"
+  | "mapping_invalid" | "mapping_incomplete" | "mapping_unknown" | "project_id_unreadable" | "target_in_use"
+  | "reference_refused" | "reference_unreadable" | "json_unreadable" | "import_source_unreadable" | "verification_failed";
+
+/** A refusal in fixed words. It holds no stored text: `position` is a `table.column` of the inventory and `mapping` an index of the caller's array. */
+export class ProjectIdLinkError extends Error {
+  constructor(readonly code: ProjectIdLinkRefusal, readonly position: string | null = null, readonly mapping: number | null = null) {
+    super(`Project ID repair refused: ${code}${position === null ? "" : ` (${position})`}.`);
+    this.name = "ProjectIdLinkError";
+  }
+}
+
+export interface ProjectIdLinkMapping extends ProjectIdMapping {
+  readonly status: "active" | "archived";
+  /** Rows that name the project and are rewritten, by `table.column`; a column without one is left out. */
+  readonly rows: Readonly<Record<string, number>>;
+  /** Import batches of the project by state. `published` counts the completed imports of earlier releases. */
+  readonly importBatches: Readonly<Record<"staging" | "published" | "failed", number>>;
+  /** Distinct source IDs over those batches and the stored source records. */
+  readonly importSources: number;
+  /** Rows of history that keep naming the old ID, by `table.column`; a column without one is left out. */
+  readonly retained: Readonly<Record<string, number>>;
+}
+/** Counts in a fixed order, equal for equal data, so a plan can carry them and compare them again. */
+export interface ProjectIdLinkReport {
+  readonly schema: number;
+  /** In the order of the mappings given. */
+  readonly mappings: readonly ProjectIdLinkMapping[];
+  /** Import batches whose target is outside the grammar and names no project. They stay: no new project can take such an ID. */
+  readonly unresolvedImportBatches: number;
+}
+
+/** What every release allowed for a project or source ID, and the most UTF-8 bytes of it (three for each unit; a pair of units takes four). */
+const ID_UNITS = 160, ID_BYTES = ID_UNITS * 3;
+/** Rows of JSON read by one statement. The fence checks each statement and each step of an iterator, so rows are read in pages. */
+const PAGE_ROWS = 100;
+/** The names under which stored JSON holds a Knowledge project ID. */
+const PROJECT_KEYS: ReadonlySet<string> = new Set(["projectId", "knowledgeProjectId"]);
+
+const refuse = (code: ProjectIdLinkRefusal, position: ProjectIdPosition | null = null, mapping: number | null = null): never => {
+  throw new ProjectIdLinkError(code, position && positionName(position), mapping);
+};
+
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+/** The text of these stored bytes, or null when they are not valid UTF-8. A leading U+FEFF is kept. */
+function decoded(bytes: Buffer): string | null {
+  try { return strictUtf8.decode(bytes); } catch { return null; }
+}
+/** An ID a release could have stored, or null. */
+function storedId(type: unknown, bytes: unknown): string | null {
+  if (type !== "text" || !Buffer.isBuffer(bytes) || bytes.length > ID_BYTES) return null;
+  const id = decoded(bytes);
+  return id !== null && id.length >= 1 && id.length <= ID_UNITS ? id : null;
+}
+
+type Side = "from" | "to";
+interface Named { readonly side: Side; readonly at: number }
+/** The IDs of a mapping by their bytes. No ID is on both sides: an old one is outside the grammar, a new one inside. */
+class MappedIds {
+  readonly #named = new Map<string, Named>();
+  constructor(readonly mappings: readonly ProjectIdMapping[]) {
+    mappings.forEach(({ from, to }, at) => { this.#named.set(MappedIds.key(Buffer.from(from, "utf8")), { side: "from", at }); this.#named.set(MappedIds.key(Buffer.from(to, "utf8")), { side: "to", at }); });
+  }
+  /** One character for each byte, so equal keys are equal bytes. */
+  private static key(bytes: Buffer): string { return bytes.toString("latin1"); }
+  ofBytes(bytes: unknown): Named | undefined { return Buffer.isBuffer(bytes) ? this.#named.get(MappedIds.key(bytes)) : undefined; }
+  /** A string from parsed JSON. An unpaired surrogate is no stored ID, and must not become the U+FFFD of one. */
+  ofText(text: string): Named | undefined {
+    if (text.length > ID_UNITS) return undefined;
+    const bytes = Buffer.from(text, "utf8");
+    return decoded(bytes) === text ? this.ofBytes(bytes) : undefined;
+  }
+}
+
+/** The mapping, checked by itself and copied, so later checks and writes use the same values. */
+function checkedMapping(input: readonly ProjectIdMapping[]): MappedIds {
+  if (!Array.isArray(input) || input.length === 0) return refuse("mapping_invalid");
+  const targets = new Set<string>(), mappings: ProjectIdMapping[] = [];
+  let previous: Buffer | null = null;
+  for (const [at, entry] of (input as readonly ProjectIdMapping[]).entries()) {
+    const { from, to } = (entry ?? {}) as Partial<ProjectIdMapping>;
+    if (typeof from !== "string" || typeof to !== "string" || from.length < 1 || from.length > ID_UNITS) return refuse("mapping_invalid", null, at);
+    const bytes = Buffer.from(from, "utf8");
+    if (decoded(bytes) !== from || PROJECT_ID_GRAMMAR.test(from) || !PROJECT_ID_GRAMMAR.test(to) || targets.has(to)
+      || (previous !== null && Buffer.compare(previous, bytes) >= 0)) return refuse("mapping_invalid", null, at);
+    previous = bytes;
+    targets.add(to);
+    mappings.push(Object.freeze({ from, to }));
+  }
+  return new MappedIds(Object.freeze(mappings));
+}
+
+/** Refuses every database but the released schema 49 and the supported version with a pending upgrade, each with exactly the inventory's columns. */
+function assertSupported(database: Database.Database, schema: number): void {
+  if (!PROJECT_ID_REPAIR_SCHEMAS.includes(schema) || database.prepare("SELECT max(version) FROM schema_migrations").pluck().get() !== schema) refuse("schema_unsupported");
+  const difference = inventoryDifference(database, schema);
+  if (difference.unknown.length > 0 || difference.missing.length > 0) refuse("inventory_mismatch");
+  // The released schema has no marker: the state of its fence is the caller's check.
+  if (schema !== SECURITY_FENCE_SCHEMA_VERSION && readUpgradeMarker(database, schema).marker !== "pending") refuse("state_unsupported");
+}
+
+type Status = ProjectIdLinkMapping["status"];
+interface StoredProjects { readonly total: number; readonly from: ReadonlyMap<number, Status>; readonly to: ReadonlyMap<number, Status> }
+/** Every stored project ID against the mapping. Refuses an unreadable ID and one outside the grammar without an entry. */
+function storedProjects(database: Database.Database, ids: MappedIds): StoredProjects {
+  const rows = database.prepare(`SELECT typeof(id) AS type,substr(CAST(id AS BLOB),1,${ID_BYTES + 1}) AS bytes,status FROM knowledge_projects ORDER BY id,rowid`)
+    .all() as Array<{ type: string; bytes: unknown; status: Status }>;
+  const found = { from: new Map<number, Status>(), to: new Map<number, Status>() };
+  for (const { type, bytes, status } of rows) {
+    const id = storedId(type, bytes);
+    if (id === null) return refuse("project_id_unreadable");
+    const named = ids.ofBytes(bytes);
+    if (named) found[named.side].set(named.at, status);
+    else if (!PROJECT_ID_GRAMMAR.test(id)) return refuse("mapping_incomplete");
+  }
+  return { total: rows.length, ...found };
+}
+
+/** What a position holds: rows for each mapping and side, all rows with a value, and the number of distinct values. */
+interface Tally { readonly from: Map<number, number>; readonly to: Map<number, number>; rows: number; values: number }
+const count = (counts: Map<number, number>, at: number, rows = 1) => { counts.set(at, (counts.get(at) ?? 0) + rows); };
+
+/** A column whose whole value is an ID, in one pass whatever the number of mappings. */
+function tallyColumn(database: Database.Database, ids: MappedIds, position: ProjectIdPosition): Tally {
+  const { table, column, where } = position, tally: Tally = { from: new Map(), to: new Map(), rows: 0, values: 0 };
+  // Values are grouped under BINARY, which compares storage class and every byte.
+  for (const { type, bytes, total } of database.prepare(`SELECT typeof(${column}) AS type,CAST(${column} AS BLOB) AS bytes,count(*) AS total FROM ${table}
+    WHERE ${column} IS NOT NULL${where ? ` AND ${where}` : ""} GROUP BY ${column}`).all() as Array<{ type: string; bytes: unknown; total: number }>) {
+    tally.rows += total;
+    tally.values++;
+    const named = ids.ofBytes(bytes);
+    if (!named) continue;
+    if (type !== "text") refuse("reference_unreadable", position, named.at);
+    count(tally[named.side], named.at, total);
+  }
+  return tally;
+}
+
+type RowKey = bigint | Buffer;
+interface JsonRow { row: RowKey; kind: unknown; type: string; bytes: unknown }
+/** The non-null values of a JSON column by row, a page at a time. `kind` is the record kind of a history row. */
+function* jsonRows(database: Database.Database, { table, column, disposition }: ProjectIdPosition): Generator<JsonRow> {
+  // `test_run_origins` has no rowid. Its key is compared as bytes: text that is not UTF-8 would come back as another key.
+  const key = table === "test_run_origins" ? "CAST(run_id AS BLOB)" : "rowid";
+  const page = (first: boolean) => database.prepare(`SELECT ${key} AS row,${table === "knowledge_history" ? "record_kind" : "NULL"} AS kind,typeof(${column}) AS type,CAST(${column} AS BLOB) AS bytes
+    FROM ${table} WHERE ${column} IS NOT NULL${first ? "" : ` AND ${key}>?`}${disposition === "counted" ? ` AND instr(${column},'rojectId')>0` : ""} ORDER BY ${key} LIMIT ${PAGE_ROWS}`).safeIntegers(true);
+  const next = page(false);
+  let rows = page(true).all() as JsonRow[];
+  while (rows.length > 0) {
+    yield* rows;
+    rows = rows.length < PAGE_ROWS ? [] : next.all(rows.at(-1)!.row) as JsonRow[];
+  }
+}
+/** The text and value of stored JSON, or null when it is neither text in UTF-8 nor JSON. */
+function parsedJson({ type, bytes }: JsonRow): { text: string; value: unknown } | null {
+  const text = type === "text" && Buffer.isBuffer(bytes) ? decoded(bytes) : null;
+  if (text === null) return null;
+  try { return { text, value: JSON.parse(text) as unknown }; } catch { return null; }
+}
+
+/** Every string in `value` that could name a project: all keys and strings, or only the strings under {@link PROJECT_KEYS}. Not recursive: stored JSON may be deep. */
+function* projectStrings(value: unknown, everywhere: boolean): Generator<string> {
+  const pending: unknown[] = [value];
+  while (pending.length > 0) {
+    const item = pending.pop();
+    if (everywhere && typeof item === "string") yield item;
+    if (item === null || typeof item !== "object") continue;
+    if (Array.isArray(item)) { for (const element of item) pending.push(element); continue; }
+    for (const [key, member] of Object.entries(item)) {
+      if (everywhere) yield key;
+      else if (typeof member === "string" && PROJECT_KEYS.has(key)) yield member;
+      pending.push(member);
+    }
+  }
+}
+/** Rows of a JSON column that name an old ID, each row once per mapping. */
+function tallyJson(database: Database.Database, ids: MappedIds, position: ProjectIdPosition): Tally {
+  const tally: Tally = { from: new Map(), to: new Map(), rows: 0, values: 0 }, everywhere = position.disposition === "refused_json";
+  for (const row of jsonRows(database, position)) {
+    const json = parsedJson(row);
+    // The product shows an unreadable task state as unreadable, and history is not read here: neither names a project to a reader.
+    if (json === null) { if (everywhere) refuse("json_unreadable", position); continue; }
+    const named = new Set<number>();
+    for (const text of projectStrings(json.value, everywhere)) { const found = ids.ofText(text); if (found?.side === "from") named.add(found.at); }
+    for (const at of named) count(tally.from, at);
+  }
+  return tally;
+}
+
+interface Span { readonly start: number; readonly end: number; readonly named: Named }
+/**
+ * Where the top level of a snapshot names a mapped project. A project's own
+ * snapshot has its ID as `id`, that of any record as `projectId`; the `id` of a
+ * record is the record's. Anything deeper is content. `text` is valid JSON.
+ *
+ * The rewrite replaces these characters and no other. Parsing and writing the
+ * snapshot again would change one that a transfer brought with other spacing,
+ * escapes, numbers or repeated keys.
+ */
+function snapshotSpans(text: string, value: unknown, kind: unknown, ids: MappedIds): Span[] {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return [];
+  const spans: Span[] = [];
+  let depth = 0, key: string | null = null;
+  for (let at = 0; at < text.length; at++) {
+    const character = text[at];
+    if (character === "\"") {
+      let end = at + 1;
+      while (text[end] !== "\"") end += text[end] === "\\" ? 2 : 1;
+      end++;
+      if (depth === 1) {
+        if (key === null) key = JSON.parse(text.slice(at, end)) as string;
+        else if (key === "projectId" || (key === "id" && kind === "project")) {
+          const named = ids.ofText(JSON.parse(text.slice(at, end)) as string);
+          if (named) spans.push({ start: at, end, named });
+        }
+      }
+      at = end - 1;
+    } else if (character === "{" || character === "[") depth++;
+    else if (character === "}" || character === "]") depth--;
+    else if (character === "," && depth === 1) key = null;
+  }
+  return spans;
+}
+/** The snapshots that name a mapped project, each counted once per project. `rewrite` receives the text with every old ID replaced. */
+function tallyHistory(database: Database.Database, ids: MappedIds, position: ProjectIdPosition, rewrite?: (row: RowKey, text: string) => void): Tally {
+  const tally: Tally = { from: new Map(), to: new Map(), rows: 0, values: 0 };
+  for (const row of jsonRows(database, position)) {
+    tally.rows++;
+    const json = parsedJson(row) ?? refuse("json_unreadable", position);
+    const spans = snapshotSpans(json.text, json.value, row.kind, ids);
+    for (const side of ["from", "to"] as const) for (const at of new Set(spans.filter(({ named }) => named.side === side).map(({ named }) => named.at))) count(tally[side], at);
+    const old = spans.filter(({ named }) => named.side === "from");
+    if (!rewrite || old.length === 0) continue;
+    let text = "", done = 0;
+    for (const { start, end, named } of old) { text += json.text.slice(done, start) + JSON.stringify(ids.mappings[named.at]!.to); done = end; }
+    rewrite(row.row, text + json.text.slice(done));
+  }
+  return tally;
+}
+
+interface Imports { readonly batches: Map<string, number>; readonly sources: Map<number, number>; readonly unresolved: number }
+const batchKey = (at: number, status: string) => `${at} ${status}`;
+/** The import batches and distinct sources of the mapped projects under their old or their new ID. */
+function storedImports(database: Database.Database, ids: MappedIds, side: Side): Imports {
+  const batches = new Map<string, number>(), sources = new Map<number, number>();
+  let unresolved = 0;
+  for (const { type, project, status, total } of database.prepare(`SELECT typeof(target_project_id) AS type,CAST(target_project_id AS BLOB) AS project,status,count(*) AS total
+    FROM knowledge_import_batches GROUP BY target_project_id,status`).all() as Array<{ type: string; project: unknown; status: string; total: number }>) {
+    const named = ids.ofBytes(project), id = storedId(type, project);
+    if (named?.side === side) batches.set(batchKey(named.at, status), total);
+    else if (!named && (id === null || !PROJECT_ID_GRAMMAR.test(id))) unresolved += total;
+  }
+  for (const { project, type, source } of database.prepare(`SELECT CAST(project AS BLOB) AS project,typeof(source) AS type,CAST(source AS BLOB) AS source FROM (
+      SELECT target_project_id AS project,source_id AS source FROM knowledge_import_batches UNION SELECT project_id,source_id FROM knowledge_import_sources)`)
+    .all() as Array<{ project: unknown; type: string; source: unknown }>) {
+    const named = ids.ofBytes(project);
+    if (named?.side !== side) continue;
+    // The upgrade records the old project ID for each of these sources; one it cannot store would stop it after the repair.
+    if (storedId(type, source) === null) refuse("import_source_unreadable", null, named.at);
+    count(sources, named.at);
+  }
+  return { batches, sources, unresolved };
+}
+
+interface Measured { readonly projects: StoredProjects; readonly tallies: ReadonlyMap<ProjectIdPosition, Tally>; readonly imports: Imports }
+function measure(database: Database.Database, schema: number, ids: MappedIds, side: Side): Measured {
+  const projects = storedProjects(database, ids);
+  const tallies = new Map(projectIdPositions(schema).map(position => {
+    switch (position.disposition) {
+      case "history": return [position, tallyHistory(database, ids, position)] as const;
+      case "refused_json": case "live_json": case "counted": return [position, tallyJson(database, ids, position)] as const;
+      default: return [position, tallyColumn(database, ids, position)] as const;
+    }
+  }));
+  return { projects, tallies, imports: storedImports(database, ids, side) };
+}
+const rewritten = ({ disposition }: ProjectIdPosition) => disposition === "project" || disposition === "history";
+const firstOf = (counts: ReadonlyMap<number, number>): number | undefined => counts.keys().next().value;
+
+function inspect(database: Database.Database, schema: number, input: readonly ProjectIdMapping[]): { ids: MappedIds; before: Measured; report: ProjectIdLinkReport } {
+  const ids = checkedMapping(input);
+  assertSupported(database, schema);
+  const before = measure(database, schema, ids, "from"), { projects, tallies, imports } = before;
+  for (const at of projects.to.keys()) refuse("target_in_use", null, at);
+  ids.mappings.forEach((_mapping, at) => { if (!projects.from.has(at)) refuse("mapping_unknown", null, at); });
+  for (const [position, tally] of tallies) {
+    const taken = firstOf(tally.to), found = firstOf(tally.from);
+    if (taken !== undefined) refuse("target_in_use", position, taken);
+    if (found !== undefined && ["refused", "refused_json", "live_json"].includes(position.disposition)) refuse("reference_refused", position, found);
+  }
+  const rowsOf = (at: number, include: (position: ProjectIdPosition) => boolean) =>
+    Object.fromEntries([...tallies].flatMap(([position, { from }]) => include(position) && from.has(at) ? [[positionName(position), from.get(at)!] as const] : []));
+  const batches = (at: number, status: string) => imports.batches.get(batchKey(at, status)) ?? 0;
+  return { ids, before, report: {
+    schema,
+    mappings: ids.mappings.map(({ from, to }, at) => ({
+      from, to, status: projects.from.get(at)!, rows: rowsOf(at, rewritten),
+      importBatches: { staging: batches(at, "staging"), published: batches(at, "published"), failed: batches(at, "failed") },
+      importSources: imports.sources.get(at) ?? 0, retained: rowsOf(at, position => position.disposition === "counted"),
+    })),
+    unresolvedImportBatches: imports.unresolved,
+  } };
+}
+
+/**
+ * Checks a mapping against a database of schema `schema` and reports what the
+ * repair would rewrite. Read-only; it works on a read-only connection.
+ *
+ * `mappings` covers every stored ID outside the grammar and nothing else, in
+ * ascending byte order of `from`. Any problem is a {@link ProjectIdLinkError}.
+ */
+export function inspectProjectIdLinks(database: Database.Database, schema: number, mappings: readonly ProjectIdMapping[]): ProjectIdLinkReport {
+  return inspect(database, schema, mappings).report;
+}
+
+const equalCounts = <Key>(left: ReadonlyMap<Key, number>, right: ReadonlyMap<Key, number>) => left.size === right.size && [...left].every(([key, value]) => right.get(key) === value);
+
+/**
+ * Rewrites every reference and then the projects themselves, inside the
+ * caller's transaction with foreign keys off, as the schema acts run. It makes
+ * the whole inspection again first and verifies the result afterwards; a throw
+ * leaves the caller to roll everything back.
+ *
+ * Returns the report of the state it changed. The caller compares it with the
+ * one its plan carries, before it commits.
+ */
+export function rewriteProjectIdLinks(database: Database.Database, schema: number, mappings: readonly ProjectIdMapping[]): ProjectIdLinkReport {
+  if (!database.inTransaction || database.pragma("foreign_keys", { simple: true })) refuse("transaction_required");
+  const { ids, before, report } = inspect(database, schema, mappings);
+
+  for (const [position, { from }] of before.tallies) {
+    const { table, column, where, disposition } = position;
+    if (disposition === "history") {
+      const update = database.prepare(`UPDATE ${table} SET ${column}=? WHERE rowid=?`);
+      tallyHistory(database, ids, position, (row, text) => { if (update.run(text, row).changes !== 1) refuse("verification_failed", position); });
+    } else if (disposition === "project") {
+      const update = database.prepare(`UPDATE ${table} SET ${column}=? WHERE ${column}=?${where ? ` AND ${where}` : ""}`);
+      for (const [at, rows] of from) if (update.run(ids.mappings[at]!.to, ids.mappings[at]!.from).changes !== rows) refuse("verification_failed", position, at);
+    }
+  }
+  // The only statement of the product that changes a project's ID. It never reaches an ID inside the grammar, which is every ID a
+  // current installation admits, and never sets one that any project, registration, remote identity or reference holds.
+  const rename = database.prepare("UPDATE knowledge_projects SET id=? WHERE id=?");
+  ids.mappings.forEach(({ from, to }, at) => { if (rename.run(to, from).changes !== 1) refuse("verification_failed", null, at); });
+
+  const after = measure(database, schema, ids, "to");
+  if (after.projects.total !== before.projects.total || after.projects.from.size > 0
+    || ids.mappings.some((_mapping, at) => after.projects.to.get(at) !== before.projects.from.get(at))) refuse("verification_failed");
+  for (const [position, was] of before.tallies) {
+    const now = after.tallies.get(position)!;
+    // As many rows and distinct values as before: nothing was lost and no two projects became one.
+    const same = now.rows === was.rows && now.values === was.values
+      && (rewritten(position) ? now.from.size === 0 && equalCounts(now.to, was.from) : equalCounts(now.from, was.from) && now.to.size === 0);
+    if (!same) refuse("verification_failed", position);
+  }
+  if (!equalCounts(after.imports.batches, before.imports.batches) || !equalCounts(after.imports.sources, before.imports.sources)
+    || after.imports.unresolved !== before.imports.unresolved || database.prepare("PRAGMA foreign_key_check").get()) refuse("verification_failed");
+  return report;
+}
