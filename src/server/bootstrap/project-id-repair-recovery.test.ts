@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createControllerBackup, restoreControllerBackup } from "../controller-backup";
@@ -12,14 +12,14 @@ import { BACKUP_LIMITS, parseManifest, readBoundedJson, validateBackup } from ".
 import { exact } from "../infrastructure/sqlite/fixtures/exact-rows";
 import { createFencedAt49 } from "../infrastructure/sqlite/fixtures/released-schema";
 import { rehearsalRoot } from "../infrastructure/sqlite/maintenance-scratch";
-import { PROJECT_ID_REPAIR_EVENTS, PROJECT_ID_REPAIR_SETTING, readRepairEvidence } from "../infrastructure/sqlite/project-id-repair-evidence";
+import { PROJECT_ID_REPAIR_EVENTS, PROJECT_ID_REPAIR_LIMITS, PROJECT_ID_REPAIR_SETTING, readRepairEvidence } from "../infrastructure/sqlite/project-id-repair-evidence";
 import { projectIdRepairPlanPath } from "../infrastructure/sqlite/project-id-repair-plan";
 import { SecurityFence, securityFenceRoot } from "../infrastructure/sqlite/security-fence";
 import { upgradePlanPath } from "../infrastructure/sqlite/upgrade-plan";
 import { resolveAppPaths, type AppPaths } from "../paths";
 import { unmanagedFixtureDatabase } from "../unmanaged-sqlite-fixture";
 import { maintainSecurityFence } from "./security-maintenance";
-import { applyProjectIdRepair, applyUpgrade, inspectProjectIdImports, inspectProjectIdRepair, inspectUpgrade } from "./upgrade-maintenance";
+import { applyProjectIdRepair, applyUpgrade, inspectProjectIdImports, inspectProjectIdRepair, inspectUpgrade, inspectUpgradeProjectIds } from "./upgrade-maintenance";
 
 // The witness faults fail one rename or directory sync of the fence's own files.
 vi.mock("node:fs", async original => ({ ...await original<typeof import("node:fs")>() }));
@@ -30,7 +30,8 @@ vi.mock("node:fs", async original => ({ ...await original<typeof import("node:fs
  * what each command then answers, what it leaves alone, and that the
  * operator's next steps end in an upgraded database with the import origins of
  * the repair that counted. Both accepted shapes: the released schema 49, and
- * the supported schema with a pending upgrade marker.
+ * the supported schema with a pending upgrade marker. Also a mapping that an
+ * unfinished import stops, and a repair of more projects than one listing holds.
  *
  * The run that simply succeeds is covered through the compiled CLI by
  * `tests/integration/project-id-repair.test.ts`, the coordinator's single
@@ -49,6 +50,9 @@ const ACTIVE = "legacy\u0000ops room", ARCHIVED = "\ufeffold notes ";
 const MAPPING: readonly Mapping[] = [{ from: ACTIVE, to: "ops-room" }, { from: ARCHIVED, to: "old-notes" }];
 const OTHER_MAPPING: readonly Mapping[] = [{ from: ACTIVE, to: "operations" }, { from: ARCHIVED, to: "archive" }];
 const PROJECT_IDS = [ACTIVE, ARCHIVED, "legacy"];
+/** What the evidence of a repair of the seeded projects counts. */
+interface Counts { mappings: number; sources: number; results: number }
+const COUNTS: Counts = { mappings: 2, sources: 3, results: 3 };
 /** Text that only the old IDs contain: no refusal and no upgrade plan may carry it. */
 const OLD_TEXT = ["ops room", "old notes"];
 const RAW_SOURCE = " raw\u0000source ";
@@ -75,22 +79,23 @@ function edit(f: Installation, change: (database: Database.Database) => unknown)
   try { change(database); SecurityFence.attach(canonical(f), database, true); } finally { database.close(); }
 }
 
-/** The projects and their imports, with columns every schema from 40 on has. */
+const insertProject = (database: Database.Database, id: string, status: "active" | "archived" = "active") =>
+  database.prepare("INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES(?,'Fixture',?,1,?,?)").run(id, status, AT, AT);
+const commitOf = (id: string) => createHash("sha1").update(id).digest("hex");
+/** An import batch as another author's import left it, with columns every schema from 40 on has. */
+function insertBatch(database: Database.Database, id: string, source: string, target: string, status: "staging" | "published" | "failed" = "published", at = AT): void {
+  const commit = commitOf(id), hash = "b".repeat(64);
+  database.prepare(`INSERT INTO knowledge_import_batches(id,plan_id,plan_hash,source_id,source_repository,source_commit,target_project_id,target_project_name,actor_principal_id,
+    authentication_method,status,cursor,total_items,created_at,updated_at,published_at,error) VALUES(?,?,?,?,'/synthetic/hub',?,?,'Fixture','installation','none',?,0,0,?,?,?,?)`)
+    .run(id, `hub:${source}:${commit}:${hash.slice(0, 16)}`, hash, source, commit, target, status, at, at, status === "published" ? at : null, status === "failed" ? "synthetic failure" : null);
+}
+/** The projects and their imports. */
 function seed(database: Database.Database): void {
-  const project = database.prepare("INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES(?,'Fixture',?,1,?,?)");
-  project.run(ACTIVE, "active", AT, AT); project.run(ARCHIVED, "archived", AT, AT); project.run("legacy", "active", AT, AT);
-  const batch = database.prepare(`INSERT INTO knowledge_import_batches(id,plan_id,plan_hash,source_id,source_repository,source_commit,target_project_id,target_project_name,actor_principal_id,
-    authentication_method,status,cursor,total_items,created_at,updated_at,published_at,error) VALUES(?,?,?,?,'/synthetic/hub',?,?,'Fixture','installation','none',?,0,0,?,?,?,?)`);
-  const batches: [string, string, string, "published" | "failed", string][] = [
-    ["first", "hub", ACTIVE, "published", AT], ["second", "hub", ACTIVE, "published", LATER], ["broken", "broken-hub", ACTIVE, "failed", AT],
-    ["raw", RAW_SOURCE, ARCHIVED, "published", AT], ["unrelated", "hub", "legacy", "published", AT],
-  ];
-  for (const [index, [id, source, target, status, at]] of batches.entries()) {
-    const commit = String(index + 1).padStart(40, "0"), hash = "b".repeat(64);
-    batch.run(id, `hub:${source}:${commit}:${hash.slice(0, 16)}`, hash, source, commit, target, status, at, at, status === "published" ? at : null, status === "failed" ? "synthetic failure" : null);
-  }
+  insertProject(database, ACTIVE); insertProject(database, ARCHIVED, "archived"); insertProject(database, "legacy");
+  insertBatch(database, "first", "hub", ACTIVE); insertBatch(database, "second", "hub", ACTIVE, "published", LATER); insertBatch(database, "broken", "broken-hub", ACTIVE, "failed");
+  insertBatch(database, "raw", RAW_SOURCE, ARCHIVED); insertBatch(database, "unrelated", "hub", "legacy");
   database.prepare(`INSERT INTO knowledge_import_sources(id,project_id,batch_id,source_id,source_repository,source_commit,source_path,source_sha256,mapping_version,created_at)
-    VALUES('row',?,'second','hub','/synthetic/hub',?,'A.json',?,2,?)`).run(ACTIVE, "2".padStart(40, "0"), "d".repeat(64), LATER);
+    VALUES('row',?,'second','hub','/synthetic/hub',?,'A.json',?,2,?)`).run(ACTIVE, commitOf("second"), "d".repeat(64), LATER);
 }
 
 function directories(): Installation {
@@ -110,6 +115,20 @@ function installation(shape: number): Installation {
   edit(f, seed);
   if (shape > 49) { rmSync(witnessFile(f)); resume(f); }
   return f;
+}
+/** A stopped installation of schema 40, which has no fence yet. */
+function preFence(change: (database: Database.Database) => unknown): Installation {
+  const f = directories();
+  mkdirSync(f.paths.dataDirectory, { mode: 0o700 });
+  const database = unmanagedFixtureDatabase(f.paths.databasePath);
+  try { database.exec(readFileSync(new URL("../infrastructure/sqlite/fixtures/schema-v40.sql", import.meta.url), "utf8")); change(database); } finally { database.close(); }
+  chmodSync(f.paths.databasePath, 0o600);
+  return f;
+}
+/** `auth fence establish`, which brings it to the supported schema with a pending marker. */
+function establish(f: Installation): void {
+  const { preflight } = maintainSecurityFence(f.paths, { action: "inspect" });
+  expect(maintainSecurityFence(f.paths, { action: "establish", expect: preflight })).toMatchObject({ trusted: true, quarantined: false, schemaVersion: SUPPORTED_SCHEMA_VERSION });
 }
 
 const options = (directory: string) => ({ directory, applicationVersion: "0.0.0-fixture" });
@@ -173,30 +192,31 @@ const markerState = (database: Database.Database) => database.prepare("SELECT 1 
   ? database.prepare("SELECT state FROM upgrade_marker WHERE singleton=1").pluck().get() : "absent";
 
 /** The kept backup is a valid private tree at the schema and still has the old IDs and no evidence. */
-function expectRepairBackup(f: Installation, name: string, shape: number): void {
+function expectRepairBackup(f: Installation, name: string, shape: number, ids: readonly string[] = PROJECT_IDS): void {
   const root = join(f.backups, name), manifest = parseManifest(readBoundedJson(join(root, "manifest.json"), BACKUP_LIMITS.manifestBytes, true));
   expect(name).toMatch(new RegExp(`^pre-project-id-repair-v${shape}-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`));
   validateBackup(root, manifest, true);
   expect(manifest).toMatchObject({ applicationVersion: "0.0.0-fixture", database: { schemaVersion: shape } });
-  expect(read(join(root, "state.sqlite3"), database => [projectIds(database), readRepairEvidence(database)])).toEqual([[...PROJECT_IDS].sort(), { state: "absent" }]);
+  expect(read(join(root, "state.sqlite3"), database => [projectIds(database), readRepairEvidence(database)])).toEqual([[...ids].sort(), { state: "absent" }]);
 }
-async function repaired(f: Installation, projects: readonly Mapping[] = MAPPING) {
+async function repaired(f: Installation, projects: readonly Mapping[] = MAPPING, counts = COUNTS) {
   const { planHash, schemaVersion: schema } = await propose(f, projects), result = await repair(f, planHash);
-  expect(result).toMatchObject({ state: "upgrade_needed", schemaVersion: schema, planHash, alreadyApplied: false, planRemoved: true, nextStep: "upgrade inspect" });
+  // The whole result: it lists no project, however many there are.
+  expect(result).toEqual({ state: "upgrade_needed", schemaVersion: schema, planHash, alreadyApplied: false, backup: expect.any(String), planRemoved: true, nextStep: "upgrade inspect" });
   expect(witness(f)).toMatchObject({ format: 2, state: "confirmed", upgrade: { plan: planHash } });
   expect(live(f, projectIds)).toEqual(repairedIds(projects));
-  expect(evidence(f)).toMatchObject({ state: "verified", missingOrigins: 3, receipt: { plan: planHash, schema, mappings: 2, sources: 3, results: 3 } });
+  expect(evidence(f)).toMatchObject({ state: "verified", missingOrigins: counts.sources, receipt: { plan: planHash, schema, ...counts } });
   return { planHash, backup: result.backup! };
 }
 /** The ordinary upgrade that follows. Its plan names no old ID, and it writes the origins of `projects`. */
-async function upgraded(f: Installation, projects: readonly Mapping[] = MAPPING): Promise<string> {
+async function upgraded(f: Installation, projects: readonly Mapping[] = MAPPING, { mappings, sources } = COUNTS, recorded = originsOf(projects)): Promise<string> {
   const inspection = inspectUpgrade(f.paths);
-  expect(inspection).toMatchObject({ state: "upgrade_needed", planHash: expect.stringMatching(HASH), projectIds: { count: 0 }, review: { importOrigins: { repair: "verified", mappings: 2, sources: 3 } } });
+  expect(inspection).toMatchObject({ state: "upgrade_needed", planHash: expect.stringMatching(HASH), projectIds: { count: 0 }, review: { importOrigins: { repair: "verified", mappings, sources } } });
   const plan = readFileSync(upgradePlanPath(canonical(f)), "utf8");
   for (const text of OLD_TEXT) expect(plan).not.toContain(text);
   const result = await applyUpgrade(f.paths, { expect: inspection.planHash! }, options(f.backups));
   expect(result).toMatchObject({ state: "current", alreadyApplied: false, schemaVersion: SUPPORTED_SCHEMA_VERSION });
-  expect(origins(f)).toEqual(originsOf(projects));
+  expect(origins(f)).toEqual(recorded);
   expect(evidence(f)).toMatchObject({ state: "verified", missingOrigins: 0 });
   return result.backup!;
 }
@@ -520,15 +540,10 @@ describe.each(SHAPES)("a restore around a project ID repair from schema %i", sha
 
 describe("a project ID repair after a fence establishment", () => {
   it("repairs a schema-40 installation once it is established, writes no origin before the upgrade, and upgrades it", async () => {
-    const f = directories();
-    mkdirSync(f.paths.dataDirectory, { mode: 0o700 });
-    const database = unmanagedFixtureDatabase(f.paths.databasePath);
-    try { database.exec(readFileSync(new URL("../infrastructure/sqlite/fixtures/schema-v40.sql", import.meta.url), "utf8")); seed(database); } finally { database.close(); }
-    chmodSync(f.paths.databasePath, 0o600);
+    const f = preFence(seed);
     // Without a fence no repair is planned.
     expect(await refusedUnchanged(f, () => propose(f))).toMatchObject({ code: "upgrade_wrong_state", nextStep: "auth fence establish", state: "pre_fence" });
-    const { preflight } = maintainSecurityFence(f.paths, { action: "inspect" });
-    expect(maintainSecurityFence(f.paths, { action: "establish", expect: preflight })).toMatchObject({ trusted: true, quarantined: false, schemaVersion: SUPPORTED_SCHEMA_VERSION });
+    establish(f);
 
     const { planHash, backup } = await repaired(f);
     expectRepairBackup(f, basename(backup), SUPPORTED_SCHEMA_VERSION);
@@ -537,5 +552,107 @@ describe("a project ID repair after a fence establishment", () => {
     await expectReplay(f, planHash, true);
     await upgraded(f);
     await expectReplay(f, planHash, true);
+  }, CYCLE);
+
+  it("is not needed where every ID conforms: a malformed value under the reserved key does not stop the establishment, only the upgrade", async () => {
+    const f = preFence(database => {
+      insertProject(database, "legacy"); insertBatch(database, "unrelated", "hub", "legacy");
+      database.prepare("INSERT INTO controller_settings(key,value_json,updated_at) VALUES(?,'{',?)").run(PROJECT_ID_REPAIR_SETTING, AT);
+    });
+    establish(f);
+    expect(live(f, markerState)).toBe("pending");
+    // The new table is empty although there is an import, and the value is still the stored one.
+    expect(origins(f)).toEqual([]);
+    expect(live(f, database => database.prepare("SELECT id FROM knowledge_import_batches").pluck().all())).toEqual(["unrelated"]);
+    expect(live(f, database => database.prepare("SELECT value_json,updated_at FROM controller_settings WHERE key=?").raw().get(PROJECT_ID_REPAIR_SETTING))).toEqual(["{", AT]);
+
+    const error = await refusedUnchanged(f, () => inspectUpgrade(f.paths));
+    expect(error).toMatchObject({ code: "upgrade_project_repair_evidence", nextStep: "none", committed: false,
+      details: { count: 1, findings: [{ table: "controller_settings", id: PROJECT_ID_REPAIR_SETTING, problem: expect.stringContaining("(receipt_malformed)") }] } });
+    expect(existsSync(upgradePlanPath(canonical(f)))).toBe(false);
+
+    // Nothing else stood in the way of the plan.
+    edit(f, database => database.prepare("DELETE FROM controller_settings WHERE key=?").run(PROJECT_ID_REPAIR_SETTING));
+    expect(inspectUpgrade(f.paths)).toMatchObject({ state: "upgrade_needed", planHash: expect.stringMatching(HASH), projectIds: { count: 0 }, review: { importOrigins: { repair: "absent" } } });
+  }, CYCLE);
+});
+
+describe("a mapping to an ID that an unfinished import names", () => {
+  it("is refused before a plan is written, although no project has that ID, and another ID is accepted", async () => {
+    const f = installation(49);
+    edit(f, database => insertBatch(database, "waiting", "other-hub", "ops-room", "staging"));
+    const error = await refusedUnchanged(f, () => propose(f));
+    expect(error).toMatchObject({ code: "project_ids_links_refused", nextStep: "project-ids inspect", committed: false });
+    expect(error.details).toMatchObject({ count: 1, findings: [{ table: "knowledge_import_batches.target_project_id", id: "target_in_use", problem: expect.stringContaining("for mapping 0,") }] });
+    // Not even the plan's directory was created.
+    expect(existsSync(dirname(planFile(f)))).toBe(false);
+    expect(backups(f)).toEqual([]);
+
+    // The refusal came from that batch alone.
+    expect(await propose(f, OTHER_MAPPING)).toMatchObject({ state: "upgrade_needed", planHash: expect.stringMatching(HASH), nextStep: "project-ids apply" });
+    expect(existsSync(planFile(f))).toBe(true);
+  }, CYCLE);
+});
+
+describe("a project ID repair of more projects than one listing holds", () => {
+  it("repairs all 1001 at once from schema 49 and upgrades them, with bounded output, and leaves the listing limit as it is", async () => {
+    const f = directories(), number = (index: number) => String(index).padStart(4, "0"), total = 1_002;
+    const projects = Array.from({ length: 1_001 }, (_, index) => ({ from: `old notes ${number(index)}`, to: `notes-${number(index)}` }));
+    const statusOf = (index: number) => index % 3 === 0 ? "archived" : "active", withImport = projects.filter((_, index) => index % 10 === 0);
+    const counts: Counts = { mappings: 1_001, sources: 101, results: 101 };
+    createFencedAt49(f.paths.databasePath);
+    edit(f, database => database.transaction(() => {
+      insertProject(database, "legacy");
+      for (const [index, { from }] of projects.entries()) insertProject(database, from, statusOf(index));
+      for (const [index, { from }] of withImport.entries()) insertBatch(database, `batch-${number(index)}`, "hub", from);
+    })());
+    /** Every recorded import, read page by page. */
+    const allImports = async () => {
+      const first = await inspectProjectIdImports(f.paths, {}), pages = [first];
+      while (pages.at(-1)!.nextOffset !== null && pages.length < 10) pages.push(await inspectProjectIdImports(f.paths, { offset: pages.at(-1)!.nextOffset!, expect: first.preflight }));
+      expect(pages.length).toBeGreaterThan(1);
+      for (const page of pages) { expect(page.count).toBe(101); expect(page.imports.length).toBeLessThanOrEqual(100); }
+      return pages.flatMap(page => page.imports);
+    };
+
+    // The diagnostic warns above 1000 projects, and neither it nor the blocked upgrade lists more than one page.
+    const diagnostic = inspectUpgradeProjectIds(f.paths, {}), blocked = inspectUpgrade(f.paths);
+    expect(diagnostic).toMatchObject({ state: "upgrade_needed", schemaVersion: 49, totalProjects: total, listingLimitExceeded: true, nextOffset: 100, projectIds: { count: 1_001, truncated: true } });
+    expect(blocked).toMatchObject({ nextStep: "project-ids inspect", projectIds: { count: 1_001, truncated: true } });
+    expect(blocked).not.toHaveProperty("planHash");
+    expect([diagnostic.projectIds.projects.length, blocked.projectIds!.projects.length]).toEqual([100, 100]);
+    const listed = await allImports();
+    expect(listed.map(({ recordedTargetProjectId }) => recordedTargetProjectId)).toEqual(withImport.map(({ from }) => from));
+
+    // The limit of the listing is no limit of the repair: a mapping of the first 1000 is incomplete.
+    const partial = await refusedUnchanged(f, () => propose(f, projects.slice(0, 1_000)));
+    expect(partial).toMatchObject({ code: "project_ids_mapping_invalid", committed: false });
+    expect(findings(partial)).toEqual(["mapping_incomplete"]);
+
+    const { planHash, backup } = await repaired(f, projects, counts);
+    expectRepairBackup(f, basename(backup), 49, ["legacy", ...projects.map(({ from }) => from)]);
+    expect(inspectUpgradeProjectIds(f.paths, {})).toMatchObject({ schemaVersion: 49, totalProjects: total, listingLimitExceeded: true, nextOffset: null, projectIds: { count: 0, truncated: false, projects: [] } });
+    // 1203 entries, at most 500 in a chunk, and then the applied event.
+    const events = live(f, database => database.prepare("SELECT event_type,octet_length(details_json) FROM controller_audit_events WHERE event_type IN (?,?) ORDER BY id").raw()
+      .all(PROJECT_ID_REPAIR_EVENTS.chunk, PROJECT_ID_REPAIR_EVENTS.applied)) as [string, number][];
+    expect(events.map(([type]) => type)).toEqual([...Array<string>(3).fill(PROJECT_ID_REPAIR_EVENTS.chunk), PROJECT_ID_REPAIR_EVENTS.applied]);
+    expect(Math.max(...events.map(([, bytes]) => bytes))).toBeLessThanOrEqual(PROJECT_ID_REPAIR_LIMITS.chunkBytes);
+
+    await upgraded(f, projects, counts, withImport.map(({ from, to }) => [to, "hub", from]));
+    expect(live(f, database => database.prepare("SELECT id,status FROM knowledge_projects ORDER BY id").raw().all())).toEqual([["legacy", "active"], ...projects.map(({ to }, index) => [to, statusOf(index)])]);
+    expect(await allImports()).toEqual(listed.map((entry, index) => ({ ...entry, targetProjectId: withImport[index].to })));
+    await expectReplay(f, planHash, true);
+    // One backup of the repair and one of the upgrade: the repair ran once.
+    expect(backups(f).map(name => name.replace(/-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/, ""))).toEqual(["pre-project-id-repair-v49", "pre-upgrade-v49"]);
+
+    // The repair raised no limit: the warning stays, and the product still refuses to list every project, while it finds each one.
+    expect(inspectUpgradeProjectIds(f.paths, {})).toMatchObject({ state: "current", totalProjects: total, listingLimitExceeded: true, projectIds: { count: 0 } });
+    const store = new SqliteStateStore(f.paths.databasePath);
+    try {
+      const directory = store.projectDirectoryReader();
+      expect(() => directory.projects()).toThrow("Project listing exceeds its limit.");
+      expect(directory.project("notes-1000")).toEqual({ id: "notes-1000", status: "active" });
+      expect(directory.project("notes-0999")).toEqual({ id: "notes-0999", status: "archived" });
+    } finally { store.close(); }
   }, CYCLE);
 });
