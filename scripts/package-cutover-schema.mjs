@@ -65,11 +65,10 @@ export const STEP_27_INDEX = "CREATE INDEX IF NOT EXISTS knowledge_import_source
 async function sourceReference() {
   let unmanagedFixtureDatabase, schemaAt49, applyRegistryMigration, schema26;
   try {
-    const source = path => new URL(`../src/server/${path}`, import.meta.url);
-    ({ unmanagedFixtureDatabase } = await import(source("unmanaged-sqlite-fixture.ts").href));
-    ({ schemaAt49 } = await import(source("infrastructure/sqlite/fixtures/released-schema.ts").href));
-    ({ applyRegistryMigration } = await import(source("infrastructure/sqlite/migration-registry.ts").href));
-    schema26 = await readFile(source("infrastructure/sqlite/fixtures/schema-v26.sql"), "utf8");
+    ({ unmanagedFixtureDatabase } = await import("../src/server/unmanaged-sqlite-fixture.ts"));
+    ({ schemaAt49 } = await import("../src/server/infrastructure/sqlite/fixtures/released-schema.ts"));
+    ({ applyRegistryMigration } = await import("../src/server/infrastructure/sqlite/migration-registry.ts"));
+    schema26 = await readFile(new URL("../src/server/infrastructure/sqlite/fixtures/schema-v26.sql", import.meta.url), "utf8");
   } catch { throw new Error("archive: schema reference source could not be loaded"); }
   check([unmanagedFixtureDatabase, schemaAt49, applyRegistryMigration].every(each => typeof each === "function"), "schema reference source has no fixture");
   const build = write => {
