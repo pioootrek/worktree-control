@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { safeFailure } from "./package-archive-baselines.mjs";
-import { checkHop, checkMapping, checkSeed, checkSummaries, mappingOf } from "./package-cutover-hop.mjs";
+import { checkHop, checkMapping, checkSeed, checkSummaries, mappingOf, reportedComparison } from "./package-cutover-hop.mjs";
 import { RUNS } from "./package-cutover-seed.mjs";
 
 const text = value => `text:${value}`, integer = value => value === null ? "null" : `integer:${value}`;
@@ -121,6 +121,11 @@ test("the stored parents and the journal must be exactly the decided ones", () =
   refused(stored(undefined, other), parents);
   refused(stored(undefined, null), "upgrade named no created project");
   refused(stored(rows => { rows.registrations[1].parent_project_id = text(projects.gone); }, projects.gone), left);
+});
+
+test("the report counts the allowances instead of naming them", () => {
+  const projected = reportedComparison({ created: 1, allowances: { "first.column": 2, "second.column": 3 } });
+  assert.deepEqual(projected, { created: 1, allowanceColumns: 2, allowanceCells: 5 });
 });
 
 test("only a 0.1 release starts the case", async () => {

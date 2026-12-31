@@ -139,6 +139,12 @@ async function compareExports(ctx, lanes, { projects, registrations }) {
   return { count, records };
 }
 
+/** The comparison as the report holds it. Two numbers stand for the per-column map, which would exceed the output limit. */
+export function reportedComparison({ allowances, ...compared }) {
+  const cells = Object.values(allowances);
+  return { ...compared, allowanceColumns: cells.length, allowanceCells: cells.reduce((sum, count) => sum + count, 0) };
+}
+
 /**
  * Seeds `baseline` ("0.1.0" or "0.1.1"), copies the stopped installation twice and compares what the two paths leave:
  * the catalogue, every row of every table and the exports. Returns counters, timings and fixed versions only.
@@ -174,7 +180,7 @@ export async function checkHop(ctx, baseline) {
 
   const phases = Object.fromEntries(["passed", "failed", "cancelled"].map(phase => [phase, RUNS.filter(run => run.phase === phase).length]));
   return {
-    baseline, via: "0.2.0", schemas: [SEED_SCHEMA, HOP_SCHEMA, CANDIDATE_SCHEMA], runs: phases, summaries: summaries[0], compared,
+    baseline, via: "0.2.0", schemas: [SEED_SCHEMA, HOP_SCHEMA, CANDIDATE_SCHEMA], runs: phases, summaries: summaries[0], compared: reportedComparison(compared),
     exports: exports.count, records: exports.records, applyMs: { direct: straight.applyMs, hop: hopped.applyMs },
   };
 }
