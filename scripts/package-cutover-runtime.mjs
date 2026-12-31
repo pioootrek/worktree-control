@@ -1,0 +1,506 @@
+// The installed CLIs of the cutover acceptance: released versions and the candidate, on private synthetic instances.
+// An instance only moves forward: once a package has run on it, no older one does, except in a refusal probe on a clone.
+// Command output goes to the caller only. Every message thrown here is fixed text without output, paths or arguments.
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { constants, readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { PROCESS_CLEANUP_UNCONFIRMED, safeFailure } from "./package-archive-baselines.mjs";
+import { installedSqlite } from "./package-install.mjs";
+
+const COMMAND_MS = 120_000, READY_MS = 60_000, STOP_MS = 15_000, KILL_MS = 5_000;
+/** How long a process that nothing waits for, such as a helper of a finished command, may take to end by itself. */
+const SETTLE_MS = 2_000;
+const OUTPUT_BYTES = 32 * 1024 * 1024;
+/** The bounds of one instance's files, for a digest or a copy. */
+const TREE_ENTRIES = 20_000, TREE_BYTES = 512 * 1024 * 1024;
+/** The longest path a Unix socket address holds on Linux; the admin socket is in the state directory. */
+const SOCKET_PATH_BYTES = 107;
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
+/** The order in which packages may write one instance. The two releases of one line never share an instance. */
+const LINES = Object.freeze({ "0.1.0": 1, "0.1.1": 1, "0.2.0": 2, candidate: 3 });
+/** The only variables a case may set: credentials of its own synthetic installation. */
+const VARIABLES = new Set(["WORKTREE_CONTROL_OWNER_TOKEN", "WORKTREE_CONTROL_KNOWLEDGE_TOKEN", "WORKTREE_CONTROL_TOKEN"]);
+/** `start` has its own entries. `service` acts on the user's service manager, `sandbox` on directories of its own. */
+const COMMANDS_REFUSED = new Set(["start", "service", "sandbox"]);
+const DIRECTORY_OPTIONS = /^--(?:data-dir|state-dir)(?:=|$)/, LISTENER_OPTIONS = /^--(?:host|port|browse-root)(?:=|$)/;
+const NAME = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,22}[A-Za-z0-9])?$/;
+const DATABASE = "data/state.sqlite3", WAL = `${DATABASE}-wal`;
+/** Files that an opening which writes nothing may still create or leave: the two ownership locks and the shared memory. */
+const TRANSIENT = new Set([`${DATABASE}.owner.lock`, "state/controller.lock", `${DATABASE}-shm`]);
+
+const fail = message => new Error(`archive: ${message}`);
+const ignore = () => { /* The outcome is reported elsewhere. */ };
+const pause = milliseconds => new Promise(accept => setTimeout(accept, milliseconds));
+/** Whether `promise`, which never rejects, settles within the time. */
+async function within(promise, milliseconds) {
+  let timer;
+  const expiry = new Promise(accept => { timer = setTimeout(() => accept(false), milliseconds); });
+  try { return await Promise.race([promise.then(() => true), expiry]); } finally { clearTimeout(timer); }
+}
+/** The action's own fixed failure, or `message` in place of an error that could name a path. */
+async function fixed(message, action) {
+  try { return await action(); } catch (error) { throw safeFailure(error) === error?.message ? error : fail(message); }
+}
+/** Whether `path` is strictly below `directory`; both are absolute. */
+function inside(directory, path) {
+  const rest = relative(directory, path);
+  return rest !== "" && rest !== ".." && !rest.startsWith("../") && !isAbsolute(rest);
+}
+function freePort() {
+  return new Promise((accept, reject) => {
+    const server = createServer(), refused = () => reject(fail("no free loopback port"));
+    server.once("error", refused);
+    server.listen(0, "127.0.0.1", () => { const { port } = server.address(); server.close(error => error ? refused() : accept(port)); });
+  });
+}
+
+/**
+ * The other processes that work in `directory` or below it, or were started with a path below it in their environment, as
+ * every process of an instance is. It also finds the test jobs of a controller, which lead process groups of their own.
+ */
+function processesBelow(directory) {
+  const prefix = `${directory}/`, found = [];
+  for (const name of readdirSync("/proc")) {
+    if (!/^[0-9]+$/.test(name) || Number(name) === process.pid) continue;
+    let used = false;
+    // An ended process, or one of another user, has neither.
+    try { used = `${readlinkSync(`/proc/${name}/cwd`)}/`.startsWith(prefix); } catch { /* Not readable. */ }
+    try { used ||= readFileSync(`/proc/${name}/environ`).includes(prefix); } catch { /* Not readable. */ }
+    if (used) found.push(Number(name));
+  }
+  return found;
+}
+/** Whether every such process ends by itself within the time. */
+async function quiet(directory, milliseconds = SETTLE_MS) {
+  const deadline = performance.now() + milliseconds;
+  while (processesBelow(directory).length) {
+    if (performance.now() >= deadline) return false;
+    await pause(50);
+  }
+  return true;
+}
+function killBelow(directory) {
+  for (const pid of processesBelow(directory)) { try { process.kill(pid, "SIGKILL"); } catch { /* Ended, or found again. */ } }
+}
+
+/** A private temporary directory, canonical, without instances and without a process that uses it. */
+async function checkRoot(root) {
+  if (process.platform !== "linux") throw fail("cutover runtime requires Linux");
+  if (typeof root !== "string" || !isAbsolute(root)) throw fail("runtime needs absolute paths");
+  await fixed("private root is unreadable", async () => {
+    const stat = await lstat(root);
+    if (!stat.isDirectory() || await realpath(root) !== root || !inside(await realpath(tmpdir()), root)) throw fail("root is not a temporary directory");
+    if ((stat.mode & 0o077) !== 0 || stat.uid !== process.getuid()) throw fail("root is not private");
+  });
+  // What works below the root is ended at the end, so nothing may work there before.
+  if (!await quiet(root)) throw fail("private root is in use");
+}
+async function installedCli(root, id, packageRoot) {
+  if (!Object.hasOwn(LINES, id)) throw fail("unknown package");
+  if (typeof packageRoot !== "string" || !isAbsolute(packageRoot) || !inside(root, packageRoot)) throw fail("installed package is outside the private root");
+  const cli = join(packageRoot, "dist", "cli", "index.js");
+  await fixed("installed package is unreadable", async () => {
+    if (await realpath(cli) !== cli || !(await lstat(cli)).isFile()) throw fail("installed package is outside its prefix");
+    const metadata = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));
+    // The candidate may carry the version of a release, so only a release's version says something.
+    if (metadata?.name !== "worktree-control" || (id !== "candidate" && metadata.version !== id)) throw fail("installed package has another name or version");
+  });
+  return cli;
+}
+
+function syntheticEnvironment(env) {
+  if (env === null || typeof env !== "object" || Array.isArray(env)) throw fail("environment is not an object");
+  const entries = Object.entries(env);
+  if (!entries.every(([name, value]) => VARIABLES.has(name) && typeof value === "string" && value !== "" && !value.includes("\0"))) throw fail("environment holds another variable or value");
+  return Object.fromEntries(entries);
+}
+/** Refuses what only an open database or a program can hold: statements, iterators, functions, promises. */
+function checkPlain(value) {
+  if (typeof value === "function" || typeof value === "symbol") throw fail("database read returned more than plain values");
+  if (value === null || typeof value !== "object" || value instanceof Uint8Array) return;
+  if (value instanceof Map || value instanceof Set) { for (const each of value) checkPlain(each); return; }
+  if (!Array.isArray(value) && ![Object.prototype, null].includes(Object.getPrototypeOf(value))) throw fail("database read returned more than plain values");
+  for (const each of Object.values(value)) checkPlain(each);
+}
+
+/**
+ * Runs `fn(ctx)` and returns its value. Before this settles, also after a failure or a signal, every process started
+ * here has ended and `fn` has settled. When that cannot be confirmed, or a descendant kept a process's output open, it
+ * rejects with `PROCESS_CLEANUP_UNCONFIRMED`, whatever failed first. The caller owns `root` and removes it otherwise.
+ * `packages` names the installed package roots by ID, always with `candidate`.
+ */
+export async function withInstalledRuntime({ root, packages }, fn) {
+  await checkRoot(root);
+  if (packages === null || typeof packages !== "object" || !Object.hasOwn(packages, "candidate")) throw fail("runtime needs the candidate package");
+  const installed = new Map();
+  for (const [id, packageRoot] of Object.entries(packages)) installed.set(id, await installedCli(root, id, packageRoot));
+  if (new Set(installed.values()).size !== installed.size) throw fail("two package names share one installation");
+  const candidateRoot = packages.candidate, instances = join(root, "instances");
+  await fixed("private root already holds instances", () => mkdir(instances, { mode: 0o700 }));
+
+  /** Processes that have not ended yet. */
+  const running = new Set();
+  /** Calls that have not settled and may still write below `root`, also when nothing waits for them any more. */
+  const pending = new Set();
+  function follow(call) {
+    const followed = Promise.resolve(call).finally(() => pending.delete(followed));
+    pending.add(followed);
+    return followed;
+  }
+  /** The state of every instance by its object: a look-alike with the same paths is not one. */
+  const records = new Map(), names = new Set();
+  let closing = false, interrupted = false, unconfirmed = false, driver, interrupt;
+  const interruption = new Promise((_, reject) => { interrupt = () => { closing = interrupted = true; reject(fail("interrupted")); }; });
+  interruption.catch(ignore);
+  const cleanupUnconfirmed = () => { unconfirmed = true; return new Error(PROCESS_CLEANUP_UNCONFIRMED); };
+  const assertOpen = () => { if (closing) throw fail("runtime is closing"); };
+
+  function recordOf(instance) {
+    const record = records.get(instance);
+    if (!record) throw fail("unknown instance");
+    return record;
+  }
+  function cliOf(pkg) {
+    if (typeof pkg !== "string" || !installed.has(pkg)) throw fail("package is not installed for this case");
+    return installed.get(pkg);
+  }
+
+  /** Reserves the name for good, also when what follows fails. */
+  async function reserve(name) {
+    assertOpen();
+    if (typeof name !== "string" || !NAME.test(name)) throw fail("invalid instance name");
+    if (names.has(name)) throw fail("instance name was used before");
+    names.add(name);
+    const base = join(instances, name);
+    if (Buffer.byteLength(join(base, "state", "admin.sock")) > SOCKET_PATH_BYTES) throw fail("private root path is too long for a socket");
+    await fixed("instance could not be created", () => mkdir(base, { mode: 0o700 }));
+    return base;
+  }
+  function register(name, base, origin = null) {
+    const instance = Object.freeze({ name, data: join(base, "data"), state: join(base, "state"), home: join(base, "home") });
+    // `newest` is the newest package that ran here or on an instance this one was copied from.
+    records.set(instance, { base, instance, cloned: origin !== null, newest: origin?.newest ?? null, users: 0, user: null, exclusive: false, served: false });
+    return instance;
+  }
+  async function createInstance(name) {
+    const base = await reserve(name);
+    await fixed("instance could not be created", async () => { for (const each of ["data", "state", "home"]) await mkdir(join(base, each), { mode: 0o700 }); });
+    return register(name, base);
+  }
+
+  /** Commands and a controller of one package may share an instance. Its package is recorded before anything starts. */
+  async function shared(record, pkg, action) {
+    assertOpen();
+    if (record.exclusive) throw fail("instance is in use");
+    if (record.users && record.user !== pkg) throw fail("another package uses the instance");
+    if (record.newest !== null && record.newest !== pkg) {
+      if (LINES[pkg] < LINES[record.newest]) throw fail("older package on an instance of a newer one");
+      if (LINES[pkg] === LINES[record.newest]) throw fail("other release of the same line on an instance");
+    }
+    record.newest = record.user = pkg;
+    record.users += 1;
+    try {
+      // A command follows a link out of the private root; a copy or a digest refuses it by itself.
+      for (const each of ["data", "state", "home"]) {
+        if (!await fixed("instance directory was replaced", async () => (await lstat(record.instance[each])).isDirectory())) throw fail("instance directory was replaced");
+      }
+      return await action();
+    } finally { record.users -= 1; }
+  }
+  /** Files are read and copied, and refusals probed, only while nothing else uses the instance. */
+  async function exclusively(record, action) {
+    assertOpen();
+    if (record.exclusive || record.users) throw fail("instance is in use");
+    record.exclusive = true;
+    try {
+      if (!await quiet(record.base)) throw fail("a process still uses the instance");
+      return await action();
+    } finally { record.exclusive = false; }
+  }
+
+  /** A copy of the arguments. They cannot choose the instance's directories or name a path outside the private root. */
+  function checkedArguments(record, args) {
+    if (!Array.isArray(args) || args.length > 64 || !args.every(arg => typeof arg === "string" && !arg.includes("\0"))) throw fail("arguments are not a short list of text");
+    for (const arg of args) {
+      if (DIRECTORY_OPTIONS.test(arg)) throw fail("arguments name an option of the runtime");
+      const path = /^--[a-z-]+=/.test(arg) ? arg.slice(arg.indexOf("=") + 1) : arg;
+      if ((isAbsolute(path) || path.split("/").includes("..")) && !inside(root, resolve(record.instance.home, path))) throw fail("argument names a path outside the private root");
+    }
+    return [...args];
+  }
+  /** Every CLI takes arguments without a command as `start`, on its default address. */
+  function finiteArguments(record, args) {
+    const checked = checkedArguments(record, args), [name] = checked;
+    if (name === undefined || !/^[a-z][a-z-]*$/.test(name)) throw fail("arguments name no command");
+    if (COMMANDS_REFUSED.has(name)) throw fail("command is not a finite command on one instance");
+    return checked;
+  }
+  const startArguments = (record, port) => ["start", "--service-mode", "--no-open", "--no-mcp", "--host", "127.0.0.1", "--port", String(port), "--browse-root", record.instance.home];
+
+  function launch(cli, record, args, variables = {}) {
+    assertOpen();
+    const { data, state, home } = record.instance;
+    // PATH is the only inherited value.
+    const env = { PATH: process.env.PATH, LANG: "C.UTF-8", NODE_ENV: "production", ...variables, HOME: home, TMPDIR: home };
+    let child;
+    // A refused argument would be quoted in Node's own message.
+    try { child = spawn(process.execPath, [cli, ...args, "--data-dir", data, "--state-dir", state], { cwd: home, env, stdio: ["ignore", "pipe", "pipe"] }); }
+    catch { throw fail("installed CLI could not be started"); }
+    const task = { child, record, started: true, lingering: false, cut: null, ready: false };
+    running.add(task);
+    let drain;
+    task.closed = new Promise(accept => {
+      child.once("exit", () => {
+        // A descendant that keeps the pipes open would delay "close" without end.
+        drain = setTimeout(() => { task.lingering = unconfirmed = true; child.stdout?.destroy(); child.stderr?.destroy(); }, KILL_MS);
+      });
+      child.on("error", () => { if (child.pid === undefined) { task.started = false; accept(); } });
+      child.once("close", () => accept());
+    }).then(() => { clearTimeout(drain); running.delete(task); });
+    return task;
+  }
+  /**
+   * Ends one process: SIGTERM, then SIGKILL after the deadline. True only for an orderly end with exit code 0. A
+   * controller answers one SIGTERM with its orderly stop and dies of a second, so every caller shares one stop.
+   */
+  const stop = task => task.stopping ??= end(task);
+  async function end(task) {
+    const { child } = task;
+    child.kill("SIGTERM");
+    if (!await within(task.closed, STOP_MS)) {
+      child.kill("SIGKILL");
+      await within(task.closed, 2 * KILL_MS);
+      return false;
+    }
+    return task.started && child.exitCode === 0 && !task.lingering;
+  }
+  /** The end of one finite command. Any exit code is a result; a timeout, a signal, too much output or a failed start is not. */
+  async function outcome(task, milliseconds) {
+    const { child } = task, output = { stdout: "", stderr: "" };
+    let size = 0;
+    const cut = reason => { task.cut ??= reason; child.kill("SIGKILL"); };
+    for (const name of ["stdout", "stderr"]) {
+      // A process that found no free descriptor has no streams.
+      child[name]?.setEncoding("utf8");
+      child[name]?.on("data", text => {
+        size += Buffer.byteLength(text);
+        if (size > OUTPUT_BYTES) cut("wrote too much output"); else output[name] += text;
+      });
+    }
+    const timer = setTimeout(() => cut("timed out"), milliseconds);
+    try { if (!await within(task.closed, milliseconds + 3 * KILL_MS)) throw cleanupUnconfirmed(); } finally { clearTimeout(timer); }
+    if (!task.started) throw fail("installed CLI could not be started");
+    if (task.cut) throw fail(`installed CLI ${task.cut}`);
+    if (child.exitCode === null) throw fail("installed CLI ended by a signal");
+    if (task.lingering) throw cleanupUnconfirmed();
+    return { status: child.exitCode, ...output };
+  }
+
+  async function run(pkg, instance, args, env = {}) {
+    const record = recordOf(instance), cli = cliOf(pkg), checked = finiteArguments(record, args), variables = syntheticEnvironment(env);
+    return shared(record, pkg, () => outcome(launch(cli, record, checked, variables), COMMAND_MS));
+  }
+
+  /** The controller publishes its access record, with its own process ID, after its listener and its admin socket. */
+  async function published({ child, record }, port) {
+    try {
+      const access = JSON.parse(await readFile(join(record.instance.state, "service-access.json"), "utf8"));
+      return access.pid === child.pid && access.localDashboardEndpoint === `http://127.0.0.1:${port}`;
+    } catch { return false; }
+  }
+  async function ready(task, port) {
+    const deadline = performance.now() + READY_MS;
+    while (performance.now() < deadline) {
+      assertOpen();
+      if (!running.has(task)) throw fail(task.started ? "controller ended before readiness" : "installed CLI could not be started");
+      if (await published(task, port)) return;
+      await pause(100);
+    }
+    throw fail("controller was not ready in time");
+  }
+  async function serve(pkg, instance, extraArgs, action) {
+    const record = recordOf(instance), cli = cliOf(pkg), extra = checkedArguments(record, extraArgs);
+    if (extra.some(arg => LISTENER_OPTIONS.test(arg))) throw fail("arguments name an option of the runtime");
+    if (typeof action !== "function") throw fail("controller has no callback");
+    return shared(record, pkg, async () => {
+      if (record.served) throw fail("instance already has a controller");
+      record.served = true;
+      try {
+        const port = await freePort(), task = launch(cli, record, [...startArguments(record, port), ...extra]);
+        task.child.stdout?.resume(); task.child.stderr?.resume();
+        let value, failure = null, settled = Promise.resolve();
+        try {
+          await ready(task, port);
+          const call = follow((async () => action(Object.freeze({ port, url: `http://127.0.0.1:${port}` })))());
+          settled = call.then(ignore, ignore);
+          value = await Promise.race([call, task.closed.then(() => { throw fail("controller ended early"); })]);
+        } catch (error) { failure = { error }; }
+        const orderly = await stop(task);
+        // A callback whose controller ended first may still use the instance.
+        if (!await within(settled, KILL_MS)) throw cleanupUnconfirmed();
+        if (failure) throw failure.error;
+        if (!orderly) throw fail("controller did not stop cleanly");
+        return value;
+      } finally { record.served = false; }
+    });
+  }
+
+  /** Everything below the instance, parents first and in a fixed order. Links and special files are refused, not followed. */
+  async function entriesOf(base) {
+    const entries = [];
+    let bytes = 0;
+    const visit = async parent => {
+      for (const name of (await readdir(join(base, parent))).sort()) {
+        assertOpen();
+        const path = parent ? `${parent}/${name}` : name, stat = await lstat(join(base, path)), directory = stat.isDirectory();
+        if (!directory && !stat.isFile()) throw fail("instance holds a link or a special file");
+        bytes += directory ? 0 : stat.size;
+        entries.push({ path, directory, size: stat.size, mode: stat.mode & 0o777 });
+        if (entries.length > TREE_ENTRIES || bytes > TREE_BYTES) throw fail("instance is too large");
+        if (directory) await visit(path);
+      }
+    };
+    await visit("");
+    return entries;
+  }
+  async function digest(path) {
+    const hash = createHash("sha256"), buffer = Buffer.allocUnsafe(256 * 1024), handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      for (;;) {
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+        if (!bytesRead) return hash.digest("hex");
+        hash.update(buffer.subarray(0, bytesRead));
+      }
+    } finally { await handle.close(); }
+  }
+  const digests = record => fixed("instance files are unreadable", async () => {
+    const found = [];
+    for (const { path, directory, size } of await entriesOf(record.base)) {
+      if (directory || TRANSIENT.has(path) || (path === WAL && size === 0)) continue;
+      assertOpen();
+      found.push([path, await digest(join(record.base, path))]);
+    }
+    return Object.fromEntries(found);
+  });
+  async function files(instance) {
+    const record = recordOf(instance);
+    return exclusively(record, () => digests(record));
+  }
+
+  /**
+   * A copy of every byte and mode. The security fence of 0.2.0 and the candidate binds a database to its path and file, so
+   * they report a copy of a fenced instance as one that needs recovery. A copy from before the fence has no such state.
+   */
+  async function clone(from, name) {
+    const origin = recordOf(from);
+    return exclusively(origin, async () => {
+      const base = await reserve(name);
+      await fixed("instance could not be copied", async () => {
+        const entries = await entriesOf(origin.base);
+        for (const { path, directory } of entries) {
+          assertOpen();
+          if (directory) await mkdir(join(base, path), { mode: 0o700 });
+          else await copyFile(join(origin.base, path), join(base, path), constants.COPYFILE_EXCL);
+        }
+        // Children first: a directory that is not writable could not be filled.
+        for (const { path, mode } of entries.reverse()) await chmod(join(base, path), mode);
+      });
+      return register(name, base, origin);
+    });
+  }
+
+  /** `query(database)` on a private copy that is removed again: opening even a read-only database may write beside it. */
+  async function read(instance, query) {
+    const record = recordOf(instance);
+    if (typeof query !== "function") throw fail("database read has no callback");
+    return exclusively(record, async () => {
+      const directory = await fixed("database copy failed", () => mkdtemp(join(root, "read-"))), copy = join(directory, "state.sqlite3");
+      try {
+        await fixed("database copy failed", async () => {
+          const found = new Map((await entriesOf(record.base)).map(entry => [entry.path, entry]));
+          if (!found.get(DATABASE)?.size) throw fail("instance has no database");
+          if (found.get(`${DATABASE}-journal`)?.size) throw fail("instance has an unfinished transaction");
+          await copyFile(join(record.base, DATABASE), copy, constants.COPYFILE_EXCL);
+          if (found.has(WAL)) await copyFile(join(record.base, WAL), `${copy}-wal`, constants.COPYFILE_EXCL);
+        });
+        driver ??= fixed("installed database driver is unusable", () => installedSqlite(candidateRoot));
+        const { Database } = await driver;
+        assertOpen();
+        const database = await fixed("database copy could not be opened", () => new Database(copy, { readonly: true, fileMustExist: true }));
+        try {
+          database.pragma("query_only = ON");
+          const value = query(database);
+          if (typeof value?.then === "function") { Promise.resolve(value).catch(ignore); throw fail("database read is not synchronous"); }
+          checkPlain(value);
+          return value;
+        } finally { database.close(); }
+      } finally { await fixed("database copy could not be removed", () => rm(directory, { recursive: true, force: true })); }
+    });
+  }
+
+  /** Stops a controller that must not have started; it never fails itself. */
+  async function endStarted(task, port) {
+    while (running.has(task) && !closing && !unconfirmed) {
+      if (await published(task, port)) { task.ready = true; await stop(task); return; }
+      await pause(100);
+    }
+  }
+  /**
+   * An older package on a clone that a newer one has written: the only way to run it there. It must exit with 1, for the
+   * reason that `expected` recognises, and leave every file as it was. The output reaches `expected` only.
+   */
+  async function refusalProbe(pkg, instance, args, expected) {
+    const record = recordOf(instance), cli = cliOf(pkg);
+    if (!record.cloned) throw fail("refusal probe needs a clone");
+    if (record.newest === null || LINES[pkg] >= LINES[record.newest]) throw fail("refusal probe needs an older package");
+    if (typeof expected !== "function") throw fail("refusal probe has no expectation");
+    const starts = Array.isArray(args) && args.length === 1 && args[0] === "start", finite = starts ? null : finiteArguments(record, args);
+    return exclusively(record, async () => {
+      const before = await digests(record), port = starts ? await freePort() : null;
+      const task = launch(cli, record, finite ?? startArguments(record, port));
+      const [ended] = await Promise.allSettled([outcome(task, starts ? READY_MS : COMMAND_MS), starts ? endStarted(task, port) : null]);
+      if (unconfirmed) throw cleanupUnconfirmed();
+      if (task.ready) throw fail("older package started on a newer instance");
+      if (ended.status === "rejected") throw ended.reason;
+      if (!await quiet(record.base)) throw fail("refused command left a process");
+      if (ended.value.status !== 1) throw fail("older package did not refuse the instance");
+      if (!isDeepStrictEqual(await digests(record), before)) throw fail("refused command changed the instance");
+      if (expected(ended.value) !== true) throw fail("older package refused for another reason");
+    });
+  }
+
+  const followed = call => (...args) => follow(call(...args));
+  const ctx = Object.freeze({ root, instance: followed(createInstance), run: followed(run), serve: followed(serve), clone: followed(clone),
+    files: followed(files), read: followed(read), refusalProbe: followed(refusalProbe) });
+
+  /** The last resort when this process exits without the cleanup below. */
+  const abandon = () => { for (const { child } of running) child.kill("SIGKILL"); killBelow(root); };
+  for (const signal of SIGNALS) process.on(signal, interrupt);
+  process.on("exit", abandon);
+  let value, failure = null;
+  try {
+    value = await Promise.race([follow((async () => fn(ctx))()), interruption]);
+    if (running.size || pending.size) throw fail("a call outlived its case");
+  } catch (error) { failure = { error }; }
+  closing = true;
+  await Promise.all([...running].map(stop));
+  // An interrupted caller fails at its next call. One that does not settle may still write below `root`.
+  await within(Promise.allSettled([...pending]), KILL_MS + 1_000);
+  // What a killed controller left behind, such as its test jobs. An orderly case leaves nothing.
+  if (!await quiet(root)) {
+    failure ??= { error: fail("a process outlived its case") };
+    const deadline = performance.now() + KILL_MS;
+    do { killBelow(root); } while (!await quiet(root, 100) && performance.now() < deadline);
+  }
+  for (const signal of SIGNALS) process.off(signal, interrupt);
+  if (running.size || pending.size || unconfirmed || processesBelow(root).length) throw new Error(PROCESS_CLEANUP_UNCONFIRMED);
+  process.off("exit", abandon);
+  if (interrupted) throw fail("interrupted");
+  if (failure) throw failure.error;
+  return value;
+}
