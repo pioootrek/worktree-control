@@ -13,7 +13,8 @@ import { SqliteStateStore } from "./sqlite-state-store";
 import { taskCurrentStateSchema } from "@/shared/contracts/knowledge-task-state";
 import { parseKnowledgeContent, type KnowledgeContentName } from "@/shared/contracts/knowledge-content";
 import { OPERATOR_PROVENANCE_METHODS, type KnowledgeProvenanceMethod } from "@/shared/contracts/operator-provenance";
-import { KNOWLEDGE_EXPORT_FORMAT_MINIMUM_SCHEMA } from "@/server/modules/knowledge/project-transfer-schema";
+import { KNOWLEDGE_EXPORT_FORMAT_MINIMUM_SCHEMA, KNOWLEDGE_EXPORT_UNRELEASED_SCHEMAS } from "@/server/modules/knowledge/project-transfer-schema";
+import { SECURITY_FENCE_SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSION } from "./migration-registry";
 import { OPERATOR_PRINCIPAL_VERSION } from "./operator-principal-migration";
 import { addKnowledgeProject, humanAccounts, knowledgeAuthority, storedCredentials } from "../../../../tests/support/stored-state";
 
@@ -346,6 +347,13 @@ describe("operator provenance in project transfer",()=>{
     rewrite(v1.destination,(_snapshot,manifest)=>{manifest.schemaVersion=49;});
     expect(await w.run(v1.destination)).toMatchObject({formatVersion:1,schemaVersion:49});
     w.store.close();
+  });
+
+  it("fixes the unreleased source schemas to the internal steps between the releases at 49 and 64",()=>{
+    expect(KNOWLEDGE_EXPORT_UNRELEASED_SCHEMAS).toEqual({first:50,last:63});
+    expect(KNOWLEDGE_EXPORT_UNRELEASED_SCHEMAS.first).toBe(SECURITY_FENCE_SCHEMA_VERSION+1);
+    // Below the supported version, not bound to it: a later release must still read a bundle from 64.
+    expect(KNOWLEDGE_EXPORT_UNRELEASED_SCHEMAS.last).toBeLessThan(SUPPORTED_SCHEMA_VERSION);
   });
 
   it("exports with the importer's rules: a task state's local method alone selects format 2, and a refused author is never written",async()=>{

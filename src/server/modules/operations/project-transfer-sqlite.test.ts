@@ -318,6 +318,7 @@ describe("transfer refusals", () => {
     ["a changed byte of the data", directory => appendFileSync(join(directory, "project.json"), " "), "invalid_request", "bundle_integrity"],
     ["another format", directory => rewrite(directory, (_project, manifest) => { manifest.formatVersion = 3; }), "invalid_request", "bundle_unsupported"],
     ["a newer schema", directory => rewrite(directory, (_project, manifest) => { manifest.schemaVersion = 9_999; }), "invalid_request", "bundle_unsupported"],
+    ["a schema no release had", directory => rewrite(directory, (_project, manifest) => { manifest.schemaVersion = 63; }), "invalid_request", "bundle_unsupported"],
     ["a manifest that is no JSON", directory => writeFileSync(join(directory, "manifest.json"), "{"), "invalid_request", "bundle_invalid"],
     ["no manifest", directory => rmSync(join(directory, "manifest.json")), "invalid_request", "bundle_invalid"],
     ["a file beside the data", directory => writeFileSync(join(directory, "notes.txt"), "x"), "invalid_request", "bundle_unexpected_entry"],

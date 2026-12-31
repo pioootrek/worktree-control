@@ -297,6 +297,57 @@ describe("imported history is attribution", () => {
   });
 });
 
+/** The steps 50 to 63 ran only inside the upgrade from 49 to 64, so no released installation exported at one. The manifest is rewritten; its content stays valid. */
+describe("the source schema a bundle names", () => {
+  const OPERATOR: ContentAuthor = { principalId: "operator", authenticationMethod: "local_socket" };
+  const unreleased = "Knowledge exports from source schemas 50 to 63 are not supported.", unknown = "Unsupported knowledge export version.";
+  const naming = (directory: string, schemaVersion: number, formatVersion?: number) => rewrite(directory, (_snapshot, _counts, manifest) => {
+    manifest.schemaVersion = schemaVersion; if (formatVersion !== undefined) manifest.formatVersion = formatVersion;
+  });
+  const formatOf = (directory: string) => (JSON.parse(readFileSync(join(directory, "manifest.json"), "utf8")) as { formatVersion: number }).formatVersion;
+  /** One bundle of each format, neither with an import origin. */
+  async function bundles() {
+    const from = source(), one = await from.exported();
+    from.content(OPERATOR, T0, "operator-thread").thread({ projectId: PROJECT, title: "From the socket", body: "Local write." });
+    const two = await from.exported();
+    expect([formatOf(one), formatOf(two)]).toEqual([1, 2]);
+    return { one, two };
+  }
+
+  it("refuses 50 to 63 in both formats and for both imports without a trace, after the checks that were there before", async () => {
+    const { one, two } = await bundles(), fresh = installation("Fresh"), existing = installation("Existing"); existing.project(PROJECT);
+    const refused = async (directory: string, message: string, name: string) => {
+      for (const [to, destination] of [[fresh, null], [existing, { projectId: PROJECT }]] as const) {
+        const before = to.everything(), schema = vi.spyOn(to.store, "schemaVersion");
+        try {
+          await expect(to.run(directory, destination), name).rejects.toMatchObject({ code: "invalid_request", reason: "bundle_unsupported", message });
+          expect(schema.mock.calls.length, name).toBeLessThanOrEqual(1);
+        } finally { schema.mockRestore(); }
+        expect(to.everything(), name).toEqual(before);
+        expect(to.objectCount(), name).toBe(0);
+      }
+    };
+    for (const schemaVersion of [50, 55, 56, 63]) { naming(one, schemaVersion); await refused(one, unreleased, `format 1 naming ${schemaVersion}`); }
+    for (const schemaVersion of [56, 63]) { naming(two, schemaVersion); await refused(two, unreleased, `format 2 naming ${schemaVersion}`); }
+    // The older refusals keep their place: the format's floor, an unknown format and a newer schema.
+    for (const schemaVersion of [49, 50, 55]) { naming(two, schemaVersion); await refused(two, "Knowledge export format 2 requires source schema 56 or later.", `format 2 naming ${schemaVersion}`); }
+    naming(two, 63, 3); await refused(two, unknown, "format 3 naming 63");
+    naming(two, fresh.store.schemaVersion() + 1, 2); await refused(two, unknown, "format 2 naming a newer schema");
+    // The manifest alone decides: the data is not read.
+    naming(one, 63); rmSync(join(one, "project.json")); await refused(one, unreleased, "no data");
+  });
+
+  it("imports what a release can name, in both imports: format 1 from 1, 28, 49 and 64, format 2 from 64", async () => {
+    const { one, two } = await bundles();
+    for (const [directory, schemaVersion, threads] of [[one, 1, 1], [one, 28, 1], [one, 49, 1], [one, 64, 1], [two, 64, 2]] as const) {
+      naming(directory, schemaVersion);
+      const to = installation("Target"), name = `format ${formatOf(directory)} naming ${schemaVersion}`;
+      expect((await to.run(directory, null)).added, name).toMatchObject({ threads, memories: 1, attachments: 1 });
+      expect((await to.run(directory, { projectId: PROJECT })).present, name).toMatchObject({ threads, memories: 1, attachments: 1 });
+    }
+  });
+});
+
 /**
  * A project whose ID was repaired: its Hub records keep IDs derived from the
  * former ID, and an import origin (step 64) names that ID per source. The rows
@@ -585,6 +636,9 @@ describe("import origins", () => {
     rewrite(plain, (_snapshot, _counts, manifest) => { manifest.schemaVersion = 63; });
     expect((await older.run(plain, null)).added.importSources).toBe(3);
     expect(manifestOf(await older.exported())).toMatchObject({ formatVersion: 1, schemaVersion: 63 });
+    // Only a store past the unreleased schemas refuses them; this one still reads another of them.
+    rewrite(plain, (_snapshot, _counts, manifest) => { manifest.schemaVersion = 56; });
+    expect((await older.run(plain, destination)).present.importSources).toBe(3);
 
     const damaged = unmanagedFixtureDatabase();
     try {
