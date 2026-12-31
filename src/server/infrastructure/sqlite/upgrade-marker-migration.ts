@@ -4,10 +4,10 @@ import { schemaTarget } from "./migration-registry";
 
 /**
  * Step 50: the explicit upgrade marker, applied by the default target (the
- * supported version) and by an explicit target of 50 or more. It may still
- * change until the release candidate; a database migrated by an unreleased
- * build is disposable. The ordinary admission check (`ordinary-admission.ts`)
- * admits a database only when its marker is `complete`.
+ * supported version) and by an explicit target of 50 or more. Its checksum
+ * carries the identity of the frozen transition 49 to 64
+ * ({@link UPGRADE_TRANSITION_IDENTITY}). The ordinary admission check
+ * (`ordinary-admission.ts`) admits a database only when its marker is `complete`.
  *
  * `complete` on a fresh installation; `pending` on a database migrated from an
  * earlier schema, and again after `auth fence resume` (the quarantine). Who can
@@ -26,6 +26,18 @@ import { schemaTarget } from "./migration-registry";
  * `validateDatabase` requires.
  */
 export const UPGRADE_MARKER_VERSION = 50;
+/**
+ * The identity of the one supported transition, the frozen steps 50 to 64,
+ * folded into the checksum of step 50. Every database above 49 records that
+ * row, so a database an unreleased build migrated is refused as an unknown
+ * migration, whatever its version and marker.
+ *
+ * A change to a step, to the upgrade acts or to the validation of 50 to 64
+ * needs a new identity before the release. A change to the acts or the
+ * validation alone moves no checksum, so review has to catch it. The identity
+ * proves no authenticity: `schema_migrations` is not fenced.
+ */
+export const UPGRADE_TRANSITION_IDENTITY = "worktree-control/auth-unification/49-to-64/v1";
 /** Fence coverage added by step 50. The frozen schema-49 list is not extended. */
 export const UPGRADE_MARKER_SECURITY_TABLES = ["upgrade_marker"] as const;
 export const upgradeMarkerTriggers = UPGRADE_MARKER_SECURITY_TABLES.flatMap(table => ["INSERT", "UPDATE", "DELETE"].map(event => ({
@@ -43,7 +55,7 @@ const table = `CREATE TABLE upgrade_marker (
 const initialRow = "INSERT INTO upgrade_marker(singleton,state,changed_at) VALUES(1,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))";
 /**
  * `sql` is the complete text the step executes, in order, and the checksum
- * covers it. It is never executed as one script: the initial row binds its state.
+ * covers it and the transition's identity. It is never executed as one script: the initial row binds its state.
  */
 export const upgradeMarkerMigration = {
   version: UPGRADE_MARKER_VERSION, name: "explicit-upgrade-marker",
@@ -52,7 +64,7 @@ ${initialRow};
 ${upgradeMarkerTriggers.map(trigger => `${trigger.sql};`).join("\n")}`,
 };
 export const upgradeMarkerChecksum = createHash("sha256")
-  .update(`${upgradeMarkerMigration.version}\0${upgradeMarkerMigration.name}\0${upgradeMarkerMigration.sql}`).digest("hex");
+  .update(`${upgradeMarkerMigration.version}\0${upgradeMarkerMigration.name}\0${upgradeMarkerMigration.sql}\0${UPGRADE_TRANSITION_IDENTITY}`).digest("hex");
 
 /**
  * Safe in ordinary startup, where the schema runs before the fence registers

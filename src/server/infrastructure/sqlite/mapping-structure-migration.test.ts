@@ -167,7 +167,7 @@ describe("schema step 51: project mapping structure", () => {
     expect(projectMappingChecksum).toBe("1c0afefd54f82635da94be7361bbe412ec76bbe49ff50a335ed8a248ea50bc85");
     // Steps 49 and 50 keep their pinned checksums (also pinned in upgrade-marker-migration.test.ts).
     expect(securityFenceChecksum).toBe("320f46981c17c44f4d14ee48298bd91f43d01ab78bf4162c607d2118f29486ae");
-    expect(upgradeMarkerChecksum).toBe("d720c5eef040ff328401426cc18fefb560a6be7460cc355a789f169d5d07315c");
+    expect(upgradeMarkerChecksum).toBe("3729afa0535eb5d867274036b1321511daaabb0221ca79d09904f3503b65aac3");
     expect(SECURITY_TABLES).not.toContain("project_mapping_clock");
     expect(SECURITY_COVERAGE.slice(0, 3).map(step => [step.version, step.tables])).toEqual([[49, SECURITY_TABLES], [50, UPGRADE_MARKER_SECURITY_TABLES], [51, PROJECT_MAPPING_SECURITY_TABLES]]);
     expect(PROJECT_MAPPING_SECURITY_TABLES).toEqual(["project_mapping_clock", "project_mapping_journal"]);
