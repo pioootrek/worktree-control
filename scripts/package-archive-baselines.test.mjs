@@ -1,10 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ARCHIVE_BASELINES, archiveBaseline, endGroup, processesEnded, readArtifact, safeFailure, verifyCandidate, verifyRelease } from "./package-archive-baselines.mjs";
+import { ARCHIVE_BASELINES, PROCESS_CLEANUP_UNCONFIRMED, archiveBaseline, endGroup, processesEnded, readArtifact, safeFailure, verifyCandidate, verifyRelease } from "./package-archive-baselines.mjs";
 const bytes = Buffer.from("synthetic package");
 const sha256 = createHash("sha256").update(bytes).digest("hex");
 const pinned = { bytes: bytes.length, sha256, integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}` };
@@ -51,16 +51,15 @@ test("only fixed acceptance messages leave a failure", () => {
     new Error("archive: two\nlines"), new Error("archive: end\n"), new Error("archive: "), new Error(`archive: ${"x".repeat(112)}`), hostile]) assert.equal(safeFailure(error), "archive: unexpected failure");
 });
 
-test("only an unconfirmed process end keeps the private root", async () => {
-  for (const failure of [undefined, "archive: interrupted", "archive: unexpected failure", "archive: package command failed", "archive: package command timed out", "archive: released CLI timed out"]) assert.equal(processesEnded(failure), true);
-  for (const failure of ["archive: package command cleanup was not confirmed", "archive: process cleanup was not confirmed", "archive: released CLI left a process behind",
-    "archive: candidate CLI left a process behind", "archive: released controller did not stop cleanly"]) {
+test("only an unconfirmed process end keeps the private root", () => {
+  assert.equal(PROCESS_CLEANUP_UNCONFIRMED, "archive: process cleanup was not confirmed");
+  for (const failure of ["archive: package command cleanup was not confirmed", PROCESS_CLEANUP_UNCONFIRMED]) {
     assert.equal(processesEnded(failure), false);
     assert.equal(safeFailure(new Error(failure)), failure);
   }
-  // The runtime owns these texts; a changed one would remove the root again.
-  const runtime = await readFile(join(import.meta.dirname, "package-archive-runtime.mjs"), "utf8");
-  for (const text of ['fail("process cleanup was not confirmed")', "fail(`${label} CLI left a process behind`)", 'fail("released controller did not stop cleanly")']) assert.ok(runtime.includes(text));
+  // A controller that ended with another exit code has ended.
+  for (const failure of [undefined, "archive: released controller did not stop cleanly", "archive: interrupted", "archive: unexpected failure", "archive: package command failed",
+    "archive: package command timed out", "archive: released CLI timed out"]) assert.equal(processesEnded(failure), true);
 });
 
 test("only an absent process group is a confirmed end", async () => {

@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { mkdir, readFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { dirname, isAbsolute, join, relative } from "node:path";
+import { PROCESS_CLEANUP_UNCONFIRMED } from "./package-archive-baselines.mjs";
 
 const COMMAND_MS = 120_000, READY_MS = 60_000, STOP_MS = 15_000, KILL_MS = 5_000;
 const OUTPUT_BYTES = 32 * 1024 * 1024;
@@ -11,6 +12,16 @@ const OUTPUT_BYTES = 32 * 1024 * 1024;
 const SOCKET_PATH_BYTES = process.platform === "linux" ? 107 : 103;
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
 const HASH = /^[0-9a-f]{64}$/;
+/** The schema the candidate must propose and reach. */
+const CANDIDATE_SCHEMA = 64;
+/**
+ * What the candidate's first fence inspection must report, and the only act allowed after it. A recovery is never
+ * applied to an instance that should not need one: that would hide a fence that no longer recognises its installation.
+ */
+const ABSENT = { code: "security_fence_establishment_required", trusted: false, establishmentAllowed: true, act: "establish" };
+const CURRENT = { code: "security_fence_current", trusted: true, establishmentAllowed: false, act: null };
+const RESTORED = { code: "security_fence_recovery_required", trusted: false, establishmentAllowed: false, act: "resume" };
+const FENCES = { "0.1.1": { source: ABSENT, twin: RESTORED }, "0.2.0": { source: CURRENT, twin: RESTORED } };
 
 const fail = message => new Error(`archive: ${message}`);
 const pause = milliseconds => new Promise(accept => setTimeout(accept, milliseconds));
@@ -36,8 +47,8 @@ async function installedCli(packageRoot, version) {
 
 /**
  * Runs `fn(ctx)` and returns its value. Before this settles, also after a failure or a signal, every process started
- * here has ended; when that cannot be confirmed, it rejects with `archive: process cleanup was not confirmed`. The
- * caller owns `root` and removes it.
+ * here has ended and `fn` has settled. When that cannot be confirmed, or a descendant kept a process's output open, it
+ * rejects with `PROCESS_CLEANUP_UNCONFIRMED`, whatever failed first. The caller owns `root` and removes it otherwise.
  */
 export async function withArchiveRuntime({ root, version, oldRoot, newRoot }, fn) {
   if (![root, oldRoot, newRoot].every(path => typeof path === "string" && isAbsolute(path))) throw fail("runtime needs absolute paths");
@@ -47,9 +58,16 @@ export async function withArchiveRuntime({ root, version, oldRoot, newRoot }, fn
 
   /** Processes that have not ended yet, with everything that waits for them. */
   const running = new Set();
+  /** Calls that have not settled and may still write below `root`, also when nothing waits for them any more. */
+  const pending = new Set();
+  function follow(call) {
+    const followed = Promise.resolve(call).finally(() => pending.delete(followed));
+    pending.add(followed);
+    return followed;
+  }
   /** Data directories the candidate has started to upgrade: the released version never opens one again. */
   const upgraded = new Set();
-  let closing = false, interrupt;
+  let closing = false, lingered = false, interrupt;
   const interruption = new Promise((_, reject) => { interrupt = () => { closing = true; reject(fail("interrupted")); }; });
   interruption.catch(() => { /* Reported by the race below. */ });
 
@@ -80,7 +98,7 @@ export async function withArchiveRuntime({ root, version, oldRoot, newRoot }, fn
     task.closed = new Promise(accept => {
       child.once("exit", () => {
         // A descendant that keeps the pipes open would delay "close" without end.
-        drain = setTimeout(() => { task.lingering = true; child.stdout?.destroy(); child.stderr?.destroy(); }, KILL_MS);
+        drain = setTimeout(() => { task.lingering = lingered = true; child.stdout?.destroy(); child.stderr?.destroy(); }, KILL_MS);
       });
       child.on("error", () => { if (child.pid === undefined) { task.started = false; accept(); } });
       child.once("close", () => accept());
@@ -109,7 +127,7 @@ export async function withArchiveRuntime({ root, version, oldRoot, newRoot }, fn
     if (!task.started) throw fail(`${label} CLI could not be started`);
     if (stopped) throw fail(`${label} CLI ${stopped}`);
     if (child.exitCode === null) throw fail(`${label} CLI ended by a signal`);
-    if (task.lingering) throw fail(`${label} CLI left a process behind`);
+    if (task.lingering) throw new Error(PROCESS_CLEANUP_UNCONFIRMED);
     return { status: child.exitCode, ...output };
   }
 
@@ -160,7 +178,7 @@ export async function withArchiveRuntime({ root, version, oldRoot, newRoot }, fn
     let value, failure = null;
     try {
       await ready(task, instance, port);
-      value = await Promise.race([action(), task.closed.then(() => { throw fail("released controller ended early"); })]);
+      value = await Promise.race([follow(action()), task.closed.then(() => { throw fail("released controller ended early"); })]);
     } catch (error) { failure = { error }; }
     const orderly = await stop(task);
     if (failure) throw failure.error;
@@ -175,52 +193,57 @@ export async function withArchiveRuntime({ root, version, oldRoot, newRoot }, fn
     try { return JSON.parse(stdout); } catch { throw fail(`candidate ${name} returned no JSON`); }
   }
   /**
-   * The operator's explicit path to the candidate: a trusted fence, then the inspected upgrade. An installation without
-   * a fence (0.1.1) establishes one, and that of 0.2.0 has one. A restored installation of either release resumes in
-   * token mode, which quarantines its old credentials and leaves it without an installation token.
+   * The operator's explicit path to the candidate, once per instance: the expected fence, then the inspected upgrade.
+   * The source of 0.1.1 establishes a fence, and that of 0.2.0 has a trusted one. The restored twin of either release
+   * resumes in token mode, which quarantines its old credentials and leaves it without an installation token.
    */
   async function upgrade(instance) {
     await prepare(instance);
+    const name = ["source", "twin"].find(each => ctx[each].data === instance.data);
+    if (!name) throw fail("instance has no expected fence");
+    const expected = FENCES[version][name], { act } = expected;
     upgraded.add(instance.data);
     const backups = join(dirname(instance.data), "maintenance");
     const fence = await maintain(instance, "fence inspection", ["auth", "fence", "inspect"]);
-    if (fence.trusted !== true) {
+    if (["code", "trusted", "establishmentAllowed"].some(key => fence[key] !== expected[key])) throw fail(`${name} fence is not in its expected state`);
+    if (act) {
       if (!HASH.test(fence.preflight)) throw fail("candidate fence inspection has no preflight");
-      let act;
-      if (fence.establishmentAllowed === true) act = ["establish", "--expect", fence.preflight, "--backup-dir", backups];
-      else if (fence.code === "security_fence_recovery_required") act = ["resume", "--expect", fence.preflight, "--mode", "token"];
-      else throw fail("candidate fence is in an unexpected state");
-      const settled = await maintain(instance, `fence ${act[0]}`, ["auth", "fence", ...act]);
-      if (settled.trusted !== true || settled.changed !== true) throw fail("candidate fence is not trusted");
+      const option = act === "resume" ? ["--mode", "token"] : ["--backup-dir", backups];
+      const settled = await maintain(instance, `fence ${act}`, ["auth", "fence", act, "--expect", fence.preflight, ...option]);
+      if (settled.code !== CURRENT.code || settled.trusted !== true || settled.changed !== true || settled.quarantined !== (act === "resume")) throw fail("candidate fence is not trusted");
     }
     const plan = await maintain(instance, "upgrade inspection", ["upgrade", "inspect"]);
     if (plan.state !== "upgrade_needed" || !HASH.test(plan.planHash)) throw fail("candidate proposed no upgrade");
+    // Not `schemaVersion`: establish and resume already run the schema steps and leave only the data upgrade.
+    if (plan.target !== CANDIDATE_SCHEMA) throw fail("candidate plan has another target schema");
     const applied = await maintain(instance, "upgrade", ["upgrade", "apply", "--expect", plan.planHash, "--backup-dir", backups]);
     if (applied.state !== "current" || applied.alreadyApplied !== false || applied.planHash !== plan.planHash) throw fail("candidate did not apply the plan");
+    if (applied.schemaVersion !== CANDIDATE_SCHEMA) throw fail("candidate applied another schema");
     const after = await maintain(instance, "upgrade confirmation", ["upgrade", "inspect"]);
-    if (after.state !== "current" || after.schemaVersion !== applied.schemaVersion) throw fail("candidate upgrade is not current");
+    if (after.state !== "current" || after.schemaVersion !== CANDIDATE_SCHEMA || after.target !== CANDIDATE_SCHEMA) throw fail("candidate upgrade is not current");
   }
 
   const instance = name => Object.freeze({ name, data: join(root, name, "data"), state: join(root, name, "state"), home: join(root, name, "home") });
-  const ctx = Object.freeze({ root, version, source: instance("source"), twin: instance("twin"), fresh: instance("fresh"), legacy, modern, serveLegacy, upgrade });
+  const followed = call => (...args) => follow(call(...args));
+  const ctx = Object.freeze({ root, version, source: instance("source"), twin: instance("twin"), fresh: instance("fresh"),
+    legacy: followed(legacy), modern: followed(modern), serveLegacy: followed(serveLegacy), upgrade: followed(upgrade) });
 
   /** The last resort when this process exits without the cleanup below. */
   const abandon = () => { for (const { child } of running) child.kill("SIGKILL"); };
   for (const signal of SIGNALS) process.on(signal, interrupt);
   process.on("exit", abandon);
-  let value, work, failure = null;
+  let value, failure = null;
   try {
     for (const each of [ctx.source, ctx.twin, ctx.fresh]) await prepare(each);
-    work = Promise.resolve(fn(ctx));
-    value = await Promise.race([work, interruption]);
+    value = await Promise.race([follow(fn(ctx)), interruption]);
     if (running.size) throw fail("a process outlived its caller");
   } catch (error) { failure = { error }; }
   closing = true;
   await Promise.all([...running].map(stop));
-  // An interrupted caller fails at its next command; it must not write below `root` once this has settled.
-  if (work) await within(work.catch(() => { /* Reported above. */ }), KILL_MS);
+  // An interrupted caller fails at its next command. One that does not settle may still write below `root`.
+  await within(Promise.allSettled([...pending]), KILL_MS);
   for (const signal of SIGNALS) process.off(signal, interrupt);
-  if (running.size) throw fail("process cleanup was not confirmed");
+  if (running.size || pending.size || lingered) throw new Error(PROCESS_CLEANUP_UNCONFIRMED);
   process.off("exit", abandon);
   if (failure) throw failure.error;
   return value;

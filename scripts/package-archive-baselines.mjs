@@ -62,15 +62,10 @@ export function safeFailure(error) {
   return typeof message === "string" && message.length <= 120 && /^archive: [A-Za-z0-9 ._-]+$/.test(message) ? message : "archive: unexpected failure";
 }
 
-/** The failures after which a process may still use the private root, with the exact texts of the entry point and the runtime. */
-const UNCONFIRMED_ENDS = new Set([
-  "archive: package command cleanup was not confirmed",
-  "archive: process cleanup was not confirmed",
-  "archive: released CLI left a process behind",
-  "archive: candidate CLI left a process behind",
-  // Also the text for a controller whose descendant kept its output open.
-  "archive: released controller did not stop cleanly",
-]);
+/** The runtime's one failure for every end it could not confirm; it outranks the failure that came first. */
+export const PROCESS_CLEANUP_UNCONFIRMED = "archive: process cleanup was not confirmed";
+/** The failures after which a process may still use the private root: the entry point's for npm, and the runtime's. */
+const UNCONFIRMED_ENDS = new Set(["archive: package command cleanup was not confirmed", PROCESS_CLEANUP_UNCONFIRMED]);
 /** Whether the root may be removed after this safe failure, or after none. */
 export const processesEnded = failure => !UNCONFIRMED_ENDS.has(failure);
 
