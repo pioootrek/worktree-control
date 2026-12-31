@@ -25,22 +25,13 @@ export function observe(database) {
   return { catalogue, registry, marker };
 }
 
-/** Text as the released recognition compares it: an older release indented the same statement differently. */
-const unspaced = object => ({ ...object, sql: object.sql?.replace(/\s+/g, "").toLowerCase() ?? null });
 const key = object => `${object.type} ${object.name}`;
-/**
- * Requires the same objects in both catalogues, each with the same text without white space, and with exactly the same
- * text where `exact` says so. Returns how many objects differ in their white space or letter case only.
- */
-export function compareCatalogues(actual, expected, exact, label) {
+/** Requires the same objects in both catalogues, each with exactly the same stored text: no white space or letter case is excused. */
+export function compareCatalogues(actual, expected, label) {
   check(expected.length > 0 && isDeepStrictEqual(actual.map(key), expected.map(key)), `${label} catalogue has other objects`);
-  check(isDeepStrictEqual(actual.map(unspaced), expected.map(unspaced)), `${label} catalogue has another definition`);
-  const respaced = expected.filter((object, index) => object.sql !== actual[index].sql);
-  check(!respaced.some(exact), `${label} catalogue has another exact text`);
-  return respaced.length;
+  check(isDeepStrictEqual(actual, expected), `${label} catalogue has another definition`);
 }
-const everyObject = () => true, noObject = () => false;
-/** What the transition creates or rebuilds, and every trigger: one exact text from every lineage. `before` is schema 49. */
+/** What the transition creates or rebuilds, and every trigger. `before` is the catalogue of schema 49. */
 export function ofTransition(before) {
   const known = new Set(before.map(key)), rebuilt = new Set(REBUILT_TABLES);
   return object => object.type === "trigger" || !known.has(key(object)) || (object.type === "table" && rebuilt.has(object.name));
@@ -62,10 +53,14 @@ export function checkMarker(marker, fresh, label) {
   check(fresh ? marker[0].plan_hash === null : /^[0-9a-f]{64}$/.test(marker[0].plan_hash), `${label} upgrade marker records another plan`);
 }
 
+/** Step 27 as 0.1.0, 0.1.1 and `migrations.ts` spell it. SQLite stores the text from the name on, line break included. */
+export const STEP_27_INDEX = "CREATE INDEX IF NOT EXISTS knowledge_import_sources_target\n        ON knowledge_import_sources(project_id, target_kind, target_id)";
+
 /**
  * The catalogues of schema 28 and 49 as the source defines them, built in memory and never from an installed file. The
- * only place that loads the source; it needs the process to run with tsx. Schema 28 is the historical fixture of
- * `schema-freeze-parity.test.ts`: the frozen schema 26, then what the released steps 27 and 28 do.
+ * only place that loads the source; it needs the process to run with tsx. Schema 28 is built like the historical
+ * fixture of `schema-freeze-parity.test.ts`, from the frozen schema 26 and the released steps 27 and 28, but with the
+ * releases' own text of step 27, which that fixture shortens.
  */
 async function sourceReference() {
   let unmanagedFixtureDatabase, schemaAt49, applyRegistryMigration, schema26;
@@ -86,8 +81,8 @@ async function sourceReference() {
   const reference = {
     [PRE_FENCE_SCHEMA]: build(database => {
       database.exec(schema26);
-      database.exec(`CREATE INDEX IF NOT EXISTS knowledge_import_sources_target ON knowledge_import_sources(project_id,target_kind,target_id);
-        INSERT INTO schema_migrations(version,applied_at) VALUES(27,'2026-11-01T00:00:00.000Z')`);
+      database.exec(STEP_27_INDEX);
+      database.exec("INSERT INTO schema_migrations(version,applied_at) VALUES(27,'2026-11-01T00:00:00.000Z')");
       applyRegistryMigration(database);
     }),
     [FENCED_SCHEMA]: build(database => { schemaAt49(database, true); }),
@@ -127,9 +122,8 @@ export async function checkSchemas(ctx) {
   checkIndexes(fresh.catalogue, "fresh candidate");
   checkMarker(fresh.marker, true, "fresh candidate");
   await confirmCurrent(ctx, first, null);
-  const transition = ofTransition(reference[FENCED_SCHEMA].catalogue);
-  const exactObjects = fresh.catalogue.filter(transition).length;
-  check(exactObjects > REBUILT_TABLES.length, "fresh candidate lacks the transition objects");
+  const transitionObjects = fresh.catalogue.filter(ofTransition(reference[FENCED_SCHEMA].catalogue)).length;
+  check(transitionObjects > REBUILT_TABLES.length, "fresh candidate lacks the transition objects");
 
   const releases = {};
   for (const { pkg, name, schema } of LINEAGES) {
@@ -137,25 +131,24 @@ export async function checkSchemas(ctx) {
     await install(ctx, pkg, instance);
     const released = await ctx.read(instance, observe), label = `release ${pkg}`;
     checkRegistry(released.registry, schema, label);
-    // The source still holds the released text of 49, so nothing may differ there. The fixture of 28 writes step 27 with
-    // other white space than the releases did; the report counts such objects.
-    const respaced = compareCatalogues(released.catalogue, reference[schema].catalogue, schema === FENCED_SCHEMA ? everyObject : noObject, label);
+    compareCatalogues(released.catalogue, reference[schema].catalogue, label);
 
     const { establishmentBackup, applyMs } = await upgrade(ctx, instance, schema);
     const upgraded = await ctx.read(instance, observe), after = `upgraded ${pkg}`;
     checkRegistry(upgraded.registry, CANDIDATE_SCHEMA, after);
     checkIndexes(upgraded.catalogue, after);
     checkMarker(upgraded.marker, false, after);
+    compareCatalogues(upgraded.catalogue, fresh.catalogue, after);
     releases[pkg] = {
-      schema, objects: released.catalogue.length, steps: released.registry.length, respaced,
+      schema, objects: released.catalogue.length, steps: released.registry.length,
       upgraded: {
         schema: CANDIDATE_SCHEMA, established: establishmentBackup !== null, planSteps: transitionSteps(establishmentBackup === null ? schema : CANDIDATE_SCHEMA).length,
-        objects: upgraded.catalogue.length, respaced: compareCatalogues(upgraded.catalogue, fresh.catalogue, schema === FENCED_SCHEMA ? everyObject : transition, after), applyMs,
+        objects: upgraded.catalogue.length, applyMs,
       },
     };
   }
   return {
-    fresh: { schema: CANDIDATE_SCHEMA, objects: fresh.catalogue.length, exactObjects, steps: fresh.registry.length, recordedSteps: RECORDED_STEPS.length, requiredIndexes: REQUIRED_INDEXES.length },
+    fresh: { schema: CANDIDATE_SCHEMA, objects: fresh.catalogue.length, transitionObjects, steps: fresh.registry.length, recordedSteps: RECORDED_STEPS.length, requiredIndexes: REQUIRED_INDEXES.length },
     releases,
   };
 }

@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { safeFailure } from "./package-archive-baselines.mjs";
 import { expectedRegistry, REQUIRED_INDEXES } from "./package-cutover-manifest.mjs";
-import { checkIndexes, checkMarker, checkRegistry, compareCatalogues, observe, ofTransition } from "./package-cutover-schema.mjs";
+import { checkIndexes, checkMarker, checkRegistry, compareCatalogues, observe, ofTransition, STEP_27_INDEX } from "./package-cutover-schema.mjs";
 
 /** The fixed text of the failure, or null. A text that the entry point would replace is no diagnosis. */
 function failure(action) {
@@ -11,29 +12,41 @@ function failure(action) {
 const table = (name, sql = `CREATE TABLE ${name} (id TEXT)`) => ({ type: "table", name, tbl_name: name, sql });
 const index = (name, sql) => ({ type: "index", name, tbl_name: "t", sql });
 const trigger = (name, sql) => ({ type: "trigger", name, tbl_name: "t", sql });
-const always = () => true, never = () => false;
 
 test("catalogues must hold the same objects with the same definitions", () => {
   const catalogue = [index("sqlite_autoindex_t_1", null), table("t")];
-  assert.equal(compareCatalogues(structuredClone(catalogue), catalogue, always, "x"), 0);
-  assert.equal(failure(() => compareCatalogues([], [], never, "x")), "archive: x catalogue has other objects");
-  assert.equal(failure(() => compareCatalogues([...catalogue, table("u")], catalogue, never, "x")), "archive: x catalogue has other objects");
-  assert.equal(failure(() => compareCatalogues([catalogue[0]], catalogue, never, "x")), "archive: x catalogue has other objects");
-  assert.equal(failure(() => compareCatalogues([catalogue[0], table("t", "CREATE TABLE t (id INTEGER)")], catalogue, never, "x")), "archive: x catalogue has another definition");
-  assert.equal(failure(() => compareCatalogues([{ ...catalogue[0], tbl_name: "u" }, catalogue[1]], catalogue, never, "x")), "archive: x catalogue has another definition");
-  assert.equal(failure(() => compareCatalogues([{ ...catalogue[0], sql: "" }, catalogue[1]], catalogue, never, "x")), "archive: x catalogue has another definition");
+  const refusal = actual => failure(() => compareCatalogues(actual, catalogue, "x"));
+  assert.equal(refusal(structuredClone(catalogue)), null);
+  assert.equal(failure(() => compareCatalogues([], [], "x")), "archive: x catalogue has other objects");
+  assert.equal(refusal([...catalogue, table("u")]), "archive: x catalogue has other objects");
+  assert.equal(refusal([catalogue[0]]), "archive: x catalogue has other objects");
+  assert.equal(refusal([catalogue[0], table("t", "CREATE TABLE t (id INTEGER)")]), "archive: x catalogue has another definition");
+  assert.equal(refusal([{ ...catalogue[0], tbl_name: "u" }, catalogue[1]]), "archive: x catalogue has another definition");
+  assert.equal(refusal([{ ...catalogue[0], sql: "" }, catalogue[1]]), "archive: x catalogue has another definition");
 });
 
-test("white space is counted where the older text may differ and refused where it may not", () => {
-  const expected = [table("t"), table("u")], actual = [table("t", "CREATE TABLE t (\n  id TEXT)"), table("u")];
-  assert.equal(compareCatalogues(actual, expected, never, "x"), 1);
-  assert.equal(compareCatalogues(actual, expected, object => object.name === "u", "x"), 1);
-  assert.equal(failure(() => compareCatalogues(actual, expected, always, "x")), "archive: x catalogue has another exact text");
+test("a definition may differ in no character, inside a quoted value or outside", () => {
+  const sql = "CREATE TABLE t (\n  kind TEXT NOT NULL CHECK(kind IN ('thread', 'reply'))\n)", expected = [table("t", sql)];
+  assert.equal(failure(() => compareCatalogues([table("t", sql)], expected, "x")), null);
+  for (const [from, to] of [
+    ["'thread'", "'Thread'"], ["'thread'", "'th read'"], ["'thread'", "'thread '"],
+    ["NOT NULL", "NOTNULL"], ["kind TEXT", "kindTEXT"], ["kind TEXT", "kind TE XT"],
+    ["NOT NULL", "not null"], ["(\n  kind", "(kind"], ["', '", "','"],
+  ]) {
+    const altered = sql.replace(from, to);
+    assert.notEqual(altered, sql);
+    assert.equal(failure(() => compareCatalogues([table("t", altered)], expected, "x")), "archive: x catalogue has another definition");
+  }
+});
+
+test("the reference of schema 28 runs step 27 in the text of the source", async () => {
+  const source = await readFile(new URL("../src/server/infrastructure/sqlite/migrations.ts", import.meta.url), "utf8");
+  assert.ok(source.includes(`database.exec(\`${STEP_27_INDEX}\`);`));
 });
 
 test("the transition owns new objects, rebuilt tables and every trigger", () => {
-  const exact = ofTransition([table("t"), table("remote_workers"), index("i", "x"), trigger("old", "x")]);
-  assert.deepEqual([table("t"), index("i", "x"), table("new"), index("new", "x"), table("remote_workers"), trigger("old", "x")].map(exact), [false, false, true, true, true, true]);
+  const transition = ofTransition([table("t"), table("remote_workers"), index("i", "x"), trigger("old", "x")]);
+  assert.deepEqual([table("t"), index("i", "x"), table("new"), index("new", "x"), table("remote_workers"), trigger("old", "x")].map(transition), [false, false, true, true, true, true]);
 });
 
 test("a registry must equal the literal steps of its schema", () => {
