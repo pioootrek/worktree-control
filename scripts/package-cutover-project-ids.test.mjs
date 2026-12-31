@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, cp, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
@@ -14,6 +14,7 @@ const Database = createRequire(import.meta.url)("better-sqlite3");
 const sha256 = value => createHash("sha256").update(value).digest("hex");
 const OLD = "_synthetic-old", NEW = "repaired-project", UUID = "00000000-0000-4000-8000-000000000000", PLAN_HASH = "a".repeat(64), PREFLIGHT = "b".repeat(64), DIGEST = "c".repeat(64);
 const FENCE = "security_fence_recovery_required: Use protected offline auth fence inspect, then establish or resume with its current preflight. Preserve recovery evidence.";
+const RESTORE = "Restore recovery stopped: invalid or corrupt journal. Preserve the database, attachments and its .restore directory; recover an isolated copy with a compatible release before retrying.";
 const NONE = { schedules: 0, executions: 0, mutations: 0 }, ONE = { schedules: 1, executions: 0, mutations: 1 };
 const BY_PROJECT = ["project_grants", "role_bindings", "threads", "replies", "tasks", "relations", "memories", "attachments", "idempotency", "import_sources"].map(name => `knowledge_${name}`);
 
@@ -66,19 +67,25 @@ function rewrite(db) {
 /**
  * Runs `repairProject` against a stand-in for the runtime and the installed candidate, which answers as the real one,
  * with real files and a real database. `change(name, answer, context)` may alter one answer or what the command left, or
- * return another result. `prepare(context)` may alter the instance first.
+ * return another result. `prepare(context)` may alter the instance first, and `cloned(paths)` its copy before the probe.
+ * Without a ledger the instance is a restored one, so it holds a restore journal. `probe` replaces the refusal of 0.2.0.
  */
-async function run(t, { hasLedger = true, change = () => {}, prepare = () => {}, oldId = OLD, variant = hasLedger, probe = `${FENCE}\n` } = {}) {
+async function run(t, { hasLedger = true, change = () => {}, prepare = () => {}, cloned = () => {}, oldId = OLD, variant = hasLedger, probe = null } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "wtc-cut-ids-"))), base = join(root, "instances", "case"), data = join(base, "data"), db = seededDatabase();
   t.after(async () => { db.close(); await rm(root, { recursive: true, force: true }); });
-  const instance = { name: "case", data }, database = join(data, "state.sqlite3"), copy = { name: "copy" };
-  const at = { database, plan: `${database}.project-ids/plan.json`, witness: `${database}.security/witness.json`, ledgers: `${database}.backup-operations`, ledger: `${database}.backup-operations/user-schedules.json` };
+  const instance = { name: "case", data }, copyBase = join(root, "instances", "copy"), copy = { name: "copy", data: join(copyBase, "data") };
+  const journalIn = target => join(target.data, "state.sqlite3.restore", "journal.json"), database = join(data, "state.sqlite3");
+  const at = { database, journal: journalIn(instance), plan: `${database}.project-ids/plan.json`, witness: `${database}.security/witness.json`, ledgers: `${database}.backup-operations`, ledger: `${database}.backup-operations/user-schedules.json` };
   const put = async (path, content) => { await mkdir(dirname(path), { recursive: true, mode: 0o700 }); await writeFile(path, content, { mode: 0o600 }); };
   const witness = fields => put(at.witness, JSON.stringify({ payload: { format: 1, state: "confirmed", ...fields }, sha256: DIGEST }));
   const context = { root, db, instance, at, put, witness }, calls = [], clones = [], probes = [];
   await put(database, "database before");
   await witness({});
   if (hasLedger) await put(at.ledger, "synthetic ledger");
+  else {
+    await put(at.journal, JSON.stringify({ payload: { databasePath: database, state: "verified" }, sha256: DIGEST }));
+    await put(join(dirname(at.journal), "new", "manifest.json"), "{}");
+  }
   await prepare(context);
 
   const projectIds = { grammar: "g", count: 1, limit: 100, truncated: false, projects: [{ id: OLD, status: "active" }], notice: "n" };
@@ -123,20 +130,29 @@ async function run(t, { hasLedger = true, change = () => {}, prepare = () => {},
       return name === "upgrade apply" ? { status: 1, stdout: "", stderr: `(node) warning\n${JSON.stringify(answer)}\n` } : { status: 0, stdout: JSON.stringify(answer), stderr: "" };
     },
     async files(target) {
-      assert.equal(target, instance);
-      const found = {};
-      for (const entry of await readdir(base, { recursive: true, withFileTypes: true })) {
+      assert.ok(target === instance || target === copy);
+      const found = {}, from = target === copy ? copyBase : base;
+      for (const entry of await readdir(from, { recursive: true, withFileTypes: true })) {
         const path = join(entry.parentPath, entry.name);
-        if (entry.isFile()) found[relative(base, path)] = sha256(await readFile(path));
+        if (entry.isFile()) found[relative(from, path)] = sha256(await readFile(path));
       }
       return found;
     },
     async read(target, query) { assert.equal(target, instance); return query(db); },
     async readLedger(target, name) { assert.equal(target, instance); return readFile(join(at.ledgers, name)).catch(() => null); },
-    async clone(from, name) { assert.equal(from, instance); clones.push(name); return copy; },
+    async clone(from, name) {
+      assert.equal(from, instance);
+      clones.push(name);
+      await cp(base, copyBase, { recursive: true, errorOnExist: true, force: false });
+      await cloned({ journal: journalIn(copy), put });
+      return copy;
+    },
     async refusalProbe(pkg, target, args, expected) {
       probes.push({ pkg, target, args });
-      if (expected({ status: 1, stdout: "", stderr: probe }) !== true) throw new Error("archive: older package refused for another reason");
+      // As 0.2.0: a journal is read before the fence, and one that names another path counts as an invalid one.
+      const journal = await readFile(journalIn(target), "utf8").then(JSON.parse, () => null);
+      const refusal = journal && journal.payload.databasePath !== join(target.data, "state.sqlite3") ? RESTORE : FENCE;
+      if (expected({ status: 1, stdout: "", stderr: `${refusal}\n`, ...probe }) !== true) throw new Error("archive: older package refused for another reason");
     },
   };
   let value = null, message = null;
@@ -177,11 +193,18 @@ for (const hasLedger of [true, false]) {
 test("a valid ID, another variant or a source in another state is refused before any command", async t => {
   const input = "archive: repair needs an invalid project ID and its variant", variant = "archive: schedule ledgers do not fit the repair variant";
   const unsafe = "archive: security witness is not a private file", lacks = "archive: repair source lacks the seeded project", repaired = "archive: repair source was repaired before";
+  const journal = "archive: restore journal does not fit the repair variant";
   for (const [options, message] of [
     [{ oldId: "valid" }, input], [{ oldId: "" }, input], [{ oldId: null }, input], [{ variant: "yes" }, input],
     [{ variant: false }, variant], [{ hasLedger: false, variant: true }, variant],
     [{ prepare: ({ at, put }) => put(join(at.ledgers, "user-schedules.format-2.json"), "kept") }, variant],
     [{ prepare: ({ at, put }) => put(join(at.ledgers, "user-export-recovery.json"), "journal") }, "archive: repair source holds other schedule files"],
+    // A started installation that was restored, a restored one without its journal, and either with an earlier restore.
+    [{ prepare: ({ at, put }) => put(at.journal, "{}") }, journal],
+    [{ prepare: ({ at, put }) => put(join(dirname(at.journal), "new", "manifest.json"), "{}") }, journal],
+    [{ prepare: ({ at }) => rm(at.journal), hasLedger: false }, journal],
+    [{ prepare: ({ at }) => rm(dirname(at.journal), { recursive: true }), hasLedger: false }, journal],
+    ...[true, false].map(hasLedger => [{ prepare: ({ at, put }) => put(`${at.database}.restore-${UUID}/journal.json`, "{}"), hasLedger }, journal]),
     [{ oldId: "_other" }, lacks], [{ prepare: ({ db }) => { db.exec("DELETE FROM knowledge_attachments"); } }, lacks],
     [{ prepare: ({ db }) => { db.exec(`INSERT INTO knowledge_tasks VALUES('${NEW}','taken')`); } }, repaired],
     [{ prepare: ({ db }) => { db.exec("INSERT INTO controller_settings VALUES('project_id_repair','{}')"); } }, repaired],
@@ -250,12 +273,12 @@ test("a listing or a review of anything else is never applied", async t => {
 });
 
 test("a repair with another outcome, backup or trace fails without its output", async t => {
-  const outcome = "archive: candidate did not apply the project ID repair", misplaced = "archive: repair backup is not in its directory", other = "archive: project ID repair changed other files";
+  const outcome = "archive: candidate did not apply the project ID repair", misplaced = "archive: repair backup is not in its directory", other = "archive: project ID repair changed other files", rejournaled = "archive: project ID repair changed the restore journal";
   const manifest = fields => async ({ backup }) => {
     const path = join(backup, "manifest.json"), stored = JSON.parse(await readFile(path, "utf8"));
     await writeFile(path, JSON.stringify({ ...stored, database: { ...stored.database, ...fields } }));
   };
-  for (const [action, message] of [
+  for (const [action, message, options] of [
     [() => ({ status: 1, stdout: OLD, stderr: OLD }), "archive: project ID repair failed"],
     [answer => { answer.alreadyApplied = true; }, outcome], [answer => { answer.planRemoved = false; }, outcome], [answer => { answer.schemaVersion = 64; }, outcome],
     [answer => { answer.backup = null; }, misplaced],
@@ -268,7 +291,11 @@ test("a repair with another outcome, backup or trace fails without its output", 
     [(_, { at }) => writeFile(at.ledger, "other ledger"), other],
     [(_, { at, put }) => put(at.plan, "plan"), other],
     [(_, { at, put }) => put(join(at.ledgers, "user-schedules.format-2.json"), "kept"), other],
-  ]) assert.deepEqual(await broken(t, "project-ids apply", action), [message, 5]);
+    [(_, { at, put }) => put(at.journal, "{}"), rejournaled],
+    [(_, { at }) => writeFile(at.journal, "{}"), rejournaled, { hasLedger: false }],
+    [(_, { at }) => rm(at.journal), rejournaled, { hasLedger: false }],
+    [(_, { at }) => writeFile(join(dirname(at.journal), "new", "manifest.json"), "[]"), other, { hasLedger: false }],
+  ]) assert.deepEqual(await broken(t, "project-ids apply", action, options), [message, 5]);
 });
 
 test("a repaired database that lost, kept or added a row, or names another plan, fails", async t => {
@@ -300,8 +327,37 @@ test("a repaired database that lost, kept or added a row, or names another plan,
   ]) assert.deepEqual(await broken(t, "project-ids apply", action), [message, 5]);
 });
 
-test("the probe accepts only the refusal of a copied fence", async t => {
-  const { message, value } = await run(t, { probe: "Unsupported or unrecognized database schema.\n" });
-  assert.equal(message, "archive: older package refused for another reason");
-  assert.equal(value, null);
+test("each variant accepts only its own refusal of the copy", async t => {
+  const line = text => ({ stderr: `${text}\n` });
+  for (const [hasLedger, own, swapped, message] of [
+    [true, FENCE, RESTORE, "archive: copy of a never restored installation was refused for another reason"],
+    [false, RESTORE, FENCE, "archive: copy of a restored installation was refused for another reason"],
+  ]) {
+    assert.equal((await run(t, { hasLedger, probe: line(`(node) warning\n${own}`) })).message, null);
+    for (const probe of [
+      line(swapped), line(`${own}\n${swapped}`), line("Unsupported or unrecognized database schema."), line(own.slice(0, -1)), line(`${own} ${OLD}`),
+      line(RESTORE.replace("invalid or corrupt journal", "changed completed replacement")), line(""), { stdout: OLD }, { status: 0 },
+    ]) {
+      const result = await run(t, { hasLedger, probe });
+      assert.equal(result.message, message);
+      assert.equal(result.value, null);
+      assert.equal(result.probes.length, 1);
+    }
+  }
+});
+
+test("a copy with a missing, unexpected or changed restore journal is never probed", async t => {
+  for (const [hasLedger, cloned] of [
+    [true, ({ journal, put }) => put(journal, "{}")],
+    [true, ({ journal, put }) => put(`${dirname(journal)}-${UUID}/journal.json`, "{}")],
+    [false, ({ journal }) => rm(journal)],
+    [false, ({ journal }) => rm(dirname(journal), { recursive: true })],
+    [false, ({ journal }) => writeFile(journal, "{}")],
+    [false, ({ journal, put }) => put(`${dirname(journal)}-${UUID}/journal.json`, "{}")],
+  ]) {
+    const { message, value, clones, probes } = await run(t, { hasLedger, cloned });
+    assert.equal(message, "archive: copy of the repaired installation has another restore journal");
+    assert.equal(value, null);
+    assert.deepEqual([clones.length, probes.length], [1, 0]);
+  }
 });

@@ -19,10 +19,23 @@ const BACKUP = new RegExp(`^pre-project-id-repair-v${FENCED_SCHEMA}-${UUID}$`), 
 
 /** Files of an instance, as `ctx.files` names them. */
 const DATABASE = "data/state.sqlite3", PLAN = `${DATABASE}.project-ids/plan.json`, WITNESS = `${DATABASE}.security/witness.json`;
+/** The record 0.2.0 keeps of a restore. It is moved aside, under a longer name, only when another restore follows. */
+const RESTORE = `${DATABASE}.restore`, JOURNAL = `${RESTORE}/journal.json`;
 /** All that an applied repair may change. */
 const REWRITTEN = new Set([DATABASE, `${DATABASE}-wal`, WITNESS]);
 /** The packages' own bound on a witness. */
 const WITNESS_BYTES = 4096;
+
+/**
+ * How 0.2.0 refuses a copy, word for word from its sources. It resumes an unfinished restore before it looks at the fence,
+ * and its journal holds the absolute path of the database: a copied journal is refused first, as an invalid one. A copy
+ * without a journal gets as far as the fence. Each variant has one answer, and the other's is a failure.
+ */
+const RESTORE_REFUSED = "Restore recovery stopped: invalid or corrupt journal. Preserve the database, attachments and its .restore directory; recover an isolated copy with a compatible release before retrying.";
+const COPY_REFUSALS = Object.freeze({
+  restored: { line: RESTORE_REFUSED, problem: "copy of a restored installation was refused for another reason" },
+  neverRestored: { line: FENCE_REFUSED, problem: "copy of a never restored installation was refused for another reason" },
+});
 
 /** The schedule files the candidate reviews, in its order. Before its first start only the first can exist. */
 const LEDGER = "user-schedules.json", KEPT = "user-schedules.format-2.json";
@@ -118,6 +131,22 @@ async function readLedgers(ctx, instance, hasLedger) {
   return current;
 }
 
+/** The digest of the one restore journal, or null in the variant that was never restored. Nothing else of a restore may lie there. */
+function restoreJournal(files, restored, problem) {
+  const found = Object.keys(files).filter(path => path.startsWith(RESTORE));
+  check(Object.hasOwn(files, JOURNAL) === restored && found.every(path => restored && path.startsWith(`${RESTORE}/`)), problem);
+  return restored ? files[JOURNAL] : null;
+}
+
+/** 0.2.0 on a copy of the repaired instance, whose journal is the source's, or missing as there. The refusal is the variant's own. */
+async function checkCopyRefused(ctx, instance, name, restored, journal) {
+  const copy = await ctx.clone(instance, name), problem = "copy of the repaired installation has another restore journal";
+  check(restoreJournal(await ctx.files(copy), restored, problem) === journal, problem);
+  const refusal = restored ? COPY_REFUSALS.restored : COPY_REFUSALS.neverRestored, refused = refusedWith(refusal.line);
+  // The runtime asks after its own checks of the exit and the files. Failing here names the variant; the output stays here.
+  await ctx.refusalProbe("0.2.0", copy, ["auth", "status"], output => { check(refused(output), refusal.problem); return true; });
+}
+
 /** The report of exactly one ID outside the grammar: the stored one, whole and safe to copy. */
 function checkReport(report, oldId) {
   check(holds(report, { count: 1, truncated: false, projects: [{ id: oldId, status: "active" }] }), "candidate reports other invalid project IDs");
@@ -205,10 +234,12 @@ function checkRepaired(before, after, oldId, planHash, witness) {
 
 /**
  * Repairs `oldId`, the only project ID outside the candidate's grammar, in a stopped `instance` of schema 49 with a
- * trusted fence. `hasLedger` says whether 0.2.0 has ever started there and so left a schedule ledger.
+ * trusted fence. `hasLedger` names the variant: true for an installation where 0.2.0 has started, and so left a schedule
+ * ledger, and that was never restored; false for one that 0.2.0 has restored from a backup once and never started.
  *
  * The candidate must first refuse the upgrade. After the repair a copy is probed with `auth status` of 0.2.0. That
- * proves a refusal without a changed file and no cause: the fence of 0.2.0 refuses every copy, whatever its witness.
+ * proves the variant's own refusal without a changed file. It says nothing about the repair: 0.2.0 refuses every copy,
+ * by the path in its restore journal or by its fence.
  *
  * Returns the new ID and the absolute path of the backup the repair took, alone in a private directory below the root.
  */
@@ -217,6 +248,7 @@ export async function repairProject(ctx, instance, oldId, hasLedger) {
   const candidate = client(ctx, "candidate", instance), files = await ctx.files(instance), ledger = await readLedgers(ctx, instance, hasLedger);
   const others = SCHEDULE_FILES.filter(name => name !== LEDGER).map(name => `${DATABASE}.backup-operations/${name}`);
   check(others.every(path => !Object.hasOwn(files, path)), "repair source holds other schedule files");
+  const restored = !hasLedger, journal = restoreJournal(files, restored, "restore journal does not fit the repair variant");
   const before = await ctx.read(instance, stateOf(oldId));
   check(before.old.projects.length === 1 && SEEDED.every(name => before.old.references[name] > 0), "repair source lacks the seeded project");
   check(isDeepStrictEqual(before.renamed, NOTHING) && before.receipts.length === 0 && before.events.length === 0, "repair source was repaired before");
@@ -240,11 +272,12 @@ export async function repairProject(ctx, instance, oldId, hasLedger) {
   await checkBackup(ctx, applied.backup, directory);
 
   const settled = await ctx.files(instance), kept = found => Object.fromEntries(Object.entries(found).filter(([path]) => !REWRITTEN.has(path)));
+  const rejournaled = "project ID repair changed the restore journal";
+  check(restoreJournal(settled, restored, rejournaled) === journal, rejournaled);
   same(kept(settled), kept(files), "project ID repair changed other files");
   same(await readLedgers(ctx, instance, hasLedger), ledger, "project ID repair changed the schedule ledger");
   checkRepaired(before, await ctx.read(instance, stateOf(oldId)), oldId, planHash, await readWitness(instance, settled[WITNESS]));
 
-  const copy = await ctx.clone(instance, hasLedger ? "repaired-ledger" : "repaired-bare");
-  await ctx.refusalProbe("0.2.0", copy, ["auth", "status"], refusedWith(FENCE_REFUSED));
+  await checkCopyRefused(ctx, instance, hasLedger ? "repaired-ledger" : "repaired-bare", restored, journal);
   return { newId: NEW_ID, backup: applied.backup };
 }
