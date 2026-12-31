@@ -20,7 +20,7 @@ import { CREATE_OPERATOR_PRINCIPAL } from "./operator-upgrade-acts";
 import { CONVERT_OWNERS } from "./account-upgrade-acts";
 import { providerAdminErrorBody } from "../../modules/authentication";
 import { runSecurityFenceCommand } from "@/cli/security-fence";
-import { createFencedAt49, createFencedDatabase } from "./fixtures/released-schema";
+import { createFencedAt49, createFencedDatabase, openStoreAt } from "./fixtures/released-schema";
 import { addRegistration } from "../../../../tests/support/stored-state";
 
 /**
@@ -33,6 +33,9 @@ import { addRegistration } from "../../../../tests/support/stored-state";
  * that survive the recovery answer unknown, as before. Since step 61 the
  * upgrade runs at the supported target 64: the operator act still follows
  * every mapping and authority act, and only the account act follows it.
+ * Its sources there are the released 49 and a pending 64; a database at an
+ * intermediate schema is refused by its opening, so the step's behaviour from
+ * a 55 or a 57 is exercised at explicit lower targets.
  */
 const CYCLE = 30_000;
 const AT = "2026-12-01T00:00:00.000Z";
@@ -42,10 +45,10 @@ const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 const installation = (): AppPaths => { const root = mkdtempSync(join(tmpdir(), "operator-upgrade-")); roots.push(root); return resolveAppPaths(join(root, "data")); };
 const canonical = (paths: AppPaths) => join(realpathSync(paths.dataDirectory), "state.sqlite3");
-const backups = (paths: AppPaths, calls: { count: number }): UpgradeBackup => async source => {
+const backups = (paths: AppPaths, calls: { count: number }, schemaCeiling?: number): UpgradeBackup => async source => {
   calls.count++;
   const destination = join(paths.dataDirectory, "..", `backup-${randomUUID()}`);
-  return { root: destination, manifest: await createControllerBackup(source, destination, { applicationVersion: "test", attachmentDirectory: paths.knowledgeAttachmentDirectory }) };
+  return { root: destination, manifest: await createControllerBackup(source, destination, { applicationVersion: "test", attachmentDirectory: paths.knowledgeAttachmentDirectory, schemaCeiling }) };
 };
 /** The database and its WAL; a missing and an empty WAL are the same state. */
 const bytes = (paths: AppPaths) => [paths.databasePath, `${paths.databasePath}-wal`].map(file => existsSync(file) && statSync(file).size > 0 ? readFileSync(file).toString("base64") : "empty");
@@ -56,6 +59,9 @@ const raw = <T,>(paths: AppPaths, read: (database: Database.Database) => T): T =
 const principals = (paths: AppPaths) => raw(paths, database => database.prepare("SELECT id,kind,status FROM remote_principals ORDER BY rowid").all());
 const history = (paths: AppPaths) => raw(paths, database => database.prepare("SELECT * FROM knowledge_history ORDER BY id").all());
 const watermark = (paths: AppPaths) => raw(paths, database => database.prepare("SELECT seq FROM sqlite_sequence WHERE name='knowledge_history'").pluck().get());
+const version = (paths: AppPaths) => raw(paths, database => database.prepare("SELECT max(version) FROM schema_migrations").pluck().get());
+/** The ordinary store at an explicit lower `target`, or at the supported version. */
+const openStore = (paths: AppPaths, target?: number) => target === undefined ? new SqliteStateStore(paths.databasePath) : openStoreAt(paths.databasePath, target);
 const markerState = (paths: AppPaths) => raw(paths, database => database.prepare("SELECT state FROM upgrade_marker").pluck().get());
 async function failure<T = UpgradeError>(operation: () => unknown): Promise<T> {
   try { await operation(); } catch (error) { return error as T; }
@@ -96,18 +102,21 @@ async function cliFence(paths: AppPaths, args: string[]): Promise<Record<string,
   expect(lines).toHaveLength(1);
   return JSON.parse(lines[0]!) as Record<string, unknown>;
 }
-/** Every form of establish and resume at the supported target, in process and through the CLI, each with the current preflight. */
-async function trustedAttempts(paths: AppPaths, backupDirectory: string): Promise<Record<string, Attempt>> {
+/** Every form of establish and resume in process at `target`, each with the current preflight; at the supported target (omitted) through the CLI too, which takes no other. */
+async function trustedAttempts(paths: AppPaths, backupDirectory: string, target?: number): Promise<Record<string, Attempt>> {
   backupCalls.count = 0;
-  const preflight = () => maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF).preflight;
+  const preflight = () => maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, target).preflight;
   const backup: MaintenanceBackup = async () => { backupCalls.count++; throw new Error("no backup is expected"); };
-  return {
-    establish: await attempt(() => maintainSqliteSecurityFence(paths, { action: "establish", expect: preflight() }, HANDOFF)),
-    backupEstablish: await attempt(() => establishSqliteSecurityFence(paths, { action: "establish", expect: preflight() }, HANDOFF, backup)),
-    resume: await attempt(() => maintainSqliteSecurityFence(paths, { action: "resume", expect: preflight(), mode: "token" }, HANDOFF)),
-    cliEstablish: await attempt(() => cliFence(paths, ["establish", "--expect", preflight(), "--backup-dir", backupDirectory])),
-    cliResume: await attempt(() => cliFence(paths, ["resume", "--expect", preflight(), "--mode", "token"])),
+  const results: Record<string, Attempt> = {
+    establish: await attempt(() => maintainSqliteSecurityFence(paths, { action: "establish", expect: preflight() }, HANDOFF, target)),
+    backupEstablish: await attempt(() => establishSqliteSecurityFence(paths, { action: "establish", expect: preflight() }, HANDOFF, backup, target)),
+    resume: await attempt(() => maintainSqliteSecurityFence(paths, { action: "resume", expect: preflight(), mode: "token" }, HANDOFF, target)),
   };
+  if (target === undefined) {
+    results.cliEstablish = await attempt(() => cliFence(paths, ["establish", "--expect", preflight(), "--backup-dir", backupDirectory]));
+    results.cliResume = await attempt(() => cliFence(paths, ["resume", "--expect", preflight(), "--mode", "token"]));
+  }
+  return results;
 }
 const SEED = `INSERT OR IGNORE INTO remote_principals(id,kind,status) VALUES('installation','installation','active');
   INSERT INTO remote_principals(id,kind,status) VALUES('agent-1','agent','revoked');
@@ -152,52 +161,56 @@ describe("the reserved operator author through the explicit upgrade", () => {
     new SqliteStateStore(paths.databasePath).close();
   }, CYCLE);
 
-  it("creates it for a pending 55 reached by resume, as the only act of the operator domain", async () => {
+  it.each([[56, [56]], [63, [56, 57, 58, 59, 60, 61, 62, 63]]] as const)("creates it for a pending 55 reached by resume, as the only act of the operator domain, at the explicit lower target %i", async (target, steps) => {
     const paths = installation(), calls = { count: 0 };
     createFencedDatabase(paths.databasePath, 55);
     write(paths, SEED);
     expect(resumeAt(paths, 55)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 55 });
     const before = { principals: principals(paths), history: history(paths) };
-    const inspection = inspectSqliteUpgrade(paths);
-    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 55, target: 64, marker: "pending" });
-    expect(inspection.plan!.steps.map(step => step.version)).toEqual([56, 57, 58, 59, 60, 61, 62, 63, 64]);
+    const inspection = inspectSqliteUpgrade(paths, target);
+    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 55, target, marker: "pending" });
+    expect(inspection.plan!.steps.map(step => step.version)).toEqual(steps);
     expect(inspection.plan!.acts.filter(act => act.kind === CREATE_OPERATOR_PRINCIPAL)).toEqual([{ kind: CREATE_OPERATOR_PRINCIPAL, payload: { principalId: "operator" } }]);
-    expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls))).toMatchObject({ state: "current", schemaVersion: 64 });
+    expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls, target), target)).toMatchObject({ state: "current", schemaVersion: target });
+    expect(calls.count).toBe(1);
     expect(principals(paths)).toEqual([...before.principals, OPERATOR_ROW]);
     expect(history(paths)).toEqual(before.history);
-    new SqliteStateStore(paths.databasePath).close();
+    openStoreAt(paths.databasePath, target).close();
   }, CYCLE);
 
-  it("keeps it and its history through a quarantine; the next upgrade finds it present and writes no second row", async () => {
-    const paths = installation(), calls = { count: 0 };
-    createFencedDatabase(paths.databasePath, 57);
+  /** [the schema the reserved author and its history are written at, the target of the resume and the upgrade: undefined is the supported 64] */
+  const PRESENT: Array<[number, number | undefined]> = [[64, undefined], [57, 63]];
+  it.each(PRESENT)("keeps it and its history through a quarantine of %i (explicit target: %s); the next upgrade finds it present and writes no second row", async (source, target) => {
+    const paths = installation(), calls = { count: 0 }, reached = target ?? 64;
+    createFencedDatabase(paths.databasePath, source);
     write(paths, `INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES('project-a','A','active',1,'${AT}','${AT}');
       INSERT INTO knowledge_history(project_id,record_kind,record_id,operation,previous_json,principal_id,authentication_method,revision,created_at) VALUES
         ('project-a','project','project-a','created',NULL,'operator','local_lock',1,'${AT}'),('project-a','project','project-a','updated','{}','operator','local_socket',2,'${AT}');`);
     const before = { principals: principals(paths), history: history(paths) };
     expect(before.principals.filter(row => (row as { kind: string }).kind === "operator")).toEqual([OPERATOR_ROW]);
-    expect(resumeAt(paths)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 64 });
+    expect(resumeAt(paths, target)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: reached });
     expect(markerState(paths)).toBe("pending");
     expect({ principals: principals(paths), history: history(paths) }).toEqual(before);
-    expect(() => new SqliteStateStore(paths.databasePath)).toThrowError(expect.objectContaining({ code: "upgrade_required" }));
-    const inspection = inspectSqliteUpgrade(paths);
-    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 64, target: 64, marker: "pending" });
+    expect(() => openStore(paths, target)).toThrowError(expect.objectContaining({ code: "upgrade_required" }));
+    const inspection = inspectSqliteUpgrade(paths, target);
+    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: reached, target: reached, marker: "pending" });
     expect(inspection.plan!.acts.map(act => act.kind)).not.toContain(CREATE_OPERATOR_PRINCIPAL);
     expect(inspection.review).toMatchObject({ operator: { principal: "present" } });
     expect(inspection.acts).toContain("The reserved local operator author operator exists and stays as it is.");
-    expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls))).toMatchObject({ state: "current", schemaVersion: 64 });
+    expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls, target), target)).toMatchObject({ state: "current", schemaVersion: reached });
     expect({ principals: principals(paths), history: history(paths) }).toEqual(before);
-    new SqliteStateStore(paths.databasePath).close();
+    openStore(paths, target).close();
   }, CYCLE);
 
-  it("answers unknown for an idempotency record that survives the recovery and the upgrade", async () => {
+  it.each(PRESENT)("answers unknown for an idempotency record written at %i that survives the recovery and the upgrade (explicit target: %s)", async (source, target) => {
     const paths = installation(), calls = { count: 0 };
-    createFencedDatabase(paths.databasePath, 57);
+    createFencedDatabase(paths.databasePath, source);
     write(paths, `INSERT INTO operation_idempotency(operation_id,principal,idempotency_key,attempt,key_id,fingerprint,state,resources_json,result_json,transitions_json,
       charged_bytes,created_at,updated_at,expires_at) VALUES('fixture.write','operator','k-1','attempt-1','${"0".repeat(32)}','hmac-sha256:v1:${"e".repeat(64)}','completed','{}','1',NULL,2,1,1,${Date.now() + 3_600_000})`);
-    resumeAt(paths);
-    const inspection = inspectSqliteUpgrade(paths);
-    expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls))).toMatchObject({ state: "current", schemaVersion: 64 });
+    expect(raw(paths, database => database.prepare("SELECT state,result_json FROM operation_idempotency").all())).toEqual([{ state: "completed", result_json: "1" }]);
+    resumeAt(paths, target);
+    const inspection = inspectSqliteUpgrade(paths, target);
+    expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls, target), target)).toMatchObject({ state: "current", schemaVersion: target ?? 64 });
     expect(raw(paths, database => database.prepare("SELECT idempotency_key,state,result_json FROM operation_idempotency").all()))
       .toEqual([{ idempotency_key: "k-1", state: "unknown", result_json: null }]);
     expect(principals(paths).filter(row => (row as { kind: string }).kind === "operator")).toEqual([OPERATOR_ROW]);
@@ -205,9 +218,9 @@ describe("the reserved operator author through the explicit upgrade", () => {
 });
 
 describe("a principal already holding the reserved operator ID", () => {
-  it("is refused by the fence resume at 64, and by the upgrade's inspect and apply, before any plan, backup or write", async () => {
+  it("is refused in the released 49 by the fence resume at 64, and by the upgrade's inspect and apply, before any plan, backup or write", async () => {
     const paths = installation(), calls = { count: 0 };
-    createFencedDatabase(paths.databasePath, 55);
+    createFencedAt49(paths.databasePath);
     write(paths, `${SEED} INSERT INTO remote_principals(id,kind,status) VALUES('operator','agent','active');`);
     const before = { principals: principals(paths), history: history(paths) };
     // A witness readable by others: the inspection keeps its own diagnosis beside the collision.
@@ -224,7 +237,7 @@ describe("a principal already holding the reserved operator ID", () => {
     expect(await cliInspect(paths)).toMatchObject({ trusted: false, operatorCollision: COLLISION("agent", "active"), nextStep: RESOLVE });
     const fenced = await failure(() => inspectSqliteUpgrade(paths));
     expect(fenced).toMatchObject({ code: "upgrade_operator_collision", nextStep: RESOLVE, state: "fenced", committed: false, details: COLLISION("agent", "active") });
-    // At the supported lower target the reserved ID means nothing: the status keeps its shape and the resume step.
+    // At an explicit target below 56 the reserved ID means nothing: the status keeps its shape and the resume step.
     const lower = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, 55);
     expect(lower).not.toHaveProperty("operatorCollision");
     expect(inspectSqliteUpgrade(paths, 55)).toMatchObject({ state: "fenced", nextStep: "auth fence resume" });
@@ -239,9 +252,9 @@ describe("a principal already holding the reserved operator ID", () => {
     expect(resumed.committed).not.toBe(true);
     expect(bytes(paths)).toEqual(unchanged);
     expect(existsSync(witnessFile)).toBe(false);
-    // At 55 the resume knows no reserved ID; the upgrade to 64 then refuses it.
-    expect(maintainSqliteSecurityFence(paths, { action: "resume", expect: maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, 55).preflight, mode: "token" }, HANDOFF, 55))
-      .toMatchObject({ trusted: true, quarantined: true, schemaVersion: 55 });
+    // At the released 49 the resume knows no reserved ID; the upgrade to 64 then refuses it.
+    expect(maintainSqliteSecurityFence(paths, { action: "resume", expect: maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, 49).preflight, mode: "token" }, HANDOFF, 49))
+      .toMatchObject({ trusted: true, quarantined: true, schemaVersion: 49 });
     const quarantined = bytes(paths);
     const inspected = await failure(() => inspectSqliteUpgrade(paths));
     expect(inspected).toMatchObject({ name: "UpgradeError", code: "upgrade_operator_collision", nextStep: RESOLVE, state: "upgrade_needed", committed: false, details: COLLISION("agent", "active") });
@@ -256,20 +269,63 @@ describe("a principal already holding the reserved operator ID", () => {
     expect(principals(paths).filter(row => (row as { id: string }).id === "operator")).toEqual([{ id: "operator", kind: "agent", status: "active" }]);
     expect({ principals: principals(paths).filter(row => (row as { id: string }).id !== "operator"), history: history(paths) })
       .toEqual({ principals: before.principals.filter(row => (row as { id: string }).id !== "operator"), history: before.history });
-    expect(raw(paths, database => database.prepare("SELECT max(version) FROM schema_migrations").pluck().get())).toBe(55);
+    expect(version(paths)).toBe(49);
   }, CYCLE);
 
-  it("is refused by establish (with and without its backup) and resume of a trusted fence below 56, through the CLI too, instead of the no-op", async () => {
-    const paths = installation();
+  it("is refused in a pending 55 by the upgrade and the resume at the explicit lower targets 56 and 63; at 64 the intermediate schema is refused first and the collision is not named", async () => {
+    const paths = installation(), calls = { count: 0 };
     createFencedDatabase(paths.databasePath, 55);
     write(paths, `${SEED} INSERT INTO remote_principals(id,kind,status) VALUES('operator','agent','active');`);
+    const before = { principals: principals(paths), history: history(paths) };
+    // At 55 the resume knows no reserved ID.
+    expect(resumeAt(paths, 55)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 55 });
+    const quarantined = bytes(paths);
+    const COLLIDES = { name: "UpgradeError", code: "upgrade_operator_collision", nextStep: RESOLVE, state: "upgrade_needed", committed: false, details: COLLISION("agent", "active") };
+    for (const target of [56, 63]) {
+      expect(await failure(() => inspectSqliteUpgrade(paths, target)), `${target}`).toMatchObject(COLLIDES);
+      expect(await failure(() => applySqliteUpgrade(paths, { expect: "0".repeat(64) }, backups(paths, calls, target), target)), `${target}`).toMatchObject(COLLIDES);
+    }
+    const intermediate = [() => inspectSqliteUpgrade(paths), () => applySqliteUpgrade(paths, { expect: "0".repeat(64) }, backups(paths, calls)),
+      () => maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF), () => cliInspect(paths)];
+    for (const operation of intermediate) {
+      const refused = await failure(operation);
+      expect(refused).toMatchObject({ name: "UpgradeError", code: "upgrade_intermediate_schema", nextStep: "none", committed: false });
+      expect(refused.details).toBeUndefined();
+    }
+    // Untrusted, the resume across step 56 refuses it before its witness or quarantine.
     const witnessFile = join(securityFenceRoot(canonical(paths)), "witness.json");
-    const status = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF);
-    expect(status).toMatchObject({ trusted: true, schemaVersion: 55, operatorCollision: COLLISION("agent", "active") });
-    expect(await cliInspect(paths)).toMatchObject({ trusted: true, operatorCollision: COLLISION("agent", "active"), nextStep: RESOLVE });
+    rmSync(witnessFile);
+    for (const target of [56, 63]) {
+      const status = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, target);
+      expect(status, `${target}`).toMatchObject({ code: "security_fence_recovery_required", trusted: false, operatorCollision: COLLISION("agent", "active") });
+      expect(await failure(() => inspectSqliteUpgrade(paths, target)), `${target}`).toMatchObject({ ...COLLIDES, state: "fenced" });
+      // The current preflight: a read-only open above may have left an empty WAL, which the preflight binds.
+      const { preflight } = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, target);
+      expect(await failure(() => maintainSqliteSecurityFence(paths, { action: "resume", expect: preflight, mode: "token" }, HANDOFF, target)), `${target}`)
+        .toMatchObject({ name: "SecurityFenceError", code: "security_fence_operator_collision" });
+    }
+    expect(calls.count).toBe(0);
+    expect(existsSync(witnessFile)).toBe(false);
+    expect(existsSync(upgradePlanPath(canonical(paths)))).toBe(false);
+    expect(bytes(paths)).toEqual(quarantined);
+    expect({ principals: principals(paths), history: history(paths) }).toEqual(before);
+    expect(version(paths)).toBe(55);
+  }, CYCLE);
+
+  /** [the trusted source below 56, the target: undefined is the supported 64, with the CLI forms] */
+  const BELOW: Array<[number, number | undefined]> = [[49, undefined], [55, 63]];
+  it.each(BELOW)("is refused by establish (with and without its backup) and resume of a trusted %i (explicit target: %s), at the supported target through the CLI too, instead of the no-op", async (source, target) => {
+    const paths = installation();
+    createFencedDatabase(paths.databasePath, source);
+    write(paths, `${SEED} INSERT INTO remote_principals(id,kind,status) VALUES('operator','agent','active');`);
+    const witnessFile = join(securityFenceRoot(canonical(paths)), "witness.json");
+    const status = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, target);
+    expect(status).toMatchObject({ trusted: true, schemaVersion: source, operatorCollision: COLLISION("agent", "active") });
+    if (target === undefined) expect(await cliInspect(paths)).toMatchObject({ trusted: true, operatorCollision: COLLISION("agent", "active"), nextStep: RESOLVE });
     const unchanged = { database: bytes(paths), witness: readFileSync(witnessFile), principals: principals(paths) };
     const backupDirectory = join(paths.dataDirectory, "..", "fence-backups");
-    const results = await trustedAttempts(paths, backupDirectory);
+    const results = await trustedAttempts(paths, backupDirectory, target);
+    expect(Object.keys(results)).toHaveLength(target === undefined ? 5 : 3);
     for (const [name, outcome] of Object.entries(results)) {
       expect(outcome, name).toMatchObject({ refused: true, error: { name: "SecurityFenceError", code: "security_fence_operator_collision" } });
       expect((outcome as { error: { committed?: boolean } }).error.committed, name).not.toBe(true);
@@ -278,28 +334,32 @@ describe("a principal already holding the reserved operator ID", () => {
     expect(existsSync(backupDirectory)).toBe(false);
     expect({ database: bytes(paths), witness: readFileSync(witnessFile), principals: principals(paths) }).toEqual(unchanged);
     expect(existsSync(upgradePlanPath(canonical(paths)))).toBe(false);
-    expect(raw(paths, database => database.prepare("SELECT max(version) FROM schema_migrations").pluck().get())).toBe(55);
-    // At the supported lower target the reserved ID means nothing: the trusted no-op stands.
+    expect(version(paths)).toBe(source);
+    // At an explicit target below 56 the reserved ID means nothing: the trusted no-op stands.
     expect(maintainSqliteSecurityFence(paths, { action: "establish", expect: status.preflight }, HANDOFF, 55)).toMatchObject({ trusted: true, changed: false });
     expect(bytes(paths)).toEqual(unchanged.database);
   }, CYCLE);
 
-  it("leaves the trusted no-op of establish and resume as it was without a collision, below 56 and with the reserved author at 56 and 57", async () => {
-    for (const version of [55, 56, 57]) {
+  it("leaves the trusted no-op of establish and resume as it was without a collision, below 56 and with the reserved author at 56 and above", async () => {
+    // The released 49 and the current 64 at the supported target, with the CLI forms; the steps around 56 at an explicit lower target.
+    for (const [version, target] of [[49, undefined], [64, undefined], [55, 63], [56, 63], [57, 63]] as const) {
       const paths = installation();
       createFencedDatabase(paths.databasePath, version);
       write(paths, SEED);
       const witnessFile = join(securityFenceRoot(canonical(paths)), "witness.json");
-      const status = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF);
+      const status = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, target);
       expect(status, `${version}`).toMatchObject({ trusted: true, schemaVersion: version });
       expect(status, `${version}`).not.toHaveProperty("operatorCollision");
       const unchanged = { database: bytes(paths), witness: readFileSync(witnessFile), principals: principals(paths) };
       const backupDirectory = join(paths.dataDirectory, "..", "fence-backups");
-      const results = await trustedAttempts(paths, backupDirectory);
+      const results = await trustedAttempts(paths, backupDirectory, target);
+      expect(Object.keys(results), `${version}`).toHaveLength(target === undefined ? 5 : 3);
       for (const [name, outcome] of Object.entries(results)) expect(outcome, `${version} ${name}`).toMatchObject({ refused: false, result: { trusted: true, changed: false } });
       expect(results.backupEstablish, `${version}`).toMatchObject({ result: { backup: null } });
-      expect(results.cliEstablish, `${version}`).toMatchObject({ result: { backup: null, nextStep: "upgrade inspect" } });
-      expect(results.cliResume, `${version}`).toMatchObject({ result: { nextStep: "upgrade inspect" } });
+      if (target === undefined) {
+        expect(results.cliEstablish, `${version}`).toMatchObject({ result: { backup: null, nextStep: "upgrade inspect" } });
+        expect(results.cliResume, `${version}`).toMatchObject({ result: { nextStep: "upgrade inspect" } });
+      }
       expect(backupCalls.count).toBe(0);
       expect(existsSync(backupDirectory)).toBe(false);
       expect({ database: bytes(paths), witness: readFileSync(witnessFile), principals: principals(paths) }, `${version}`).toEqual(unchanged);
@@ -323,7 +383,7 @@ describe("a principal already holding the reserved operator ID", () => {
     expect(status).toMatchObject({ code: "security_fence_establishment_required", trusted: false, establishmentAllowed: true, operatorCollision: COLLISION("owner", "active") });
     const before = bytes(paths);
     expect(await cliInspect(paths)).toMatchObject({ establishmentAllowed: true, operatorCollision: COLLISION("owner", "active"), nextStep: RESOLVE });
-    // The supported lower target establishes as before: no reserved ID, the status without the field.
+    // An explicit target below 56 establishes as before: no reserved ID, the status without the field.
     const lower = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, 55);
     expect(lower).toMatchObject({ trusted: false, establishmentAllowed: true });
     expect(lower).not.toHaveProperty("operatorCollision");
