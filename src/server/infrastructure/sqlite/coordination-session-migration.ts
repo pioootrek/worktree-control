@@ -4,9 +4,7 @@ import { schemaTarget } from "./migration-registry";
 import { epochFenceTriggers } from "./fence-epoch-migration";
 
 /**
- * Step 59 (D1c-1): the bounded store of coordination sessions. It is
- * provisional until the release candidate; a database migrated by an
- * unreleased build is disposable.
+ * Step 59 (D1c-1): the bounded store of coordination sessions.
  *
  * DDL only. The step creates the empty `coordination_sessions` table, its
  * fence triggers and its guards, and writes no row but its `schema_migrations`

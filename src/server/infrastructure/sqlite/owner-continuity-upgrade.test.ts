@@ -55,10 +55,10 @@ const installation = (): AppPaths => { const root = mkdtempSync(join(tmpdir(), "
 const canonical = (paths: AppPaths) => join(realpathSync(paths.dataDirectory), "state.sqlite3");
 const witnessFile = (paths: AppPaths) => join(securityFenceRoot(canonical(paths)), "witness.json");
 const witness = (paths: AppPaths) => (JSON.parse(readFileSync(witnessFile(paths), "utf8")) as { payload: { format: number; state: string; owner: string | null; upgrade?: { plan: string } } }).payload;
-const backups = (paths: AppPaths, calls = { count: 0 }): UpgradeBackup => async source => {
+const backups = (paths: AppPaths, calls = { count: 0 }, schemaCeiling?: number): UpgradeBackup => async source => {
   calls.count++;
   const destination = join(paths.dataDirectory, "..", `backup-${randomUUID()}`);
-  return { root: destination, manifest: await createControllerBackup(source, destination, { applicationVersion: "test", attachmentDirectory: paths.knowledgeAttachmentDirectory }) };
+  return { root: destination, manifest: await createControllerBackup(source, destination, { applicationVersion: "test", attachmentDirectory: paths.knowledgeAttachmentDirectory, schemaCeiling }) };
 };
 const raw = <T,>(paths: AppPaths, read: (database: Database.Database) => T): T => {
   const database = new Database(paths.databasePath, { readonly: true, fileMustExist: true });
@@ -94,10 +94,11 @@ function resumeAt(paths: AppPaths, target?: number) {
   const status = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, target);
   return maintainSqliteSecurityFence(paths, { action: "resume", expect: status.preflight, mode: "token" }, HANDOFF, target);
 }
-async function upgrade(paths: AppPaths, calls = { count: 0 }) {
-  const inspection = inspectSqliteUpgrade(paths);
-  expect(inspection).toMatchObject({ state: "upgrade_needed", target: 64 });
-  return { inspection, result: await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls)) };
+/** Inspect and apply at the supported target (or an explicit lower `target`). */
+async function upgrade(paths: AppPaths, calls = { count: 0 }, target?: number) {
+  const inspection = inspectSqliteUpgrade(paths, target);
+  expect(inspection).toMatchObject({ state: "upgrade_needed", target: target ?? 64 });
+  return { inspection, result: await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls, target), target) };
 }
 
 type Owner = { id: string; status: "active" | "revoked" };
@@ -292,12 +293,14 @@ describe("owner conversion through the explicit upgrade from the released 49", (
     expect(grants(paths)).toEqual([]);
   }, CYCLE);
 
-  it("never converts or decides at `auth fence resume`: a pending 56 reaches 57 with its owners, and only the upgrade converts them", async () => {
-    const paths = installation();
-    createFencedDatabase(paths.databasePath, 56);
+  /** [the source with owners, the target of the resumes and the upgrade: undefined is the supported 64] */
+  const RESUMED: Array<[number, number | undefined]> = [[49, undefined], [56, 57]];
+  it.each(RESUMED)("never converts or decides at `auth fence resume`: a fenced %i crosses step 57 with its owners (explicit target: %s), and only the upgrade converts them", async (source, target) => {
+    const paths = installation(), reached = target ?? 64;
+    createFencedDatabase(paths.databasePath, source);
     write(paths, seed([{ id: "owner-1", status: "active" }]));
     const before = principals(paths);
-    expect(resumeAt(paths)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 64 });
+    expect(resumeAt(paths, target)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: reached });
     expect(markerState(paths)).toBe("pending");
     expect(principals(paths)).toEqual(before);
     expect(continuity(paths)).toEqual({ record: [], members: [] });
@@ -305,14 +308,33 @@ describe("owner conversion through the explicit upgrade from the released 49", (
     expect(witness(paths).owner).toBe("owner-1");
     expect(identity(paths)).toBe("owner-1");
     // A second resume of the structure-current, pending database changes nothing about owners either.
-    expect(resumeAt(paths)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 64 });
+    expect(resumeAt(paths, target)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: reached });
     expect(principals(paths)).toEqual(before);
-    const { inspection, result } = await upgrade(paths);
+    const { inspection, result } = await upgrade(paths, { count: 0 }, target);
     expect(inspection.plan!.steps).toEqual([]);
     expect(inspection.review).toMatchObject({ accounts: { conversion: "convert", admin: { decision: "grant", accountId: "owner-1" } } });
-    expect(result).toMatchObject({ state: "current", schemaVersion: 64 });
+    expect(result).toMatchObject({ state: "current", schemaVersion: reached });
     expect(principals(paths)).toEqual(converted(before));
+    expect(grants(paths)).toEqual([{ account_id: "owner-1", role: "admin", scope_kind: "installation", project_id: null }]);
     expect(witness(paths).owner).toBe("owner-1");
+  }, CYCLE);
+
+  it("refuses an intermediate 56 or a pending 57 with owners at the supported target before any fence state, conversion or grant", async () => {
+    const paths = installation(), calls = { count: 0 };
+    createFencedDatabase(paths.databasePath, 56);
+    write(paths, seed([{ id: "owner-1", status: "active" }]));
+    for (const schema of [56, 57]) {
+      if (schema === 57) expect(resumeAt(paths, 57)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 57 });
+      const before = { evidence: evidence(paths, calls), principals: principals(paths), sessions: sessions(paths), grants: grants(paths) };
+      const refused = [() => inspectSqliteUpgrade(paths), () => applySqliteUpgrade(paths, { expect: "0".repeat(64) }, backups(paths, calls)),
+        () => maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF),
+        () => maintainSqliteSecurityFence(paths, { action: "resume", expect: "0".repeat(64), mode: "token" }, HANDOFF), () => new SqliteStateStore(paths.databasePath)];
+      for (const operation of refused) expect(await failure(operation), `${schema}`).toMatchObject({ name: "UpgradeError", code: "upgrade_intermediate_schema", committed: false });
+      expect({ evidence: evidence(paths, calls), principals: principals(paths), sessions: sessions(paths), grants: grants(paths) }, `${schema}`).toEqual(before);
+      expect(before.principals.find(row => row.id === "owner-1"), `${schema}`).toMatchObject({ kind: "owner" });
+      expect(before.grants, `${schema}`).toEqual([]);
+      expect(before.evidence, `${schema}`).toMatchObject({ plan: false, backups: 0 });
+    }
   }, CYCLE);
 });
 

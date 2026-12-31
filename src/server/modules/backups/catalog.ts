@@ -2,7 +2,7 @@ import { lstatSync, mkdtempSync, opendirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { backupIdSchema, isMaintenanceBackupId } from "@/shared/contracts/backups";
 import type { BackupCopyDto } from "@/shared/contracts/backup-results";
-import { BACKUP_LIMITS, backupCheckUnfinished, parseManifest, readBoundedJson, verifyBackupSnapshot, type ControllerBackupManifest } from "@/server/infrastructure/sqlite";
+import { BACKUP_LIMITS, backupCheckUnfinished, intermediateSource, parseManifest, readBoundedJson, verifyBackupSnapshot, type ControllerBackupManifest } from "@/server/infrastructure/sqlite";
 import { privateDirectory } from "@/server/private-storage";
 import { BackupError } from "./policy";
 import { SnapshotVerifier } from "./snapshot-verifier";
@@ -20,6 +20,12 @@ export class BackupCatalog {
     return path;
   }
   manifest(id: string): ControllerBackupManifest { return parseManifest(readBoundedJson(join(this.path(id), "manifest.json"), BACKUP_LIMITS.manifestBytes, true)); }
+  /**
+   * Reads manifests only, never a database. A copy whose manifest declares an
+   * intermediate schema (`intermediateSource`) is unsupported, as its
+   * verification and restore refuse it; its known size still counts toward the
+   * catalogue's bytes.
+   */
   list(): BackupCopyDto[] {
     if (!this.root) return [];
     const entries: BackupCopyDto[] = [], directory = opendirSync(privateDirectory(this.root)); let visited = 0;
@@ -30,8 +36,10 @@ export class BackupCatalog {
         if (!backupIdSchema.safeParse(item.name).success) continue;
         if (entries.length >= 1024) throw new BackupError("backup_limit", 400, { reason: "catalog_entries", current: entries.length, required: 1, maximum: 1024 });
         try {
-          const manifest = this.manifest(item.name);
-          entries.push({ id: item.name, createdAt: manifest.createdAt, sizeBytes: manifestBytes(manifest), compatibility: "supported", verification: "unverified", protected: isMaintenanceBackupId(item.name) });
+          const manifest = this.manifest(item.name), known = { id: item.name, createdAt: manifest.createdAt, sizeBytes: manifestBytes(manifest) };
+          entries.push(intermediateSource(manifest.database.schemaVersion)
+            ? { ...known, compatibility: "unsupported", verification: "failed", protected: true }
+            : { ...known, compatibility: "supported", verification: "unverified", protected: isMaintenanceBackupId(item.name) });
         } catch {
           entries.push({ id: item.name, createdAt: null, sizeBytes: null, compatibility: "unsupported", verification: "failed", protected: true });
         }

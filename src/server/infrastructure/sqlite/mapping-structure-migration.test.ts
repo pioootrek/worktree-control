@@ -167,7 +167,7 @@ describe("schema step 51: project mapping structure", () => {
     expect(projectMappingChecksum).toBe("1c0afefd54f82635da94be7361bbe412ec76bbe49ff50a335ed8a248ea50bc85");
     // Steps 49 and 50 keep their pinned checksums (also pinned in upgrade-marker-migration.test.ts).
     expect(securityFenceChecksum).toBe("320f46981c17c44f4d14ee48298bd91f43d01ab78bf4162c607d2118f29486ae");
-    expect(upgradeMarkerChecksum).toBe("d720c5eef040ff328401426cc18fefb560a6be7460cc355a789f169d5d07315c");
+    expect(upgradeMarkerChecksum).toBe("3729afa0535eb5d867274036b1321511daaabb0221ca79d09904f3503b65aac3");
     expect(SECURITY_TABLES).not.toContain("project_mapping_clock");
     expect(SECURITY_COVERAGE.slice(0, 3).map(step => [step.version, step.tables])).toEqual([[49, SECURITY_TABLES], [50, UPGRADE_MARKER_SECURITY_TABLES], [51, PROJECT_MAPPING_SECURITY_TABLES]]);
     expect(PROJECT_MAPPING_SECURITY_TABLES).toEqual(["project_mapping_clock", "project_mapping_journal"]);
@@ -245,7 +245,7 @@ CREATE TABLE project_mapping_journal (`)).toBe(true);
     const manifestRefusal = "Unsupported or invalid backup manifest (types, paths, versions or limits).";
     expect(() => parseManifest(backup.manifest, 49)).toThrow(manifestRefusal);
     expect(() => parseManifest(backup.manifest, 50)).toThrow(manifestRefusal);
-    // At the supported version (the default) a step-51 manifest is accepted.
+    // At the supported version (the default) a step-51 manifest is accepted by its structure; its snapshot is refused below.
     expect(() => parseManifest(backup.manifest)).not.toThrow();
     const parsed = parseManifest(backup.manifest, TARGET);
     expect(() => validateBackup(backup.root, parsed, false, TARGET)).not.toThrow();
@@ -254,6 +254,7 @@ CREATE TABLE project_mapping_journal (`)).toBe(true);
     expect(message(() => validateSnapshot(backup.path, parsed, 49))).toBe(snapshotRefusal);
     expect(message(() => validateSnapshot(backup.path, parsed, 50))).toBe(snapshotRefusal);
     expect(message(() => validateBackup(backup.root, parsed, false, 50))).toBe(snapshotRefusal);
+    for (const ceiling of [undefined, SUPPORTED_SCHEMA_VERSION]) expect(message(() => validateBackup(backup.root, parsed, false, ceiling))).toMatch(/^Unsupported backup database: schema 51 is an unreleased intermediate schema/);
   });
 
   it("applies step 51 fresh and from 49, 50 and an older fixture with one structure, on connections without the fence function", () => {
@@ -1224,7 +1225,7 @@ describe("step 51 in the explicit offline upgrade", () => {
   const anyBackup = (paths: AppPaths): UpgradeBackup => async (source, context) => {
     const destination = join(paths.dataDirectory, "..", `backup-${randomUUID()}`);
     if (context.schemaVersion <= SUPPORTED_SCHEMA_VERSION) {
-      return { root: destination, manifest: await createControllerBackup(source, destination, { applicationVersion: "test", attachmentDirectory: paths.knowledgeAttachmentDirectory }) };
+      return { root: destination, manifest: await createControllerBackup(source, destination, { applicationVersion: "test", attachmentDirectory: paths.knowledgeAttachmentDirectory, schemaCeiling: TARGET }) };
     }
     return stepBackup(source, destination, context.schemaVersion);
   };

@@ -7,7 +7,7 @@ import { rebuildStatements, rebuildTables } from "./table-rebuild";
 
 /**
  * Step 63: remote verification under the project's own ID, and workers that an
- * administrator registers. It is provisional until the release candidate.
+ * administrator registers.
  *
  * The step changes structure only. Every row keeps its rowid and its values:
  *

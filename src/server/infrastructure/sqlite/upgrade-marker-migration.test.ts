@@ -11,7 +11,7 @@ import { inspectSchema } from "./schema-inspection";
 import { validateDatabase } from "./database-validation";
 import { hashFile, parseManifest, validateBackup, validateSnapshot } from "./backup-validation";
 import { SECURITY_TABLES, securityFenceChecksum, securityFenceMigration, securityTriggers } from "./security-fence-migration";
-import { UPGRADE_MARKER_SECURITY_TABLES, UPGRADE_MARKER_VERSION, upgradeMarkerChecksum, upgradeMarkerMigration, upgradeMarkerTriggers } from "./upgrade-marker-migration";
+import { UPGRADE_MARKER_SECURITY_TABLES, UPGRADE_MARKER_VERSION, UPGRADE_TRANSITION_IDENTITY, upgradeMarkerChecksum, upgradeMarkerMigration, upgradeMarkerTriggers } from "./upgrade-marker-migration";
 import { PROJECT_MAPPING_SECURITY_TABLES } from "./mapping-structure-migration";
 import { SECURITY_COVERAGE, securityTriggersAt } from "./security-coverage";
 import { rewindUpgradeMarker } from "./fixtures/schema-rewind";
@@ -100,13 +100,18 @@ describe("schema step 50: upgrade marker", () => {
     for (const [index, trigger] of upgradeMarkerTriggers.entries()) {
       expect(trigger.sql).toBe(securityTriggers[index].sql.replaceAll(SECURITY_TABLES[0], "upgrade_marker"));
     }
-    // The checksum covers the whole executed text; step 49 is unchanged.
+    // The checksum covers the whole executed text and the transition's identity; step 49 is unchanged.
     expect(upgradeMarkerMigration).toMatchObject({ version: 50, name: "explicit-upgrade-marker" });
     expect(upgradeMarkerMigration.sql).toContain("INSERT INTO upgrade_marker(singleton,state,changed_at) VALUES(1,?,");
     for (const trigger of upgradeMarkerTriggers) expect(upgradeMarkerMigration.sql).toContain(trigger.sql);
     expect(upgradeMarkerChecksum).toMatch(/^[0-9a-f]{64}$/);
-    // Pinned: a change to the step's text is a visible edit here.
-    expect(upgradeMarkerChecksum).toBe("d720c5eef040ff328401426cc18fefb560a6be7460cc355a789f169d5d07315c");
+    // Pinned: a change to the step's text or to the identity is a visible edit here.
+    expect(UPGRADE_TRANSITION_IDENTITY).toBe("worktree-control/auth-unification/49-to-64/v1");
+    expect(upgradeMarkerChecksum).toBe("3729afa0535eb5d867274036b1321511daaabb0221ca79d09904f3503b65aac3");
+    // The last unreleased builds recorded the same name and text without the identity.
+    const input = `50\0explicit-upgrade-marker\0${upgradeMarkerMigration.sql}`;
+    expect(createHash("sha256").update(input).digest("hex")).toBe("d720c5eef040ff328401426cc18fefb560a6be7460cc355a789f169d5d07315c");
+    expect(createHash("sha256").update(`${input}\0${UPGRADE_TRANSITION_IDENTITY}`).digest("hex")).toBe(upgradeMarkerChecksum);
     expect(upgradeMarkerMigration.sql.startsWith(`${MARKER_TABLE};\n`)).toBe(true);
     expect(securityFenceMigration).toMatchObject({ version: 49, name: "external-security-checkpoint" });
   });
@@ -361,7 +366,7 @@ describe("schema step 50: upgrade marker", () => {
     } finally { database.close(); }
   });
 
-  it("accepts a schema-50 backup only with a ceiling of 50 or more", () => {
+  it("accepts a schema-50 backup only with a ceiling from 50 to below the supported version", () => {
     const provisional = backupTree(database => fresh50(database), 50);
     const unknown = backupTree(database => { fresh49(database); database.exec(UNKNOWN_NEWER); }, 49);
     const current = backupTree(database => fresh49(database), 49);
@@ -372,12 +377,17 @@ describe("schema step 50: upgrade marker", () => {
     const parsed = parseManifest(provisional.manifest, TARGET);
     expect(parsed.database.schemaVersion).toBe(50);
     expect(() => validateBackup(provisional.root, parsed, false, TARGET)).not.toThrow();
-    // At ceiling 49 the snapshot itself is refused as the unknown newer one is; the default (60) accepts it.
+    // At ceiling 49 the snapshot itself is refused as the unknown newer one is.
     const refusal = message(() => validateSnapshot(unknown.path, parseManifest(unknown.manifest, 49), 49));
     expect(refusal).toMatch(SCHEMA_REFUSAL);
     expect(message(() => validateSnapshot(provisional.path, parsed, 49))).toBe(refusal);
     expect(message(() => validateBackup(provisional.root, parsed, false, 49))).toBe(refusal);
-    expect(() => validateBackup(provisional.root, parsed)).not.toThrow();
+    // Another lower ceiling accepts it; the supported version, named or by default, recognises the intermediate schema and refuses it.
+    expect(() => validateBackup(provisional.root, parsed, false, SUPPORTED_SCHEMA_VERSION - 1)).not.toThrow();
+    for (const ceiling of [undefined, SUPPORTED_SCHEMA_VERSION]) {
+      expect(message(() => validateSnapshot(provisional.path, parsed, ceiling))).toMatch(/^Unsupported backup database: schema 50 is an unreleased intermediate schema/);
+      expect(message(() => validateBackup(provisional.root, parsed, false, ceiling))).toMatch(/^Unsupported backup database: schema 50 is an unreleased intermediate schema/);
+    }
     // A schema-49 backup is accepted at every ceiling.
     expect(() => validateBackup(current.root, parseManifest(current.manifest))).not.toThrow();
     expect(() => validateBackup(current.root, parseManifest(current.manifest, 49), false, 49)).not.toThrow();

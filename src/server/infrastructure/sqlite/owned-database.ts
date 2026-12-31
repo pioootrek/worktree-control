@@ -3,12 +3,13 @@ import { basename, dirname, join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { acquireControllerLock, heldControllerLock, type ControllerLock } from "@/server/controller-lock";
 import { privateDirectory, privateFile, syncDirectory } from "../../private-storage";
-import { inspectSchema, snapshotAttachments, type SchemaInspection } from "./schema-inspection";
+import { inspectSchema, SchemaHistoryMismatchError, snapshotAttachments, type SchemaInspection } from "./schema-inspection";
 import { getOwnedRestoreStatus, recoverOwnedRestore, restoreRoot } from "./restore-recovery";
 import { validateDatabase } from "./database-validation";
-import { schemaTarget } from "./migration-registry";
+import { intermediateSource, schemaTarget } from "./migration-registry";
 import { assertOrdinaryAdmission } from "./ordinary-admission";
 import { preparedRecoveryRefusal, SecurityFence, type PreparedRecovery } from "./security-fence";
+import { UpgradeError } from "./upgrade-contract";
 
 /** The database and its sidecars, as ownership validates and normalises them. */
 const ownedFiles = (path: string) => [path, `${path}-wal`, `${path}-shm`, `${path}-journal`, `${path}.initializing`];
@@ -95,6 +96,18 @@ function closeUnverified(path: string, writable: Database.Database, executed: bo
   }
 }
 
+/**
+ * {@link inspectSchema} on the read-only connection of a live database. A
+ * migration history this release does not recognise is the operator's to
+ * resolve, so it is `upgrade_history_unrecognized` here; it names no state,
+ * because none was read. Every other refusal stays as it is.
+ */
+function inspectLive(connection: Database.Database, ceiling: number | undefined): SchemaInspection {
+  try { return inspectSchema(connection, ceiling); } catch (error) {
+    throw error instanceof SchemaHistoryMismatchError ? new UpgradeError("upgrade_history_unrecognized", "none") : error;
+  }
+}
+
 /** One connection and database lock, transferable from inspection to migration. */
 export class OwnedSqliteDatabase {
   private connection: Database.Database;
@@ -114,6 +127,13 @@ export class OwnedSqliteDatabase {
 
   /**
    * `ceiling` (default `SUPPORTED_SCHEMA_VERSION`) is the highest schema version {@link inspectSchema} recognises.
+   * A recorded migration it does not recognise is refused as `upgrade_history_unrecognized` ({@link inspectLive}).
+   *
+   * At the supported version every opening, ordinary or maintenance, refuses a
+   * recognised database at an intermediate schema ({@link intermediateSource})
+   * as `upgrade_intermediate_schema`, on the read-only connection, before its
+   * rows are validated and before the fence, a prepared recovery, the admission
+   * check or the caller reads it.
    *
    * `inspectOnly` takes ownership as offline inspection does: an unfinished
    * restore is refused ({@link UnfinishedRestoreError}) instead of recovered, and
@@ -177,7 +197,8 @@ export class OwnedSqliteDatabase {
         initializing = true;
       }
       connection = new Database(this.ownership.path, { readonly: true, fileMustExist: true });
-      this.inspection = inspectSchema(connection, ceiling);
+      this.inspection = inspectLive(connection, ceiling);
+      if (intermediateSource(this.inspection.version, this.target)) throw new UpgradeError("upgrade_intermediate_schema", "none", false, "upgrade_needed");
       if (this.inspection.fresh && !(create && initializing)) throw new Error("Unrecognized empty database without a verified initialization marker; startup stopped.");
       validateDatabase(connection, this.inspection.version);
       let recovery: PreparedRecovery = { outcome: "none" };

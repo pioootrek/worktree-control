@@ -6,8 +6,6 @@ import { epochFenceTriggers } from "./fence-epoch-migration";
 /**
  * Step 58 (D3-1b): a durable revision of every role set, for compare-and-set
  * role administration that an interleaved grant and revoke cannot fool (ABA).
- * It is provisional until the release candidate; a database migrated by an
- * unreleased build is disposable.
  *
  * A role set is the grants of one scope subject in `account_grants`:
  *

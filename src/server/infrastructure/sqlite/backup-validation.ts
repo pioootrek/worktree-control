@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import { z } from "zod";
 import { inspectSchema, snapshotAttachments, SUPPORTED_SCHEMA_VERSION } from "./schema-inspection";
-import { schemaTarget } from "./migration-registry";
+import { intermediateSource, schemaTarget } from "./migration-registry";
 import { validateDatabase } from "./database-validation";
 import { syncDirectory } from "../../private-storage";
 
@@ -126,12 +126,20 @@ export function validateAttachmentFiles(attachmentRoot: string, attachments: Con
   }
   if (found.size !== expected.size) throw new Error("Backup attachment manifest is incomplete.");
 }
-/** `ceiling` (default `SUPPORTED_SCHEMA_VERSION`) is passed to {@link inspectSchema}. */
+/**
+ * `ceiling` (default `SUPPORTED_SCHEMA_VERSION`) is passed to {@link inspectSchema}.
+ * At the supported version a snapshot at an intermediate schema is refused
+ * (`intermediateSource`), so no backup of one is accepted, verified or restored
+ * and an unfinished restore of one stops before its next move. The refusal is a
+ * plain error, like every other of a snapshot: it concerns the copy, not the
+ * installation's database.
+ */
 export function validateSnapshot(path: string, manifest: ControllerBackupManifest, ceiling?: number): void {
   schemaTarget(ceiling);
   const database = new Database(path, { readonly: true, fileMustExist: true });
   try {
     const actual = inspectSchema(database, ceiling).version;
+    if (intermediateSource(actual, ceiling)) throw new Error(`Unsupported backup database: schema ${actual} is an unreleased intermediate schema, which this release does not back up or restore. Keep this copy, the installation's files and any unfinished restore; use a backup taken at a released schema.`);
     if (actual !== manifest.database.schemaVersion) throw new Error("Unsupported or inconsistent database schema version.");
     validateDatabase(database, actual);
     const required = snapshotAttachments(database);

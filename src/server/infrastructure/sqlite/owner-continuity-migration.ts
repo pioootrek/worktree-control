@@ -7,8 +7,7 @@ import { hash } from "./security-fence-record";
 /**
  * Step 57 (D3-1a): owner accounts become ordinary human accounts, and the
  * security fence keeps the identity it bound to their owners through a
- * versioned, immutable continuity record. It is provisional until the release
- * candidate; a database migrated by an unreleased build is disposable.
+ * versioned, immutable continuity record.
  *
  * The step changes structure only (DDL, in the one schema transaction), as
  * steps 52 and 55 did:

@@ -84,6 +84,15 @@ export const KNOWLEDGE_EXPORT_FORMAT_MINIMUM_SCHEMA: Readonly<Record<KnowledgeEx
 /** The schema step that creates `knowledge_import_origins`: no older source has an import origin to export. */
 export const KNOWLEDGE_IMPORT_ORIGINS_MINIMUM_SCHEMA = 64;
 /**
+ * The source schemas no release ever had: the internal steps of the one
+ * upgrade from 49 to 64. A store past them refuses a bundle that names one. A
+ * store within them, which only a versioned fixture opens, reads them as
+ * before. These are historical versions, not a range below the current schema:
+ * a later schema step does not move them. A manifest is untrusted either way,
+ * so a schema outside the range proves no release.
+ */
+export const KNOWLEDGE_EXPORT_UNRELEASED_SCHEMAS = Object.freeze({ first: 50, last: 63 });
+/**
  * A manifest as read, before its format is checked: `formatVersion` is any
  * positive integer here, and the importer narrows it with
  * {@link isKnowledgeExportFormatVersion} instead of trusting a cast.

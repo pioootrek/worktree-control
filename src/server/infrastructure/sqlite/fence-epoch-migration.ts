@@ -7,9 +7,7 @@ import { PROJECT_MAPPING_SECURITY_TABLES } from "./mapping-structure-migration";
 import { ACCOUNT_GRANTS_SECURITY_TABLES } from "./account-grants-migration";
 
 /**
- * Step 54: one epoch per explicit outer transaction. It is provisional until
- * the release candidate; a database migrated by an unreleased build is
- * disposable.
+ * Step 54: one epoch per explicit outer transaction.
  *
  * The step replaces, by name, every fence trigger that steps 49 to 52 created.
  * Each old body announced the write through `worktree_security_pending()` and

@@ -112,7 +112,7 @@ const backups = (paths: AppPaths, calls: string[] = []): UpgradeBackup => async 
   const destination = join(paths.dataDirectory, "..", `backup-${randomUUID()}`);
   calls.push(destination);
   if (context.schemaVersion <= SUPPORTED_SCHEMA_VERSION) {
-    return { root: destination, manifest: await createControllerBackup(source, destination, { applicationVersion: "test", attachmentDirectory: paths.knowledgeAttachmentDirectory }) };
+    return { root: destination, manifest: await createControllerBackup(source, destination, { applicationVersion: "test", attachmentDirectory: paths.knowledgeAttachmentDirectory, schemaCeiling: TARGET }) };
   }
   return stepBackup(source, destination, context.schemaVersion);
 };

@@ -5,7 +5,7 @@ import { PROJECT_ID_GRAMMAR } from "./upgrade-project-ids";
 
 /**
  * Step 64: where the imported Knowledge records of a project whose ID was
- * repaired come from. It is provisional until the release candidate.
+ * repaired come from.
  *
  * One row per current project and Hub source. `derivation_project_id` is the
  * ID the project had when the source was imported; the IDs of the imported

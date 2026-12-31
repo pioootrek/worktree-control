@@ -75,9 +75,11 @@ history is append-only: merge commits through pull requests.
 
 Run an integration build on synthetic fixtures and released-baseline artifacts
 only, with its own data, attachment, witness, restore and key paths and a
-clean environment. Steps after 49 are provisional until the release candidate,
-so rebuild fixtures after editing one, and treat every database such a build
-has migrated as disposable.
+clean environment. Steps 50 to 64 are one frozen transition
+([architecture](docs/architecture.md#upgrade-marker-schema-step-50-integration-branch-only)).
+A change to their migration semantics, validation or upgrade acts needs a new
+transition identity and new evidence before release; rebuild fixtures in fresh
+isolated directories. Data an integration build migrated stays test data.
 
 Exception, on the owner's word for each run: a rehearsal of the explicit
 upgrade, up to and including `upgrade inspect`, may read real data. The source

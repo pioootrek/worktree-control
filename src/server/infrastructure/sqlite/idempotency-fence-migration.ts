@@ -5,8 +5,7 @@ import { epochFenceTriggers } from "./fence-epoch-migration";
 
 /**
  * Step 55: the security fence covers the operations runner's idempotency
- * records (`operation_idempotency`, step 53). It is provisional until the
- * release candidate; a database migrated by an unreleased build is disposable.
+ * records (`operation_idempotency`, step 53).
  *
  * The step adds one fence trigger per event (INSERT, UPDATE, DELETE) on the
  * table, with the transaction-epoch body of step 54: every row the

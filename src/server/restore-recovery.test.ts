@@ -18,7 +18,7 @@ import { LegacyKnowledgeContentService } from "./modules/knowledge/legacy-conten
 import { BACKUP_LIMITS, hashFile } from "./infrastructure/sqlite";
 import { getOwnedRestoreStatus, prepareOwnedRestore, recoverOwnedRestore, restoreRoot } from "./infrastructure/sqlite";
 import { executeControllerRestoreRequest, findControllerRestoreRequest, requestControllerRestore } from "./restore-requests";
-import { createFencedDatabase, openStoreAt } from "./infrastructure/sqlite/fixtures/released-schema";
+import { openStoreAt49 } from "./infrastructure/sqlite/fixtures/released-schema";
 import { legacyOwnerActor, seedLegacyOwner, seedLegacyOwnerKnowledge, type LegacyOwnerSession } from "./infrastructure/sqlite/fixtures/legacy-identity";
 import { addRegistration, storedCredentials } from "../../tests/support/stored-state";
 
@@ -31,12 +31,11 @@ const bytes = Buffer.from("new attachment bytes"), sha = createHash("sha256").up
 async function fixture() {
   const root = mkdtempSync(join(tmpdir(), ".restore-crash-")); roots.push(root);
   const source = join(root, "source.sqlite3"), database = join(root, "state.sqlite3"), attachments = join(root, "attachments"), backup = join(root, "backup");
-  // Historical input: the source is at 56, the last schema with owners, and its owner session writes its Knowledge. No
+  // Historical input: the source is at the released 49, which has owners, and its owner session writes its Knowledge. No
   // product writer creates owners since D3-1a, so the owner, its session and its grant are the test-only legacy seed, and
   // the fixture services record that session as their author. Restored, resumed
   // and upgraded, the owner becomes a human account and its session authenticates nothing.
-  createFencedDatabase(source, 56);
-  const store = openStoreAt(source, 56);
+  const store = openStoreAt49(source);
   let owner!: LegacyOwnerSession;
   try {
     owner = seedLegacyOwner(ownedFixtureDatabase(store));

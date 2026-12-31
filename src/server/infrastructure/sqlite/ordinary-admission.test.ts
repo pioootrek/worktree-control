@@ -33,9 +33,13 @@ import { humanAccounts } from "../../../../tests/support/stored-state";
  * entry point that mounts it (the store, both controller-storage factories and
  * the read-only remote recovery inspection), which run it inside
  * `OwnedSqliteDatabase` opened with `ordinary: true`. The CLI families are in
- * `src/cli/ordinary-admission.test.ts`.
+ * `src/cli/ordinary-admission.test.ts`. A database at an intermediate schema
+ * (50 to 63) is refused at the supported target by that owner itself, before
+ * its fence is read; the check's own verdict on one is kept at explicit lower
+ * targets and on a bare connection.
  */
 const TARGET = 64;
+const INTERMEDIATE = [50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63];
 const HANDOFF = { preflight: (database: string) => { preflightSecurityRecoveryHandoff(database); }, acknowledge: acknowledgeRecoveredBackupHandoff };
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -66,6 +70,11 @@ function verdict(operation: () => void): unknown {
 const UPGRADE_REQUIRED = {
   name: "UpgradeError", code: "upgrade_required", nextStep: "upgrade inspect", state: "upgrade_needed", committed: false,
   message: "upgrade_required: This database requires an explicit offline upgrade before ordinary access. Next step: upgrade inspect.",
+};
+const INTERMEDIATE_REFUSED = {
+  name: "UpgradeError", code: "upgrade_intermediate_schema", nextStep: "none", state: "upgrade_needed", committed: false,
+  message: "upgrade_intermediate_schema: The database is at an unreleased intermediate schema, which this release neither opens nor upgrades. The database was not changed. "
+    + "Keep the database, its witness and backups; restore a backup taken at a released schema, if one exists, or have the database reviewed before anything else is run on it. Next step: none.",
 };
 const fence = (code: string) => ({ name: "SecurityFenceError", code, committed: false, message: expect.stringMatching(new RegExp(`^${code}: `)) });
 
@@ -110,14 +119,15 @@ function rewriteWitness(paths: AppPaths, mutate: (payload: Record<string, unknow
 /** Fixtures: each returns the paths of a new installation. */
 const fenced49 = () => { const paths = installationPaths(); createFencedAt49(paths.databasePath); return paths; };
 const freshAt = (target: number) => { const paths = installationPaths(); createFencedDatabase(paths.databasePath, target); return paths; };
-/** Schema 64 with the marker pending, as an operator reaches it: `auth fence resume` at 64 over a schema-49 database. */
-function pendingAtTarget() {
+/** Schema `target` with the marker pending, as `auth fence resume` at that target leaves a schema-49 database; at 64 as an operator reaches it. */
+function pendingAt(target: number) {
   const paths = fenced49();
   rmSync(witnessPath(paths));
-  const inspect = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, TARGET);
-  expect(maintainSqliteSecurityFence(paths, { action: "resume", expect: inspect.preflight, mode: "token" }, HANDOFF, TARGET)).toMatchObject({ trusted: true, schemaVersion: TARGET });
+  const inspect = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, target);
+  expect(maintainSqliteSecurityFence(paths, { action: "resume", expect: inspect.preflight, mode: "token" }, HANDOFF, target)).toMatchObject({ trusted: true, schemaVersion: target });
   return paths;
 }
+const pendingAtTarget = () => pendingAt(TARGET);
 /** A schema-40 installation that never had a fence. */
 function preFence() {
   const paths = installationPaths(); mkdirSync(paths.dataDirectory, { mode: 0o700 });
@@ -180,14 +190,36 @@ describe("ordinary admission at target 64", () => {
     refusedUnchanged(paths, TARGET, UPGRADE_REQUIRED);
   });
 
-  it.each([50, 51, 52, 53, 54, 55, 56, 57, 58, 59])("requires the upgrade for schema %i with the marker complete", version => {
+  it.each(INTERMEDIATE)("refuses schema %i with the marker complete as an intermediate schema, and requires the upgrade at an explicit lower target above it", version => {
     const paths = freshAt(version);
     const owner = new OwnedSqliteDatabase(paths.databasePath, false, version, { inspectOnly: true });
     try { expect(owner.database.prepare("SELECT state FROM upgrade_marker").pluck().all()).toEqual(["complete"]); } finally { owner.close(); }
-    refusedUnchanged(paths, TARGET, UPGRADE_REQUIRED);
+    refusedUnchanged(paths, TARGET, INTERMEDIATE_REFUSED);
+    // The check alone, on a connection no owner opened, still never admits it at the supported target.
+    const path = canonical(paths), before = files(paths);
+    const connection = new Database(path, { readonly: true, fileMustExist: true });
+    try { expect(verdict(() => assertOrdinaryAdmission({ canonicalPath: path, database: connection, inspection: { version, fresh: false } }, TARGET))).toEqual(UPGRADE_REQUIRED); }
+    finally { connection.close(); }
+    expect(files(paths)).toEqual(before);
+    // An explicit lower target above it leaves the verdict to the check.
+    if (version + 1 < TARGET) refusedUnchanged(paths, version + 1, UPGRADE_REQUIRED);
     // At its own version the same database is admitted.
     expect(verdict(() => admit(paths, version))).toBe("admitted");
   });
+
+  it.each([50, 56, 62])("refuses schema %i as intermediate before its marker or fence is judged, and at an explicit lower target by them", version => {
+    const pending = pendingAt(version);
+    refusedUnchanged(pending, TARGET, INTERMEDIATE_REFUSED);
+    refusedUnchanged(pending, version, UPGRADE_REQUIRED);
+    const untrusted = freshAt(version);
+    rewriteWitness(untrusted, payload => { payload.state = "pending"; });
+    refusedUnchanged(untrusted, TARGET, INTERMEDIATE_REFUSED);
+    refusedUnchanged(untrusted, version + 1, fence("security_fence_recovery_required"));
+    const unwitnessed = freshAt(version);
+    rmSync(witnessPath(unwitnessed));
+    refusedUnchanged(unwitnessed, TARGET, INTERMEDIATE_REFUSED);
+    refusedUnchanged(unwitnessed, version + 1, fence("security_fence_recovery_required"));
+  }, 30_000);
 
   it("requires the upgrade for schema 64 with the marker pending", () => {
     const paths = pendingAtTarget();
@@ -281,7 +313,7 @@ describe("ordinary admission at the released target 49", () => {
 
   it("gives, at the supported version, the verdict the store's own opening gives", async () => {
     const cases: Array<[string, () => AppPaths | Promise<AppPaths>]> = [
-      ["new", installationPaths], ["fenced 49", fenced49], ["pre-fence", preFence], ["restored", restored],
+      ["new", installationPaths], ["fenced 49", fenced49], ["intermediate 56", () => freshAt(56)], ["pre-fence", preFence], ["restored", restored],
       ["pending witness", () => { const paths = fenced49(); rewriteWitness(paths, payload => { payload.state = "pending"; }); return paths; }],
     ];
     for (const [name, build] of cases) {
@@ -306,23 +338,20 @@ describe("the admission at every ordinary entry point", () => {
     ["openCurrentControllerStore (service install's pre-bootstrap)", paths => locked(paths, lock => openCurrentControllerStore(paths.databasePath, lock).close())],
     ["the read-only remote recovery inspection", paths => openRemoteRecoveryInspection(paths.databasePath).close()],
   ];
-  it.each([
-    ["a fenced schema-49 database", fenced49],
-    ["schema 50 with the marker complete", () => freshAt(50)],
-    ["schema 51 with the marker complete", () => freshAt(51)],
-    ["schema 52 with the marker complete", () => freshAt(52)],
-    ["schema 53 with the marker complete", () => freshAt(53)],
-    ["schema 54 with the marker complete", () => freshAt(54)],
-    ["schema 55 with the marker complete", () => freshAt(55)],
-    ["schema 57 with the marker complete", () => freshAt(57)],
-    ["schema 59 with the marker complete", () => freshAt(59)],
-    ["schema 64 with the marker pending", pendingAtTarget],
-  ] as Array<[string, () => AppPaths]>)("refuses %s with upgrade_required at every entry, before anything is written", (_name, build) => {
+  type Refused = [string, "upgrade_required" | "upgrade_intermediate_schema", () => AppPaths];
+  const REFUSED: Refused[] = [
+    ["a fenced schema-49 database", "upgrade_required", fenced49],
+    ...INTERMEDIATE.map((version): Refused => [`schema ${version} with the marker complete`, "upgrade_intermediate_schema", () => freshAt(version)]),
+    ["schema 63 with the marker pending", "upgrade_intermediate_schema", () => pendingAt(63)],
+    ["schema 64 with the marker pending", "upgrade_required", pendingAtTarget],
+  ];
+  it.each(REFUSED)("refuses %s with %s at every entry, before anything is written", (_name, code, build) => {
+    const refusal = code === "upgrade_required" ? UPGRADE_REQUIRED : INTERMEDIATE_REFUSED;
     for (const [entry, open] of ENTRIES) {
       const paths = build();
       withFrames(paths);
       const before = files(paths), around = neighbours(paths);
-      expect(verdict(() => open(paths)), entry).toEqual(UPGRADE_REQUIRED);
+      expect(verdict(() => open(paths)), entry).toEqual(refusal);
       // The database, its non-empty WAL, the witness and the plan file are byte-identical; no plan,
       // backup, handoff or restore evidence appeared. Lock files, an empty WAL and the SHM may.
       expect(files(paths), entry).toEqual(before);

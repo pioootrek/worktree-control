@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { check, checkAdded, checkCreated, checkSame, parse, readBundle, RECORDS, summary } from "./package-archive-compare.mjs";
 
+/** The one schema every export of the candidate names, in either format. Written out here, never read from the candidate. */
+const CANDIDATE_SCHEMA = 64;
 const NOTHING = Object.freeze(Object.fromEntries(RECORDS.map(key => [key, 0])));
 const recordCounts = bundle => Object.fromEntries(RECORDS.map(key => [key, bundle.snapshot[key].length]));
 /** The answer to an import that adds `added` and finds every other record of `bundle` present. */
@@ -52,6 +54,7 @@ function candidate(ctx, instance) {
       const directory = join(ctx.root, "transfers", `${instance.name}-${++exports}`);
       const answer = await json(["transfer", "export", projectId, directory], problem), bundle = await readBundle(directory);
       check(isDeepStrictEqual(answer, summary(bundle)), `${problem} reported another result`);
+      check(bundle.manifest.schemaVersion === CANDIDATE_SCHEMA, `${problem} names another schema`);
       return bundle;
     },
   };

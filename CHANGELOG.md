@@ -50,8 +50,17 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ### Changed
 
+- **The authorization integration branch freezes schema steps 50 to 64** as one
+  transition from the released schema 49. A database that an earlier integration
+  build migrated is not supported: a differing migration history is refused as
+  `upgrade_history_unrecognized`, and a recognized schema 50 to 63 as
+  `upgrade_intermediate_schema`. Backup verification and restore refuse both.
+  Project import refuses a bundle that declares schema 50 to 63 as
+  `bundle_unsupported`. The build is still unreleased. See
+  [databases from earlier integration builds](docs/authentication.md#databases-from-earlier-integration-builds).
+
 - **Knowledge import origins on the authorization integration branch.**
-  Provisional schema step 64 stores, for a project and a Hub source, the former
+  Schema step 64 stores, for a project and a Hub source, the former
   project ID from which record IDs were derived. That source takes no new Hub
   import into the project, so a changed project ID does not import it twice.
   Replay of a published batch keeps its author and identity checks, and other
@@ -257,13 +266,11 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   `state.sqlite3.operation-key` (32 bytes, mode 0600, not in backups) and
   repairs the records; a recovery (`auth fence resume`, also after a restore)
   turns every surviving record into an unknown outcome. The new `knowledge.create_thread`
-  operation uses this store. `upgrade inspect` and `upgrade apply` refuse a
-  database an earlier integration build completed at schema 50 through 56 as
-  `upgrade_intermediate_schema`; such databases are disposable. See
+  operation uses this store. See
   [authentication](docs/authentication.md#operation-idempotency-records-and-their-key-integration-branch).
 
 - **Explicit offline upgrade (unreleased integration branch).** This build
-  targets schema 64, still provisional, and no longer migrates an existing
+  targets schema 64 and no longer migrates an existing
   database at start. Every ordinary opening of the store (the controller, the
   service and `service install`, and the offline `auth`, `identity`,
   `knowledge`, `project`, `doctor`, `config mcp`, `remote-verification` and

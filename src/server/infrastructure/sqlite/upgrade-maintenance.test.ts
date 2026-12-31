@@ -13,7 +13,7 @@ import { createControllerBackup, restoreControllerBackup } from "../../controlle
 import { maintainSecurityFence } from "../../bootstrap/security-maintenance";
 import { AuthenticationService } from "../../modules/authentication";
 import { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } from "../../modules/backups";
-import { createFencedDatabase, openStoreAt49, RELEASED_SCHEMA_VERSION } from "./fixtures/released-schema";
+import { createFencedDatabase, openStoreAt, openStoreAt49, RELEASED_SCHEMA_VERSION } from "./fixtures/released-schema";
 import { orderedRows } from "./fixtures/exact-rows";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { OwnedSqliteDatabase, ReopenedDatabaseChangedError } from "./owned-database";
@@ -136,25 +136,28 @@ async function stepBackup(source: UpgradeBackupSource, destination: string, sche
   return { root: destination, manifest };
 }
 /**
- * The composition's backup: createControllerBackup for a schema-49 source (it
- * recognises nothing above the supported version), the same layout otherwise.
+ * The composition's backup: createControllerBackup at the ceiling of the target,
+ * since the default one, the supported version, refuses a schema-50 source.
  */
 const backups = (paths: AppPaths, calls: string[] = []): UpgradeBackup => async (source, context) => {
   const destination = join(paths.dataDirectory, "..", `backup-${randomUUID()}`);
   calls.push(destination);
   if (context.schemaVersion <= SUPPORTED_SCHEMA_VERSION) {
-    return { root: destination, manifest: await createControllerBackup(source, destination, { applicationVersion: "test", attachmentDirectory: paths.knowledgeAttachmentDirectory }) };
+    return { root: destination, manifest: await createControllerBackup(source, destination, { applicationVersion: "test", attachmentDirectory: paths.knowledgeAttachmentDirectory, schemaCeiling: TARGET }) };
   }
   return stepBackup(source, destination, context.schemaVersion);
 };
 const apply = (paths: AppPaths, expect: string, backup: UpgradeBackup = backups(paths)) => applySqliteUpgrade(paths, { expect }, backup, TARGET);
 /**
  * What an ordinary opening (the store, as the controller start opens it, at the
- * supported 64) answers at a point of the upgrade at the test target 50: a
- * fence refusal while the witness is pending, otherwise `upgrade_required`
- * (a database at 50 is never current at 60).
+ * supported 64) answers at a point of the upgrade at the test target 50. While
+ * the database is at 49: a fence refusal if the witness is pending, otherwise
+ * `upgrade_required`. Once it is at 50, an intermediate schema this release
+ * never opens: `upgrade_intermediate_schema`, whatever its fence and marker say.
  */
 const ordinary = (paths: AppPaths) => { try { new SqliteStateStore(paths.databasePath).close(); return "opened"; } catch (error) { return (error as { code?: string }).code ?? (error as Error).message; } };
+/** The same at the target 50 itself, where schema 50 is no intermediate one: the fence decides first, then the marker. */
+const ordinaryAtTarget = (paths: AppPaths) => { try { openStoreAt(paths.databasePath, TARGET).close(); return "opened"; } catch (error) { return (error as { code?: string }).code ?? (error as Error).message; } };
 async function failure(operation: () => Promise<unknown> | unknown) {
   try { await operation(); } catch (error) {
     const { name, code, nextStep, committed, state, backupCategory } = error as { name: string; code: string; nextStep: string; committed: boolean; state?: string; backupCategory?: string };
@@ -1001,7 +1004,8 @@ describe("explicit offline upgrade: interrupted apply", () => {
     expect(inspect(paths)).toMatchObject({ state: "fenced" });
     expect(resume(paths)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 50 });
     expect(read(paths, marker)).toEqual([{ state: "pending", plan_hash: null }]);
-    expect(ordinary(paths)).toBe("upgrade_required");
+    expect(ordinary(paths)).toBe("upgrade_intermediate_schema");
+    expect(ordinaryAtTarget(paths)).toBe("upgrade_required");
     assertUpgraded(paths, await apply(paths, inspect(paths).planHash!), recovery(paths));
     expect(final(paths)).toEqual(await twin("before"));
   });
@@ -1020,11 +1024,13 @@ describe("explicit offline upgrade: interrupted apply", () => {
     const fenced = files(paths);
     expect(await failure(() => apply(paths, noted))).toMatchObject({ code: "upgrade_wrong_state", nextStep: "auth fence resume", state: "fenced" });
     expect(files(paths)).toEqual(fenced);
-    expect(ordinary(paths)).toBe("security_fence_recovery_required");
+    expect(ordinary(paths)).toBe("upgrade_intermediate_schema");
+    expect(ordinaryAtTarget(paths)).toBe("security_fence_recovery_required");
     expect(files(paths)).toEqual(fenced);
     expect(resume(paths)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 50 });
     expect(read(paths, marker)).toEqual([{ state: "pending", plan_hash: null }]);
-    expect(ordinary(paths)).toBe("upgrade_required");
+    expect(ordinary(paths)).toBe("upgrade_intermediate_schema");
+    expect(ordinaryAtTarget(paths)).toBe("upgrade_required");
     const status = inspect(paths);
     expect(status).toMatchObject({ state: "upgrade_needed", plan: { source: 50, steps: [] } });
     assertUpgraded(paths, await apply(paths, status.planHash!), recovery(paths));
@@ -1046,9 +1052,11 @@ describe("explicit offline upgrade: interrupted apply", () => {
     if (!committed) expect(read(paths, all)).toEqual(before);
     expect(witness(paths)).toMatchObject({ format: 2, state: "pending", upgrade: { plan: noted } });
     expect(files(paths).plan).toBe(plan);
-    expect(ordinary(paths)).toBe("security_fence_recovery_required");
+    expect(ordinary(paths)).toBe("upgrade_intermediate_schema");
+    expect(ordinaryAtTarget(paths)).toBe("security_fence_recovery_required");
     expect(resume(paths)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 50 });
-    expect(ordinary(paths)).toBe("upgrade_required");
+    expect(ordinary(paths)).toBe("upgrade_intermediate_schema");
+    expect(ordinaryAtTarget(paths)).toBe("upgrade_required");
     assertUpgraded(paths, await apply(paths, inspect(paths).planHash!), recovery(paths));
   });
 
@@ -1079,7 +1087,8 @@ describe("explicit offline upgrade: interrupted apply", () => {
     expect(inspect(paths)).toMatchObject({ state: "fenced", nextStep: "auth fence resume" });
     expect(ordinary(paths)).toBe("security_fence_recovery_required");
     expect(resume(paths)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 50 });
-    expect(ordinary(paths)).toBe("upgrade_required");
+    expect(ordinary(paths)).toBe("upgrade_intermediate_schema");
+    expect(ordinaryAtTarget(paths)).toBe("upgrade_required");
     assertUpgraded(paths, await apply(paths, inspect(paths).planHash!), recovery(paths));
     expect(final(paths)).toEqual(await twin("before"));
   });
@@ -1400,7 +1409,8 @@ describe("explicit offline upgrade: interrupted apply", () => {
     /** After a refused rehearsal: nothing of the installation moved, and the operator can use all of it. */
     const unchanged = (paths: AppPaths, before: ReturnType<typeof files>, noted: string) => {
       expect(files(paths)).toEqual(before);
-      expect(ordinary(paths)).toBe("upgrade_required");
+      expect(ordinary(paths)).toBe(read(paths, db => inspectSchema(db, TARGET).version) === TARGET ? "upgrade_intermediate_schema" : "upgrade_required");
+      expect(ordinaryAtTarget(paths)).toBe("upgrade_required");
       expect(inspect(paths)).toMatchObject({ state: "upgrade_needed", nextStep: "upgrade apply", planHash: noted });
       expect(files(paths)).toEqual(before);
     };

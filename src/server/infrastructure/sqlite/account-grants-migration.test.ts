@@ -126,7 +126,7 @@ describe("schema step 52: grants storage", () => {
     expect(accountGrantsChecksum).toBe("8a65a27c2243118bd3f14dba323df6f00e3e6b608351c5c23463997a36115cff");
     // Steps 49 to 51 keep their pinned checksums (also pinned in their own tests).
     expect(securityFenceChecksum).toBe("320f46981c17c44f4d14ee48298bd91f43d01ab78bf4162c607d2118f29486ae");
-    expect(upgradeMarkerChecksum).toBe("d720c5eef040ff328401426cc18fefb560a6be7460cc355a789f169d5d07315c");
+    expect(upgradeMarkerChecksum).toBe("3729afa0535eb5d867274036b1321511daaabb0221ca79d09904f3503b65aac3");
     expect(projectMappingChecksum).toBe("1c0afefd54f82635da94be7361bbe412ec76bbe49ff50a335ed8a248ea50bc85");
     expect(structuralSteps(49, 52).map(step => [step.version, step.name, step.checksum])).toEqual([
       [50, "explicit-upgrade-marker", upgradeMarkerChecksum], [51, "project-mapping-structure", projectMappingChecksum], [52, "account-grants-structure", accountGrantsChecksum]]);
@@ -207,12 +207,14 @@ describe("schema step 52: grants storage", () => {
     const backup = backupTree(database => fresh52(database), 52);
     const manifestRefusal = "Unsupported or invalid backup manifest (types, paths, versions or limits).";
     for (const ceiling of [49, 50, 51]) expect(() => parseManifest(backup.manifest, ceiling)).toThrow(manifestRefusal);
-    // The default ceiling is the supported version, which accepts it.
+    // The manifest alone is structural: the default ceiling, the supported version, accepts it.
     expect(() => parseManifest(backup.manifest)).not.toThrow();
     const parsed = parseManifest(backup.manifest, TARGET);
     expect(() => validateBackup(backup.root, parsed, false, TARGET)).not.toThrow();
     for (const ceiling of [49, 51]) expect(message(() => validateSnapshot(backup.path, parsed, ceiling))).toMatch(SCHEMA_REFUSAL);
-    expect(() => validateSnapshot(backup.path, parsed)).not.toThrow();
+    // Its snapshot passes at another lower ceiling, and is refused as an intermediate schema at the supported version, named or by default.
+    expect(() => validateSnapshot(backup.path, parsed, SUPPORTED_SCHEMA_VERSION - 1)).not.toThrow();
+    for (const ceiling of [undefined, SUPPORTED_SCHEMA_VERSION]) expect(message(() => validateSnapshot(backup.path, parsed, ceiling))).toMatch(/^Unsupported backup database: schema 52 is an unreleased intermediate schema/);
     expect(() => parseManifest(backup.manifest, 65)).toThrow("Unsupported schema target.");
   });
 

@@ -10,7 +10,7 @@ import { KnowledgeError } from "./knowledge-error";
 import { publishKnowledgeAttachment } from "./durable-attachments";
 import { ProjectTransferError } from "./project-transfer-error";
 import { assertAbsent, assertOnlyDeclaredEntries, bundleRoot, exportPlace, pacer, readRegularFile, writePrivateFile, type Pause } from "./project-transfer-files";
-import { isKnowledgeExportFormatVersion, isKnowledgeImportOrigin, KNOWLEDGE_EXPORT_FORMAT_MINIMUM_SCHEMA, KNOWLEDGE_IMPORT_ORIGINS_MINIMUM_SCHEMA, parseKnowledgeProjectExportManifest, parseKnowledgeProjectSnapshot, type KnowledgeExportFormatVersion, type ParsedKnowledgeProjectExportManifest } from "./project-transfer-schema";
+import { isKnowledgeExportFormatVersion, isKnowledgeImportOrigin, KNOWLEDGE_EXPORT_FORMAT_MINIMUM_SCHEMA, KNOWLEDGE_EXPORT_UNRELEASED_SCHEMAS, KNOWLEDGE_IMPORT_ORIGINS_MINIMUM_SCHEMA, parseKnowledgeProjectExportManifest, parseKnowledgeProjectSnapshot, type KnowledgeExportFormatVersion, type ParsedKnowledgeProjectExportManifest } from "./project-transfer-schema";
 import { KNOWLEDGE_PROVENANCE_METHODS, OPERATOR_PRINCIPAL_ID, OPERATOR_PROVENANCE_METHODS, operatorProvenanceConsistent } from "@/shared/contracts/operator-provenance";
 import { taskCurrentStateSchema } from "@/shared/contracts/knowledge-task-state";
 
@@ -514,7 +514,10 @@ export async function prepareProjectImport(store: ProjectImportStore, source: st
   catch { throw new KnowledgeError("invalid_request", "Invalid knowledge export manifest."); }
   const formatVersion = manifest.formatVersion;
   const unsupported = (message: string) => new ProjectTransferError("bundle_unsupported", message);
-  if (!isKnowledgeExportFormatVersion(formatVersion) || manifest.schemaVersion > await admit(() => store.schemaVersion())) throw unsupported("Unsupported knowledge export version.");
+  const unknownVersion = "Unsupported knowledge export version.";
+  if (!isKnowledgeExportFormatVersion(formatVersion)) throw unsupported(unknownVersion);
+  const storeSchema = await admit(() => store.schemaVersion());
+  if (manifest.schemaVersion > storeSchema) throw unsupported(unknownVersion);
   const minimumSchema = KNOWLEDGE_EXPORT_FORMAT_MINIMUM_SCHEMA[formatVersion];
   if (manifest.schemaVersion < minimumSchema) throw unsupported(`Knowledge export format ${formatVersion} requires source schema ${minimumSchema} or later.`);
   if (manifest.counts.importOrigins !== undefined) {
@@ -522,6 +525,8 @@ export async function prepareProjectImport(store: ProjectImportStore, source: st
     if (formatVersion === 1) throw new KnowledgeError("invalid_request", "Invalid knowledge export manifest.");
     if (manifest.schemaVersion < KNOWLEDGE_IMPORT_ORIGINS_MINIMUM_SCHEMA) throw originsUnsupported();
   }
+  const { first, last } = KNOWLEDGE_EXPORT_UNRELEASED_SCHEMAS;
+  if (storeSchema > last && manifest.schemaVersion >= first && manifest.schemaVersion <= last) throw unsupported(`Knowledge exports from source schemas ${first} to ${last} are not supported.`);
   if (!isKnowledgeProjectId(manifest.projectId)) throw new KnowledgeError("invalid_request", "The export's project ID is outside the project ID grammar.");
   if (destination && destination.projectId !== manifest.projectId) throw new ProjectTransferError("bundle_project_mismatch", "The export belongs to another project.");
   if (manifest.data.size > MAX_TRANSFER_DATA_BYTES) throw transferDataTooLarge();

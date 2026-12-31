@@ -133,7 +133,7 @@ describe("controller backup", () => {
     } finally { database.close(); }
     chmodSync(path, 0o600);
   }
-  it.each([28, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64])("verifies and restores a schema-%i snapshot at the default ceiling, without requiring a witness or a complete marker", async version => {
+  it.each([28, 49, 64])("verifies and restores a schema-%i snapshot at the default ceiling, without requiring a witness or a complete marker", async version => {
     const directory = root(), source = join(directory, "source.sqlite3"), backup = join(directory, "backup"), target = join(directory, "restored", "state.sqlite3");
     versioned(source, version);
     const reader = new Database(source, { readonly: true, fileMustExist: true }); cleanups.push(() => reader.close());
@@ -147,6 +147,38 @@ describe("controller backup", () => {
     restoreControllerBackup(backup, target);
     const restored = new Database(target, { readonly: true, fileMustExist: true });
     try { expect(inspectSchema(restored).version).toBe(version); } finally { restored.close(); }
+  }, 30_000);
+  it.each([50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63])("backs up a schema-%i snapshot only at a lower ceiling: the default and an explicit 64 neither create, verify nor restore one", async version => {
+    const directory = root(), source = join(directory, "source.sqlite3"), backup = join(directory, "backup"), target = join(directory, "restored", "state.sqlite3");
+    versioned(source, version);
+    const reader = new Database(source, { readonly: true, fileMustExist: true }); cleanups.push(() => reader.close());
+    const create = (destination: string, schemaCeiling?: number) => createControllerBackup({ backup: async file => { await reader.backup(file); } }, destination,
+      { applicationVersion: "test", attachmentDirectory: join(directory, "attachments"), schemaCeiling });
+    const refusal = new RegExp(`^Unsupported backup database: schema ${version} is an unreleased intermediate schema`);
+    // At its own step the snapshot is recognised and validated, with its marker pending.
+    const manifest = await create(backup, version), snapshot = join(backup, "state.sqlite3");
+    expect(manifest.database.schemaVersion).toBe(version);
+    expect(() => validateBackup(backup, parseManifest(manifest, version), true, version)).not.toThrow();
+    const copy = new Database(snapshot, { readonly: true, fileMustExist: true });
+    try {
+      expect(inspectSchema(copy, version)).toEqual({ version, fresh: false });
+      expect(copy.prepare("SELECT state FROM upgrade_marker").pluck().get()).toBe("pending");
+    } finally { copy.close(); }
+    for (const ceiling of [undefined, 64]) {
+      const failed = await create(join(directory, "refused"), ceiling).then(() => undefined, (error: unknown) => error as Error);
+      expect(failed?.message).toMatch(refusal);
+      expect(maintenanceBackupCategory(failed)).toBe("validation");
+      // The manifest is judged by its structure alone; its snapshot is what is refused.
+      const parsed = parseManifest(manifest, ceiling);
+      expect(parsed.database.schemaVersion).toBe(version);
+      expect(() => validateSnapshot(snapshot, parsed, ceiling)).toThrow(refusal);
+      expect(() => validateBackup(backup, parsed, true, ceiling)).toThrow(refusal);
+    }
+    expect(readdirSync(directory).filter(name => name.includes("refused"))).toEqual([]);
+    // Nothing of the copy is installed or staged, and the copy stays as it was taken.
+    expect(() => restoreControllerBackup(backup, target)).toThrow(refusal);
+    expect(existsSync(dirname(target)) ? readdirSync(dirname(target)).filter(name => name.includes("state.sqlite3")) : []).toEqual([]);
+    expect(hashFile(snapshot)).toEqual({ size: manifest.database.size, sha256: manifest.database.sha256 });
   }, 30_000);
   describe("at schema 64, with coordination sessions", () => {
     const INSERT_SESSION = `INSERT INTO coordination_sessions(${COORDINATION_SESSION_COLUMNS.join(",")}) VALUES(${COORDINATION_SESSION_COLUMNS.map(column => `@${column}`).join(",")})`;

@@ -5,9 +5,7 @@ import { schemaTarget } from "./migration-registry";
 /**
  * Step 53: the storage of the operations runner's idempotency records
  * (`IdempotencyStore` in `modules/operations/runner.ts`), applied by the
- * default target (the supported version) and by an explicit target of 53. It
- * may still change until the release candidate; a database migrated by an
- * unreleased build is disposable.
+ * default target (the supported version) and by an explicit target of 53.
  *
  * One row is one record: the key (operation ID, principal namespace, caller's
  * idempotency key), the owning attempt, the fingerprint key generation
