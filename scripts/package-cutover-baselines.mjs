@@ -28,6 +28,7 @@ const CASES = Object.freeze({
   schema: { baselines: null, releases: () => ["0.1.0", "0.1.1", "0.2.0"] },
   hop: { baselines: ["0.1.0", "0.1.1"], releases: baseline => [baseline, "0.2.0"] },
   return: { baselines: ["0.1.1", "0.2.0"], releases: baseline => [baseline] },
+  repair: { baselines: ["0.2.0"], releases: baseline => [baseline] },
 });
 
 /** The case, its releases and the supplied candidate that these arguments name. A refusal never repeats an argument. */
