@@ -21,6 +21,8 @@ const BACKUP = new RegExp(`^pre-project-id-repair-v${FENCED_SCHEMA}-${UUID}$`), 
 const DATABASE = "data/state.sqlite3", PLAN = `${DATABASE}.project-ids/plan.json`, WITNESS = `${DATABASE}.security/witness.json`;
 /** The record 0.2.0 keeps of a restore. It is moved aside, under a longer name, only when another restore follows. */
 const RESTORE = `${DATABASE}.restore`, JOURNAL = `${RESTORE}/journal.json`;
+/** The receipt 0.2.0 leaves beside that record for each accepted restore request, named by a digest of the request's key. */
+const REQUEST = /^data\/state\.sqlite3\.restore-requests\/[0-9a-f]{64}\.json$/;
 /** All that an applied repair may change. */
 const REWRITTEN = new Set([DATABASE, `${DATABASE}-wal`, WITNESS]);
 /** The packages' own bound on a witness. */
@@ -131,10 +133,13 @@ async function readLedgers(ctx, instance, hasLedger) {
   return current;
 }
 
-/** The digest of the one restore journal, or null in the variant that was never restored. Nothing else of a restore may lie there. */
+/**
+ * The digest of the one restore journal, or null in the variant that was never restored. A restored one holds that record
+ * and request receipts; any other file of a restore, as of an earlier one that was moved aside, fits neither variant.
+ */
 function restoreJournal(files, restored, problem) {
   const found = Object.keys(files).filter(path => path.startsWith(RESTORE));
-  check(Object.hasOwn(files, JOURNAL) === restored && found.every(path => restored && path.startsWith(`${RESTORE}/`)), problem);
+  check(Object.hasOwn(files, JOURNAL) === restored && found.every(path => restored && (path.startsWith(`${RESTORE}/`) || REQUEST.test(path))), problem);
   return restored ? files[JOURNAL] : null;
 }
 

@@ -68,14 +68,15 @@ function rewrite(db) {
  * Runs `repairProject` against a stand-in for the runtime and the installed candidate, which answers as the real one,
  * with real files and a real database. `change(name, answer, context)` may alter one answer or what the command left, or
  * return another result. `prepare(context)` may alter the instance first, and `cloned(paths)` its copy before the probe.
- * Without a ledger the instance is a restored one, so it holds a restore journal. `probe` replaces the refusal of 0.2.0.
+ * Without a ledger the instance is a restored one, so it holds a restore journal and the receipt of its request.
+ * `probe` replaces the refusal of 0.2.0.
  */
 async function run(t, { hasLedger = true, change = () => {}, prepare = () => {}, cloned = () => {}, oldId = OLD, variant = hasLedger, probe = null } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "wtc-cut-ids-"))), base = join(root, "instances", "case"), data = join(base, "data"), db = seededDatabase();
   t.after(async () => { db.close(); await rm(root, { recursive: true, force: true }); });
   const instance = { name: "case", data }, copyBase = join(root, "instances", "copy"), copy = { name: "copy", data: join(copyBase, "data") };
   const journalIn = target => join(target.data, "state.sqlite3.restore", "journal.json"), database = join(data, "state.sqlite3");
-  const at = { database, journal: journalIn(instance), plan: `${database}.project-ids/plan.json`, witness: `${database}.security/witness.json`, ledgers: `${database}.backup-operations`, ledger: `${database}.backup-operations/user-schedules.json` };
+  const at = { database, journal: journalIn(instance), request: `${database}.restore-requests/${DIGEST}.json`, plan: `${database}.project-ids/plan.json`, witness: `${database}.security/witness.json`, ledgers: `${database}.backup-operations`, ledger: `${database}.backup-operations/user-schedules.json` };
   const put = async (path, content) => { await mkdir(dirname(path), { recursive: true, mode: 0o700 }); await writeFile(path, content, { mode: 0o600 }); };
   const witness = fields => put(at.witness, JSON.stringify({ payload: { format: 1, state: "confirmed", ...fields }, sha256: DIGEST }));
   const context = { root, db, instance, at, put, witness }, calls = [], clones = [], probes = [];
@@ -85,6 +86,7 @@ async function run(t, { hasLedger = true, change = () => {}, prepare = () => {},
   else {
     await put(at.journal, JSON.stringify({ payload: { databasePath: database, state: "verified" }, sha256: DIGEST }));
     await put(join(dirname(at.journal), "new", "manifest.json"), "{}");
+    await put(at.request, JSON.stringify({ payload: { formatVersion: 1, operationId: UUID, state: "verified" }, sha256: DIGEST }));
   }
   await prepare(context);
 
@@ -185,6 +187,8 @@ for (const hasLedger of [true, false]) {
     assert.notEqual(refused.at(-1), applied.at(-1));
     assert.deepEqual(await readdir(refused.at(-1)), []);
 
+    // As 0.2.0 leaves it: the receipt lies beside the journal's directory, under a name with the same beginning.
+    assert.deepEqual((await readdir(data)).filter(name => name.startsWith("state.sqlite3.restore")).sort(), hasLedger ? [] : ["state.sqlite3.restore", "state.sqlite3.restore-requests"]);
     assert.deepEqual(clones, [hasLedger ? "repaired-ledger" : "repaired-bare"]);
     assert.deepEqual(probes, [{ pkg: "0.2.0", target: copy, args: ["auth", "status"] }]);
   });
@@ -205,6 +209,10 @@ test("a valid ID, another variant or a source in another state is refused before
     [{ prepare: ({ at }) => rm(at.journal), hasLedger: false }, journal],
     [{ prepare: ({ at }) => rm(dirname(at.journal), { recursive: true }), hasLedger: false }, journal],
     ...[true, false].map(hasLedger => [{ prepare: ({ at, put }) => put(`${at.database}.restore-${UUID}/journal.json`, "{}"), hasLedger }, journal]),
+    // A receipt without a restore, and files beside the journal that are no receipt.
+    [{ prepare: ({ at, put }) => put(at.request, "{}") }, journal],
+    ...[`requests/.request-${UUID}`, `requests/${DIGEST}.json.old`, `requests/${DIGEST}/journal.json`, `requests-old/${DIGEST}.json`]
+      .map(name => [{ prepare: ({ at, put }) => put(`${at.database}.restore-${name}`, "{}"), hasLedger: false }, journal]),
     [{ oldId: "_other" }, lacks], [{ prepare: ({ db }) => { db.exec("DELETE FROM knowledge_attachments"); } }, lacks],
     [{ prepare: ({ db }) => { db.exec(`INSERT INTO knowledge_tasks VALUES('${NEW}','taken')`); } }, repaired],
     [{ prepare: ({ db }) => { db.exec("INSERT INTO controller_settings VALUES('project_id_repair','{}')"); } }, repaired],
@@ -269,6 +277,7 @@ test("a listing or a review of anything else is never applied", async t => {
     ["project-ids map", review(each => { each.schedules.files[0].present = true; }), schedules, { hasLedger: false }],
     ["project-ids map", (_, { at }) => rm(at.plan), wrote],
     ["project-ids map", (_, { at }) => writeFile(at.database, "touched"), wrote],
+    ["project-ids map", (_, { at }) => writeFile(at.request, "{}"), wrote, { hasLedger: false }],
   ]) assert.deepEqual(await broken(t, name, action, options), [message, name === "project-ids inspect" ? 3 : 4]);
 });
 
@@ -295,6 +304,11 @@ test("a repair with another outcome, backup or trace fails without its output", 
     [(_, { at }) => writeFile(at.journal, "{}"), rejournaled, { hasLedger: false }],
     [(_, { at }) => rm(at.journal), rejournaled, { hasLedger: false }],
     [(_, { at }) => writeFile(join(dirname(at.journal), "new", "manifest.json"), "[]"), other, { hasLedger: false }],
+    // Receipts are no part of the journal, but the repair may not touch them either.
+    [(_, { at }) => writeFile(at.request, "{}"), other, { hasLedger: false }],
+    [(_, { at }) => rm(at.request), other, { hasLedger: false }],
+    [(_, { at, put }) => put(join(dirname(at.request), `${PREFLIGHT}.json`), "{}"), other, { hasLedger: false }],
+    [(_, { at, put }) => put(at.request, "{}"), rejournaled],
   ]) assert.deepEqual(await broken(t, "project-ids apply", action, options), [message, 5]);
 });
 
@@ -350,6 +364,7 @@ test("a copy with a missing, unexpected or changed restore journal is never prob
   for (const [hasLedger, cloned] of [
     [true, ({ journal, put }) => put(journal, "{}")],
     [true, ({ journal, put }) => put(`${dirname(journal)}-${UUID}/journal.json`, "{}")],
+    [true, ({ journal, put }) => put(`${dirname(journal)}-requests/${DIGEST}.json`, "{}")],
     [false, ({ journal }) => rm(journal)],
     [false, ({ journal }) => rm(dirname(journal), { recursive: true })],
     [false, ({ journal }) => writeFile(journal, "{}")],
