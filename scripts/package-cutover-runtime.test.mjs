@@ -71,8 +71,10 @@ async function runtime(t, fn, ids = ["0.1.0", "0.1.1", "0.2.0", "candidate"]) {
 }
 const plan = (instance, value) => writeFile(join(instance.home, "plan.json"), JSON.stringify(value));
 const fails = (promise, message) => assert.rejects(promise, { message: `archive: ${message}` });
-/** Whether the process has ended; one that nobody collected yet has. */
+const isPid = pid => Number.isSafeInteger(pid) && pid > 0;
+/** Whether the process has ended; one that nobody collected yet has. A number that a test never captured is an error. */
 async function ended(pid) {
+  assert.ok(isPid(pid), "no process number was captured");
   try { return /^\d+ \(.*\) Z/s.test(await readFile(`/proc/${pid}/stat`, "utf8")); } catch { return true; }
 }
 /** Whether the process ends within five seconds. It only looks: a number alone is no reason to signal a process. */
@@ -117,11 +119,15 @@ test("a command gets the instance's directories and nothing else from this proce
 test("a refused argument, variable, package or instance starts nothing", only, async t => {
   await runtime(t, async ctx => {
     const instance = await ctx.instance("one"), other = await ctx.instance("two"), outside = "argument names a path outside the private root";
+    // One step apart: the first ends beside the private root, the second directly in it.
+    const escaping = "x/../../../../../y", within = "x/../../../../y";
+    assert.equal(resolve(instance.home, escaping), join(dirname(ctx.root), "y"));
+    assert.equal(resolve(instance.home, within), join(ctx.root, "y"));
     for (const [args, message] of [[[], "arguments name no command"], [["--port", "1"], "arguments name no command"], [["note", 1], "arguments are not a short list of text"],
       ["note", "arguments are not a short list of text"], [["note", "a\0b"], "arguments are not a short list of text"],
       ...["start", "service", "sandbox"].map(name => [[name], "command is not a finite command on one instance"]),
       [["note", "--data-dir", other.data], "arguments name an option of the runtime"], [["note", `--state-dir=${other.state}`], "arguments name an option of the runtime"],
-      [["note", tmpdir()], outside], [["note", ctx.root], outside], [["note", "--backup-dir=/etc"], outside], [["note", "../../../.."], outside], [["note", "x/../../../../y"], outside]]) {
+      [["note", tmpdir()], outside], [["note", ctx.root], outside], [["note", "--backup-dir=/etc"], outside], [["note", "../../../.."], outside], [["note", escaping], outside]]) {
       await fails(ctx.run("0.1.1", instance, args), message);
     }
     for (const env of [{ PATH: "/bin" }, { HOME: "/" }, { NODE_OPTIONS: "--inspect" }, { WORKTREE_CONTROL_TOKEN: "" }, { WORKTREE_CONTROL_TOKEN: undefined }]) {
@@ -141,6 +147,7 @@ test("a refused argument, variable, package or instance starts nothing", only, a
     assert.deepEqual(await ctx.files(instance), {});
     // Nothing above counts as a run: the oldest package still may be the first.
     assert.equal((await ctx.run("0.1.0", instance, ["note", join(ctx.root, "backups")])).status, 0);
+    assert.equal((await ctx.run("0.1.0", instance, ["note", within])).status, 0);
   });
 });
 
@@ -395,7 +402,8 @@ test("an orphan without the proof is left alone, and the cleanup is not confirme
     assert.equal(await ended(pid), false);
   } finally {
     // Asked to end, not signalled: this test holds only its number. The private root is removed after this.
-    if (home) { await writeFile(join(home, "release"), ""); released = await endsSoon(pid); }
+    // Nothing here throws, because that would replace the case's own failure; `released` tells the rest.
+    if (home) { await writeFile(join(home, "release"), "").catch(() => {}); released = isPid(pid) && await endsSoon(pid); }
   }
   assert.ok(released, "the stranded process did not end");
 });
