@@ -85,7 +85,7 @@ import type { GodotWebService } from "../server/modules/godot-web";
 import { createGodotWebRuntime } from "./godot-web-runtime";
 import { MIGRATION_BACKUP_DEPRECATION, openControllerStore } from "../server/controller-storage";
 import { UpgradeError } from "../server/infrastructure/sqlite";
-import { runProjectIdsCommand, runUpgradeCommand, terminalSafeJson, upgradeErrorBody } from "./upgrade";
+import { createProjectIdsOutput, runProjectIdsCommand, runUpgradeCommand, terminalSafeJson, upgradeErrorBody } from "./upgrade";
 import { parseMigrationBackupOptions } from "./migration-backup-options";
 import { retiredMcpSessionFlags } from "./mcp-session-options";
 import { WorktreeStorageManager } from "../server/worktree-storage";
@@ -250,9 +250,10 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     return;
   }
   if (command === "project-ids") {
-    // Offline and read-only, beside the upgrade it explains; like it, without the ordinary admission check.
+    // Offline, beside the upgrade it makes possible; like it, without the ordinary admission check.
+    // Its output reports a lost result itself: a repair can be stored although nobody saw its answer.
     const raw = process.argv.slice(2);
-    await runProjectIdsCommand(raw, resolveAppPaths(option("--data-dir", raw), option("--state-dir", raw)), writeCliLine);
+    await runProjectIdsCommand(raw, resolveAppPaths(option("--data-dir", raw), option("--state-dir", raw)), createProjectIdsOutput(), { applicationVersion: packageJson.version });
     return;
   }
   if (command === "auth" && process.argv[3] === "fence") {

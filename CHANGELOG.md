@@ -7,6 +7,14 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ### Added
 
+- **Offline project ID repair on the authorization integration branch.**
+  Knowledge project IDs outside the contract grammar stop the explicit upgrade.
+  `project-ids inspect --mapping`, `project-ids apply` and `project-ids imports`
+  give each such project an ID you choose, after a
+  `pre-project-id-repair-v<n>-<UUID>` backup, and list the recorded results of
+  its completed Hub imports. The repair is one-way, leaves export schedules on
+  the old ID, and the following upgrade stops new imports from the same sources.
+  See [repair the project IDs](docs/authentication.md#repair-the-project-ids).
 - **`worktree-control test-run wait <run-id>...`** blocks until up to 16 runs
   are finalized and exits 0 only when all of them passed. One background
   command replaces repeated 20-second status waits. On the authorization
@@ -49,8 +57,8 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   Replay of a published batch keeps its author and identity checks, and other
   sources import as before. A project transfer carries origins in format 2,
   which needs a destination at schema 64 or later, and the same protection
-  applies there. The step creates the store empty and no command records an
-  origin yet; rows arrive only with such a transfer. See
+  applies there. The step creates the store empty; rows come from such a
+  transfer or from the upgrade after a project ID repair. See
   [import origins](docs/architecture.md#knowledge-import-origins-schema-step-64-integration-branch-only).
 
 - **Breaking: the authorization integration branch has no `legacy`

@@ -43,7 +43,7 @@ export function rehearseMaintenance(live: string, backup: BoundBackup, target: n
 }
 
 /** The backup's name in the form the composition generates. */
-const GENERATED_BACKUP = /^pre-(?:upgrade|establishment)-v\d{1,4}-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const GENERATED_BACKUP = /^pre-(?:upgrade|establishment|project-id-repair)-v\d{1,4}-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 export function rehearsalReport(error: unknown, backup: BoundBackup): RehearsalReport {
   const { category, scratchRemains } = error instanceof RehearsalError ? error : new RehearsalError("io", error);
   const name = basename(backup.root);

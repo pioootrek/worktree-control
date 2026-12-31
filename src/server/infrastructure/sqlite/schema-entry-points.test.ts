@@ -14,6 +14,7 @@ import { establishSqliteSecurityFence, maintainSqliteSecurityFence, quarantineAu
 import { parseManifest } from "./backup-validation";
 import { cancelRemoteWork, interruptTestRuns, releaseReservations, revokeCredentials, revokeOldGrants } from "./authority-reset";
 import { applySqliteUpgrade, inspectSqliteProjectIds, inspectSqliteUpgrade } from "./upgrade-maintenance";
+import { applySqliteProjectIdRepair, inspectSqliteProjectIdImports, inspectSqliteProjectIdRepair } from "./project-id-repair-maintenance";
 import { upgradeTarget } from "./upgrade-plan";
 import { rehearsalRoot, withScratchDatabase } from "./maintenance-scratch";
 import { SecurityFence } from "./security-fence";
@@ -36,7 +37,11 @@ import { schemaAt49 } from "./fixtures/released-schema";
  *    ports for the operations adapters; no port imports another. The
  *    authority reset is imported only by the quarantine and the authority
  *    acts; the recovery's predictor only by the authority acts; the
- *    exact-text check only by the predictor and both act domains.
+ *    exact-text check only by the predictor and both act domains. The modules
+ *    of the offline project ID repair (REPAIR_MODULES) are confined the same
+ *    way: only its protocol imports the rewrite, the listing and the plan
+ *    file; the evidence is imported also by the listing, for its bounds, and by
+ *    the upgrade's origin acts, which only the upgrade imports.
  * 2. Grants: the text `account_grants` appears only in GRANTS_TEXT_FILES, so
  *    the store's port reads it only through the listed reader (rule 1). The
  *    text `role_revisions` appears only in ROLE_REVISIONS_TEXT_FILES: the
@@ -48,16 +53,23 @@ import { schemaAt49 } from "./fixtures/released-schema";
  *    `registration_claim_slots` and `registration_claim_floor` appear only in
  *    CLAIM_SLOTS_TEXT_FILES: the step defines them and releases through them
  *    for the quarantine and the upgrade, the claim slot port reads and writes
- *    them, the authority acts check the release.
+ *    them, the authority acts check the release. The repair's inventory
+ *    names all of these tables, because it classifies every column. Through
+ *    it the repair's rewrite, its only importer, compares the project IDs of
+ *    `account_grants` and `role_revisions` without naming either table itself.
  * 3. Mounted entry points: the upgrade composition is imported only by its
  *    command runner (and the test-side fixture), the runner only by the CLI
  *    entry; each entry point of ENTRY_OCCURRENCES is written only in the file
  *    and context listed: the upgrade and the establishment with a backup only
  *    from their CLI commands, the admission check only from the constructor of
  *    `OwnedSqliteDatabase`. The read-only project ID inspection has its own
- *    functions from the CLI entry down, and the verified writable reopening is
- *    written only in the upgrade's apply, so no inspection can reach it. The maintenance rehearsal is confined the same way:
- *    it runs only from the upgrade's apply and the fence's maintenance, on a
+ *    functions from the CLI entry down, and so has each command of the project
+ *    ID repair. The verified writable reopening and the upgrade's pending
+ *    witness are written only in the upgrade's apply and the repair's, so no
+ *    inspection can reach them. The repair's rewrite and its evidence are
+ *    written only in the acts of its one transaction, which only its apply
+ *    runs. The maintenance rehearsal is confined the same way:
+ *    it runs only from the upgrade's apply, the repair's and the fence's maintenance, on a
  *    copy only it can open, and the fence constructs its one-transaction epoch
  *    owner only in its three registrations. A string literal equal to an entry
  *    point's name is refused everywhere, and so is an `export *` of a module
@@ -97,7 +109,13 @@ const CUTOVER_STEP = `${SQLITE}/claim-cutover-migration.ts`;
 const CLAIM_STEP = `${SQLITE}/registration-claim-slot-migration.ts`, CLAIM_PORT = `${SQLITE}/claim-slot-queries.ts`;
 const AUTHORITY_RESET = `${SQLITE}/authority-reset.ts`, RECOVERY_PREDICTION = `${SQLITE}/test-run-recovery-prediction.ts`, STORED_TEXT = `${SQLITE}/stored-text.ts`;
 const HUB_OWNERSHIP = `${SQLITE}/hub-import-ownership.ts`, TRANSFER_QUERIES = `${SQLITE}/project-transfer-queries.ts`;
-const STEP_MODULES = Object.freeze([MARKER_STEP, COVERAGE, MAPPING_STEP, DIRECTORY, MAPPING_ACTS, GRANTS_STEP, GRANTS_READER, AUTHORITY_ACTS, AUTHORITY_RESET, RECOVERY_PREDICTION,
+/** The offline project ID repair (F-ID3): its protocol, what only it and the upgrade use, and the upgrade's acts that record its import origins. */
+const REPAIR = `${SQLITE}/project-id-repair-maintenance.ts`, OWNERSHIP = `${SQLITE}/maintenance-ownership.ts`;
+const REPAIR_LINKS = `${SQLITE}/project-id-repair-links.ts`, REPAIR_INVENTORY = `${SQLITE}/project-id-repair-links-inventory.ts`;
+const REPAIR_EVIDENCE = `${SQLITE}/project-id-repair-evidence.ts`, REPAIR_IMPORTS = `${SQLITE}/project-id-repair-imports.ts`;
+const REPAIR_PLAN = `${SQLITE}/project-id-repair-plan.ts`, REPAIR_ACTS = `${SQLITE}/project-id-repair-upgrade-acts.ts`;
+const REPAIR_MODULES = Object.freeze([OWNERSHIP, REPAIR_LINKS, REPAIR_INVENTORY, REPAIR_EVIDENCE, REPAIR_IMPORTS, REPAIR_PLAN, REPAIR_ACTS]);
+const STEP_MODULES = Object.freeze([...REPAIR_MODULES, MARKER_STEP, COVERAGE, MAPPING_STEP, DIRECTORY, MAPPING_ACTS, GRANTS_STEP, GRANTS_READER, AUTHORITY_ACTS, AUTHORITY_RESET, RECOVERY_PREDICTION,
   STORED_TEXT, FENCE_EPOCH_STEP, IDEMPOTENCY_FENCE_STEP, OPERATOR_STEP, OPERATOR_ACTS, OWNER_STEP, ACCOUNT_ACTS, AUTHENTICATION_ACTS, ACCOUNT_ADMIN, ROLE_STEP, ROLE_ADMIN,
   SESSION_STEP, SESSION_PORT, CLAIM_STEP, CUTOVER_STEP, ORIGIN_STEP, REGISTRATION_STEP, IMPORT_ORIGIN_STEP, CLAIM_PORT]);
 /** Store ports on the owned connection. The catalog and transition queries also use the slot reader. */
@@ -166,6 +184,7 @@ const STEP_IMPORTS: Readonly<Record<string, Readonly<Record<string, string>>>> =
     [OWNER_STEP]: "names step 57 and its checksum among the structural steps",
     [ACCOUNT_ACTS]: "registers the step-57 account act domain in the upgrade's registry, after the operator domain",
     [AUTHENTICATION_ACTS]: "registers the authentication act domain (from target 63) in the upgrade's registry, after the account domain",
+    [REPAIR_ACTS]: "registers the import-origin act domain of a project ID repair (from target 64) in the upgrade's registry, last",
     [ROLE_STEP]: "names step 58 and its checksum among the structural steps",
     [SESSION_STEP]: "names step 59 and its checksum among the structural steps",
     [ORIGIN_STEP]: "names step 62 and its checksum among the structural steps",
@@ -205,7 +224,20 @@ const STEP_IMPORTS: Readonly<Record<string, Readonly<Record<string, string>>>> =
   [`${SQLITE}/upgrade-maintenance.ts`]: { [OPERATOR_STEP]: "reads the step-56 version before refusing a reserved-operator collision, which outranks the owner continuity next step",
     [OPERATOR_ACTS]: "refuses a reserved-operator collision in inspect (also before establishment or resume) and apply before any plan, backup or write",
     [OWNER_STEP]: "reads the step-57 version before refusing account IDs the account operations cannot use",
-    [ACCOUNT_ACTS]: "refuses account IDs the account operations cannot use in inspect and apply before any plan, backup or write" },
+    [ACCOUNT_ACTS]: "refuses account IDs the account operations cannot use in inspect and apply before any plan, backup or write",
+    [REPAIR_ACTS]: "verifies the evidence of a project ID repair before it reports a completed upgrade",
+    [OWNERSHIP]: "takes both locks and recognises the state as the project ID repair does" },
+  [OWNERSHIP]: { [OPERATOR_STEP]: "keeps the priority of a reserved-operator collision when it names the next step of an untrusted database",
+    [OWNER_STEP]: "reads the step-57 version before it names a refused opening as an owner continuity failure" },
+  [REPAIR]: { [OWNERSHIP]: "takes both locks and recognises the state as the upgrade does",
+    [REPAIR_LINKS]: "inspects the references for the plan and rewrites them in the one transaction",
+    [REPAIR_EVIDENCE]: "writes the evidence last in the one transaction and reads it for replay, listing and outcome",
+    [REPAIR_IMPORTS]: "lists the recorded results of completed imports, read-only",
+    [REPAIR_PLAN]: "reads the operator's mapping and stores, reads and removes the private plan" },
+  [REPAIR_LINKS]: { [REPAIR_INVENTORY]: "takes the tables and columns it may read and rewrite from the inventory, and refuses any other schema" },
+  [REPAIR_IMPORTS]: { [REPAIR_EVIDENCE]: "takes the evidence's bounds and mapping type; it is handed the verified pairs" },
+  [REPAIR_ACTS]: { [REPAIR_EVIDENCE]: "verifies the evidence and reads the source pairs it records as import origins",
+    [IMPORT_ORIGIN_STEP]: "starts its domain at the step that creates the import origins" },
   [RECOVERY_PREDICTION]: { [STORED_TEXT]: "refuses every identifier and ordered text it reads whose stored bytes do not read back exactly" },
   [HUB_OWNERSHIP]: { [STORED_TEXT]: "refuses a stored batch's project or source ID, or a source path, whose stored bytes do not read back exactly, before IDs or ownership are derived from it" },
   [TRANSFER_QUERIES]: { [STORED_TEXT]: "refuses a stored import origin whose historical source or derivation project ID does not read back exactly" },
@@ -252,6 +284,8 @@ const GRANTS_TEXT_FILES: Readonly<Record<string, string>> = Object.freeze({
   [ROLE_STEP]: "defines the triggers on the grants table that advance step 58's role-set revisions, their backfill and validation",
   // The one writer of grants (grant and revoke, with the revision compare-and-set) and their reads; rule 1 confines its importer to the store.
   [ROLE_ADMIN]: "grants and revokes roles as the one writer of the grants table, and reads the stored grants and role sets",
+  // The rewrite only compares the scope's project ID, to refuse a mapping that a grant already names; the disposition `refused` is never written.
+  [REPAIR_INVENTORY]: "classifies the columns for the project ID repair, which refuses a mapping whose old or new ID a grant names",
 });
 const REVISIONS_TEXT = "role_revisions";
 /** The only non-test files that may contain the text `role_revisions`, each with its reason. */
@@ -260,6 +294,7 @@ const ROLE_REVISIONS_TEXT_FILES: Readonly<Record<string, string>> = Object.freez
   [`${SQLITE}/schema-inspection.ts`]: "recognises the table's structure from the catalogue, never its rows",
   [`${SQLITE}/fixtures/schema-rewind.ts`]: "rewinds synthetic step-58 test fixtures",
   [ROLE_ADMIN]: "reads a role set's revision for the compare-and-set of grant and revoke",
+  [REPAIR_INVENTORY]: "classifies the columns for the project ID repair, which refuses a mapping whose old or new ID a project's role set names",
 });
 const SESSIONS_TEXT = "coordination_sessions";
 /** The only non-test files that may contain the text `coordination_sessions`, each with its reason. */
@@ -270,6 +305,7 @@ const COORDINATION_SESSIONS_TEXT_FILES: Readonly<Record<string, string>> = Objec
   [SESSION_PORT]: "creates, reads, renews, uses, closes, activates and sweeps the sessions through the store's structural port",
   // Saving the authentication policy invalidates, in the same transaction, every session bound to another generation.
   [`${SQLITE}/authentication-queries.ts`]: "deletes every coordination session bound to another authentication generation when it saves the policy, the upgrade's conversion included",
+  [REPAIR_INVENTORY]: "classifies the columns for the project ID repair as holding no project ID, so no row is read",
 });
 const CLAIM_SLOTS_TEXTS = ["registration_claim_observations", "registration_claim_slots", "registration_claim_floor"] as const;
 /** The only non-test files that may contain the text `registration_claim_slots` or `registration_claim_floor`, each with its reason. */
@@ -281,6 +317,7 @@ const CLAIM_SLOTS_TEXT_FILES: Readonly<Record<string, string>> = Object.freeze({
   [CLAIM_PORT]: "reads, acquires, renews and releases the claim slots and reads the floor through the store's structural port",
   // The upgrade's release of running work counts the slots for its review and checks that none stays active.
   [AUTHORITY_ACTS]: "counts the claim slots in the review and checks after the release that no slot is active",
+  [REPAIR_INVENTORY]: "classifies the columns for the project ID repair as holding no project ID, so no row is read",
 });
 /** The listed non-test importers of a step module. */
 const portImporters = (module: string) => module === CLAIM_PORT ? [STORE, DIRECTORY, `${SQLITE}/registration-transition-queries.ts`].sort() : [STORE];
@@ -426,6 +463,8 @@ const PROTECTED_FIXTURE = `${SQLITE}/fixtures/protected-security.ts`;
 const SQLITE_FENCE = `${SQLITE}/security-maintenance.ts`, SQLITE_UPGRADE = `${SQLITE}/upgrade-maintenance.ts`, SQLITE_API = `${SQLITE}/index.ts`;
 const SQLITE_ADMISSION = `${SQLITE}/ordinary-admission.ts`, OWNED = `${SQLITE}/owned-database.ts`;
 const BINDING = `${SQLITE}/backup-binding.ts`, SCRATCH = `${SQLITE}/maintenance-scratch.ts`, REHEARSAL = `${SQLITE}/maintenance-rehearsal.ts`, FENCE = `${SQLITE}/security-fence.ts`;
+const MAINTENANCE_BACKUP = "src/server/bootstrap/maintenance-backup.ts", UPGRADE_PLAN = `${SQLITE}/upgrade-plan.ts`;
+const BACKUPS_API = "src/server/modules/backups/index.ts", REPAIR_SCHEDULES = "src/server/modules/backups/project-id-repair-schedules.ts";
 /** The only importers of the upgrade's composition and its runner. */
 const MOUNTED_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   [UPGRADE_COMPOSITION]: [UPGRADE_RUNNER, PROTECTED_FIXTURE],
@@ -447,12 +486,43 @@ const ENTRY_OCCURRENCES: Readonly<Record<string, Readonly<Record<string, readonl
   inspectSqliteProjectIds: { [SQLITE_UPGRADE]: ["declaration"], [SQLITE_API]: ["re-export"], [UPGRADE_COMPOSITION]: ["import", "body of inspectUpgradeProjectIds"] },
   inspectUpgradeProjectIds: { [UPGRADE_COMPOSITION]: ["declaration"], [UPGRADE_RUNNER]: ["import", "body of runProjectIdsCommand"] },
   runProjectIdsCommand: { [UPGRADE_RUNNER]: ["declaration"], [CLI_ENTRY]: ["import", "body of main"] },
-  // The writable reopening of an inspection-only owner: the upgrade's apply alone.
-  enableVerifiedWrites: { [OWNED]: ["signature of OwnedSqliteDatabase.enableVerifiedWrites"], [SQLITE_UPGRADE]: ["body of applyUpgrade"] },
+  // The offline project ID repair: again one function per layer for each command, from the same runner.
+  inspectSqliteProjectIdRepair: { [REPAIR]: ["declaration"], [SQLITE_API]: ["re-export"], [UPGRADE_COMPOSITION]: ["import", "body of inspectProjectIdRepair"] },
+  applySqliteProjectIdRepair: { [REPAIR]: ["declaration"], [SQLITE_API]: ["re-export"], [UPGRADE_COMPOSITION]: ["import", "body of applyProjectIdRepair"] },
+  inspectSqliteProjectIdImports: { [REPAIR]: ["declaration"], [SQLITE_API]: ["re-export"], [UPGRADE_COMPOSITION]: ["import", "body of inspectProjectIdImports"] },
+  inspectProjectIdRepair: { [UPGRADE_COMPOSITION]: ["declaration"], [UPGRADE_RUNNER]: ["import", "body of runProjectIdsCommand"] },
+  applyProjectIdRepair: { [UPGRADE_COMPOSITION]: ["declaration"], [UPGRADE_RUNNER]: ["import", "body of runProjectIdsCommand"] },
+  inspectProjectIdImports: { [UPGRADE_COMPOSITION]: ["declaration"], [UPGRADE_RUNNER]: ["import", "body of runProjectIdsCommand"] },
+  // Its schedule reader: handed to the repair by the composition's one module-level callback.
+  inspectProjectIdRepairSchedules: { [REPAIR_SCHEDULES]: ["declaration"], [BACKUPS_API]: ["re-export"], [UPGRADE_COMPOSITION]: ["import", "module level"] },
+  // Its writes: the rewrite, then the evidence, only as the acts of the transaction that only its apply runs, rehearsed and live.
+  repairTransaction: { [REPAIR]: ["declaration", "body of executeRepair"] },
+  repairActs: { [REPAIR]: ["declaration", "body of repairTransaction"] },
+  rewriteProjectIdLinks: { [REPAIR_LINKS]: ["declaration"], [REPAIR]: ["import", "body of repairActs"] },
+  writeRepairEvidence: { [REPAIR_EVIDENCE]: ["declaration"], [REPAIR]: ["import", "body of repairActs"] },
+  // The import origins it leaves to the upgrade: written by one act of the last domain. The upgrade itself only asks for the evidence.
+  REPAIR_ORIGIN_ACT_DOMAIN: { [REPAIR_ACTS]: ["module level"], [UPGRADE_PLAN]: ["import", "module level"] },
+  executeRecord: { [REPAIR_ACTS]: ["declaration", "module level"] },
+  requireRepairEvidence: { [REPAIR_ACTS]: ["declaration", "body of proposeOrigins", "body of executeRecord"], [SQLITE_UPGRADE]: ["import", "body of inspectSqliteUpgrade", "body of applyUpgrade"] },
+  // The inspection-only ownership of the upgrade and the repair.
+  acquireMaintenanceOwnership: { [OWNERSHIP]: ["declaration"], [SQLITE_UPGRADE]: ["import", "body of inspectSqliteUpgrade", "body of inspectSqliteProjectIds", "body of applyUpgrade"],
+    [REPAIR]: ["import", "body of inspectSqliteProjectIdRepair", "body of inspectSqliteProjectIdImports", "body of applyRepair"] },
+  // The writable reopening of an inspection-only owner: the upgrade's apply and the repair's alone.
+  enableVerifiedWrites: { [OWNED]: ["signature of OwnedSqliteDatabase.enableVerifiedWrites"], [SQLITE_UPGRADE]: ["body of applyUpgrade"], [REPAIR]: ["body of executeRepair"] },
+  // So are the pending witness before it, the observer it registers and the witness that confirms the result.
+  beginUpgrade: { [FENCE]: ["signature of SecurityFence.beginUpgrade"], [SQLITE_UPGRADE]: ["body of applyUpgrade"], [REPAIR]: ["body of executeRepair"] },
+  registerUpgradeObserver: { [FENCE]: ["signature of SecurityFence.registerUpgradeObserver"], [SQLITE_UPGRADE]: ["body of applyUpgrade"], [REPAIR]: ["body of executeRepair"] },
+  upgradeReceipt: { [FENCE]: ["signature of SecurityFence.upgradeReceipt"], [SQLITE_UPGRADE]: ["body of applyUpgrade"], [REPAIR]: ["body of executeRepair"] },
+  maintenanceTransaction: { [FENCE]: ["signature of SecurityFence.maintenanceTransaction"], [SQLITE_FENCE]: ["body of maintenance"], [REHEARSAL]: ["body of rehearseMaintenance"],
+    [SQLITE_UPGRADE]: ["body of applyUpgrade"], [REPAIR]: ["body of executeRepair"] },
+  // The composition of the bound backup: one call for each of the three runs that take one.
+  controllerMaintenanceBackup: { [MAINTENANCE_BACKUP]: ["declaration"], [UPGRADE_COMPOSITION]: ["import", "body of applyUpgrade", "body of applyProjectIdRepair"],
+    [BOOTSTRAP_FENCE]: ["import", "body of establishSecurityFenceWithBackup"] },
   assertOrdinaryAdmission: { [SQLITE_ADMISSION]: ["declaration"], [OWNED]: ["import", "body of OwnedSqliteDatabase.constructor"] },
   // The rehearsal: from a bound backup to one armed transaction on a copy of it, each link used in one place.
-  bindMaintenanceBackup: { [BINDING]: ["declaration", "body of takeBoundBackup"], [SQLITE_FENCE]: ["import", "body of establishSqliteSecurityFence"], [SQLITE_UPGRADE]: ["import", "body of applyUpgrade"] },
-  rehearseMaintenance: { [REHEARSAL]: ["declaration"], [SQLITE_FENCE]: ["import", "body of maintenance"], [SQLITE_UPGRADE]: ["import", "body of applyUpgrade"] },
+  bindMaintenanceBackup: { [BINDING]: ["declaration", "body of takeBoundBackup"], [SQLITE_FENCE]: ["import", "body of establishSqliteSecurityFence"], [SQLITE_UPGRADE]: ["import", "body of applyUpgrade"],
+    [REPAIR]: ["import", "body of executeRepair"] },
+  rehearseMaintenance: { [REHEARSAL]: ["declaration"], [SQLITE_FENCE]: ["import", "body of maintenance"], [SQLITE_UPGRADE]: ["import", "body of applyUpgrade"], [REPAIR]: ["import", "body of executeRepair"] },
   withScratchDatabase: { [SCRATCH]: ["declaration"], [REHEARSAL]: ["import", "body of rehearseMaintenance"] },
   claimBoundSnapshot: { [BINDING]: ["declaration"], [SCRATCH]: ["import", "body of withScratchDatabase"] },
   claimScratchDatabase: { [SCRATCH]: ["declaration"], [FENCE]: ["import", "body of SecurityFence.registerRehearsalObserver"] },
@@ -462,7 +532,8 @@ const ENTRY_OCCURRENCES: Readonly<Record<string, Readonly<Record<string, readonl
 });
 const ENTRY_NAMES: ReadonlySet<string> = new Set(Object.keys(ENTRY_OCCURRENCES));
 /** Modules that define or re-export an entry point: an `export *` of one would carry it without naming it. */
-const ENTRY_CARRIERS = Object.freeze([BOOTSTRAP_FENCE, SQLITE_FENCE, SQLITE_UPGRADE, SQLITE_API, SQLITE_ADMISSION, UPGRADE_COMPOSITION, UPGRADE_RUNNER, BINDING, SCRATCH, REHEARSAL, FENCE]);
+const ENTRY_CARRIERS = Object.freeze([BOOTSTRAP_FENCE, SQLITE_FENCE, SQLITE_UPGRADE, SQLITE_API, SQLITE_ADMISSION, UPGRADE_COMPOSITION, UPGRADE_RUNNER, BINDING, SCRATCH, REHEARSAL, FENCE,
+  REPAIR, OWNERSHIP, REPAIR_LINKS, REPAIR_EVIDENCE, REPAIR_ACTS, MAINTENANCE_BACKUP, BACKUPS_API, REPAIR_SCHEDULES]);
 /**
  * The context of a name: `string literal`; `import` or `aliased import` (an
  * import specifier with `as`); `re-export`, `aliased export` or `local export`
@@ -555,7 +626,7 @@ const OPENINGS: ReadonlyArray<Opening & { class: OpeningClass; why: string }> = 
   { file: `${SQLITE}/sqlite-state-store.ts`, kind: "OwnedSqliteDatabase", context: "body of SqliteStateStore.constructor", args: "databasePath,true,undefined,{ordinary:true}", class: "ordinary", why: "the store's own owner" },
   { file: `${SQLITE}/sqlite-state-store.ts`, kind: "OwnedSqliteDatabase", context: "body of SqliteStateStore.open", args: "databasePath,true,undefined,{ordinary:true,recovery:{controllerLock}}", class: "ordinary", why: "the store's own owner, with prepared recovery under the caller's controller lock" },
   { file: `${SQLITE}/sqlite-state-store.ts`, kind: "SqliteStateStore", context: "body of SqliteStateStore.open", args: "databasePath,newOwnedSqliteDatabase(databasePath,true,undefined,{ordinary:true,recovery:{controllerLock}}),connectionOptions", class: "ordinary", why: "the lock-holding ordinary opening" },
-  { file: SQLITE_UPGRADE, kind: "OwnedSqliteDatabase", context: "body of ownership", args: "paths.databasePath,false,target,{inspectOnly:true}", class: "maintenance", why: "upgrade inspect and apply, project-ids inspect" },
+  { file: OWNERSHIP, kind: "OwnedSqliteDatabase", context: "body of acquireMaintenanceOwnership", args: "paths.databasePath,false,target,{inspectOnly:true}", class: "maintenance", why: "upgrade inspect and apply, project-ids inspect, apply and imports" },
   { file: "src/server/modules/backups/remote-rebind.ts", kind: "acquireDatabaseOwnership", context: "body of rebindRemoteBackup", args: "input.databasePath,{inspectOnly:true,inspect}", class: "maintenance", why: "remote rebind, which opens no SQLite connection" },
   { file: "src/server/restore-requests.ts", kind: "acquireDatabaseOwnership", context: "body of executeControllerRestoreRequest", args: "databasePath", class: "maintenance", why: "restore execution" },
   { file: `${SQLITE}/fixtures/attachment-crash-worker.ts`, kind: "OwnedSqliteDatabase", context: "module level", args: "database,true,undefined,{ordinary:true}", class: "test support", why: "crash worker" },
@@ -626,6 +697,7 @@ const UNSUPPORTED = "Unsupported schema target.";
 const message = (operation: () => unknown) => { try { operation(); } catch (error) { return (error as Error).message; } throw new Error("expected a refusal"); };
 const HANDOFF = { preflight: () => undefined, acknowledge: () => undefined };
 const UNUSED_BACKUP = async (): Promise<never> => { throw new Error("fixture backup must not run"); };
+const UNUSED_SCHEDULES = (): never => { throw new Error("fixture schedules must not be read"); };
 
 describe("schema entry points", () => {
   it("supports 64, keeps the fence base at 49 and refuses 65 at every public entry point, before any lock or file", async () => {
@@ -648,6 +720,9 @@ describe("schema entry points", () => {
         inspectSqliteUpgrade: () => inspectSqliteUpgrade(paths, 65),
         inspectSqliteProjectIds: () => inspectSqliteProjectIds(paths, {}, 65),
         applySqliteUpgrade: () => applySqliteUpgrade(paths, { expect: "0".repeat(64) }, UNUSED_BACKUP, 65),
+        inspectSqliteProjectIdRepair: () => inspectSqliteProjectIdRepair(paths, { mappingFile: join(root, "absent.json") }, UNUSED_SCHEDULES, 65),
+        applySqliteProjectIdRepair: () => applySqliteProjectIdRepair(paths, { expect: "0".repeat(64) }, UNUSED_BACKUP, UNUSED_SCHEDULES, 65),
+        inspectSqliteProjectIdImports: () => inspectSqliteProjectIdImports(paths, {}, 65),
         establishSqliteSecurityFence: () => establishSqliteSecurityFence(paths, { action: "establish", expect: "0".repeat(64) }, HANDOFF, UNUSED_BACKUP, 65),
       };
       for (const [entry, refusal] of Object.entries(refusals)) expect(message(refusal), entry).toBe(UNSUPPORTED);
@@ -804,6 +879,50 @@ describe("schema entry points", () => {
     for (const inspection of ["inspectSqliteProjectIds", "inspectSqliteUpgrade"]) {
       expect(names(SQLITE_UPGRADE, `export function ${inspection}() { owner.enableVerifiedWrites(verify); }`)).toEqual([`enableVerifiedWrites (body of ${inspection})`]);
     }
+    // The project ID repair: each command from its own runner and its own function of the composition, never from the upgrade's.
+    const commands = ["inspectProjectIdRepair", "applyProjectIdRepair", "inspectProjectIdImports"], entries = ["inspectSqliteProjectIdRepair", "applySqliteProjectIdRepair", "inspectSqliteProjectIdImports"];
+    for (const [index, command] of commands.entries()) {
+      const entry = entries[index]!;
+      expect(names(UPGRADE_RUNNER, `export async function runProjectIdsCommand() { return ${command}(paths, request); }`), command).toEqual([]);
+      expect(names(UPGRADE_RUNNER, `export async function runUpgradeCommand() { return ${command}(paths, request); }`)).toEqual([`${command} (body of runUpgradeCommand)`]);
+      expect(names(UPGRADE_COMPOSITION, `export function ${command}() { return ${entry}(paths, request); }`), entry).toEqual([]);
+      for (const other of ["inspectUpgrade", "applyUpgrade", "inspectUpgradeProjectIds"]) {
+        expect(names(UPGRADE_COMPOSITION, `export function ${other}() { return ${entry}(paths, request); }`)).toEqual([`${entry} (body of ${other})`]);
+      }
+      // No other transport, no start and no ordinary opening reaches it, whichever layer it takes.
+      for (const file of ["src/server/http-server.ts", "src/server/transports/operations-http.ts", "src/server/transports/operations-mcp.ts", "src/server/bootstrap/operations-runtime.ts", "src/server/controller-storage.ts",
+        CLI_ENTRY, "src/cli/session-describe.ts", FENCE_COMMAND, BOOTSTRAP_FENCE, PROTECTED_FIXTURE, store]) {
+        for (const name of [command, entry]) expect(names(file, `export function other() { return ${name}(paths, request); }`), file).toEqual([`${name} (body of other)`]);
+      }
+    }
+    // Its writes: only the acts of its transaction, which only its apply runs. Its two inspections reach none of them, nor the witness or a writable database.
+    expect(names(REPAIR, ["function repairActs() { rewriteProjectIdLinks(database, schema, mappings); writeRepairEvidence(database, context, mappings); }",
+      "function repairTransaction() { initializeSchema(database, false, inspect, { acts: () => repairActs(database) }); }",
+      "async function executeRepair() { SecurityFence.maintenanceTransaction(database, () => repairTransaction(database)); }"])).toEqual([]);
+    for (const [name, call] of [["rewriteProjectIdLinks", "rewriteProjectIdLinks(database, schema, mappings)"], ["writeRepairEvidence", "writeRepairEvidence(database, context, mappings)"],
+      ["repairActs", "repairActs(database)"], ["repairTransaction", "repairTransaction(database)"], ["maintenanceTransaction", "SecurityFence.maintenanceTransaction(database, run)"],
+      ["beginUpgrade", "SecurityFence.beginUpgrade(path, receipt)"], ["registerUpgradeObserver", "SecurityFence.registerUpgradeObserver(path, database, receipt)"],
+      ["upgradeReceipt", 'SecurityFence.upgradeReceipt(path, database, receipt, "confirmed")'], ["enableVerifiedWrites", "owner.enableVerifiedWrites(verify)"]] as const) {
+      for (const inspection of ["inspectSqliteProjectIdRepair", "inspectSqliteProjectIdImports"]) {
+        expect(names(REPAIR, `export function ${inspection}() { ${call}; }`)).toEqual([`${name} (body of ${inspection})`]);
+      }
+      // Nor does an ordinary store.
+      expect(names(store, `export class SqliteStateStore { open() { ${call}; } }`)).toEqual([`${name} (body of SqliteStateStore.open)`]);
+    }
+    for (const [name, call] of [["rewriteProjectIdLinks", "rewriteProjectIdLinks(database, schema, mappings)"], ["writeRepairEvidence", "writeRepairEvidence(database, context, mappings)"]] as const) {
+      // Not beside the transaction either, nor in the upgrade's acts or the quarantine.
+      for (const [file, body] of [[REPAIR, "executeRepair"], [REPAIR, "repairTransaction"], [SQLITE_UPGRADE, "upgradeActs"], [REPAIR_ACTS, "executeRecord"], [SQLITE_FENCE, "quarantineAuthority"]] as const) {
+        expect(names(file, `function ${body}() { ${call}; }`).filter(finding => finding.startsWith(name)), `${file} ${body}`).toEqual([`${name} (body of ${body})`]);
+      }
+    }
+    // The import origins are the upgrade's act: the repair and the quarantine cannot run it.
+    expect(names(REPAIR, "function repairActs() { executeRecord(database, payload); }")).toEqual(["executeRecord (body of repairActs)"]);
+    expect(names(SQLITE_FENCE, "export function quarantineAuthority() { REPAIR_ORIGIN_ACT_DOMAIN.kinds[0].execute(database, payload, context); }")).toEqual(["REPAIR_ORIGIN_ACT_DOMAIN (body of quarantineAuthority)"]);
+    // The backup of a repair, the schedule files and the ownership are taken only for the listed runs.
+    expect(names(UPGRADE_COMPOSITION, 'export function inspectProjectIdRepair() { return controllerMaintenanceBackup(paths, "pre-project-id-repair", backup); }'))
+      .toEqual(["controllerMaintenanceBackup (body of inspectProjectIdRepair)"]);
+    expect(names("src/server/controller-storage.ts", "export function openControllerStore() { return inspectProjectIdRepairSchedules(request); }")).toEqual(["inspectProjectIdRepairSchedules (body of openControllerStore)"]);
+    expect(names(SQLITE_FENCE, "function* maintenance() { acquireMaintenanceOwnership(paths, 64); }")).toEqual(["acquireMaintenanceOwnership (body of maintenance)"]);
     // A string of the same text is refused, and so is an `export *` of a carrier.
     expect(names("src/server/example.ts", 'const text = "assertOrdinaryAdmission";')).toEqual(["assertOrdinaryAdmission (string literal)"]);
     expect(names("src/server/example.ts", ['export * from "@/server/infrastructure/sqlite";', 'export * from "./modules/status";']))
@@ -924,6 +1043,24 @@ describe("schema entry points", () => {
     for (const file of [`${SQLITE}/test-run-queries.ts`, `${SQLITE}/upgrade-plan.ts`, `${SQLITE}/upgrade-maintenance.ts`, `${SQLITE}/security-maintenance.ts`, `${SQLITE}/database-validation.ts`, `${SQLITE}/sqlite-state-store.ts`, `${SQLITE}/project-creation-queries.ts`, `${SQLITE}/example.ts`]) {
       expect(strip(stepFindings(file, text)), file).toEqual([`import of ${textModule} (${STORED_TEXT})`]);
     }
+    // The modules of the project ID repair: exactly these importers; the store, the package's API, the quarantine, the ordinary readers and every other file are reported.
+    const repairImporters: ReadonlyArray<readonly [module: string, importers: readonly string[]]> = [
+      [OWNERSHIP, [REPAIR, SQLITE_UPGRADE]], [REPAIR_LINKS, [REPAIR]], [REPAIR_INVENTORY, [REPAIR_LINKS]], [REPAIR_EVIDENCE, [REPAIR, REPAIR_IMPORTS, REPAIR_ACTS]],
+      [REPAIR_IMPORTS, [REPAIR]], [REPAIR_PLAN, [REPAIR]], [REPAIR_ACTS, [SQLITE_UPGRADE, UPGRADE_PLAN]]];
+    expect(repairImporters.map(([module]) => module)).toEqual([...REPAIR_MODULES]);
+    for (const [module, importers] of repairImporters) {
+      expect(importersOf(module), module).toEqual([...importers].sort());
+      const specifier = `@/${module.slice(4, -3)}`, source = `import * as repair from "${specifier}";`;
+      for (const file of importers) expect(stepFindings(file, source), file).toEqual([]);
+      for (const file of [STORE, SQLITE_API, SQLITE_FENCE, OWNED, `${SQLITE}/migrations.ts`, `${SQLITE}/knowledge-origin-reads.ts`, HUB_OWNERSHIP, TRANSFER_QUERIES, UPGRADE_COMPOSITION,
+        "src/server/controller-storage.ts", "src/server/http-server.ts", CLI_ENTRY, `${SQLITE}/example.ts`]) {
+        expect(strip(stepFindings(file, source)), file).toEqual([`import of ${specifier} (${module})`]);
+      }
+    }
+    // Step 64 reaches the repair only through the upgrade's origin acts: the repair itself writes no origin.
+    const originModule = "./knowledge-import-origin-migration", origin = `import { KNOWLEDGE_IMPORT_ORIGIN_VERSION } from "${originModule}";`;
+    expect(stepFindings(REPAIR_ACTS, origin)).toEqual([]);
+    for (const file of [REPAIR, REPAIR_EVIDENCE, REPAIR_LINKS, REPAIR_IMPORTS, SQLITE_UPGRADE]) expect(strip(stepFindings(file, origin)), file).toEqual([`import of ${originModule} (${IMPORT_ORIGIN_STEP})`]);
     // The two listed for it may import no other step module.
     for (const file of [HUB_OWNERSHIP, TRANSFER_QUERIES]) {
       expect(strip(stepFindings(file, reset)), file).toEqual([`import of ${resetModule} (${AUTHORITY_RESET})`]);

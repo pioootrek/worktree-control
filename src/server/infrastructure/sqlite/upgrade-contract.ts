@@ -3,8 +3,8 @@ import type { z } from "zod";
 import type { MaintenanceBackupCategory } from "../../maintenance-backup-failure";
 
 /**
- * The shared vocabulary of the explicit offline upgrade: its errors, canonical JSON, limits and the interface of an act
- * domain. It imports no upgrade module, so `upgrade-plan.ts` (the plan and its
+ * The shared vocabulary of the explicit offline upgrade and of the offline project ID repair before it: their errors,
+ * canonical JSON, limits and the interface of an act domain. It imports no upgrade module, so `upgrade-plan.ts` (the plan and its
  * registry) and each domain (`mapping-upgrade-acts.ts`, `authority-upgrade-acts.ts`) can both depend on it
  * without importing each other in a cycle. `upgrade-plan.ts` re-exports it.
  */
@@ -37,11 +37,14 @@ export type UpgradeState = "current" | "upgrade_needed" | "pre_fence" | "fenced"
  * with {@link OWNER_CONTINUITY_OPENING_GUIDANCE}.
  * `project-ids inspect`: a Knowledge project ID is outside the contract
  * grammar and stops the upgrade; that command lists every such ID and changes
- * none. It is also the next step of its own refusals.
+ * none. It is also the next step of its own refusals and, with `--mapping`,
+ * how a repair plan is prepared. `project-ids apply`: that plan is ready, or
+ * the same command can run again. `project-ids imports`: the listing of
+ * recorded import results can start again.
  */
 export type UpgradeNextStep = "none" | "upgrade inspect" | "upgrade apply" | "auth fence inspect" | "auth fence establish" | "auth fence resume" | "stop the controller"
   | "start the controller" | "resolve the operator ID collision" | "resolve the unsupported account IDs" | "resolve the owner continuity failure"
-  | "project-ids inspect";
+  | "project-ids inspect" | "project-ids apply" | "project-ids imports";
 /** The next step while a Knowledge project ID is outside the contract grammar, and of a refused `project-ids inspect`. */
 export const PROJECT_IDS_NEXT_STEP: UpgradeNextStep = "project-ids inspect";
 /**
@@ -103,8 +106,16 @@ export type UpgradeErrorCode =
   | "upgrade_mapping_collision" | "upgrade_mapping_dangling" | "upgrade_mapping_divergent" | "upgrade_mapping_unexpected"
   | "upgrade_mapping_journal" | "upgrade_mapping_malformed" | "upgrade_mapping_clock"
   | "upgrade_authority_malformed" | "upgrade_authority_unexpected" | "upgrade_operator_collision" | "upgrade_account_id_unsupported" | "upgrade_project_ids_invalid"
-  | "upgrade_legacy_confirmation_required" | "upgrade_authentication_malformed" | "upgrade_authentication_unsupported"
-  | "upgrade_required" | "upgrade_intermediate_schema";
+  | "upgrade_project_repair_evidence" | "upgrade_legacy_confirmation_required" | "upgrade_authentication_malformed" | "upgrade_authentication_unsupported"
+  | "upgrade_required" | "upgrade_intermediate_schema"
+  // The offline project ID repair. All but the last are refusals from before its witness is pending.
+  | "project_ids_mapping_invalid" | "project_ids_plan_invalid" | "project_ids_plan_changed" | "project_ids_schedule_refused" | "project_ids_links_refused"
+  | "project_ids_evidence_refused" | "project_ids_imports_refused" | "project_ids_backup_failed" | "project_ids_rehearsal_failed" | "project_ids_witness_unchanged"
+  | "project_ids_outcome_uncertain";
+/** What a failed maintenance backup leaves the operator to check. */
+const BACKUP_GUIDANCE = "The backup directory needs free space for the database and its attachments. "
+  + "If it already exists, it must belong to this user with mode 0700, and no parent directory may be writable by group or others. "
+  + "An interrupted attempt can leave a hidden .partial- directory there, which is not a usable backup.";
 const MESSAGES: Readonly<Record<UpgradeErrorCode, string>> = {
   upgrade_unsupported: "Unsupported schema target.",
   upgrade_invalid_input: "The upgrade command is invalid.",
@@ -118,9 +129,7 @@ const MESSAGES: Readonly<Record<UpgradeErrorCode, string>> = {
   upgrade_base_changed: "The database or its security witness changed after the plan was written or the earlier page was read.",
   upgrade_step_mismatch: "The plan's schema steps differ from this release's.",
   upgrade_plan_storage: "The upgrade plan directory is unsafe or holds unexpected entries.",
-  upgrade_backup_failed: "The pre-upgrade backup could not be written or validated; nothing was changed. The backup directory needs free space for the database and its attachments. "
-    + "If it already exists, it must belong to this user with mode 0700, and no parent directory may be writable by group or others. "
-    + "An interrupted attempt can leave a hidden .partial- directory there, which is not a usable backup.",
+  upgrade_backup_failed: "The pre-upgrade backup could not be written or validated; nothing was changed. " + BACKUP_GUIDANCE,
   upgrade_rehearsal_failed: "The upgrade stopped at its rehearsal on a private copy of the pre-upgrade backup; the database, its security witness, credentials and plan are unchanged, and the backup was kept. The details name the cause.",
   upgrade_restore_unfinished: "An interrupted restore must be completed first; nothing was changed.",
   upgrade_witness_unchanged: "The pending security witness could not be published; the witness and the database are unchanged.",
@@ -140,7 +149,10 @@ const MESSAGES: Readonly<Record<UpgradeErrorCode, string>> = {
   upgrade_authority_unexpected: "Grants of the new model are stored although the upgrade is needed; no plan was written.",
   upgrade_operator_collision: "A principal already holds the reserved operator ID; it is never converted or replaced. Nothing was written. Keep the database, its witness and backups; resolve the conflict through a reviewed migration of that principal before the fence or the upgrade can continue.",
   upgrade_account_id_unsupported: "An account's ID cannot be used by the account operations, which accept 1 to 160 characters of ASCII letters, digits, '.', '_', ':' and '-', beginning with a letter or digit. No account was renamed, dropped or changed, and no plan was written. Keep the database, its witness and backups; resolve those accounts through a reviewed migration before the upgrade can continue.",
-  upgrade_project_ids_invalid: "A Knowledge project's ID does not match the contract grammar, 1 to 160 characters of ASCII letters, digits, '.', '_', ':' and '-', beginning with a letter or digit. The upgrade never renames or drops a project, and this release has no command that changes a project ID. Keep the database, its witness and backups; project-ids inspect lists every such ID, active and archived.",
+  upgrade_project_ids_invalid: "A Knowledge project's ID does not match the contract grammar, 1 to 160 characters of ASCII letters, digits, '.', '_', ':' and '-', beginning with a letter or digit. The upgrade never renames or drops a project. Keep the database, its witness and backups; project-ids inspect lists every such ID, active and archived. "
+    + "To repair them offline, give each one a new ID in a mapping file, prepare a plan with project-ids inspect --mapping FILE and run it with project-ids apply, which takes a backup first. Then run upgrade inspect again.",
+  upgrade_project_repair_evidence: "The stored evidence of the offline project ID repair is incomplete, damaged or contradicted by the database, so the import origins of the repaired projects cannot be proven. "
+    + "No plan was written and no origin was recorded. Keep the database, its witness and backups; resolve the evidence through a reviewed migration, or restore a backup in which it verifies.",
   upgrade_legacy_confirmation_required: "The stored authentication mode is legacy, which this release no longer has. The upgrade converts it only to token mode, and only when you confirm it: "
     + "add \"convertLegacyTo\": \"token\" to a JSON decisions file and run upgrade inspect --decisions FILE. The conversion clears any stored installation token; "
     + "generate a new one offline with auth token generate after the upgrade and before the first start. No plan was written.",
@@ -149,7 +161,28 @@ const MESSAGES: Readonly<Record<UpgradeErrorCode, string>> = {
   upgrade_authentication_unsupported: "The database is complete at this schema but holds the retired legacy authentication mode, which only an unreleased integration build could leave; it is disposable. Nothing was converted or written.",
   upgrade_required: "This database requires an explicit offline upgrade before ordinary access.",
   upgrade_intermediate_schema: "The database was completed at an unreleased intermediate schema; it is disposable and is not upgraded. Nothing was read or written.",
+  project_ids_mapping_invalid: "The project ID mapping is unreadable, malformed or beyond its limits, or it does not name exactly the projects with an invalid ID, once each, with a valid new ID of its own. "
+    + "This command changed no project ID and wrote no plan. Correct the mapping file, {\"format\":1,\"projects\":[{\"from\":\"...\",\"to\":\"...\"}]}, and run project-ids inspect --mapping FILE again.",
+  project_ids_plan_invalid: "The project ID repair plan is missing, unreadable, malformed, beyond its limits or of another database, or its directory is unsafe. "
+    + "This command changed no project ID. Prepare a plan with project-ids inspect --mapping FILE.",
+  project_ids_plan_changed: "The project ID repair plan is not the one named by --expect, or the database, its security witness or the export schedule files no longer match it. "
+    + "This command changed no project ID. Prepare and review a new plan with project-ids inspect --mapping FILE.",
+  project_ids_schedule_refused: "The export schedule files stop the project ID repair: one is unsafe, invalid or missing, changed while it was read, or already names a new ID of the mapping. "
+    + "This command changed no project ID and no schedule file. Keep the files; if a new ID is already named there, choose another one.",
+  project_ids_links_refused: "The stored references to the projects stop the project ID repair: one cannot be read or rewritten safely, or a new ID of the mapping is already in use. "
+    + "This command changed no project ID. If a new ID is in use, choose another one; otherwise keep the database, its witness and backups for a reviewed migration.",
+  project_ids_evidence_refused: "The evidence of a project ID repair is incomplete, damaged or contradicted by the database, belongs to another repair, or would exceed its limits. "
+    + "This command changed no project ID. Keep the database, its witness and backups, and do not edit the evidence.",
+  project_ids_imports_refused: "The recorded imports cannot be listed: the stored results cannot be selected safely, or there are more than the listing can hold. "
+    + "No import was run and nothing was changed.",
+  project_ids_backup_failed: "The backup before the project ID repair could not be written or validated; nothing was changed. " + BACKUP_GUIDANCE,
+  project_ids_rehearsal_failed: "The project ID repair stopped at its rehearsal on a private copy of its backup; the database, its security witness and the plan are unchanged, and the backup was kept. The details name the cause.",
+  project_ids_witness_unchanged: "The pending security witness of the project ID repair could not be published; the witness and the database are unchanged.",
+  project_ids_outcome_uncertain: "The project ID repair stopped after the attempt to set its security witness to pending. The details say what is proven about the repair transaction and the witness. "
+    + "Take only the next step named here: while that is auth fence resume, do not run project-ids apply. Keep the database, its witness and backups.",
 };
+/** The proof of a commit in an error's message: the repair keeps the schema, so its transaction is not named as the upgrade's. */
+const committedText = (code: UpgradeErrorCode) => code.startsWith("project_ids_") ? " The repair transaction committed." : " The schema transaction committed.";
 
 /** One offending row of a refusal: where it is, its ID (control characters escaped) and what is wrong. */
 export interface UpgradeFinding { readonly table: string; readonly id: string; readonly problem: string }
@@ -192,19 +225,19 @@ export function boundedFindings(findings: readonly UpgradeFinding[], count: numb
 }
 
 /**
- * Every refusal or failure of the upgrade. `nextStep` names the operator's next
- * command; `committed` is true only when this run's schema transaction is proven
- * committed. Messages carry no secrets, paths or file contents. The unsupported
+ * Every refusal or failure of the upgrade and of the project ID repair. `nextStep`
+ * names the operator's next command; `committed` is true only when this run's
+ * transaction is proven committed, and its absence proves nothing. Messages carry no secrets, paths or file contents. The unsupported
  * refusal keeps the text of `schemaTarget`, as every other target refusal does.
  * A refusal about rows carries them in `details` (IDs only), never in the message.
- * A failed pre-upgrade backup (`upgrade_backup_failed`) names its fixed category in
+ * A failed backup (`upgrade_backup_failed`, `project_ids_backup_failed`) names its fixed category in
  * `backupCategory`; the first failure is the non-enumerable `cause` and stays internal.
  */
 export class UpgradeError extends Error {
   readonly backupCategory?: MaintenanceBackupCategory;
   constructor(readonly code: UpgradeErrorCode, readonly nextStep: UpgradeNextStep, readonly committed = false, readonly state?: UpgradeState, readonly details?: UpgradeFindings,
     backup?: { readonly category: MaintenanceBackupCategory; readonly cause: unknown }) {
-    super(code === "upgrade_unsupported" ? MESSAGES[code] : `${code}: ${MESSAGES[code]}${committed ? " The schema transaction committed." : ""} Next step: ${nextStep}.`,
+    super(code === "upgrade_unsupported" ? MESSAGES[code] : `${code}: ${MESSAGES[code]}${committed ? committedText(code) : ""} Next step: ${nextStep}.`,
       backup && { cause: backup.cause });
     this.name = "UpgradeError";
     this.backupCategory = backup?.category;

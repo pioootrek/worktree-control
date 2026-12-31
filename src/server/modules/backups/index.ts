@@ -12,3 +12,7 @@ export type { StoredExecution } from "./user-schedule-ledger";
 export { RestoreOperations, restoreOffline, type RestoreStatus, recoverBackupHandoff, finishBackupHandoff, assertBackupHandoffCompleted, BackupHandoffPendingError } from "./restore-operations";
 
 export { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } from "./restore-operations";
+export {
+  inspectProjectIdRepairSchedules, PROJECT_ID_SCHEDULE_PROJECTS, ProjectIdScheduleError, projectIdScheduleFiles, type ProjectIdMapping, type ProjectIdScheduleErrorCode, type ProjectIdScheduleFile,
+  type ProjectIdScheduleFileReport, type ProjectIdScheduleInventory, type ProjectIdScheduleProject, type ProjectIdScheduleReferences, type ProjectIdScheduleRequest,
+} from "./project-id-repair-schedules";

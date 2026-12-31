@@ -2070,7 +2070,8 @@ four states applies before starting the controller.
 
 Check the inspection's `nextStep` before using the command in the table.
 A Knowledge [project ID outside the grammar](#knowledge-project-ids-that-stop-the-upgrade)
-stops the upgrade, and this build cannot repair it.
+stops the upgrade until you
+[repair it](#repair-the-project-ids).
 An [operator ID collision](#operator-id-collisions) or an
 [unreadable owner identity](#unsupported-account-ids) requires intervention
 before the controller can establish or resume the fence.
@@ -2550,12 +2551,11 @@ count is above zero, a fixed `notice`. Each entry has the stored `id` and its
 more than 200 characters is cut and marked `idCut`. `id` is `null` when the
 [stored value cannot be shown as text](#list-the-invalid-project-ids).
 
-**This build cannot repair a project ID.** It has no write command for that.
-Keep the controller stopped and keep the database, its witness and backups
-together. Do not edit the tables with SQL, delete the plan or witness, or
-rename anything automatically. An installation with such an ID cannot complete
-the upgrade on this build. Returning it to the previous version is a separate
-recovery decision, and this change has not rehearsed it.
+To continue, give every such project a new ID with the
+[offline repair](#repair-the-project-ids). It is part of the unreleased
+integration build only. Do not edit the tables with SQL, delete the plan or
+witness, or rename anything by hand. The `current` state has no repair: the
+command refuses a completed upgrade.
 
 #### List the invalid project IDs
 
@@ -2608,27 +2608,219 @@ Read each entry as follows:
   `null` is stored as something other than text, or as bytes that are not valid
   UTF-8. Neither identifies the project. Do not guess the rest.
 
-#### What a later repair will require
+#### Repair the project IDs
 
-The repair is agreed but **not shipped**. There is no `project-ids apply` in
-this build. Its commands and options are not decided. The agreed rules are:
+The repair changes the IDs you name, keeps each project's name and revision,
+and is one-way. It runs offline, on a trusted schema 49 database or on a
+pending upgrade to schema 64. A pre-fence `0.1.1` database needs
+`auth fence establish` first, which leaves it pending. A completed upgrade and
+a completed intermediate build are refused. One database takes one repair.
 
-- You give a complete mapping yourself, with a new ID for every invalid one.
-  Nothing is derived or renamed for you.
-- A backup is taken before the repair, and all IDs change in one transaction.
-- The repair is one-way. The backup is for recovery, not an undo.
-- You inspect again afterwards, then run the upgrade.
+Stop the controller and the service, and keep them stopped until the upgrade is
+complete. **Never start an older version on a repaired installation**, although
+its database can still be at schema 49. The repair writes a format 2 security
+witness, which `0.2.0` does not accept. Do not delete or edit the witness to get
+past that. The only way back to an older version is
+[a backup from before the repair](#the-pre-repair-backup-and-rollback).
+Give every command the same `--data-dir` and `--state-dir`.
+
+Run these in order:
+
+1. List every invalid ID with
+   [`project-ids inspect`](#list-the-invalid-project-ids), all pages. Optionally
+   read the [recorded imports](#list-recorded-imports) of those projects.
+2. Write a mapping file that covers all of them.
+3. `worktree-control project-ids inspect --mapping /private/mapping.json`
+4. Read `review`, then run
+   `worktree-control project-ids apply --expect <plan hash> --backup-dir /private/backups`.
+5. `worktree-control upgrade inspect`, then
+   `worktree-control upgrade apply --expect <upgrade plan hash> --backup-dir /private/backups`.
+   The two plan hashes differ. A `legacy` installation also needs its
+   [conversion decision](#convert-a-legacy-installation-integration-branch) here.
+6. Before you start anything, run `worktree-control auth token generate` if the
+   upgrade converted a `legacy` installation, or if you ran
+   `auth fence resume --mode token` on the way. An ordinary upgrade of a `token`
+   installation keeps its token.
+7. Start the controller or service.
+
+The repair does not run the upgrade's other checks, so `upgrade inspect` or
+`upgrade apply` can still refuse afterwards.
+
+##### The mapping file
+
+```json
+{"format":1,"projects":[{"from":"Old project","to":"old-project"}]}
+```
+
+The file is UTF-8 JSON, at most 8 MiB and 50 000 entries, without other keys or
+duplicate keys.
+
+- `from` is the exact stored ID. Nothing is trimmed or normalised, and spaces,
+  U+FEFF and U+0000 are part of it. Take it from the listing with a JSON parser.
+- `to` matches `^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$`, differs from every other
+  `to`, and is unused: no project, registration, remote identity, stored
+  reference or export schedule file names it.
+- The entries are exactly the invalid IDs. A missing, extra or repeated one
+  refuses the whole file. Nothing is derived or partly repaired.
+
+The repair cannot fix a project whose stored ID is not text, not valid UTF-8, or
+not 1 to 160 UTF-16 units long. An entry with `idCut` in the listing is such an
+ID.
+
+##### Read the plan, then apply it
+
+`inspect --mapping` changes neither the database nor the witness. It writes a
+private plan under `<database>.project-ids/`, replacing an earlier one, and
+prints `state`, `schemaVersion`, `preflight`, `planHash`, `review` and
+`nextStep`. A refused mapping leaves an earlier plan as it was.
+
+`review.mappings` shows, for each project, its status, the rows to rewrite by
+table and column, `completedImports`, unfinished imports, the number of import
+sources and, under `retained`, the rows that keep the old ID. `review.evidence` gives the
+size of the record the repair stores, and `review.schedules` the references in
+the [export schedule files](#export-schedules-keep-the-old-id).
+
+`apply` executes only the plan named by `--expect`. It recomputes the review,
+writes and validates its own backup, rehearses the transaction on a private copy
+of it, and then changes the live database in one transaction. A changed database
+or schedule file is refused; inspect the mapping again. On success it reports
+`alreadyApplied`, the `backup` path, `planRemoved` and
+`nextStep: "upgrade inspect"`.
+
+##### What the repair changes
+
+- Rows that name the project move to the new ID, existing grant and role rows
+  included. The repair creates no grant, role or credential. The upgrade then
+  [revokes the old grants](#what-the-upgrade-resets-and-keeps) as usual.
+- Record history moves with its project: its project column, the record ID of
+  the project's own history and the project ID at the top level of each
+  previous-state snapshot.
+- The old ID stays in audit events, in stored results of earlier requests and in
+  text the repair does not interpret. It opens nothing. Record IDs, batch IDs,
+  authors, names and revisions also stay. Update your own scripts and clients to
+  the new ID.
 - A completed Hub import keeps its replay, subject to the existing checks: the
-  same author and the same batch identity. The operator cannot replay another
-  author's batch, such as one imported on `0.2.0`. New imports from the same
-  source into the repaired project will be refused.
+  same author and the same batch identity. The operator cannot run or replay
+  another author's batch, such as one imported on `0.2.0`.
+- The upgrade records the old ID as the
+  [import origin](architecture.md#knowledge-import-origins-schema-step-64-integration-branch-only)
+  of each Hub source the project had at the repair. Those sources take no new
+  import into the project, so the same records are not imported twice. Other
+  sources import as before.
+- The 1000-project listing limit does not change. The repair covers every
+  invalid ID even above it, while project listing still refuses more than 1000.
 
-The build already has the storage for the former ID, the
-[reads, import guard and transfer](architecture.md#knowledge-import-origins-schema-step-64-integration-branch-only)
-that use it. Nothing records it for an installation's own imports yet.
+##### Export schedules keep the old ID
 
-Until then, deciding the new IDs is a choice for the people who use those
-projects. Recording the list now does not change the database.
+The repair only reads `user-schedules.json`, its kept `format-1` and `format-2`
+copies and `user-export-recovery.json` beside the database. It rewrites none of
+them. A schedule on an old ID no longer has a project, so it cannot run there
+(`project_unavailable`), and its history keeps the old ID. After the upgrade,
+save it with the new project ID or create a new one.
+
+`review.schedules` gives each file's format, size, digest and reference counts,
+the number of affected projects and up to 256 of them, with `truncated`. A new
+ID that any ledger already names is refused (`schedule_target_used`); choose
+another. An unsafe, changed, invalid or incomplete set of files is refused too.
+
+##### Refusals
+
+Each refusal is a JSON error with `code`, `nextStep` and bounded `details`.
+Stored text is not repeated in it.
+
+| Code | Cause and action |
+| --- | --- |
+| `project_ids_mapping_invalid` | The file, an entry or its coverage. Correct the file and inspect again. |
+| `project_ids_links_refused` | A new ID is in use, or a stored reference, ID or JSON value cannot be rewritten safely. A different `to` helps only with a used ID. |
+| `project_ids_schedule_refused` | The export schedule files, see above. |
+| `project_ids_evidence_refused` | The stored repair evidence does not verify or names another plan, or the data exceeds its bounds. |
+| `project_ids_plan_invalid`, `project_ids_plan_changed`, `upgrade_base_changed` | The plan is missing, unreadable, foreign, not the one named, or out of date. Inspect the mapping again. |
+| `project_ids_backup_failed` | The database and witness are unchanged. Check `backupCategory`, free space and directory permissions. Files left by the attempt are not a usable backup. |
+| `project_ids_rehearsal_failed` | The rehearsal stopped; the live database and witness are unchanged and the backup is kept. |
+| `upgrade_wrong_state`, `upgrade_owner_running`, `upgrade_owner_changed`, `upgrade_restore_unfinished` | Follow `nextStep`. |
+
+##### Recover an interrupted repair
+
+Do not delete the plan, witness or backups, and do not start a controller.
+Follow the `nextStep` of the error:
+
+- `project_ids_witness_unchanged`: nothing changed. Run the same `apply` again.
+- `upgrade_source_changed`: nothing was written to the database, but the witness
+  is pending. Run `auth fence inspect` and `auth fence resume`.
+- `project_ids_outcome_uncertain`: `details` says whether the commit is proven
+  and whether the witness is confirmed. With `nextStep: "project-ids apply"`,
+  run the same command again. With `auth fence resume`, resume first.
+- `project_ids_output_unavailable`: the command finished but its output was
+  lost. Run it again.
+- No answer at all, after a crash or power loss: run `auth fence inspect`. If it
+  asks for a resume, resume. Then run the same `apply`.
+
+`auth fence resume` revokes credentials and grants and leaves the upgrade
+pending; see [recovery](#after-an-unclean-stop-or-a-storage-failure).
+
+Running `apply` again with the same `--expect` rests on the evidence stored in
+the database, not on the plan file. A stored repair answers
+`alreadyApplied: true` with `backup: null` and writes nothing, also after a
+resume or a completed upgrade. If the repair did not commit and the database has
+since changed, the command answers `upgrade_base_changed`: run
+`inspect --mapping` again and apply the new plan. `--backup-dir` is required in
+every case.
+
+##### List recorded imports
+
+```sh
+worktree-control project-ids imports --data-dir /private/installation
+```
+
+This read-only listing shows the stored results of completed Hub imports: before
+a repair, those of the projects with invalid IDs; afterwards, those published at
+the repair, also after the upgrade. It runs no import and acts as no author.
+
+Each entry keeps the batch ID, plan and source identifiers, original author
+(`actorPrincipalId`), times and counts, with `recordedTargetProjectId` and the
+current `targetProjectId`. It never shows the source repository path or an error
+text, only whether one is stored. `verified` means the stored row is consistent,
+not that its author signed it; `failedChecks` and `notShown` explain the rest.
+`notListed` counts unfinished imports and the operator's own.
+
+A page has up to 100 entries and can end earlier at its size limit. For the next
+one, pass `--offset <nextOffset> --expect <preflight>` from this listing. The
+offsets of `project-ids inspect` count something else; do not mix the two.
+
+##### The pre-repair backup and rollback
+
+`apply` writes `pre-project-id-repair-v<49 or 64>-<UUID>` into `--backup-dir`.
+It holds the database and attachments, not the export schedule files. It is a
+[maintenance backup](package-trial.md#maintenance-backups): nothing rotates or
+deletes it. Keep it, and any `pre-establishment-` backup, until you no longer
+need to return.
+
+The upgrade's own backup already has the new IDs. To return to `0.2.0` with the
+old ones, follow the separate-installation steps in
+[Upgrading from an earlier version](../README.md#upgrading-from-an-earlier-version),
+with the old controller stopped, and restore the schema 49 pre-repair backup by
+its absolute directory path. A bare name is read as a catalogue ID by newer
+versions. A `v64` backup cannot be opened by an older version; an installation
+that started on `0.1.1` returns through its `pre-establishment-` backup.
+
+A database restore does not rewind the schedule files. Before the integration
+build's first start, `user-schedules.json` is still the old one. After it, use
+the kept `user-schedules.format-<n>.json`, as those steps describe; without
+such a file there was no earlier ledger to restore. Schedules and exports made
+later are not in it. These rollback steps have not yet been
+exercised against released package bytes with a pre-repair backup.
+
+A restore into the integration build is a fenced restore. It brings the old IDs
+back and allows a new repair; if a later schedule file names an earlier new ID,
+choose a different one.
+
+##### What the repair records and shows
+
+The database keeps the old and new IDs, the source IDs and digests of the
+published results, and the audit events that hold them. It adds no repository
+path, error text or author to them. The plan file, the command output and every
+backup contain project identifiers; the listing also shows authors and source
+identifiers. Keep them as private as the database.
 
 #### What the upgrade resets and keeps
 
@@ -2655,10 +2847,10 @@ After a restore, run resume, inspect and apply in that order before
 recovering credentials. Recovery can clear authentication material that
 an ordinary upgrade would preserve. A new credential grants no roles.
 
-`pre-establishment-…` and `pre-upgrade-…` backups are plain trees that the
-operator removes; the catalogue protects them and never rotates them. A backup
-is never a rollback: restoring one is a fenced restore that needs resume and the
-upgrade again.
+`pre-establishment-…`, `pre-project-id-repair-…` and `pre-upgrade-…` backups
+are plain trees that the operator removes; the catalogue protects them and never
+rotates them. Restoring one with this build is a fenced restore that needs resume
+and the upgrade again.
 
 #### Upgrade decisions
 

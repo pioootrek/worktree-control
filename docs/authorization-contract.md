@@ -115,7 +115,9 @@ Recorded release blockers, with owners:
 - Knowledge project ID grammar: the owner owns the recorded hand migration;
   the Knowledge create/Hub import implementation owns prevention and the agreed
   repair procedure. Release remains blocked on conforming IDs, prevention and
-  that procedure, as recorded under [Not implemented](#not-implemented).
+  that procedure, as recorded under [Not implemented](#not-implemented). The
+  integration branch now has the unreleased
+  [offline repair](authentication.md#repair-the-project-ids).
 
 Deliberately unchanged limits collected for this slice:
 
@@ -1251,7 +1253,9 @@ API, worker and unix session description.
   every parent change and on re-creation. An unstamped row is `internal`. A
   project resolves to itself with the constant version 1. This relies on no
   production path deleting or recreating a `knowledge_projects` row, and a
-  test pins that. Archived projects resolve and are listed, because archiving
+  test pins that. The one rename of such a row is the offline
+  [project ID repair](authentication.md#repair-the-project-ids), before
+  admission. Archived projects resolve and are listed, because archiving
   changes no mapping. `listProjects` refuses more than 1000 projects. It
   leaves out a project whose stored Knowledge ID the contract grammar cannot
   carry. A direct lookup of such a project gives `internal` for that project
@@ -5016,15 +5020,16 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   `upgrade_project_ids_invalid`. The offline, read-only `project-ids inspect`
   lists them all. A current database is still only reported. The
   [project transfer](#project-transfer-d3-10b) refuses such an ID in a bundle.
-  No command repairs a project ID yet. The owner decided on 2026-11-19 that
+  The owner decided on 2026-11-19 that
   hand migration is due before the release, not before the grants snapshot is
   mounted, and the release stays blocked on conforming IDs, prevention and a
   repair procedure. The agreed procedure is a separate offline operator tool
-  with an explicit mapping, a prior backup and a second inspection. It is not
-  implemented. Schema step 64 adds the
-  [import origins](architecture.md#knowledge-import-origins-schema-step-64-integration-branch-only)
-  it will need, with their reads, import guard and transfer; no command or
-  upgrade act records a repaired origin yet. The upgrade does not remap IDs, and
+  with an explicit mapping, a prior backup and a second inspection. The
+  integration branch implements it, unreleased, as
+  [`project-ids apply`](authentication.md#repair-the-project-ids). Schema step 64
+  holds the
+  [import origins](architecture.md#knowledge-import-origins-schema-step-64-integration-branch-only),
+  which the upgrade records after a repair. The upgrade does not remap IDs, and
   the grammar is not widened.
 - The project resource views in row 1.R, the test queue and capacity are
   on the operations listener. The legacy endpoint has no resource left.

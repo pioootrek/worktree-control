@@ -659,6 +659,8 @@ version, set up a separate installation:
    directories.
 2. Restore the backup that the upgrade wrote with that version's
    `backup restore`: `pre-establishment-…` for 0.1.x, `pre-upgrade-…` for 0.2.0.
+   After a [project ID repair](docs/authentication.md#the-pre-repair-backup-and-rollback),
+   0.2.0 gets the old IDs from `pre-project-id-repair-v49-…` instead.
 3. For 0.2.0, run `auth fence inspect`, `auth fence resume` and
    `auth token generate`. This revokes every old credential and grant.
 4. Copy `user-schedules.format-<n>.json` of the upgraded installation to
@@ -961,7 +963,9 @@ wait for `succeeded`. That copy is your way back.
    `convertLegacyTo` decision, also when the copy was in `legacy` mode.
    If `upgrade inspect` answers with `nextStep: "project-ids inspect"`, a
    Knowledge project ID [stops the upgrade](docs/authentication.md#knowledge-project-ids-that-stop-the-upgrade),
-   and this build cannot repair it. Stop here.
+   and needs the
+   [offline repair](docs/authentication.md#repair-the-project-ids) before the
+   upgrade.
    `auth token generate` is for `token` mode. In `better-auth` mode,
    [appoint an administrator](docs/authentication.md#appoint-an-installation-administrator)
    and [restore sign-in](docs/authentication.md#enroll-or-recover-a-human-account-integration-branch)

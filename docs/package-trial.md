@@ -411,6 +411,12 @@ Follow
 It has the whole path, from the package build to reconnecting MCP clients. The
 fence is already trusted, so there is no establishment step.
 
+### Invalid project IDs
+
+If `upgrade inspect` reports `nextStep: "project-ids inspect"`, stay offline and
+[repair the project IDs](authentication.md#repair-the-project-ids) before
+`upgrade apply`.
+
 ### After a restore
 
 `backup restore` replaces the database; the restored one is fenced. In this
@@ -435,7 +441,8 @@ grant. The local operator can still manage accounts in `better-auth`.
 
 ### Maintenance backups
 
-`pre-establishment-v<n>-<UUID>` and `pre-upgrade-v<n>-<UUID>` are plain backup
+`pre-establishment-v<n>-<UUID>`, `pre-project-id-repair-v<n>-<UUID>` and
+`pre-upgrade-v<n>-<UUID>` are plain backup
 trees in the directory you name, beside the historical `pre-migration-v<n>-…`
 copies. Nothing rotates or removes them: remove them yourself when you no
 longer need them. In the configured backup directory the catalogue lists them

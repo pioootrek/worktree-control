@@ -623,9 +623,10 @@ this build: the tests simulate the boot of the journal.
 
 ### Removing maintenance backups: design only
 
-`pre-migration-*`, `pre-establishment-*` and `pre-upgrade-*` copies are the way
-back from an upgrade. They are never retention candidates, and today the
-operator removes them by hand. No accepted disposition names an operation that
+`pre-migration-*`, `pre-establishment-*`, `pre-project-id-repair-*` and
+`pre-upgrade-*` copies are the way back from an upgrade or a project ID repair.
+They are never retention candidates, and today the operator removes them by
+hand. No accepted disposition names an operation that
 deletes them, so D3-11 adds no code. The design, for the owner to decide:
 
 - `backup maintenance list DIRECTORY` and `backup maintenance remove ID

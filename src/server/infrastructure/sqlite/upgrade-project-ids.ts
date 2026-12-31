@@ -58,7 +58,7 @@ export interface ProjectIdReport {
 
 /** The one operator line; it names no ID, so no stored text reaches it. */
 export const projectIdNotice = (count: number): string =>
-  `${count} Knowledge project ID(s) do not match the contract grammar (listed in projectIds, active and archived alike): the upgrade refuses while any remains, and these projects are not reachable through the new authorization. List them all with project-ids inspect; this release has no command that changes a project ID.`;
+  `${count} Knowledge project ID(s) do not match the contract grammar (listed in projectIds, active and archived alike): the upgrade refuses while any remains, and these projects are not reachable through the new authorization. List them all with project-ids inspect, then repair them with project-ids inspect --mapping and project-ids apply.`;
 
 interface Row { text: 0 | 1; bytes: number | null; head: Buffer | null; status: "active" | "archived" | null }
 interface StoredId { bytes: number; head: Buffer }

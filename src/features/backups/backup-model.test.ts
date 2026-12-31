@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { BackupJobDto } from "@/shared/contracts/backup-results";
 import {
-  backupVerdict, byDay, countForm, dayOf, filterCopies, formatElapsed, formatInterval, lastGoodCopy, needs, nextReadIn, policyOptions, recoveryDays, repeatable, settles, takenBefore, wayBack, type BackupEntry, type BackupOverview, type RemoteStatus, type Transfer,
+  backupVerdict, byDay, countForm, dayOf, filterCopies, formatElapsed, formatInterval, lastGoodCopy, needs, nextReadIn, policyOptions, recoveryDays, repeatable, reuploadable, settles, takenBefore, wayBack, type BackupEntry, type BackupOverview, type RemoteStatus, type Transfer,
 } from "./backup-model";
 
 const now = Date.parse("2026-12-24T12:00:00Z");
@@ -160,7 +160,14 @@ it("says the policy as the options that set it", () => {
 
 it("knows what a maintenance backup was taken before", () => {
   const id = "00000000-0000-4000-8000-000000000003";
-  expect([`pre-migration-v1-${id}`, `pre-establishment-v49-${id}`, `pre-upgrade-v49-${id}`, `backup-${id}`].map(takenBefore)).toEqual(["migration", "establishment", "upgrade", null]);
+  expect([`pre-migration-v1-${id}`, `pre-establishment-v49-${id}`, `pre-upgrade-v49-${id}`, `pre-project-id-repair-v49-${id}`, `backup-${id}`].map(takenBefore))
+    .toEqual(["migration", "establishment", "upgrade", "projectIdRepair", null]);
+});
+
+it("offers an ordinary copy for another upload and never a maintenance backup", () => {
+  const archives: RemoteStatus["archives"] = [{ destinationId: "a", receipts: 1, pinned: 0, lastConfirmed: null }];
+  const kept = ["pre-migration-v1", "pre-establishment-v49", "pre-upgrade-v49", "pre-project-id-repair-v49"].map(kind => copy(`${kind}-00000000-0000-4000-8000-000000000003`));
+  expect(reuploadable([...kept, copy("good")], remote([], { archives })).map(({ id }) => id)).toEqual(["good"]);
 });
 
 it("formats an interval in the largest unit that keeps it whole, and a duration to the second", () => {

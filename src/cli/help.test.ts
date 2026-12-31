@@ -162,17 +162,23 @@ describe("CLI help and version", () => {
     for (const args of [["backup", "overview"], ["backup", "monitor"], ["backup", "remote", "status"], ["backup", "status", "now"], ["backup", "restore", "list"]]) expect(removedCommandRefusal(args), args.join(" ")).toBeNull();
   });
 
-  it("describes project-ids inspect with the flags the CLI parses, as a read-only list that offers no repair", () => {
+  it("describes the project-ids actions with exactly the flags the CLI parses, and says which one changes IDs", () => {
     const lines = CLI_HELP.split("\n"), start = lines.findIndex(line => line.startsWith("  project-ids "));
     const section = lines.slice(start, lines.findIndex((line, index) => index > start && /^ {2}\S/.test(line))).join("\n").replace(/\s+/g, " ");
     expect(section).toContain("inspect [--offset N --expect PREFLIGHT] [--data-dir PATH] [--state-dir PATH]: offline and read-only");
-    expect([...new Set(section.match(/--[a-z-]+/g))].sort()).toEqual(["--data-dir", "--expect", "--offset", "--state-dir"]);
+    expect([...new Set(section.match(/--[a-z-]+/g))].sort()).toEqual(["--backup-dir", "--data-dir", "--expect", "--mapping", "--offset", "--state-dir"]);
     const preflight = "a".repeat(64);
-    expect(parseProjectIdsArguments(["project-ids", "inspect", "--offset", "100", "--expect", preflight, "--data-dir", "/data", "--state-dir", "/state"])).toEqual({ offset: 100, expect: preflight });
-    for (const text of ["stop the controller first", "idCut or a null id", "do not copy it", "No command changes an ID"]) expect(section).toContain(text);
-    expect(CLI_HELP).not.toMatch(/project-ids (?:apply|repair|rename|map)/);
+    expect(parseProjectIdsArguments(["project-ids", "inspect", "--offset", "100", "--expect", preflight, "--data-dir", "/data", "--state-dir", "/state"])).toEqual({ action: "inspect", page: { offset: 100, expect: preflight } });
+    for (const text of ["stop the controller first", "idCut or a null id", "do not copy it"]) expect(section).toContain(text);
+    // The repair and the import listing: each documented form is one the parser accepts.
+    for (const text of ["inspect --mapping FILE", "apply --expect PLAN_HASH --backup-dir DIR", "imports [--offset N --expect PREFLIGHT]"]) expect(section).toContain(text);
+    expect(parseProjectIdsArguments(["project-ids", "inspect", "--mapping", "/mapping.json"])).toEqual({ action: "inspect", mapping: "/mapping.json" });
+    expect(parseProjectIdsArguments(["project-ids", "apply", "--expect", preflight, "--backup-dir", "/backups"])).toEqual({ action: "apply", expect: preflight, backupDirectory: "/backups" });
+    expect(parseProjectIdsArguments(["project-ids", "imports", "--offset", "100", "--expect", preflight])).toEqual({ action: "imports", page: { offset: 100, expect: preflight } });
+    for (const text of ["Only apply changes an ID", "archived ones included", "writes a backup, then changes", "no undo", "then run upgrade inspect", "confirmed, not repeated", "follow its nextStep", "It runs no import"]) expect(section).toContain(text);
+    expect(section).not.toContain("No command changes an ID");
     // A new family, not the removed `project` command.
-    expect(removedCommandRefusal(["project-ids", "inspect"])).toBeNull();
+    for (const action of ["inspect", "apply", "imports"]) expect(removedCommandRefusal(["project-ids", action]), action).toBeNull();
   });
 
   it("lists as removed only identity commands the CLI really refuses, before any path or lock", () => {
