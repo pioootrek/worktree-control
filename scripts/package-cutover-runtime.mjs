@@ -4,7 +4,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, readdirSync, readFileSync, readlinkSync } from "node:fs";
-import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm } from "node:fs/promises";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, rmdir } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
@@ -30,6 +30,10 @@ const COMMANDS_REFUSED = new Set(["start", "service", "sandbox"]);
 const DIRECTORY_OPTIONS = /^--(?:data-dir|state-dir)(?:=|$)/, LISTENER_OPTIONS = /^--(?:host|port|browse-root)(?:=|$)/;
 const NAME = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,22}[A-Za-z0-9])?$/;
 const DATABASE = "data/state.sqlite3", WAL = `${DATABASE}-wal`;
+/** Schedules are in no backup. A package keeps them here, and the candidate keeps a copy of the 0.2.0 file it replaces. */
+const LEDGER_DIRECTORY = `${DATABASE}.backup-operations`, LEDGER = "user-schedules.json", LEDGERS = new Set([LEDGER, "user-schedules.format-2.json"]);
+/** The bound of the packages' own readers. */
+const LEDGER_BYTES = 4 * 1024 * 1024;
 /** Files that an opening which writes nothing may still create or leave: the two ownership locks and the shared memory. */
 const TRANSIENT = new Set([`${DATABASE}.owner.lock`, "state/controller.lock", `${DATABASE}-shm`]);
 /**
@@ -256,8 +260,10 @@ export async function withInstalledRuntime({ root, packages }, fn) {
   }
   function register(name, base, origin = null) {
     const instance = Object.freeze({ name, data: join(base, "data"), state: join(base, "state"), home: join(base, "home") });
-    // `newest` is the newest package that ran here or on an instance this one was copied from.
-    records.set(instance, { base, instance, proof: processes.proof(base), cloned: origin !== null, newest: origin?.newest ?? null, users: 0, user: null, exclusive: false, served: false });
+    // `newest` is the newest package that ran here or on an instance this one was copied from, `starter` the newest that
+    // was started as a controller. `restored` says that a package restored a backup here; a copy of that is no restore.
+    records.set(instance, { base, instance, proof: processes.proof(base), cloned: origin !== null, newest: origin?.newest ?? null,
+      starter: origin?.starter ?? null, restored: false, users: 0, user: null, exclusive: false, served: false });
     return instance;
   }
   async function createInstance(name) {
@@ -382,7 +388,11 @@ export async function withInstalledRuntime({ root, packages }, fn) {
 
   async function run(pkg, instance, args, env = {}) {
     const record = recordOf(instance), cli = cliOf(pkg), checked = finiteArguments(record, args), variables = syntheticEnvironment(env);
-    return shared(record, pkg, () => outcome(launch(cli, record, checked, variables), COMMAND_MS));
+    return shared(record, pkg, async () => {
+      const result = await outcome(launch(cli, record, checked, variables), COMMAND_MS);
+      if (result.status === 0 && checked[0] === "backup" && checked[1] === "restore") record.restored = true;
+      return result;
+    });
   }
 
   /** The controller publishes its access record, with its own process ID, after its listener and its admin socket. */
@@ -409,6 +419,7 @@ export async function withInstalledRuntime({ root, packages }, fn) {
     return shared(record, pkg, async () => {
       if (record.served) throw fail("instance already has a controller");
       record.served = true;
+      record.starter = pkg;
       try {
         const port = await freePort(), task = launch(cli, record, [...startArguments(record, port), ...extra]);
         task.child.stdout?.resume(); task.child.stderr?.resume();
@@ -522,6 +533,87 @@ export async function withInstalledRuntime({ root, packages }, fn) {
     });
   }
 
+  function checkLedgerName(name) {
+    if (!LEDGERS.has(name)) throw fail("unknown ledger name");
+  }
+  /** The ledger directory, or null when no package has made it. It and its parents are private, and no link leads there. */
+  async function ledgerDirectory(record) {
+    const directory = join(record.base, LEDGER_DIRECTORY);
+    for (const path of [record.base, record.instance.data, directory]) {
+      let stat;
+      try { stat = await lstat(path); } catch (error) { if (path === directory && error?.code === "ENOENT") return null; throw error; }
+      if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o700 || await realpath(path) !== path) throw fail("ledger directory is not private");
+    }
+    return directory;
+  }
+  /** The bytes of one ledger, or null when it does not exist. Every check is of the opened file, so of the one that is read. */
+  const ledgerBytes = (record, name) => fixed("ledger is unreadable", async () => {
+    const directory = await ledgerDirectory(record), unsafe = "ledger is not a private file of a valid size";
+    if (directory === null) return null;
+    let handle;
+    // Without waiting: opening a pipe would otherwise last until something writes to it.
+    try { handle = await open(join(directory, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+    catch (error) { if (error?.code === "ENOENT") return null; throw error?.code === "ELOOP" ? fail(unsafe) : error; }
+    try {
+      const before = await handle.stat({ bigint: true });
+      if (!before.isFile() || before.nlink !== 1n || before.uid !== BigInt(process.getuid()) || (before.mode & 0o777n) !== 0o600n
+        || before.size === 0n || before.size > BigInt(LEDGER_BYTES)) throw fail(unsafe);
+      // One byte more than expected shows a file that has grown.
+      const buffer = Buffer.alloc(Number(before.size) + 1);
+      let size = 0;
+      while (size < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, size, buffer.length - size, size);
+        if (!bytesRead) break;
+        size += bytesRead;
+      }
+      const after = await handle.stat({ bigint: true });
+      if (size !== Number(before.size) || after.size !== before.size || after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs) throw fail("ledger changed while it was read");
+      return buffer.subarray(0, size);
+    } finally { await handle.close(); }
+  });
+  async function readLedger(instance, name) {
+    const record = recordOf(instance);
+    checkLedgerName(name);
+    return exclusively(record, () => ledgerBytes(record, name));
+  }
+  /** Writes the current ledger of an instance that has none. After a failure nothing of it is left. */
+  const writeLedger = (record, bytes) => fixed("ledger copy failed", async () => {
+    const directory = join(record.base, LEDGER_DIRECTORY), path = join(directory, LEDGER), made = await ledgerDirectory(record) === null;
+    assertOpen();
+    let created = false;
+    try {
+      if (made) await mkdir(directory, { mode: 0o700 });
+      const handle = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+      created = true;
+      try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); }
+      // Also checks the modes, which a umask can only have narrowed.
+      if (!(await ledgerBytes(record, LEDGER))?.equals(bytes)) throw fail("ledger copy differs from its source");
+    } catch (error) {
+      await fixed("unfinished ledger copy could not be removed", async () => {
+        if (created) await rm(path);
+        // Not recursive: only this call's own empty directory.
+        if (made) await rmdir(directory).catch(failure => { if (failure?.code !== "ENOENT") throw failure; });
+      });
+      throw !created && error?.code === "EEXIST" ? fail("restored instance already has a ledger") : error;
+    }
+  });
+  /**
+   * What an operator does by hand after a return to 0.2.0: one ledger of `from` becomes the current one of `to`, where
+   * 0.2.0 has restored a backup and has not started yet. A ledger that a newer controller has rewritten does not go back.
+   */
+  async function copyLedger(from, to, name) {
+    const source = recordOf(from), target = recordOf(to);
+    checkLedgerName(name);
+    if (source === target) throw fail("ledger copy needs two instances");
+    return exclusively(source, () => exclusively(target, async () => {
+      if (!target.restored || target.newest !== "0.2.0" || target.starter !== null) throw fail("ledger copy needs a restored 0.2.0 instance before its first start");
+      if (name === LEDGER && source.starter !== null && LINES[source.starter] > LINES["0.2.0"]) throw fail("ledger belongs to a newer package");
+      const bytes = await ledgerBytes(source, name);
+      if (bytes === null) throw fail("ledger to copy does not exist");
+      await writeLedger(target, bytes);
+    }));
+  }
+
   /** Stops a controller that must not have started; it never fails itself. */
   async function endStarted(task, port) {
     while (running.has(task) && !closing && !unconfirmed) {
@@ -555,7 +647,7 @@ export async function withInstalledRuntime({ root, packages }, fn) {
 
   const followed = call => (...args) => follow(call(...args));
   const ctx = Object.freeze({ root, instance: followed(createInstance), run: followed(run), serve: followed(serve), clone: followed(clone),
-    files: followed(files), read: followed(read), refusalProbe: followed(refusalProbe) });
+    files: followed(files), read: followed(read), readLedger: followed(readLedger), copyLedger: followed(copyLedger), refusalProbe: followed(refusalProbe) });
 
   /** The last resort when this process exits before the cleanup below has ended. The second look finds new orphans. */
   const abandon = () => { processes.kill(); for (const { child } of running) child.kill("SIGKILL"); processes.kill(); };

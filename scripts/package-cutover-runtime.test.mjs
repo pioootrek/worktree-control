@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { execFileSync, spawn } from "node:child_process";
+import { chmod, copyFile, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -22,6 +22,7 @@ const sleeper = options => spawn(process.execPath, ["-e", "setTimeout(() => {}, 
 const commands = {
   show: () => process.stdout.write(JSON.stringify({ args, cwd: process.cwd(), env: process.env, version: require("../../package.json").version })),
   exit: () => { process.stdout.write("out"); process.stderr.write("because"); process.exitCode = code; },
+  backup: () => { process.exitCode = args[2] === "broken" ? 1 : 0; },
   note: () => { appendFileSync(data + "/notes", "x"); process.exitCode = code; },
   touch: () => { writeFileSync(data + "/state.sqlite3.owner.lock", "1"); writeFileSync(state + "/controller.lock", "1");
     writeFileSync(data + "/state.sqlite3-shm", "1"); writeFileSync(data + "/state.sqlite3-wal", ""); process.exitCode = 1; },
@@ -296,6 +297,146 @@ test("a read sees the log of a stopped database and can change nothing", only, a
   });
 });
 
+const CURRENT = "user-schedules.json", KEPT = "user-schedules.format-2.json", LEDGER_LIMIT = 4 * 1024 * 1024;
+const ledgerPath = (instance, name = "") => join(instance.data, "state.sqlite3.backup-operations", name);
+/** A ledger as the packages leave it: a private file in a private directory. */
+async function putLedger(instance, name, content) {
+  await mkdir(ledgerPath(instance), { recursive: true, mode: 0o700 });
+  await writeFile(ledgerPath(instance, name), content, { mode: 0o600 });
+}
+async function restored(ctx, name) {
+  const instance = await ctx.instance(name);
+  assert.equal((await ctx.run("0.2.0", instance, ["backup", "restore", "kept"])).status, 0);
+  return instance;
+}
+const UNSAFE_LEDGER = "ledger is not a private file of a valid size", UNSAFE_DIRECTORY = "ledger directory is not private";
+const NOT_RESTORED = "ledger copy needs a restored 0.2.0 instance before its first start";
+
+test("a ledger is read from a stopped instance by one of its two names", only, async t => {
+  await runtime(t, async ctx => {
+    const instance = await ctx.instance("one");
+    assert.equal(await ctx.readLedger(instance, CURRENT), null);
+    assert.deepEqual(await readdir(instance.data), []);
+    await putLedger(instance, CURRENT, "current");
+    assert.equal(await ctx.readLedger(instance, KEPT), null);
+    await putLedger(instance, KEPT, "kept");
+    const before = await ctx.files(instance), bytes = await ctx.readLedger(instance, CURRENT);
+    assert.ok(Buffer.isBuffer(bytes));
+    assert.deepEqual([bytes.toString("utf8"), (await ctx.readLedger(instance, KEPT)).toString("utf8")], ["current", "kept"]);
+    assert.deepEqual(await ctx.files(instance), before);
+    for (const name of ["user-schedules.format-1.json", "handoff.json", `./${CURRENT}`, `../${CURRENT}`, ledgerPath(instance, CURRENT), "", undefined, [CURRENT]]) {
+      await fails(ctx.readLedger(instance, name), "unknown ledger name");
+    }
+    await fails(ctx.readLedger({ ...instance }, CURRENT), "unknown instance");
+    await ctx.serve("0.2.0", instance, [], () => fails(ctx.readLedger(instance, CURRENT), "instance is in use"));
+  });
+});
+
+test("a ledger that is not a private, bounded, regular file is refused", only, async t => {
+  await runtime(t, async ctx => {
+    const instance = await ctx.instance("one"), path = ledgerPath(instance, CURRENT), other = join(ctx.root, "other");
+    await writeFile(other, "other", { mode: 0o600 });
+    await mkdir(ledgerPath(instance), { mode: 0o700 });
+    for (const place of [
+      () => symlink(other, path), () => symlink(join(ctx.root, "missing"), path), () => link(other, path), () => mkdir(path, { mode: 0o700 }),
+      () => { execFileSync("mkfifo", ["-m", "600", path]); }, () => writeFile(path, "", { mode: 0o600 }), () => writeFile(path, Buffer.alloc(LEDGER_LIMIT + 1), { mode: 0o600 }),
+      async () => { await writeFile(path, "x"); await chmod(path, 0o640); },
+    ]) {
+      await place();
+      await fails(ctx.readLedger(instance, CURRENT), UNSAFE_LEDGER);
+      await rm(path, { recursive: true });
+    }
+    await writeFile(path, Buffer.alloc(LEDGER_LIMIT), { mode: 0o600 });
+    assert.equal((await ctx.readLedger(instance, CURRENT)).length, LEDGER_LIMIT);
+
+    for (const directory of [ledgerPath(instance), instance.data]) {
+      await chmod(directory, 0o750);
+      await fails(ctx.readLedger(instance, CURRENT), UNSAFE_DIRECTORY);
+      await chmod(directory, 0o700);
+    }
+    const elsewhere = join(ctx.root, "elsewhere");
+    await rename(ledgerPath(instance), elsewhere);
+    await symlink(elsewhere, join(instance.data, "state.sqlite3.backup-operations"));
+    await fails(ctx.readLedger(instance, CURRENT), UNSAFE_DIRECTORY);
+  });
+});
+
+test("a ledger goes to a restored 0.2.0 instance before its first start", only, async t => {
+  await runtime(t, async ctx => {
+    const source = await ctx.instance("source"), first = await restored(ctx, "first"), second = await restored(ctx, "second");
+    await ctx.serve("0.2.0", source, [], () => putLedger(source, CURRENT, "format 2"));
+    // A finite command of the candidate, such as the repair, does not rewrite the ledger; its controller does.
+    await ctx.run("candidate", source, ["note"]);
+    const before = await ctx.files(source);
+    assert.equal(await ctx.copyLedger(source, first, CURRENT), undefined);
+    assert.equal(await readFile(ledgerPath(first, CURRENT), "utf8"), "format 2");
+    assert.equal((await stat(ledgerPath(first))).mode & 0o777, 0o700);
+    assert.equal((await stat(ledgerPath(first, CURRENT))).mode & 0o777, 0o600);
+    assert.deepEqual(await ctx.files(source), before);
+
+    await ctx.serve("candidate", source, [], async () => { await putLedger(source, CURRENT, "format 3"); await putLedger(source, KEPT, "kept"); });
+    for (const each of [source, await ctx.clone(source, "copy")]) await fails(ctx.copyLedger(each, second, CURRENT), "ledger belongs to a newer package");
+    assert.deepEqual(await readdir(second.data), []);
+    // A directory that a package has made is used as it is, with what it holds.
+    await mkdir(ledgerPath(second), { mode: 0o700 });
+    await writeFile(ledgerPath(second, "handoff.json"), "{}", { mode: 0o600 });
+    await ctx.copyLedger(source, second, KEPT);
+    assert.deepEqual((await readdir(ledgerPath(second))).sort(), ["handoff.json", CURRENT]);
+    assert.equal(await readFile(ledgerPath(second, CURRENT), "utf8"), "kept");
+    assert.equal(await ctx.serve("0.2.0", second, [], () => 1), 1);
+    await rm(ledgerPath(second, CURRENT));
+    await fails(ctx.copyLedger(source, second, KEPT), NOT_RESTORED);
+  });
+});
+
+test("a refused ledger copy leaves its target as it was", only, async t => {
+  await runtime(t, async ctx => {
+    const source = await ctx.instance("source"), target = await restored(ctx, "target");
+    await fails(ctx.copyLedger(source, target, CURRENT), "ledger to copy does not exist");
+    await putLedger(source, CURRENT, "content");
+    await fails(ctx.copyLedger(source, target, KEPT), "ledger to copy does not exist");
+    await fails(ctx.copyLedger(source, target, "handoff.json"), "unknown ledger name");
+    await fails(ctx.copyLedger(target, target, CURRENT), "ledger copy needs two instances");
+    for (const [from, to] of [[{ ...source }, target], [source, { ...target }]]) await fails(ctx.copyLedger(from, to, CURRENT), "unknown instance");
+    await ctx.serve("0.2.0", source, [], () => fails(ctx.copyLedger(source, target, CURRENT), "instance is in use"));
+
+    const blank = await ctx.instance("blank"), broken = await ctx.instance("broken"), newer = await restored(ctx, "newer"), candidate = await ctx.instance("candidate");
+    await ctx.run("0.2.0", blank, ["backup", "list"]);
+    assert.equal((await ctx.run("0.2.0", broken, ["backup", "restore", "broken"])).status, 1);
+    await ctx.run("candidate", newer, ["note"]);
+    await ctx.run("candidate", candidate, ["backup", "restore", "kept"]);
+    for (const each of [blank, broken, newer, candidate, await ctx.clone(target, "clone")]) {
+      await fails(ctx.copyLedger(source, each, CURRENT), NOT_RESTORED);
+      assert.equal(await ctx.readLedger(each, CURRENT), null);
+    }
+
+    // The directory and the file are made without the right to read them, so the check of the finished copy fails.
+    const umask = process.umask(0o400);
+    try { await fails(ctx.copyLedger(source, target, CURRENT), UNSAFE_DIRECTORY); } finally { process.umask(umask); }
+    assert.deepEqual(await readdir(target.data), []);
+
+    const path = ledgerPath(target, CURRENT), missing = join(ctx.root, "missing");
+    await putLedger(target, CURRENT, "existing");
+    await fails(ctx.copyLedger(source, target, CURRENT), "restored instance already has a ledger");
+    assert.equal(await readFile(path, "utf8"), "existing");
+    await rm(path);
+    await symlink(missing, path);
+    await fails(ctx.copyLedger(source, target, CURRENT), "restored instance already has a ledger");
+    await assert.rejects(stat(missing), { code: "ENOENT" });
+    await rm(path);
+    await chmod(ledgerPath(source, CURRENT), 0o644);
+    await fails(ctx.copyLedger(source, target, CURRENT), UNSAFE_LEDGER);
+    await chmod(ledgerPath(source, CURRENT), 0o600);
+    await chmod(ledgerPath(target), 0o755);
+    await fails(ctx.copyLedger(source, target, CURRENT), UNSAFE_DIRECTORY);
+    assert.deepEqual(await readdir(ledgerPath(target)), []);
+    await chmod(ledgerPath(target), 0o700);
+    // None of these refusals used the target up.
+    await ctx.copyLedger(source, target, CURRENT);
+    assert.equal(await readFile(path, "utf8"), "content");
+  });
+});
+
 test("a refusal probe accepts one exact refusal by an older package on a clone", only, async t => {
   await runtime(t, async ctx => {
     const instance = await ctx.instance("one"), yes = () => true;
@@ -478,7 +619,7 @@ test("an interrupted callback must settle before the cleanup is confirmed", only
 test("a closed runtime starts nothing", only, async t => {
   let kept, instance;
   await runtime(t, async ctx => { kept = ctx; instance = await ctx.instance("one"); });
-  for (const call of [() => kept.instance("two"), () => kept.run("0.1.1", instance, ["note"]), () => kept.files(instance)]) await fails(call(), "runtime is closing");
+  for (const call of [() => kept.instance("two"), () => kept.run("0.1.1", instance, ["note"]), () => kept.files(instance), () => kept.readLedger(instance, CURRENT)]) await fails(call(), "runtime is closing");
 });
 
 test("the root must be a private temporary directory and hold its packages", only, async t => {
