@@ -2,7 +2,7 @@
 // it runs again in an installation of its own, restored from the backup the candidate took first. A backup of the same
 // state by the released version is the control. Only installed CLIs write; every failure is fixed text of this file.
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { check, checkSame, parse, readBundle } from "./package-archive-compare.mjs";
@@ -49,8 +49,14 @@ export function releasedRefusals(baseline, destination, newer) {
   ];
 }
 
-/** Every entry of a backup tree: a digest for a file, null for a directory. Links and special files are refused. */
+/**
+ * Every entry of a backup tree: a digest for a file, null for a directory. Links and special files are refused, and so is
+ * a root that is a link or lies behind one, before anything is read through it.
+ */
 export async function treeDigests(root) {
+  let direct;
+  try { direct = (await lstat(root)).isDirectory() && await realpath(root) === root; } catch { throw new Error("archive: backup tree is unreadable"); }
+  check(direct, "backup tree is not a directory at its own path");
   const entries = {};
   let count = 0;
   const walk = async (directory, prefix) => {
@@ -96,7 +102,6 @@ const count = (db, source, ...values) => db.prepare(`SELECT count(*) AS n FROM $
 const authority = db => ({
   credentials: count(db, "principal_credentials"),
   active: count(db, "principal_credentials WHERE status <> 'revoked' OR revoked_at IS NULL"),
-  activeAgentTokens: count(db, "principal_credentials WHERE kind = 'agent_token' AND (status <> 'revoked' OR revoked_at IS NULL)"),
   grants: count(db, "knowledge_project_grants"),
   activeGrants: count(db, "knowledge_project_grants WHERE revoked_at IS NULL"),
 });
@@ -137,11 +142,37 @@ function client(ctx, pkg, instance) {
 }
 const secret = (value, problem) => { check(typeof value === "string" && value.length > 0, problem); return value; };
 
-/** Fills `source` with the released version, and gives it three credentials whose later fate the case follows. */
+const ownerSession = (answer, name) => ({ id: secret(answer?.credential?.id, `${name} returned no credential`), token: secret(answer?.token, `${name} returned no session`) });
+
+/**
+ * The seed's way to the released CLI, which keeps the answer to the one owner bootstrap of `source`. The seed does not
+ * hand that session out, and no later owner recovery ends it. Answers pass through unchanged.
+ */
+export function captureBootstrap(run, source) {
+  const answers = [];
+  return {
+    async legacy(instance, args, env) {
+      const result = await run(instance, args, env);
+      if (instance === source && args[0] === "identity" && args[1] === "bootstrap-owner" && result.status === 0) answers.push(result.stdout);
+      return result;
+    },
+    session() {
+      check(answers.length === 1, "seed did not bootstrap exactly one owner session");
+      return ownerSession(parse(answers[0], "owner bootstrap returned no JSON"), "owner bootstrap");
+    },
+  };
+}
+
+/** The tokens the released installation accepts before the upgrade. `owners` are its bootstrap and its recovery session. */
+const seededTokens = ({ installation, owners, agent }) => [installation, ...owners.map(({ token }) => token), agent];
+/** The tokens a returned installation must refuse: all of those, and the one issued after the upgrade. */
+export const endedTokens = (seeded, later) => [...seededTokens(seeded), later.installation];
+
+/** Fills `source` with the released version, and gives it the credentials whose later fate the case follows. */
 async function seed(ctx, baseline, source) {
-  const twin = await ctx.instance("twin");
+  const twin = await ctx.instance("twin"), bootstrap = captureBootstrap((instance, args, env) => ctx.run(baseline, instance, args, env), source);
   const fixtures = await seedArchives(Object.freeze({ root: ctx.root, version: baseline, source, twin,
-    legacy: (instance, args, env) => ctx.run(baseline, instance, args, env),
+    legacy: bootstrap.legacy,
     serveLegacy: (instance, action) => ctx.serve(baseline, instance, [], action) }));
   // The bundles the release exported from the final state of each project.
   const bundles = [await readBundle(fixtures.bRich), await readBundle(fixtures.bEmpty), await readBundle(fixtures.bGone), await readBundle(fixtures.bEdited)];
@@ -149,15 +180,16 @@ async function seed(ctx, baseline, source) {
   check(typeof thread === "string" && rich.objects.size > 0, "seeded project lacks a thread or an attachment");
 
   const old = client(ctx, baseline, source);
-  const session = await old.json(["identity", "recover-owner"], "owner recovery");
-  const owner = { id: secret(session.credential?.id, "owner recovery returned no credential"), token: secret(session.token, "owner recovery returned no session") };
-  const env = { WORKTREE_CONTROL_OWNER_TOKEN: owner.token };
+  // A recovery adds a session and leaves the bootstrap session active, so the case follows both.
+  const first = bootstrap.session(), recovered = ownerSession(await old.json(["identity", "recover-owner"], "owner recovery"), "owner recovery");
+  check(first.id !== recovered.id && first.token !== recovered.token, "owner recovery returned the bootstrap session");
+  const env = { WORKTREE_CONTROL_OWNER_TOKEN: recovered.token };
   const { principals } = await old.json(["identity", "list-agents"], "agent list", env);
   check(Array.isArray(principals) && principals.length === 1, "seeded installation does not hold one agent");
   const agentId = secret(principals[0]?.id, "agent list names no agent");
   const issued = await old.json(["identity", "issue-agent-token", "--principal-id", agentId, "--label", "return"], "agent token", env);
   const installation = secret((await old.json(["auth", "token", "rotate"], "installation token rotation")).token, "rotation returned no installation token");
-  return { bundles, thread: { projectId: rich.manifest.projectId, threadId: thread }, agentId, owner, agent: secret(issued.token, "agent token was not returned"), installation };
+  return { bundles, thread: { projectId: rich.manifest.projectId, threadId: thread }, agentId, owners: [first, recovered], agent: secret(issued.token, "agent token was not returned"), installation };
 }
 
 /** What the installation goes on to do with the candidate: one record, one project, and a new installation token. */
@@ -192,9 +224,10 @@ async function resumeFence(ctx, baseline, instance, old) {
  * 0.1.1 has no fence: the copy brings back every credential of its backup, also those the upgraded installation has
  * ended since. That is proven here as the documented consequence, and so are the operator's own revocations after it.
  */
-async function revokeRestored(ctx, baseline, instance, old, seeded, later) {
+export async function revokeRestored(ctx, baseline, instance, seeded, later) {
+  const old = client(ctx, baseline, instance);
   await ctx.serve(baseline, instance, [], async () => {
-    for (const token of [seeded.installation, seeded.owner.token, seeded.agent]) await old.reads(token, seeded.thread, "restored credential does not work as the backup holds it");
+    for (const token of seededTokens(seeded)) await old.reads(token, seeded.thread, "restored credential does not work as the backup holds it");
     await old.refuses(later.installation, seeded.thread, "restored installation accepts the later token");
   });
   const token = secret((await old.json(["auth", "token", "rotate"], "returned token rotation")).token, "returned installation has no token");
@@ -203,10 +236,12 @@ async function revokeRestored(ctx, baseline, instance, old, seeded, later) {
   check(Array.isArray(credentials), "restored agent tokens were not listed");
   const stale = credentials.filter(each => each?.status === "active").map(each => secret(each.id, "restored agent token has no ID"));
   check(stale.length > 0, "restored installation holds no active agent token");
-  for (const id of [...stale, seeded.owner.id]) {
+  for (const id of [...stale, ...seeded.owners.map(owner => owner.id)]) {
     check((await old.json(["identity", "revoke-token", "--credential-id", id], "restored credential revocation", env)).revoked === true, "restored credential was not revoked");
   }
-  check((await ctx.read(instance, authority)).activeAgentTokens === 0, "revocation left an agent token");
+  // Of every kind, so also a session that this case does not know. The installation token is not among these records.
+  const held = await ctx.read(instance, authority);
+  check(held.credentials > 0 && held.active === 0, "revocation left an active credential");
   return token;
 }
 
@@ -221,7 +256,7 @@ async function returnFrom(ctx, baseline, name, tree, { before, seeded, later }) 
   const restoreMs = Math.round(performance.now() - started);
   check(isDeepStrictEqual(await ctx.read(instance, databaseContents), before), "restored database differs from the one before the upgrade");
 
-  const token = baseline === "0.2.0" ? await resumeFence(ctx, baseline, instance, old) : await revokeRestored(ctx, baseline, instance, old, seeded, later);
+  const token = baseline === "0.2.0" ? await resumeFence(ctx, baseline, instance, old) : await revokeRestored(ctx, baseline, instance, seeded, later);
 
   const exports = join(ctx.root, "return", name);
   await mkdir(exports, { mode: 0o700 });
@@ -235,7 +270,7 @@ async function returnFrom(ctx, baseline, name, tree, { before, seeded, later }) 
   }
 
   const written = await ctx.serve(baseline, instance, [], async () => {
-    for (const ended of [seeded.installation, seeded.owner.token, seeded.agent, later.installation]) await old.refuses(ended, seeded.thread, "returned installation accepts an ended credential");
+    for (const ended of endedTokens(seeded, later)) await old.refuses(ended, seeded.thread, "returned installation accepts an ended credential");
     await old.reads(token, seeded.thread, "returned installation lacks an earlier record");
     await old.lacks(token, { projectId: seeded.thread.projectId, threadId: later.threadId }, "returned installation answers for a later record");
     return old.writes(token, seeded.thread.projectId, "returned installation does not write");
@@ -270,7 +305,7 @@ export async function checkReturn(ctx, baseline) {
   const source = await ctx.instance("source"), old = client(ctx, baseline, source);
   const seeded = await seed(ctx, baseline, source);
   await ctx.serve(baseline, source, [], async () => {
-    for (const token of [seeded.installation, seeded.owner.token, seeded.agent]) await old.reads(token, seeded.thread, "seeded credential does not work");
+    for (const token of seededTokens(seeded)) await old.reads(token, seeded.thread, "seeded credential does not work");
   });
   const control = join(area, "control");
   await old.json(["backup", "create", control], "control backup");
@@ -308,7 +343,7 @@ export async function checkReturn(ctx, baseline) {
   return {
     baseline, sourceSchema: schema, upgradedSchema: CANDIDATE_SCHEMA, refusals: refusals.length, newerBackupRefused: newer !== null,
     returns: 2, tables: Object.keys(before.tables).length, projects: seeded.bundles.length, attachments: tree.attachments.length,
-    laterRecordsLost: 2, credentialsRefused: 4, fenceResumed: baseline === "0.2.0", restoredCredentialsWorkedUntilRevoked: baseline === "0.1.1",
+    laterRecordsLost: 2, credentialsRefused: endedTokens(seeded, later).length, fenceResumed: baseline === "0.2.0", restoredCredentialsWorkedUntilRevoked: baseline === "0.1.1",
     applyMs, restoreMs, controlRestoreMs,
   };
 }
