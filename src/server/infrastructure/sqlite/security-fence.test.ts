@@ -49,9 +49,11 @@ function fixture(open:(path:string)=>SqliteStateStore=path=>new SqliteStateStore
 }
 /**
  * Step 57 retired owner principals and owner sessions: a test that writes them
- * through the historical owner writers builds its store at 56, the last schema
- * with owners, and the default-target maintenance then converts them as an
- * operator's upgrade does (the owner becomes a human account with its ID).
+ * through the historical owner writers builds its store below that. At 56, the
+ * last schema with owners, maintenance and openings name that target: at the
+ * supported version it is an intermediate schema, which nothing opens. A test
+ * that goes on to this release starts at the released 49, whose upgrade
+ * converts the owner to a human account with its ID.
  */
 const OWNER_TARGET=56;
 const openStoreAt56=(path:string)=>{createFencedDatabase(path,OWNER_TARGET);return openStoreAt(path,OWNER_TARGET);};
@@ -299,7 +301,7 @@ describe("external security checkpoint",()=>{
     else{expect(()=>new SqliteStateStore(f.paths.databasePath)).toThrow(/security_fence/);expect(resume(f.paths).trusted).toBe(true);}
   });
   it("rolls back the entire quarantine on SQL failure and reports no committed authority change",()=>{
-    const f=fixture(openStoreAt56);seedLegacyOwner(ownedFixtureDatabase(f.store));f.store.close();rmSync(witness(f.paths.databasePath));
+    const f=fixture(openStoreAt49);seedLegacyOwner(ownedFixtureDatabase(f.store));f.store.close();rmSync(witness(f.paths.databasePath));
     const db=unmanagedFixtureDatabase(f.paths.databasePath,{readonly:true});const before=db.prepare("SELECT * FROM principal_credentials").all();db.close();
     const exec=Database.prototype.exec;
     vi.spyOn(Database.prototype,"exec").mockImplementation(function(this:Database.Database,source){
@@ -363,12 +365,16 @@ describe("external security checkpoint",()=>{
     expect(read(paths,quarantine)).toEqual(committed?expected:before);
     expect(read(paths,counters)).toEqual(committed?{generation:initial.generation+1,policy:initial.policy+1,events:initial.events+1}:initial);
     expect(witnessState(paths)).toBe("pending");
-    expect(()=>new SqliteStateStore(paths.databasePath)).toThrow(/security_fence/);
+    expect(()=>openStoreAt(paths.databasePath,OWNER_TARGET)).toThrow(/security_fence/);
+    // This release refuses the intermediate schema before it reads the fence.
+    expect(()=>new SqliteStateStore(paths.databasePath)).toThrowError(expect.objectContaining({code:"upgrade_intermediate_schema"}));
     expect(resume56(paths)).toMatchObject({trusted:true,quarantined:true});
     expect(read(paths,quarantine)).toEqual(expected);
     const runs=committed?2:1;
     expect(read(paths,counters)).toEqual({generation:initial.generation+runs,policy:initial.policy+runs,events:initial.events+runs});
-    const reopened=await upgraded(paths);try{expect(reopened.getAuthenticationPolicy().mode).toBe("token");}finally{reopened.close();}
+    expect(()=>openStoreAt(paths.databasePath,OWNER_TARGET)).toThrowError(expect.objectContaining({code:"upgrade_required"}));
+    await upgradeFixture(paths.databasePath,{target:OWNER_TARGET});
+    const reopened=openStoreAt(paths.databasePath,OWNER_TARGET);try{expect(reopened.getAuthenticationPolicy().mode).toBe("token");}finally{reopened.close();}
   });
   it("quarantines in the schema transaction exactly as the same statements do under foreign-key enforcement",()=>{
     const paths=current49(),single=`${paths.databasePath}.single`,enforced=`${paths.databasePath}.enforced`;
@@ -476,7 +482,7 @@ describe("external security checkpoint",()=>{
     expect(resume(f.paths)).toMatchObject({trusted:true,quarantined:true});
   });
   it.each(["mode","credential","account","grant","native-password","native-session","native-factor"])("detects raw snapshot rollback after %s mutation and quarantines before resuming",async kind=>{
-    const f=fixture(openStoreAt56), owner=seedLegacyOwner(ownedFixtureDatabase(f.store));
+    const f=fixture(openStoreAt49), owner=seedLegacyOwner(ownedFixtureDatabase(f.store));
     const s=f.store.authenticationProviderStorage();
     await sql(f.store,`INSERT INTO authentication_ba_user(id,name,email,emailVerified,createdAt,updatedAt) VALUES('subject','Owner','a@fixture.invalid',0,0,0)`);
     await sql(f.store,`INSERT INTO authentication_provider_subjects VALUES('better-auth','subject','${owner.principalId}','active','2026-11-07T00:00:00.000Z',NULL)`);
@@ -619,8 +625,9 @@ describe("the upgrade marker under the security fence (target 50)",()=>{
     read(paths,db=>{expect(db.prepare("SELECT max(version) FROM schema_migrations").pluck().get()).toBe(49);expect(upgradeMarker(db)).toBe("absent");});
     expect(resume50(paths)).toMatchObject({trusted:true,quarantined:true});
     read(paths,db=>{expect(upgradeMarker(db)).toEqual(["pending"]);expect(effects(db)).toEqual(expected);});
-    // The ordinary store at the supported 64 sends it to the upgrade.
-    expect(()=>new SqliteStateStore(paths.databasePath)).toThrowError(expect.objectContaining({code:"upgrade_required"}));
+    // An ordinary opening at 50 sends it to the upgrade; the supported 64 refuses the intermediate schema.
+    expect(()=>openStoreAt(paths.databasePath,TARGET)).toThrowError(expect.objectContaining({code:"upgrade_required"}));
+    expect(()=>new SqliteStateStore(paths.databasePath)).toThrowError(expect.objectContaining({code:"upgrade_intermediate_schema"}));
   });
 
   it.each([["from schema 49",false],["already at step 50",true]] as const)("reports a post-commit resume failure %s as committed with the marker pending",(_name,migrated)=>{

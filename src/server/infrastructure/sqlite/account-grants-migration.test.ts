@@ -207,12 +207,14 @@ describe("schema step 52: grants storage", () => {
     const backup = backupTree(database => fresh52(database), 52);
     const manifestRefusal = "Unsupported or invalid backup manifest (types, paths, versions or limits).";
     for (const ceiling of [49, 50, 51]) expect(() => parseManifest(backup.manifest, ceiling)).toThrow(manifestRefusal);
-    // The default ceiling is the supported version, which accepts it.
+    // The manifest alone is structural: the default ceiling, the supported version, accepts it.
     expect(() => parseManifest(backup.manifest)).not.toThrow();
     const parsed = parseManifest(backup.manifest, TARGET);
     expect(() => validateBackup(backup.root, parsed, false, TARGET)).not.toThrow();
     for (const ceiling of [49, 51]) expect(message(() => validateSnapshot(backup.path, parsed, ceiling))).toMatch(SCHEMA_REFUSAL);
-    expect(() => validateSnapshot(backup.path, parsed)).not.toThrow();
+    // Its snapshot passes at another lower ceiling, and is refused as an intermediate schema at the supported version, named or by default.
+    expect(() => validateSnapshot(backup.path, parsed, SUPPORTED_SCHEMA_VERSION - 1)).not.toThrow();
+    for (const ceiling of [undefined, SUPPORTED_SCHEMA_VERSION]) expect(message(() => validateSnapshot(backup.path, parsed, ceiling))).toMatch(/^Unsupported backup database: schema 52 is an unreleased intermediate schema/);
     expect(() => parseManifest(backup.manifest, 65)).toThrow("Unsupported schema target.");
   });
 

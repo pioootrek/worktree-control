@@ -7,7 +7,7 @@ import type { WorkerRecoveryRequest } from "@/shared/contracts/worker-recovery-o
 import { WORKER_RECOVERY_ATTEMPTS, type WorkerRecoveryResult } from "@/shared/contracts/worker-recovery-results";
 import { acquireControllerLock, type ControllerLock } from "../controller-lock";
 import { LinuxWorkerRecoveryHost } from "../infrastructure/git";
-import { createFencedDatabase } from "../infrastructure/sqlite/fixtures/released-schema";
+import { createFencedDatabase, RELEASED_SCHEMA_VERSION } from "../infrastructure/sqlite/fixtures/released-schema";
 import { WorkerRecoveryService, type WorkerReceipt, type WorkerRecoveryHost } from "../modules/remote-verification";
 import { ownerRecoveryAudit } from "../modules/remote-verification/fixtures/owner-recovery-audit";
 import { resolveAppPaths } from "../paths";
@@ -186,21 +186,23 @@ describe("the opening of the database", () => {
     expect(existsSync(anchor)).toBe(false);
   });
 
-  it("stops both operations at the security fence and at a database that needs the upgrade", async () => {
+  it("stops both operations at the security fence, at a database that needs the upgrade and at an intermediate schema", async () => {
     const f = fixture(); f.reboot(); const witness = join(`${f.paths.databasePath}.security`, "witness.json"), kept = readFileSync(witness);
     renameSync(witness, `${witness}.gone`); const database = readFileSync(f.paths.databasePath);
     for (const request of [inspect(), reconcile("attempt", "operation")]) await expect(f.run(request)).rejects.toThrow(/security_fence/);
     expect(readFileSync(f.paths.databasePath)).toEqual(database); expect(existsSync(witness)).toBe(false);
     writeFileSync(witness, kept, { mode: 0o600 });
 
-    const root = mkdtempSync(join(tmpdir(), "worker-recovery-old-")); roots.push(root);
-    const paths = resolveAppPaths(join(root, "data"), join(root, "state")); mkdirSync(paths.dataDirectory, { recursive: true, mode: 0o700 });
-    createFencedDatabase(paths.databasePath, 56); const old = readFileSync(paths.databasePath);
-    for (const request of [inspect(), reconcile("attempt", "operation")]) {
-      const lock = acquireControllerLock(paths.controllerLockPath);
-      try { await expect(runOfflineWorkerRecovery(request, { paths, lock })).rejects.toMatchObject({ code: "upgrade_required" }); } finally { lock.release(); }
+    for (const [version, code] of [[RELEASED_SCHEMA_VERSION, "upgrade_required"], [56, "upgrade_intermediate_schema"]] as const) {
+      const root = mkdtempSync(join(tmpdir(), "worker-recovery-old-")); roots.push(root);
+      const paths = resolveAppPaths(join(root, "data"), join(root, "state")); mkdirSync(paths.dataDirectory, { recursive: true, mode: 0o700 });
+      createFencedDatabase(paths.databasePath, version); const old = readFileSync(paths.databasePath);
+      for (const request of [inspect(), reconcile("attempt", "operation")]) {
+        const lock = acquireControllerLock(paths.controllerLockPath);
+        try { await expect(runOfflineWorkerRecovery(request, { paths, lock }), `schema ${version}`).rejects.toMatchObject({ code }); } finally { lock.release(); }
+      }
+      expect(readFileSync(paths.databasePath)).toEqual(old);
     }
-    expect(readFileSync(paths.databasePath)).toEqual(old);
   });
 
   it("names no file of the host when the database cannot be read or closed", async () => {

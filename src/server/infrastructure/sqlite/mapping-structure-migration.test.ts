@@ -245,7 +245,7 @@ CREATE TABLE project_mapping_journal (`)).toBe(true);
     const manifestRefusal = "Unsupported or invalid backup manifest (types, paths, versions or limits).";
     expect(() => parseManifest(backup.manifest, 49)).toThrow(manifestRefusal);
     expect(() => parseManifest(backup.manifest, 50)).toThrow(manifestRefusal);
-    // At the supported version (the default) a step-51 manifest is accepted.
+    // At the supported version (the default) a step-51 manifest is accepted by its structure; its snapshot is refused below.
     expect(() => parseManifest(backup.manifest)).not.toThrow();
     const parsed = parseManifest(backup.manifest, TARGET);
     expect(() => validateBackup(backup.root, parsed, false, TARGET)).not.toThrow();
@@ -254,6 +254,7 @@ CREATE TABLE project_mapping_journal (`)).toBe(true);
     expect(message(() => validateSnapshot(backup.path, parsed, 49))).toBe(snapshotRefusal);
     expect(message(() => validateSnapshot(backup.path, parsed, 50))).toBe(snapshotRefusal);
     expect(message(() => validateBackup(backup.root, parsed, false, 50))).toBe(snapshotRefusal);
+    for (const ceiling of [undefined, SUPPORTED_SCHEMA_VERSION]) expect(message(() => validateBackup(backup.root, parsed, false, ceiling))).toMatch(/^Unsupported backup database: schema 51 is an unreleased intermediate schema/);
   });
 
   it("applies step 51 fresh and from 49, 50 and an older fixture with one structure, on connections without the fence function", () => {
@@ -1224,7 +1225,7 @@ describe("step 51 in the explicit offline upgrade", () => {
   const anyBackup = (paths: AppPaths): UpgradeBackup => async (source, context) => {
     const destination = join(paths.dataDirectory, "..", `backup-${randomUUID()}`);
     if (context.schemaVersion <= SUPPORTED_SCHEMA_VERSION) {
-      return { root: destination, manifest: await createControllerBackup(source, destination, { applicationVersion: "test", attachmentDirectory: paths.knowledgeAttachmentDirectory }) };
+      return { root: destination, manifest: await createControllerBackup(source, destination, { applicationVersion: "test", attachmentDirectory: paths.knowledgeAttachmentDirectory, schemaCeiling: TARGET }) };
     }
     return stepBackup(source, destination, context.schemaVersion);
   };
