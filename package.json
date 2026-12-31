@@ -140,6 +140,8 @@
     "test:integration:remote-rebind": "node scripts/build-fingerprint.mjs --check && node scripts/require-restic-fixture.mjs && vitest run --config vitest.integration.config.ts tests/integration/remote-rebind.test.ts",
     "test:package:remote-rebind": "node scripts/build-fingerprint.mjs --check && node scripts/require-restic-fixture.mjs && node scripts/package-smoke.mjs --verification-script scripts/package-remote-rebind.mjs",
     "test:package:tools": "node scripts/build-fingerprint.mjs --check && node --test scripts/package-artifact.test.mjs scripts/package-install.test.mjs scripts/package-lifecycle-trial.test.mjs scripts/provider-release.test.mjs",
+    "test:package:archive:011": "node scripts/build-fingerprint.mjs --check && node scripts/package-archive.mjs --baseline 0.1.1",
+    "test:package:archive:020": "node scripts/build-fingerprint.mjs --check && node scripts/package-archive.mjs --baseline 0.2.0",
     "test:service-safety": "vitest run src/cli/service-options.test.ts src/cli/service-install.test.ts src/cli/service-manager.test.ts src/cli/systemd-drop-ins.test.ts src/server/bootstrap/offline-backups.test.ts",
     "test:integration:service-safety": "node scripts/build-fingerprint.mjs --check && vitest run --config vitest.integration.config.ts tests/integration/service-safety.test.ts tests/integration/backup-operations.test.ts",
     "test:package": "node scripts/build-fingerprint.mjs --check && node scripts/package-smoke.mjs",
