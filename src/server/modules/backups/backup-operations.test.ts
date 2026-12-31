@@ -1,11 +1,13 @@
 // test-tier: heavy (durable SQLite backups)
-import { chmodSync, linkSync, mkdtempSync, existsSync, readdirSync, rmSync, renameSync, symlinkSync, writeFileSync, readFileSync, statfsSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, existsSync, readdirSync, rmSync, renameSync, symlinkSync, writeFileSync, readFileSync, statfsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { AuthenticationService } from "@/server/modules/authentication";
+import { SUPPORTED_SCHEMA_VERSION } from "@/server/infrastructure/sqlite";
 import { BackupOperations } from "./backup-operations";
+import { BackupCatalog } from "./catalog";
 import { backupPolicySchema } from "./policy";
 import { recordHash, writeRecord } from "./records";
 import { changeAdmin, createAdminAccount, createHumanAccount, disableAccount } from "./fixtures/backup-accounts";
@@ -342,6 +344,85 @@ function blocked(f: ReturnType<typeof fixture>) {
   f.operations.enqueueExport("gate", 1, () => gate, () => release());
   return async () => { release(); await f.operations.drain(); };
 }
+
+/** Declares another schema in the manifest of a copy; its database stays as it is. */
+function declareSchema(f: ReturnType<typeof fixture>, backupId: string, schemaVersion: number) {
+  const path = join(f.policy.directory!, backupId, "manifest.json"), manifest = JSON.parse(readFileSync(path, "utf8"));
+  manifest.database.schemaVersion = schemaVersion; writeFileSync(path, JSON.stringify(manifest), { mode: 0o600 });
+}
+
+describe("copies at an intermediate schema", () => {
+  const INTERMEDIATE = [50, 57, SUPPORTED_SCHEMA_VERSION - 1], RELEASED = [28, 49, SUPPORTED_SCHEMA_VERSION];
+  const createdAt = "2026-10-01T00:00:00.000Z";
+  /** A catalogue of manifests alone: a listing that opened a database would find none. */
+  function catalogue() {
+    const root = mkdtempSync(join(tmpdir(), "backup-catalog-")), copies = join(root, "copies");
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    mkdirSync(copies, { mode: 0o700 });
+    const add = (kind: string, manifest: unknown) => {
+      const id = `${kind}-${crypto.randomUUID()}`; mkdirSync(join(copies, id), { mode: 0o700 });
+      writeFileSync(join(copies, id, "manifest.json"), typeof manifest === "string" ? manifest : JSON.stringify(manifest), { mode: 0o600 });
+      return id;
+    };
+    const manifest = (schemaVersion: number) => {
+      const sha256 = "b".repeat(64);
+      return { formatVersion: 1, applicationVersion: "fixture", createdAt, database: { file: "state.sqlite3", size: 4096, sha256: "a".repeat(64), schemaVersion }, attachments: [{ file: `bb/${sha256}`, size: 100, sha256 }] };
+    };
+    return { catalog: new BackupCatalog(copies, root), add, manifest };
+  }
+  it("are listed as unsupported, failed and protected with their known size and date", () => {
+    const { catalog, add, manifest } = catalogue();
+    for (const kind of ["backup", "pre-upgrade-v49"]) for (const schema of INTERMEDIATE) {
+      const id = add(kind, manifest(schema));
+      expect(catalog.list().find(copy => copy.id === id), `${kind} at ${schema}`).toEqual({ id, createdAt, sizeBytes: 4196, compatibility: "unsupported", verification: "failed", protected: true });
+      // The manifest itself stays readable; only the policy of the catalogue refuses the copy.
+      expect(catalog.manifest(id).database.schemaVersion).toBe(schema);
+    }
+  });
+  it("leave released and current schemas supported and maintenance copies protected", () => {
+    const { catalog, add, manifest } = catalogue();
+    for (const kind of ["backup", "pre-upgrade-v49"]) for (const schema of RELEASED) {
+      const id = add(kind, manifest(schema));
+      expect(catalog.list().find(copy => copy.id === id), `${kind} at ${schema}`).toEqual({ id, createdAt, sizeBytes: 4196, compatibility: "supported", verification: "unverified", protected: kind !== "backup" });
+    }
+  });
+  it("differ from a manifest that cannot be read, which reveals neither size nor date", () => {
+    const { catalog, add, manifest } = catalogue();
+    for (const unreadable of [manifest(SUPPORTED_SCHEMA_VERSION + 1), { ...manifest(57), unknown: "private" }, "corrupt"]) {
+      const id = add("backup", unreadable);
+      expect(catalog.list().find(copy => copy.id === id)).toEqual({ id, createdAt: null, sizeBytes: null, compatibility: "unsupported", verification: "failed", protected: true });
+    }
+  });
+  it.each([...INTERMEDIATE.map(schema => [schema, false] as const), ...RELEASED.map(schema => [schema, true] as const)])("are not verified by the matching record of an earlier scheduled success: schema %i, supported %s", async (schema, supported) => {
+    const f = fixture({ intervalSeconds: 60 });
+    f.advance(60_000); f.operations.tick(); await f.operations.drain();
+    const { backupId } = f.operations.overview().schedule.lastOperation!;
+    // A newer scheduled copy, so the first one is not protected as the latest.
+    f.advance(60_000); f.operations.tick(); await f.operations.drain(); await f.operations.close();
+    const listed = f.operations.overview().copies.find(copy => copy.id === backupId)!;
+    expect(listed).toMatchObject({ compatibility: "supported", verification: "verified", protected: false });
+    declareSchema(f, backupId, schema);
+    const path = ledgerPath(f), { payload } = JSON.parse(readFileSync(path, "utf8"));
+    const record = payload.operations.find((operation: { backupId: string }) => operation.backupId === backupId);
+    record.manifestHash = recordHash(f.operations.catalog.manifest(backupId)); writeRecord(path, payload);
+    const restarted = new BackupOperations(f.policy, f.deps);
+    try {
+      const overview = restarted.overview();
+      expect(overview.operations.find(operation => operation.backupId === backupId)?.state).toBe("succeeded");
+      expect(overview.copies.find(copy => copy.id === backupId)).toEqual(supported ? listed : { ...listed, compatibility: "unsupported", verification: "failed", protected: true });
+      expect(overview.copies.filter(copy => copy.id !== backupId)).toEqual([expect.objectContaining({ compatibility: "supported", verification: "verified", protected: true })]);
+    } finally { await restarted.close(); }
+  });
+  it("still count toward the catalogue budget of the next copy", async () => {
+    const f = fixture(), { backupId } = f.operations.create(INSTALLATION, "intermediate"); await f.operations.drain();
+    const size = f.operations.overview().copies[0]!.sizeBytes!; declareSchema(f, backupId, 57);
+    expect(f.operations.overview().copies).toEqual([expect.objectContaining({ id: backupId, sizeBytes: size, compatibility: "unsupported" })]);
+    const required = f.policy.maxBytes - size + 1; vi.spyOn(f.deps, "estimateBytes").mockReturnValue(required);
+    f.operations.create(INSTALLATION, "next"); await f.operations.drain();
+    expect(f.operations.status({ requester: INSTALLATION, key: "next" })).toMatchObject({ state: "failed", error: "backup_limit", limit: { reason: "catalog_bytes", current: size, required, maximum: f.policy.maxBytes } });
+    expect(copiesIn(f)).toEqual([backupId]);
+  });
+});
 
 describe("the stored principal of an accepted copy", () => {
   it.each([["token", INSTALLATION], ["open", INSTALLATION], ["token", OPERATOR], ["better-auth", OPERATOR], ["better-auth", account("alice")]] as const)("in %s mode is decided on again and recorded by its name alone: %o", async (mode, owner) => {

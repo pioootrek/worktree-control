@@ -132,6 +132,8 @@ export class BackupOperations {
     const { directory, ...policy } = this.policy;
     const protectedIds = this.protectedIds();
     const copies = this.catalog.list().map(copy => {
+      // Failed and protected already; a record of an earlier success does not make this release accept the copy.
+      if (copy.compatibility === "unsupported") return copy;
       const record = this.recorded(copy.id);
       if (!record) return { ...copy, protected: true };
       try { if (record.manifestHash !== recordHash(this.catalog.manifest(copy.id))) return { ...copy, verification: "failed" as const, protected: true }; }
