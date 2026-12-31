@@ -766,7 +766,7 @@ refused before anything is written. The controller runs one transfer at a time.
 | `transfer_directory_unusable` | The directory, or for an export its parent, is missing or not a directory, or an export would lie in the controller's own data or state directory |
 | `export_destination_exists` | Something already has the export's name |
 | `project_not_exportable` | A stored record would not pass the importer's checks |
-| `bundle_unsupported` | The format is unknown or comes from a newer schema, or import origins come from a schema below 64 |
+| `bundle_unsupported` | The format is unknown, the source schema is newer than the destination's, too old for the format or for import origins, or 50 to 63 |
 | `bundle_integrity` | A size or SHA-256 differs from the manifest, or a file changed while it was read |
 | `bundle_unexpected_entry` | The directory holds something the manifest does not declare |
 | `bundle_invalid` | Any other defect: a missing or linked file, a bad record or project ID, a record or history entry of another project, or text that is not valid Unicode |
@@ -1258,8 +1258,10 @@ When you transfer a project with local authorship or
 [import origins](architecture.md#knowledge-import-origins-schema-step-64-integration-branch-only),
 use a reader that supports
 [Knowledge export format 2](architecture.md#knowledge-project-transfer-and-local-authorship).
-Format 2 requires a source database at schema 56 or later, and 64 or later when
-it carries import origins. A format 1
+Format 2 has a floor of source schema 56, and 64 when it carries import
+origins. The integration build, at schema 64, also refuses either format when
+the manifest declares schema 50 to 63, so export again from an installation at
+schema 64. A format 1
 project that uses the now-reserved ID `operator` for a historical principal
 is ambiguous. Import refuses it before copying attachments. For either
 format, the destination must already have every historical author,
@@ -2095,15 +2097,19 @@ Schema steps 50 to 64 are frozen as one transition. The build remains
 unreleased, and the freeze promises no support for data that an earlier build
 migrated. Released versions through schema 49 upgrade as before.
 
-- **Schema 50 to 63** is refused as `upgrade_intermediate_schema`, whatever its
-  marker or fence. Ordinary starts, upgrade and fence commands, backup
-  verification and restore refuse it.
-- **Unrecognized history**, at schema 64 too, is refused as
-  `upgrade_history_unrecognized`. Backup verification and restore report only a
-  general failure. The cause can be a provisional build, an edit, corruption or
-  an unsupported version.
+- **Unrecognized history** means that a recorded migration name or checksum
+  differs from this build's. Opening the database reports
+  `upgrade_history_unrecognized`, at schema 64 too. Backup verification and
+  restore report only a general failure. The cause can be a provisional build,
+  an edit, corruption or an unsupported version.
+- **Schema 50 to 63** with a recognized history is refused as
+  `upgrade_intermediate_schema`, whatever its marker or fence. Ordinary starts,
+  upgrade and fence commands, backup verification and restore refuse it. If the
+  history also differs, you get the unrecognized history answer instead.
 
-Neither refusal changes the database or its witness. In both cases:
+Neither refusal migrates the database or publishes a witness. The `auth fence`
+commands can still finish an interrupted restore and tighten file permissions
+before they read the schema. In both cases:
 
 1. Keep the original database, its WAL, the witness, backups and any unfinished
    restore. Do not edit the migration table, the marker or the witness.
@@ -2114,12 +2120,17 @@ Neither refusal changes the database or its witness. In both cases:
    original.
 
 The backup catalog listing reads manifests only. It shows a copy that declares
-schema 50 to 63 as unsupported, but only verification reads a copy's database.
+schema 50 to 63 as unsupported. It does not check the migration history; only
+verification reads a copy's database.
 
 A schema 64 database with recognized history and a pending marker is a normal
 upgrade source, for example after `auth fence establish` or `resume`. At schema
-49, `upgrade apply` refuses a plan written by an earlier build as
-`upgrade_step_mismatch`; run `upgrade inspect` again. Older releases refuse
+49, do not reuse an upgrade plan from an earlier build; run `upgrade inspect`
+again. With the database and witness unchanged since that plan, `upgrade apply`
+typically answers `upgrade_step_mismatch`; after a change it answers
+`upgrade_base_changed`, and a plan in an older shape is `upgrade_plan_invalid`.
+A repair plan is a separate case, see
+[repair the project IDs](#repair-the-project-ids). Older releases refuse
 schema 64. To return to one, restore a backup taken before the upgrade into a
 separate directory; later writes are not in it.
 
@@ -2678,6 +2689,11 @@ Run these in order:
 
 The repair does not run the upgrade's other checks, so `upgrade inspect` or
 `upgrade apply` can still refuse afterwards.
+
+A repair that an earlier integration build stored at schema 49 in the same
+evidence format is kept and replays as already applied. The database does not
+record which build made it. A repair plan from such a build still applies if the
+database and witness are unchanged and every check of `apply` passes.
 
 ##### The mapping file
 

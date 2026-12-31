@@ -335,9 +335,9 @@ credentials and grants intact. The old checkpoint after a crash
 still requires recovery. See [restart outcomes](authentication.md#after-an-unclean-stop-or-a-storage-failure).
 
 A fence refusal always wins: a rolled-back, restored or pending database goes
-to recovery, never to the upgrade. A database at schema 50 through 63, or one
-with unrecognized migration history, is refused before any of these states.
-Keep the original and follow
+to recovery, never to the upgrade. A database with unrecognized migration
+history, or a recognized one at schema 50 through 63, is refused before any of
+these states. The history check comes first. Keep the original and follow
 [databases from earlier integration builds](authentication.md#databases-from-earlier-integration-builds).
 `service install` with a restore handoff
 pending is the one exception to refusing first: it leaves the database to the

@@ -539,9 +539,17 @@ Format 2 can also carry `importOrigins`, one entry per source with exactly
 `project_id`, `source_id` and `derivation_project_id`, and
 `counts.importOrigins` in the manifest. Both are absent when there is no
 origin. A bundle that has them needs a source schema of at least 64; a format 2
-bundle without them still needs only 56. Format 1 carries neither. The importer
-reads a bundle from a schema no newer than its own, and a released reader
-accepts format 1 only, so it refuses every format 2 bundle.
+bundle without them has a format floor of 56. Format 1 carries neither. The
+importer reads a bundle from a schema no newer than its own, and a released
+reader accepts format 1 only, so it refuses every format 2 bundle.
+
+At the supported target, the importer also refuses a manifest of either format
+that declares schema 50 to 63, as `bundle_unsupported` and before any write.
+The format floor and origin checks run first and keep their messages. The
+floors stay as they are: they say when a format's content became possible, not
+which schemas a release writes. A store at an explicit lower target (versioned
+fixtures) reads them as before. The declared schema is untrusted input, so 64
+does not show that a released build wrote the bundle.
 
 Export and import refuse, before any effect, an empty list, an entry for
 another project, a repeated source, two former project IDs in one project, a
@@ -1264,17 +1272,21 @@ migrated.
 - A database whose recorded name or checksum differs is refused as an
   unrecognized schema. This includes a schema 64 written by a provisional build.
   Opening a live database reports it as `upgrade_history_unrecognized` (next
-  step `none`); backup and restore readers report a general failure. A mismatch can also mean corruption or an unsupported version, so it does not
-  show where the database came from. The identity proves no authenticity:
-  `schema_migrations` is not fenced.
+  step `none`); backup and restore readers report a general failure. This
+  comparison comes before the intermediate schema refusal below, so a database
+  at schema 50 to 63 with a differing history gets this answer. A mismatch can
+  also mean corruption or an unsupported version, so it does not show where the
+  database came from. The identity proves no authenticity: `schema_migrations`
+  is not fenced.
 - At the supported target, a recognized database at schema 50 to 63 is refused
   as `upgrade_intermediate_schema` (next step `none`), whatever its marker or
   fence. Ownership refuses it on the read-only connection, before row
   validation, the fence, a prepared recovery or the admission check. Backup
   validation refuses such a snapshot, so it is neither verified nor restored.
 - The backup catalog listing reads manifests only. It marks a copy that declares
-  schema 50 to 63 as unsupported and protects it. A copy listed as supported and
-  `unverified`, at 64 included, can still be refused by verification.
+  schema 50 to 63 as unsupported and protects it. It reads no migration history,
+  so a copy listed as supported and `unverified`, at 64 included, can still be
+  refused by full verification, which reads the copy's database.
 - Upgrade sources are the released 49 and schema 64 with a pending marker. A
   pre-fence store establishes its fence first. Internal steps inside one
   transaction and explicit lower targets (versioned fixtures) are unaffected.
@@ -2609,6 +2621,21 @@ from target 64, names the evidence by run, digest and counts, so its plan holds
 no old ID, and inserts the missing origins. A completed upgrade requires all of
 them. Origins recorded by a transfer stay, and a contradicting one refuses.
 
+The step-50 transition identity does not reach a repair: a database repaired at
+schema 49 has no migration row above 49, and the evidence and plan name no
+build. The evidence format that exists at the freeze is kept, digest included,
+so a repair that an integration build stored in that format at 49 replays as
+applied and feeds the upgrade like any other. Nothing stored shows which build
+made it. Such a database is recognized and can be trusted, but it is not a
+released state: its witness is format 2, which `0.2.0` does not read. A repair
+plan from such a build is accepted only if every check of `apply` passes with
+the current code.
+
+A receipt is valid only at schema 49 or 64. A change to the stored evidence, a
+digest domain, the recorded result columns, the link inventory or the origin act
+needs a new evidence `format`; a new transition identity alone would not tell an
+old repair at 49 apart.
+
 ### Legacy authentication conversion
 
 This section describes `integration/auth-unification`, not a release. The
@@ -3064,11 +3091,11 @@ free.
 The plan is format 2. It has the fields of format 1 plus `decisions` and
 `review`, both keyed by act domain and present for exactly the domains that
 apply at the target. At target 50 both are empty objects and `acts` is empty. A
-format-1 plan is refused as malformed. The hash covers every field. The
-review's shape is provisional and has changed within format 2 (the outcome's
-`existing`, `newProjects`, `authorityRows`); a plan written in an earlier shape
-fails the strict review schema and is refused as malformed, so the format
-number was not raised for an unreleased change.
+format-1 plan is refused as malformed. The hash covers every field. Earlier
+integration builds changed the review's shape within format 2 (the outcome's
+`existing`, `newProjects`, `authorityRows`) without raising the format number.
+A plan whose review fails the present strict schema is refused as malformed.
+The present shape belongs to the frozen transition.
 
 An act domain supplies its decision keys, the strict schemas of its stored
 decisions and review, its act kinds (a strict payload and `execute`), one
