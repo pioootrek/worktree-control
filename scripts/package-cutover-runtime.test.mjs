@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { chmod, copyFile, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { createRequire } from "node:module";
+import fsPromises, { chmod, copyFile, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { PROCESS_CLEANUP_UNCONFIRMED } from "./package-archive-baselines.mjs";
@@ -23,6 +23,8 @@ const commands = {
   show: () => process.stdout.write(JSON.stringify({ args, cwd: process.cwd(), env: process.env, version: require("../../package.json").version })),
   exit: () => { process.stdout.write("out"); process.stderr.write("because"); process.exitCode = code; },
   backup: () => { process.exitCode = args[2] === "broken" ? 1 : 0; },
+  // As after a restore: the first status is refused, everything else succeeds.
+  auth: () => { process.exitCode = value === "status" ? 1 : 0; },
   note: () => { appendFileSync(data + "/notes", "x"); process.exitCode = code; },
   touch: () => { writeFileSync(data + "/state.sqlite3.owner.lock", "1"); writeFileSync(state + "/controller.lock", "1");
     writeFileSync(data + "/state.sqlite3-shm", "1"); writeFileSync(data + "/state.sqlite3-wal", ""); process.exitCode = 1; },
@@ -434,6 +436,53 @@ test("a refused ledger copy leaves its target as it was", only, async t => {
     // None of these refusals used the target up.
     await ctx.copyLedger(source, target, CURRENT);
     assert.equal(await readFile(path, "utf8"), "content");
+  });
+});
+
+test("a ledger needs a restore by 0.2.0 itself, on an instance that is no clone", only, async t => {
+  await runtime(t, async ctx => {
+    const source = await ctx.instance("source"), other = await ctx.instance("other"), target = await restored(ctx, "target");
+    await putLedger(source, CURRENT, "content");
+    const succeeds = async (pkg, instance, args) => assert.equal((await ctx.run(pkg, instance, args)).status, 0);
+
+    // A later command of 0.2.0 does not make the restore of another release its own.
+    await succeeds("0.1.1", other, ["backup", "restore", "kept"]);
+    await succeeds("0.2.0", other, ["note"]);
+    // Neither does a restore make a clone a fresh instance, of a blank origin or of a restored one.
+    const copies = [await ctx.clone(await ctx.instance("blank"), "blank-copy"), await ctx.clone(target, "target-copy")];
+    for (const each of copies) await succeeds("0.2.0", each, ["backup", "restore", "kept"]);
+    for (const each of [other, ...copies]) {
+      await fails(ctx.copyLedger(source, each, CURRENT), NOT_RESTORED);
+      assert.equal(await ctx.readLedger(each, CURRENT), null);
+    }
+
+    // What an operator runs between the restore and the copy: the refused status, the resume and the new token.
+    assert.equal((await ctx.run("0.2.0", target, ["auth", "status"])).status, 1);
+    for (const args of [["fence", "inspect"], ["fence", "resume", "--expect", "0", "--mode", "token"], ["token", "generate"]]) await succeeds("0.2.0", target, ["auth", ...args]);
+    await ctx.copyLedger(source, target, CURRENT);
+    assert.equal(await readFile(ledgerPath(target, CURRENT), "utf8"), "content");
+  });
+});
+
+test("a ledger copy that cannot make its directory removes no other one", only, async t => {
+  await runtime(t, async ctx => {
+    const source = await ctx.instance("source"), target = await restored(ctx, "target"), directory = join(target.data, "state.sqlite3.backup-operations");
+    await putLedger(source, CURRENT, "content");
+    // Something else makes the directory after the copy has found none, so the copy's own call fails.
+    const make = fsPromises.mkdir;
+    let foreign = null;
+    const mocked = t.mock.method(fsPromises, "mkdir", async (path, options) => {
+      if (path === directory && foreign === null) { await make(path, options); foreign = (await stat(path)).ino; }
+      return make(path, options);
+    });
+    syncBuiltinESMExports();
+    try { await fails(ctx.copyLedger(source, target, CURRENT), "ledger copy failed"); } finally { mocked.mock.restore(); syncBuiltinESMExports(); }
+    assert.notEqual(foreign, null);
+    assert.equal((await stat(directory)).ino, foreign);
+    assert.deepEqual(await readdir(directory), []);
+    // The refusal did not use the target up.
+    await ctx.copyLedger(source, target, CURRENT);
+    assert.equal(await readFile(ledgerPath(target, CURRENT), "utf8"), "content");
   });
 });
 

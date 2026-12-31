@@ -261,9 +261,9 @@ export async function withInstalledRuntime({ root, packages }, fn) {
   function register(name, base, origin = null) {
     const instance = Object.freeze({ name, data: join(base, "data"), state: join(base, "state"), home: join(base, "home") });
     // `newest` is the newest package that ran here or on an instance this one was copied from, `starter` the newest that
-    // was started as a controller. `restored` says that a package restored a backup here; a copy of that is no restore.
+    // was started as a controller. `restoredBy` is the package that last restored a backup here; a copy of that is no restore.
     records.set(instance, { base, instance, proof: processes.proof(base), cloned: origin !== null, newest: origin?.newest ?? null,
-      starter: origin?.starter ?? null, restored: false, users: 0, user: null, exclusive: false, served: false });
+      starter: origin?.starter ?? null, restoredBy: null, users: 0, user: null, exclusive: false, served: false });
     return instance;
   }
   async function createInstance(name) {
@@ -390,7 +390,7 @@ export async function withInstalledRuntime({ root, packages }, fn) {
     const record = recordOf(instance), cli = cliOf(pkg), checked = finiteArguments(record, args), variables = syntheticEnvironment(env);
     return shared(record, pkg, async () => {
       const result = await outcome(launch(cli, record, checked, variables), COMMAND_MS);
-      if (result.status === 0 && checked[0] === "backup" && checked[1] === "restore") record.restored = true;
+      if (result.status === 0 && checked[0] === "backup" && checked[1] === "restore") record.restoredBy = pkg;
       return result;
     });
   }
@@ -580,9 +580,10 @@ export async function withInstalledRuntime({ root, packages }, fn) {
   const writeLedger = (record, bytes) => fixed("ledger copy failed", async () => {
     const directory = join(record.base, LEDGER_DIRECTORY), path = join(directory, LEDGER), made = await ledgerDirectory(record) === null;
     assertOpen();
+    // Before the cleanup below applies: a directory that this call failed to make is not its own to remove.
+    if (made) await mkdir(directory, { mode: 0o700 });
     let created = false;
     try {
-      if (made) await mkdir(directory, { mode: 0o700 });
       const handle = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
       created = true;
       try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); }
@@ -599,14 +600,15 @@ export async function withInstalledRuntime({ root, packages }, fn) {
   });
   /**
    * What an operator does by hand after a return to 0.2.0: one ledger of `from` becomes the current one of `to`, where
-   * 0.2.0 has restored a backup and has not started yet. A ledger that a newer controller has rewritten does not go back.
+   * 0.2.0 itself has restored a backup and has not started yet. A clone is no such instance, whatever ran there. A ledger
+   * that a newer controller has rewritten does not go back.
    */
   async function copyLedger(from, to, name) {
     const source = recordOf(from), target = recordOf(to);
     checkLedgerName(name);
     if (source === target) throw fail("ledger copy needs two instances");
     return exclusively(source, () => exclusively(target, async () => {
-      if (!target.restored || target.newest !== "0.2.0" || target.starter !== null) throw fail("ledger copy needs a restored 0.2.0 instance before its first start");
+      if (target.cloned || target.restoredBy !== "0.2.0" || target.newest !== "0.2.0" || target.starter !== null) throw fail("ledger copy needs a restored 0.2.0 instance before its first start");
       if (name === LEDGER && source.starter !== null && LINES[source.starter] > LINES["0.2.0"]) throw fail("ledger belongs to a newer package");
       const bytes = await ledgerBytes(source, name);
       if (bytes === null) throw fail("ledger to copy does not exist");
