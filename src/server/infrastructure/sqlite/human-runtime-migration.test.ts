@@ -1,7 +1,7 @@
 // test-tier: heavy (durable SQLite migrations)
 import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { establishFixtureSecurity, resumeFixtureSecurity } from "./fixtures/protected-security";
-import { openStoreAt49 } from "./fixtures/released-schema";
+import { openStoreAt, openStoreAt49 } from "./fixtures/released-schema";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -15,6 +15,7 @@ import { applyTestRunRequesterMigration } from "./test-run-requester-migration";
 import { applyRuntimeMembershipMigration } from "./runtime-membership-migration";
 import { humanRuntimeChecksum, humanRuntimeMigration } from "./human-runtime-migration";
 import { initializeSchema } from "./migrations";
+import { OwnedSqliteDatabase } from "./owned-database";
 import { inspectSchema } from "./schema-inspection";
 import { HumanRuntimeQueries } from "./fixtures/human-runtime-queries";
 import { SqliteStateStore } from "./sqlite-state-store";
@@ -88,15 +89,24 @@ describe("human runtime schema46 and durable intents",()=>{
       expect(db.prepare("SELECT count(*) n FROM human_runtime_intents").get()).toEqual({n:1});
     }finally{db.close();}
   });
-  it.each(["checksum","premature","permissions","marker"])("refuses %s corruption before changing the source",mode=>{
-    const root=mkdtempSync(join(tmpdir(),"human-runtime-corrupt-")),path=join(root,"state.sqlite3");
+  /** Each corruption with its own refusal at the fixture's schema; the supported version would refuse the sound file too, as intermediate. */
+  it.each([
+    ["checksum",/^Unsupported or unrecognized database schema \(migration checksum or name\)/],
+    ["premature",/^Unsupported or unrecognized database schema\. /],
+    ["permissions",/^SQLite application invariant failed \(runtime membership permissions\); startup stopped\.$/],
+    ["marker",/^SQLite application invariant failed \(human lease marker\); startup stopped\.$/],
+  ] as const)("refuses %s corruption before changing the source",(mode,refusal)=>{
+    const root=mkdtempSync(join(tmpdir(),"human-runtime-corrupt-")),path=join(root,"state.sqlite3"),schema=60;
     try{
-      const db=unmanagedFixtureDatabase(path);genuine45(db);initializeSchema(db,false,undefined,{target:60});
+      let db=unmanagedFixtureDatabase(path);genuine45(db);initializeSchema(db,false,undefined,{target:schema});db.close();
+      // Positive control: the uncorrupted file is recognised and valid at this schema.
+      const sound=new OwnedSqliteDatabase(path,false,schema);try{expect(sound.schemaVersion()).toBe(schema);}finally{sound.close();}
+      db=unmanagedFixtureDatabase(path);
       if(mode==="checksum")db.exec("UPDATE schema_migrations SET checksum='wrong' WHERE version=46");
       if(mode==="premature")db.exec("DELETE FROM schema_migrations WHERE version=46");
       if(mode==="permissions")db.exec(`UPDATE runtime_human_memberships SET role='operator',permissions_json='["env:use"]'`);
       if(mode==="marker")db.exec("UPDATE reservations SET provider_bound=1");
-      db.close();const before=readFileSync(path);expect(()=>new SqliteStateStore(path)).toThrow(/schema|invariant/);expect(readFileSync(path)).toEqual(before);
+      db.close();const before=readFileSync(path);expect(()=>openStoreAt(path,schema)).toThrow(refusal);expect(readFileSync(path)).toEqual(before);
     }finally{rmSync(root,{recursive:true,force:true});}
   });
 });
