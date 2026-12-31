@@ -29,8 +29,13 @@ const commands = {
   signal: () => process.kill(process.pid, "SIGKILL"),
   // Its own group and no shared output: only the inherited proof shows whose it is.
   orphan: () => { const child = sleeper({ detached: true, stdio: "ignore" }); child.unref(); writeFileSync("orphan", String(child.pid)); },
-  // The same without the proof: once this command has ended, nothing shows whose it is.
-  stranger: () => { const child = sleeper({ detached: true, stdio: "ignore", env: {} }); child.unref(); writeFileSync("stranger", String(child.pid)); },
+  // The same without the proof: once this command has ended, nothing shows whose it is. It ends by itself, at the latest
+  // after half a minute, when its test writes "release" to the instance's home.
+  stranger: () => {
+    const waits = "setInterval(() => { if (require('node:fs').existsSync('release')) process.exit(0); }, 20); setTimeout(() => process.exit(0), 30000)";
+    const child = spawn(process.execPath, ["-e", waits], { detached: true, stdio: "ignore", env: {} });
+    child.unref(); writeFileSync("stranger", String(child.pid));
+  },
   start: () => {
     const plan = existsSync("plan.json") ? JSON.parse(readFileSync("plan.json", "utf8")) : {};
     if (plan.refuses) { process.stderr.write("too new"); process.exitCode = 1; return; }
@@ -69,6 +74,16 @@ const fails = (promise, message) => assert.rejects(promise, { message: `archive:
 /** Whether the process has ended; one that nobody collected yet has. */
 async function ended(pid) {
   try { return /^\d+ \(.*\) Z/s.test(await readFile(`/proc/${pid}/stat`, "utf8")); } catch { return true; }
+}
+/** Whether the process ends within five seconds. It only looks: a number alone is no reason to signal a process. */
+async function endsSoon(pid) {
+  for (let left = 250; left && !await ended(pid); left -= 1) await new Promise(accept => setTimeout(accept, 20));
+  return ended(pid);
+}
+/** A case whose own failure an unconfirmed cleanup would replace. `passed` throws it, also when the case never completed. */
+function recorded(fn) {
+  let failure = new Error("the case did not complete");
+  return { run: async ctx => { try { await fn(ctx); failure = null; } catch (error) { failure = error; throw error; } }, passed: () => { if (failure) throw failure; } };
 }
 /** Another program's process, bounded in time and ended by its test: it works in the directory and names it. */
 function outsider(directory, cwd = directory) {
@@ -327,23 +342,25 @@ test("a process that leaves its command blocks the instance and fails the case a
 
 test("a process that shares a path but has no proof survives, and the cleanup is not confirmed", only, async t => {
   const listeners = process.listenerCount("exit"), before = new Set(process.listeners("exit"));
-  let working, naming, orphan, home;
+  let working, naming, home;
+  const exitHandler = recorded(async ctx => {
+    const instance = await ctx.instance("one");
+    ({ home } = instance);
+    working = outsider(home); naming = outsider(home, "/");
+    assert.equal((await ctx.run("0.1.1", instance, ["orphan"])).status, 0);
+    const orphan = Number(await readFile(join(home, "orphan"), "utf8"));
+    // The runtime's own exit handler, without an exit: it ends the orphan and nobody else.
+    const added = process.listeners("exit").filter(each => !before.has(each));
+    assert.equal(added.length, 1);
+    assert.equal(await ended(orphan), false);
+    added[0]();
+    // Here and not after the case: its cleanup would end the orphan as well.
+    assert.ok(await endsSoon(orphan), "the exit handler left the orphan");
+    assert.ok(await working.alive() && await naming.alive());
+  });
   try {
-    await assert.rejects(runtime(t, async ctx => {
-      const instance = await ctx.instance("one");
-      ({ home } = instance);
-      working = outsider(home); naming = outsider(home, "/");
-      assert.equal((await ctx.run("0.1.1", instance, ["orphan"])).status, 0);
-      orphan = Number(await readFile(join(home, "orphan"), "utf8"));
-      // The runtime's own exit handler, without an exit: it ends the orphan and nobody else.
-      const added = process.listeners("exit").filter(each => !before.has(each));
-      assert.equal(added.length, 1);
-      assert.equal(await ended(orphan), false);
-      added[0]();
-      for (let left = 100; left && !await ended(orphan); left -= 1) await new Promise(accept => setTimeout(accept, 20));
-      assert.ok(await ended(orphan));
-      assert.ok(await working.alive() && await naming.alive());
-    }), { message: PROCESS_CLEANUP_UNCONFIRMED });
+    await assert.rejects(runtime(t, exitHandler.run), { message: PROCESS_CLEANUP_UNCONFIRMED });
+    exitHandler.passed();
     assert.ok(await working.alive() && await naming.alive());
     assert.ok((await stat(home)).isDirectory());
     // No handler of an unconfirmed runtime stays for the exit.
@@ -365,18 +382,22 @@ test("a process that only names a path neither fails the case nor ends with it",
 });
 
 test("an orphan without the proof is left alone, and the cleanup is not confirmed", only, async t => {
-  let pid;
+  let pid, home, released = false;
+  const stranded = recorded(async ctx => {
+    const instance = await ctx.instance("one");
+    ({ home } = instance);
+    assert.equal((await ctx.run("0.1.1", instance, ["stranger"])).status, 0);
+    pid = Number(await readFile(join(home, "stranger"), "utf8"));
+  });
   try {
-    await assert.rejects(runtime(t, async ctx => {
-      const instance = await ctx.instance("one");
-      assert.equal((await ctx.run("0.1.1", instance, ["stranger"])).status, 0);
-      pid = Number(await readFile(join(instance.home, "stranger"), "utf8"));
-    }), { message: PROCESS_CLEANUP_UNCONFIRMED });
+    await assert.rejects(runtime(t, stranded.run), { message: PROCESS_CLEANUP_UNCONFIRMED });
+    stranded.passed();
     assert.equal(await ended(pid), false);
   } finally {
-    // This test had it started and it lives for a minute at most, so its number is still its own.
-    if (pid && !await ended(pid)) process.kill(pid, "SIGKILL");
+    // Asked to end, not signalled: this test holds only its number. The private root is removed after this.
+    if (home) { await writeFile(join(home, "release"), ""); released = await endsSoon(pid); }
   }
+  assert.ok(released, "the stranded process did not end");
 });
 
 test("a descendant that dropped the proof is ended when its parent was seen", only, async t => {
@@ -391,8 +412,11 @@ test("a descendant that dropped the proof is ended when its parent was seen", on
 
 test("a root in use by another process is not taken over", only, async t => {
   const root = await privateRoot(t), candidate = await install(root, "candidate"), other = outsider(root);
+  let calls = 0;
   try {
-    await assert.rejects(withInstalledRuntime({ root, packages: { candidate } }, () => assert.fail("the case must not start")), { message: PROCESS_CLEANUP_UNCONFIRMED });
+    await assert.rejects(withInstalledRuntime({ root, packages: { candidate } }, () => { calls += 1; }), { message: PROCESS_CLEANUP_UNCONFIRMED });
+    // Counted: the cleanup after a case would fail with the same message.
+    assert.equal(calls, 0);
     assert.ok(await other.alive());
   } finally { await other.end(); }
 });
