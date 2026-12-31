@@ -1,6 +1,8 @@
-// The released packages and the local candidate of the archive acceptance, checked before npm installs them.
+// The released packages and the local candidate of the archive acceptance, checked before npm installs them, and the
+// decisions of its entry point on failures and cleanup.
 import { createHash } from "node:crypto";
 import { lstat, readFile } from "node:fs/promises";
+import { setTimeout as pause } from "node:timers/promises";
 import { PUBLIC_BASELINE } from "./package-artifact.mjs";
 
 /**
@@ -58,4 +60,29 @@ export function safeFailure(error) {
   let message;
   try { if (error instanceof Error) message = error.message; } catch { /* no message */ }
   return typeof message === "string" && message.length <= 120 && /^archive: [A-Za-z0-9 ._-]+$/.test(message) ? message : "archive: unexpected failure";
+}
+
+/** The failures after which a process may still use the private root, with the exact texts of the entry point and the runtime. */
+const UNCONFIRMED_ENDS = new Set([
+  "archive: package command cleanup was not confirmed",
+  "archive: process cleanup was not confirmed",
+  "archive: released CLI left a process behind",
+  "archive: candidate CLI left a process behind",
+  // Also the text for a controller whose descendant kept its output open.
+  "archive: released controller did not stop cleanly",
+]);
+/** Whether the root may be removed after this safe failure, or after none. */
+export const processesEnded = failure => !UNCONFIRMED_ENDS.has(failure);
+
+/**
+ * Kills the process group until the system reports that it does not exist. Only ESRCH confirms the end: a delivered
+ * signal or another error, such as EPERM, does not. False when there is no confirmation within the time.
+ */
+export async function endGroup(pid, { kill = (id, signal) => process.kill(id, signal), milliseconds = 5_000 } = {}) {
+  const deadline = performance.now() + milliseconds;
+  for (;;) {
+    try { kill(-pid, "SIGKILL"); } catch (error) { if (error?.code === "ESRCH") return true; }
+    if (performance.now() >= deadline) return false;
+    await pause(50);
+  }
 }

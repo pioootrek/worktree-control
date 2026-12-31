@@ -8,7 +8,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { archiveBaseline, readArtifact, safeFailure, verifyCandidate, verifyRelease } from "./package-archive-baselines.mjs";
+import { archiveBaseline, endGroup, processesEnded, readArtifact, safeFailure, verifyCandidate, verifyRelease } from "./package-archive-baselines.mjs";
 import { checkArchives } from "./package-archive-check.mjs";
 import { withArchiveRuntime } from "./package-archive-runtime.mjs";
 import { seedArchives } from "./package-archive-seed.mjs";
@@ -25,17 +25,21 @@ function bounded(file, args, { cwd, env, timeout = 120_000 }) {
   return new Promise((accept, reject) => {
     if (interruption.signal.aborted) return reject(new Error("archive: interrupted"));
     const child = spawn(file, args, { cwd, env, detached: true, stdio: "ignore" });
-    let expired = false;
-    const end = () => { try { if (child.pid) process.kill(-child.pid, "SIGKILL"); } catch { /* The group has ended. */ } };
-    const timer = setTimeout(() => { expired = true; end(); }, timeout);
-    const settle = passed => {
-      clearTimeout(timer); interruption.signal.removeEventListener("abort", end); end();
-      if (passed && !expired) accept();
-      else reject(new Error(expired ? "archive: package command timed out" : "archive: package command failed"));
+    let settled = false;
+    // The first outcome counts. The caller hears of it once the group has ended, or that this was not confirmed.
+    const settle = async failure => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer); interruption.signal.removeEventListener("abort", interrupted);
+      if (child.pid !== undefined && !await endGroup(child.pid)) reject(new Error("archive: package command cleanup was not confirmed"));
+      else if (failure) reject(new Error(failure));
+      else accept();
     };
-    interruption.signal.addEventListener("abort", end, { once: true });
-    child.once("error", () => settle(false));
-    child.once("exit", code => settle(code === 0));
+    const interrupted = () => settle("archive: interrupted");
+    const timer = setTimeout(() => settle("archive: package command timed out"), timeout);
+    interruption.signal.addEventListener("abort", interrupted, { once: true });
+    child.once("error", () => settle("archive: package command failed"));
+    child.once("exit", code => settle(code === 0 ? null : "archive: package command failed"));
   });
 }
 
@@ -130,14 +134,19 @@ async function main() {
     root = await realpath(await mkdtemp(join(tmpdir(), "wtc-arc-")));
     await acceptance(root, baseline, supplied, expected);
   } catch (error) { failure = safeFailure(error); }
-  // The runtime has ended its processes before it returns or rejects, so the files have no owner left.
-  try { if (root) await rm(root, { recursive: true, force: true, maxRetries: 5 }); report.cleanup = "clean"; }
-  catch { report.cleanup = "failed"; failure ??= "archive: cleanup failed"; }
+  // A process that may still run keeps its files: the private root stays, and the report says so without its path.
+  const retained = !processesEnded(failure);
+  if (retained) report.cleanup = "retained";
+  else {
+    try { if (root) await rm(root, { recursive: true, force: true, maxRetries: 5 }); report.cleanup = "clean"; }
+    catch { report.cleanup = "failed"; failure ??= "archive: cleanup failed"; }
+  }
   process.off("SIGINT", interrupt); process.off("SIGTERM", interrupt); process.off("SIGHUP", interrupt);
-  if (interruption.signal.aborted) failure = "archive: interrupted";
+  if (interruption.signal.aborted && !retained) failure = "archive: interrupted";
   else if (stray) failure ??= "archive: unexpected failure";
   if (failure) report.error = failure; else report.result = "passed";
-  process.stdout.write(`${JSON.stringify(report)}\n`);
+  // A process that did not end would keep this one waiting for it.
+  process.stdout.write(`${JSON.stringify(report)}\n`, () => { if (retained) process.exit(1); });
   if (!failure) process.exitCode = 0;
 }
 
