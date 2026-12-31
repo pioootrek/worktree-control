@@ -42,6 +42,14 @@ export const PROJECT_ID_REPAIR_LIMITS = { mappings: UPGRADE_PLAN_LIMITS.acts, so
 const ACTOR = "local-cli";
 /** The step that creates `knowledge_import_origins`; a literal, as in the origin readers, so that no migration is imported. */
 const IMPORT_ORIGIN_STEP = 64;
+/**
+ * The schemas a repair can have run at, so the only ones a receipt can name:
+ * the released 49 and the transition's target 64 with a pending marker, as in
+ * the plan reader. No build wrote one between them. The 64 is a literal because
+ * the evidence is durable: a later supported version must be added here, not
+ * replace it.
+ */
+const RECEIPT_SCHEMA = z.union([z.literal(SECURITY_FENCE_SCHEMA_VERSION), z.literal(64)]);
 /** The most UTF-16 units of an old project ID and of a source ID, as every release that wrote them allowed, and the most UTF-8 bytes of that many. */
 const ID_UNITS = 160, ID_BYTES = ID_UNITS * 3;
 /** What a chunk's own fields may take of {@link PROJECT_ID_REPAIR_LIMITS}.chunkBytes. */
@@ -72,7 +80,7 @@ function refuse(reason: RepairEvidenceRefusal): never { throw new RepairEvidence
 export interface RepairMapping { readonly from: string; readonly to: string }
 /** The run that writes the evidence: the approved plan's hash, this run's receipt (a UUID) and its one time. */
 export interface RepairEvidenceContext { readonly plan: string; readonly receipt: string; readonly at: string }
-/** The stored receipt. `schema` is the schema at the repair; the counts are those of the entries. */
+/** The stored receipt. `schema` is the schema at the repair, 49 or 64; the counts are those of the entries. */
 export interface RepairReceipt {
   readonly format: 1;
   readonly plan: string;
@@ -102,7 +110,7 @@ const contextFields = { plan: z.string().regex(HEX64), receipt: z.string().regex
 const contextSchema = z.object(contextFields).strict();
 const receiptSchema = z.object({
   format: z.literal(1), ...contextFields, installation: z.string().regex(HEX64), digest: z.string().regex(HEX64),
-  schema: z.number().int().min(SECURITY_FENCE_SCHEMA_VERSION),
+  schema: RECEIPT_SCHEMA,
   mappings: count(PROJECT_ID_REPAIR_LIMITS.mappings).min(1), sources: count(PROJECT_ID_REPAIR_LIMITS.sources), results: count(PROJECT_ID_REPAIR_LIMITS.results),
   events: z.object({ first: z.number().int().positive(), last: z.number().int().positive() }).strict()
     .refine(events => events.last > events.first && events.last - events.first <= PROJECT_ID_REPAIR_LIMITS.chunks),

@@ -265,6 +265,27 @@ describe("refused repair evidence", () => {
     expect(readRepairEvidence(database)).toEqual({ state: "refused", reason: expected });
   });
 
+  /** Names `schema` in the receipt and in the applied event alike, so that the two still agree. */
+  const atSchema = (database: Database.Database, schema: number) => {
+    const { details } = events(database).at(-1)!;
+    database.prepare(`UPDATE controller_audit_events SET details_json=? WHERE ${appliedWhere}`).run(canonicalJson({ ...JSON.parse(details) as object, schema }));
+    receiptWith(database, { schema });
+  };
+  it("refuses a consistent receipt of a schema no repair ran at as malformed, on either side of the upgrade", () => {
+    const upgraded = written(64), released = written(49);
+    // The control: only the schema decides, because the same edit to a writable one stays verified.
+    atSchema(upgraded, 49);
+    expect(verified(upgraded).receipt.schema).toBe(49);
+    for (const schema of [48, ...Array.from({ length: 14 }, (_, index) => 50 + index), 65]) for (const database of [upgraded, released]) {
+      atSchema(database, schema);
+      expect(readRepairEvidence(database), `schema ${schema}`).toEqual({ state: "refused", reason: "receipt_malformed" });
+      expect(repairCommitted(database, RUN), `schema ${schema}`).toBe(false);
+    }
+    for (const database of [upgraded, released]) atSchema(database, 64);
+    expect(verified(upgraded).receipt.schema).toBe(64);
+    expect(readRepairEvidence(released)).toEqual({ state: "refused", reason: "receipt_schema" });
+  });
+
   it("gives the iterators no other evidence than the verified object, on its connection, and no chunk that changed since", () => {
     const database = written(), evidence = verified(database), other = written();
     for (const iterate of [repairMappings, repairSources, repairResults]) {
@@ -275,6 +296,76 @@ describe("refused repair evidence", () => {
     expect(reason(() => [...repairResults(database, evidence)])).toBe("results_changed");
     database.exec(`UPDATE controller_audit_events SET details_json=replace(details_json,'"hub"','"hug"') WHERE ${eventWhere}`);
     expect(reason(() => [...repairSources(database, evidence)])).toBe("evidence_damaged");
+  });
+});
+
+/**
+ * The stored bytes, written out. Every hash below was computed outside this
+ * repository's code from the fixture's literal cells, so a change of the
+ * spelling, of a digest domain or of the result columns fails here even when
+ * the writer and the reader change together. Evidence is durable: such a change
+ * needs a new evidence format, not new literals.
+ */
+describe("the stored format of repair evidence", () => {
+  const INSTALLATION = "5555555555555555555555555555555555555555555555555555555555555555";
+  const PAIR: readonly RepairMapping[] = [{ from: "old\u0000project", to: "nul" }, { from: "\uFEFFżółw", to: "bom" }];
+  const CHUNK = '{"chunk":0,"entries":[["project","old\\u0000project","nul"],["source"," raw\\u0000source "],["source","hub"],'
+    + '["result","2d7abff4eb581ea41d92ca383b9fcb185179402f303e0f56f0a80ca8bee7d68c"],["result","8c8c6cd54b8d96b9a6c7f9f18d1f767af4bd24720c56271bc4cb28ee73c758e7"],'
+    + '["project","\uFEFFżółw","bom"],["source","carried"]],"format":1,"plan":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","receipt":"0f8c3a52-6d1e-4b7a-9c35-2e4d6f8a1b03"}';
+  const applied = (schema: number) => '{"chunks":1,"digest":"5f53a13842da80da9e21f186426042b44d672887bfde453f7affa0a858bf156f","format":1,"installation":"5555555555555555555555555555555555555555555555555555555555555555","mappings":2,'
+    + `"plan":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","receipt":"0f8c3a52-6d1e-4b7a-9c35-2e4d6f8a1b03","results":2,"schema":${schema},"sources":3}`;
+  const receipt = (schema: number) => '{"at":"2026-12-29T20:00:00.000Z","digest":"5f53a13842da80da9e21f186426042b44d672887bfde453f7affa0a858bf156f","events":{"first":1001,"last":1002},"format":1,'
+    + '"installation":"5555555555555555555555555555555555555555555555555555555555555555","mappings":2,"plan":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",'
+    + `"receipt":"0f8c3a52-6d1e-4b7a-9c35-2e4d6f8a1b03","results":2,"schema":${schema},"sources":3}`;
+  const auditRows = (schema: number) => [
+    { id: 1001, event_type: "knowledge.project_id_repair_evidence", actor: "local-cli", details_json: CHUNK, created_at: "2026-12-29T20:00:00.000Z" },
+    { id: 1002, event_type: "knowledge.project_ids_repair_applied", actor: "local-cli", details_json: applied(schema), created_at: "2026-12-29T20:00:00.000Z" },
+  ];
+  const settingRow = (schema: number) => ({ key: "project_id_repair", value_json: receipt(schema), updated_at: "2026-12-29T20:00:00.000Z" });
+
+  /** The rewritten rows with every value fixed: the installation, the last audit ID and each cell a result digest covers. */
+  function fixed(target: number): Database.Database {
+    const database = empty(target);
+    database.prepare("UPDATE security_checkpoint SET installation=? WHERE singleton=1").run(INSTALLATION);
+    database.prepare("INSERT INTO controller_audit_events(id,event_type,actor,details_json,created_at) VALUES(1000,'fixture','fixture','{}','2026-12-29T19:00:00.000Z')").run();
+    for (const id of ["nul", "bom"]) project(database, id);
+    const insert = database.prepare(`INSERT INTO knowledge_import_batches(id,plan_id,plan_hash,source_id,source_repository,source_commit,target_project_id,target_project_name,expected_target_revision,
+      actor_principal_id,authentication_method,status,cursor,total_items,created_at,updated_at,published_at,error) VALUES(?,?,?,'hub','/srv/fixture-hub',?,'nul','Zażółć',?,'installation','none','published',?,?,?,?,?,NULL)`);
+    for (const [id, plan, commit, revision, items, at] of [
+      ["batch-hub", "hub:1", "1".repeat(40), null, 0, "2026-12-29T20:00:00.000Z"],
+      ["typed by hand", "hub:2", "2".repeat(40), 7, 12, "2026-12-29T20:00:01.000Z"],
+    ] as const) insert.run(id, plan, "b".repeat(64), commit, revision, items, items, at, at, at);
+    sourceRow(database, "row-raw", "nul", " raw\u0000source ", null);
+    sourceRow(database, "row-carried", "bom", "carried", null);
+    return database;
+  }
+
+  it.each([49, 64])("is written at schema %i as exactly these bytes", schema => {
+    const database = fixed(schema);
+    write(database, PAIR);
+    expect(database.prepare("SELECT id,event_type,actor,details_json,created_at FROM controller_audit_events WHERE id>1000 ORDER BY id").all()).toEqual(auditRows(schema));
+    expect(database.prepare("SELECT key,value_json,updated_at FROM controller_settings WHERE key='project_id_repair'").all()).toEqual([settingRow(schema)]);
+  });
+
+  it("is read from these bytes at 49, and stays usable through the upgrade to 64 and its origin act", () => {
+    const database = fixed(49);
+    for (const row of auditRows(49)) database.prepare("INSERT INTO controller_audit_events(id,event_type,actor,details_json,created_at) VALUES(@id,@event_type,@actor,@details_json,@created_at)").run(row);
+    database.prepare("INSERT INTO controller_settings(key,value_json,updated_at) VALUES(@key,@value_json,@updated_at)").run(settingRow(49));
+    const usable = (missingOrigins: number) => {
+      const evidence = verified(database);
+      expect(evidence).toMatchObject({ missingOrigins, receipt: { schema: 49, digest: "5f53a13842da80da9e21f186426042b44d672887bfde453f7affa0a858bf156f" } });
+      expect([...repairMappings(database, evidence)]).toEqual([{ ...PAIR[0], completedImports: 2 }, { ...PAIR[1], completedImports: 0 }]);
+      expect([...repairSources(database, evidence)]).toEqual([{ ...PAIR[0], sourceId: " raw\u0000source " }, { ...PAIR[0], sourceId: "hub" }, { ...PAIR[1], sourceId: "carried" }]);
+      expect(resultIds(database, evidence)).toEqual(["batch-hub", "typed by hand"]);
+      expect(repairCommitted(database, RUN)).toBe(true);
+    };
+    usable(3);
+    upgradeSchema(database);
+    usable(3);
+    materialize(database);
+    marker(database, "complete");
+    usable(0);
+    expect(stored(database)).toBe(receipt(49));
   });
 });
 
