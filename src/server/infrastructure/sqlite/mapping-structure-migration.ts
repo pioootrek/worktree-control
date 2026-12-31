@@ -4,9 +4,7 @@ import { schemaTarget } from "./migration-registry";
 
 /**
  * Step 51: the structure of project mapping, applied by the default target
- * (the supported version) and by an explicit target of 51 or more. It may
- * still change until the release candidate; a database migrated by an
- * unreleased build is disposable.
+ * (the supported version) and by an explicit target of 51 or more.
  *
  * `knowledge_projects` is the project (a `ProjectId`); `projects` is the
  * registration of a repository on this machine (a `RegistrationId`), and

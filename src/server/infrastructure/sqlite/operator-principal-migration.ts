@@ -5,9 +5,7 @@ import { schemaTarget } from "./migration-registry";
 import { rebuildStatements, rebuildTables } from "./table-rebuild";
 
 /**
- * Step 56 (S2-1): the reserved local operator author. It is provisional until
- * the release candidate; a database migrated by an unreleased build is
- * disposable.
+ * Step 56 (S2-1): the reserved local operator author.
  *
  * The step changes structure only, in the one schema transaction, with
  * foreign-key enforcement off (as steps 39 and 42 did):

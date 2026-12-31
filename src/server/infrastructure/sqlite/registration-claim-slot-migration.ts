@@ -7,9 +7,7 @@ import {
 } from "./coordination-session-migration";
 
 /**
- * Step 60 (D3-4a): one claim slot per managed registration. It is provisional
- * until the release candidate; a database migrated by an unreleased build is
- * disposable.
+ * Step 60 (D3-4a): one claim slot per managed registration.
  *
  * The step creates two tables, their fence triggers and their guards, and
  * writes one row (the floor's) besides its `schema_migrations` entry. No

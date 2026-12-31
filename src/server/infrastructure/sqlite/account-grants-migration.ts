@@ -4,9 +4,7 @@ import { schemaTarget } from "./migration-registry";
 
 /**
  * Step 52: the storage of the new grants, applied by the default target (the
- * supported version) and by an explicit target of 52. It may still change
- * until the release candidate; a database migrated by an unreleased build is
- * disposable.
+ * supported version) and by an explicit target of 52.
  *
  * One row is one stored role assignment (`StoredGrant` of the operations
  * contract): an account (`remote_principals.id`), one of the six roles, a scope
