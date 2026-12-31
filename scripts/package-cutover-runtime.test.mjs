@@ -1,0 +1,505 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { PROCESS_CLEANUP_UNCONFIRMED } from "./package-archive-baselines.mjs";
+import { withInstalledRuntime } from "./package-cutover-runtime.mjs";
+
+const Database = createRequire(import.meta.url)("better-sqlite3");
+const DRIVER = resolve(import.meta.dirname, "..", "node_modules", "better-sqlite3");
+const only = { skip: process.platform !== "linux" };
+
+/** Stands in for every installed CLI. `start` follows `plan.json` in the instance's home; the other commands are named below. */
+const CLI = `
+const { appendFileSync, existsSync, readFileSync, writeFileSync } = require("node:fs");
+const { spawn } = require("node:child_process");
+const args = process.argv.slice(2), [command, value] = args, option = name => args[args.indexOf(name) + 1];
+const data = option("--data-dir"), state = option("--state-dir"), code = /^[0-9]$/.test(value) ? Number(value) : 0;
+const sleeper = options => spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], options);
+const commands = {
+  show: () => process.stdout.write(JSON.stringify({ args, cwd: process.cwd(), env: process.env, version: require("../../package.json").version })),
+  exit: () => { process.stdout.write("out"); process.stderr.write("because"); process.exitCode = code; },
+  note: () => { appendFileSync(data + "/notes", "x"); process.exitCode = code; },
+  touch: () => { writeFileSync(data + "/state.sqlite3.owner.lock", "1"); writeFileSync(state + "/controller.lock", "1");
+    writeFileSync(data + "/state.sqlite3-shm", "1"); writeFileSync(data + "/state.sqlite3-wal", ""); process.exitCode = 1; },
+  flood: () => { const text = "x".repeat(1024 * 1024); const more = () => process.stdout.write(text, more); more(); },
+  signal: () => process.kill(process.pid, "SIGKILL"),
+  // Its own group and no shared output: only the inherited proof shows whose it is.
+  orphan: () => { const child = sleeper({ detached: true, stdio: "ignore" }); child.unref(); writeFileSync("orphan", String(child.pid)); },
+  // The same without the proof: once this command has ended, nothing shows whose it is. It ends by itself, at the latest
+  // after half a minute, when its test writes "release" to the instance's home.
+  stranger: () => {
+    const waits = "setInterval(() => { if (require('node:fs').existsSync('release')) process.exit(0); }, 20); setTimeout(() => process.exit(0), 30000)";
+    const child = spawn(process.execPath, ["-e", waits], { detached: true, stdio: "ignore", env: {} });
+    child.unref(); writeFileSync("stranger", String(child.pid));
+  },
+  start: () => {
+    const plan = existsSync("plan.json") ? JSON.parse(readFileSync("plan.json", "utf8")) : {};
+    if (plan.refuses) { process.stderr.write("too new"); process.exitCode = 1; return; }
+    if (plan.lingers) writeFileSync("descendant", String(sleeper({ stdio: "inherit" }).pid));
+    if (plan.strips) { const child = sleeper({ detached: true, stdio: "ignore", env: {} }); child.unref(); writeFileSync("stripped", String(child.pid)); }
+    process.on("SIGTERM", () => process.exit(plan.exit ?? 0));
+    setInterval(() => { if (existsSync("end")) process.exit(0); }, 20);
+    writeFileSync("started", JSON.stringify({ pid: process.pid, args }));
+    writeFileSync(state + "/service-access.json", JSON.stringify({ pid: process.pid, localDashboardEndpoint: "http://127.0.0.1:" + option("--port") }));
+  },
+};
+commands[command]();
+`;
+
+async function privateRoot(t) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "wtc-cut-rt-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return root;
+}
+async function install(root, id, version = id === "candidate" ? "0.2.0" : id) {
+  const packageRoot = join(root, "packages", id);
+  await mkdir(join(packageRoot, "dist", "cli"), { recursive: true });
+  await mkdir(join(packageRoot, "node_modules"));
+  await symlink(DRIVER, join(packageRoot, "node_modules", "better-sqlite3"));
+  await writeFile(join(packageRoot, "package.json"), JSON.stringify({ name: "worktree-control", version }));
+  await writeFile(join(packageRoot, "dist", "cli", "index.js"), CLI);
+  return packageRoot;
+}
+async function runtime(t, fn, ids = ["0.1.0", "0.1.1", "0.2.0", "candidate"]) {
+  const root = await privateRoot(t), packages = {};
+  for (const id of ids) packages[id] = await install(root, id);
+  return withInstalledRuntime({ root, packages }, fn);
+}
+const plan = (instance, value) => writeFile(join(instance.home, "plan.json"), JSON.stringify(value));
+const fails = (promise, message) => assert.rejects(promise, { message: `archive: ${message}` });
+const isPid = pid => Number.isSafeInteger(pid) && pid > 0;
+/** Whether the process has ended; one that nobody collected yet has. A number that a test never captured is an error. */
+async function ended(pid) {
+  assert.ok(isPid(pid), "no process number was captured");
+  try { return /^\d+ \(.*\) Z/s.test(await readFile(`/proc/${pid}/stat`, "utf8")); } catch { return true; }
+}
+/** Whether the process ends within five seconds. It only looks: a number alone is no reason to signal a process. */
+async function endsSoon(pid) {
+  for (let left = 250; left && !await ended(pid); left -= 1) await new Promise(accept => setTimeout(accept, 20));
+  return ended(pid);
+}
+/** A case whose own failure an unconfirmed cleanup would replace. `passed` throws it, also when the case never completed. */
+function recorded(fn) {
+  let failure = new Error("the case did not complete");
+  return { run: async ctx => { try { await fn(ctx); failure = null; } catch (error) { failure = error; throw error; } }, passed: () => { if (failure) throw failure; } };
+}
+/** Another program's process, bounded in time and ended by its test: it works in the directory and names it. */
+function outsider(directory, cwd = directory) {
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { cwd, detached: true, stdio: "ignore",
+    env: { HOME: directory, TMPDIR: directory, LC_WTC_CUTOVER_PROOF: "00000000-0000-4000-8000-000000000000" } });
+  const closed = new Promise(accept => { child.once("close", accept); child.once("error", accept); });
+  return { alive: async () => child.exitCode === null && child.signalCode === null && !await ended(child.pid), end: () => { child.kill("SIGKILL"); return closed; } };
+}
+const started = async instance => JSON.parse(await readFile(join(instance.home, "started"), "utf8"));
+
+test("a command gets the instance's directories and nothing else from this process", only, async t => {
+  process.env.WORKTREE_CONTROL_OWNER_TOKEN = "ambient";
+  t.after(() => { delete process.env.WORKTREE_CONTROL_OWNER_TOKEN; });
+  const result = await runtime(t, async ctx => {
+    const instance = await ctx.instance("one");
+    assert.ok(Object.isFrozen(instance) && Object.isFrozen(ctx));
+    assert.deepEqual(instance, { name: "one", ...Object.fromEntries(["data", "state", "home"].map(each => [each, join(ctx.root, "instances", "one", each)])) });
+    for (const each of ["data", "state", "home"]) assert.equal((await stat(instance[each])).mode & 0o777, 0o700);
+    const { status, stdout, stderr } = await ctx.run("0.1.1", instance, ["show", "--limit", "5"], { WORKTREE_CONTROL_TOKEN: "synthetic" });
+    assert.deepEqual([status, stderr], [0, ""]);
+    const shown = JSON.parse(stdout), { LC_WTC_CUTOVER_PROOF: proof, ...env } = shown.env;
+    assert.match(proof, /^[0-9a-f-]{36}$/);
+    assert.deepEqual({ ...shown, env }, { args: ["show", "--limit", "5", "--data-dir", instance.data, "--state-dir", instance.state], cwd: instance.home, version: "0.1.1",
+      env: { PATH: process.env.PATH, LANG: "C.UTF-8", NODE_ENV: "production", HOME: instance.home, TMPDIR: instance.home, WORKTREE_CONTROL_TOKEN: "synthetic" } });
+    assert.deepEqual(await ctx.run("0.1.1", instance, ["exit", "7"]), { status: 7, stdout: "out", stderr: "because" });
+    return { covered: true };
+  });
+  assert.deepEqual(result, { covered: true });
+});
+
+test("a refused argument, variable, package or instance starts nothing", only, async t => {
+  await runtime(t, async ctx => {
+    const instance = await ctx.instance("one"), other = await ctx.instance("two"), outside = "argument names a path outside the private root";
+    // One step apart: the first ends beside the private root, the second directly in it.
+    const escaping = "x/../../../../../y", within = "x/../../../../y";
+    assert.equal(resolve(instance.home, escaping), join(dirname(ctx.root), "y"));
+    assert.equal(resolve(instance.home, within), join(ctx.root, "y"));
+    for (const [args, message] of [[[], "arguments name no command"], [["--port", "1"], "arguments name no command"], [["note", 1], "arguments are not a short list of text"],
+      ["note", "arguments are not a short list of text"], [["note", "a\0b"], "arguments are not a short list of text"],
+      ...["start", "service", "sandbox"].map(name => [[name], "command is not a finite command on one instance"]),
+      [["note", "--data-dir", other.data], "arguments name an option of the runtime"], [["note", `--state-dir=${other.state}`], "arguments name an option of the runtime"],
+      [["note", tmpdir()], outside], [["note", ctx.root], outside], [["note", "--backup-dir=/etc"], outside], [["note", "../../../.."], outside], [["note", escaping], outside]]) {
+      await fails(ctx.run("0.1.1", instance, args), message);
+    }
+    for (const env of [{ PATH: "/bin" }, { HOME: "/" }, { NODE_OPTIONS: "--inspect" }, { WORKTREE_CONTROL_TOKEN: "" }, { WORKTREE_CONTROL_TOKEN: undefined }]) {
+      await fails(ctx.run("0.1.1", instance, ["note"], env), "environment holds another variable or value");
+    }
+    await fails(ctx.run("0.1.1", instance, ["note"], null), "environment is not an object");
+    for (const pkg of ["0.3.0", "constructor", undefined]) await fails(ctx.run(pkg, instance, ["note"]), "package is not installed for this case");
+    for (const copy of [{ ...instance }, { name: "x", data: tmpdir(), state: tmpdir(), home: tmpdir() }, undefined]) {
+      await fails(ctx.run("0.1.1", copy, ["note"]), "unknown instance");
+      await fails(ctx.files(copy), "unknown instance");
+      await fails(ctx.clone(copy, "three"), "unknown instance");
+    }
+    for (const name of ["", "..", "a/b", "-a", "a-", "a".repeat(25), "a.b", 1]) await fails(ctx.instance(name), "invalid instance name");
+    await fails(ctx.instance("one"), "instance name was used before");
+    await fails(ctx.clone(instance, "two"), "instance name was used before");
+    for (const args of [["--port", "1"], ["--host=0.0.0.0"], ["--browse-root", other.home]]) await fails(ctx.serve("0.1.1", instance, args, () => {}), "arguments name an option of the runtime");
+    assert.deepEqual(await ctx.files(instance), {});
+    // Nothing above counts as a run: the oldest package still may be the first.
+    assert.equal((await ctx.run("0.1.0", instance, ["note", join(ctx.root, "backups")])).status, 0);
+    assert.equal((await ctx.run("0.1.0", instance, ["note", within])).status, 0);
+  });
+});
+
+test("packages only move an instance forward, and its clones with it", only, async t => {
+  const older = "older package on an instance of a newer one", line = "other release of the same line on an instance";
+  await runtime(t, async ctx => {
+    const direct = await ctx.instance("direct"), other = await ctx.instance("other");
+    await ctx.run("0.1.1", direct, ["note"]);
+    await fails(ctx.run("0.1.0", direct, ["note"]), line);
+    await ctx.run("0.1.0", other, ["note"]);
+    await fails(ctx.serve("0.1.1", other, [], () => {}), line);
+    const hop = await ctx.clone(direct, "hop");
+    // Skipping 0.2.0 is allowed. A failed command counts as well.
+    assert.equal((await ctx.run("candidate", direct, ["exit", "1"])).status, 1);
+    for (const pkg of ["0.1.1", "0.2.0"]) await fails(ctx.run(pkg, direct, ["note"]), older);
+    await fails(ctx.serve("0.2.0", direct, [], () => {}), older);
+    await ctx.run("0.2.0", hop, ["note"]);
+    await fails(ctx.run("0.1.1", hop, ["note"]), older);
+    const late = await ctx.clone(hop, "late");
+    await fails(ctx.run("0.1.1", late, ["note"]), older);
+    await ctx.run("candidate", late, ["note"]);
+    // The original stays where it was.
+    await ctx.run("0.2.0", hop, ["note"]);
+    assert.equal(await readFile(join(direct.data, "notes"), "utf8"), "x");
+    assert.equal(await readFile(join(late.data, "notes"), "utf8"), "xxx");
+  });
+});
+
+test("a controller shares its instance with commands of its own package only", only, async t => {
+  await runtime(t, async ctx => {
+    const instance = await ctx.instance("one");
+    const value = await ctx.serve("0.2.0", instance, ["--user-backup-enabled"], async ({ port, url }) => {
+      assert.equal(url, `http://127.0.0.1:${port}`);
+      const { args } = await started(instance);
+      assert.deepEqual(args, ["start", "--service-mode", "--no-open", "--no-mcp", "--host", "127.0.0.1", "--port", String(port), "--browse-root", instance.home,
+        "--user-backup-enabled", "--data-dir", instance.data, "--state-dir", instance.state]);
+      assert.equal((await ctx.run("0.2.0", instance, ["note"])).status, 0);
+      await fails(ctx.run("candidate", instance, ["note"]), "another package uses the instance");
+      await fails(ctx.serve("0.2.0", instance, [], () => {}), "instance already has a controller");
+      for (const call of [() => ctx.files(instance), () => ctx.clone(instance, "two"), () => ctx.read(instance, () => {})]) await fails(call(), "instance is in use");
+      return "value";
+    });
+    assert.equal(value, "value");
+    assert.ok(await ended((await started(instance)).pid));
+    // The refused candidate did not count as a run.
+    assert.equal((await ctx.run("0.2.0", instance, ["note"])).status, 0);
+  });
+});
+
+test("a controller that ends early or not cleanly fails its call after the callback has settled", only, async t => {
+  await runtime(t, async ctx => {
+    const early = await ctx.instance("early"), unclean = await ctx.instance("unclean"), order = [];
+    await fails(ctx.serve("0.2.0", early, [], async () => {
+      await writeFile(join(early.home, "end"), "");
+      await new Promise(accept => setTimeout(accept, 500));
+      order.push("callback");
+    }).finally(() => order.push("call")), "controller ended early");
+    assert.deepEqual(order, ["callback", "call"]);
+    await plan(unclean, { exit: 3 });
+    await fails(ctx.serve("0.2.0", unclean, [], () => {}), "controller did not stop cleanly");
+    await plan(unclean, { refuses: true });
+    await fails(ctx.serve("0.2.0", unclean, [], () => assert.fail("not ready")), "controller ended before readiness");
+    await plan(unclean, {});
+    await fails(ctx.serve("0.2.0", unclean, [], () => { throw new Error("archive: first failure"); }), "first failure");
+    assert.ok(await ended((await started(unclean)).pid));
+  });
+});
+
+test("a start that fails, a signal and too much output are failures with a confirmed end", only, async t => {
+  const { execPath } = process;
+  t.after(() => { process.execPath = execPath; });
+  await runtime(t, async ctx => {
+    const instance = await ctx.instance("one");
+    process.execPath = join(ctx.root, "missing");
+    try {
+      await fails(ctx.run("0.1.1", instance, ["note"]), "installed CLI could not be started");
+      await fails(ctx.serve("0.1.1", instance, [], () => {}), "installed CLI could not be started");
+    } finally { process.execPath = execPath; }
+    await fails(ctx.run("0.1.1", instance, ["signal"]), "installed CLI ended by a signal");
+    await fails(ctx.run("0.1.1", instance, ["flood"]), "installed CLI wrote too much output");
+    assert.deepEqual(await ctx.files(instance), {});
+  });
+});
+
+test("a clone is an independent copy, and links are refused", only, async t => {
+  await runtime(t, async ctx => {
+    const instance = await ctx.instance("one"), nested = join(instance.home, "repository", "objects");
+    await mkdir(nested, { recursive: true });
+    await writeFile(join(nested, "object"), "content");
+    await chmod(join(nested, "object"), 0o444);
+    await chmod(nested, 0o500);
+    await writeFile(join(instance.data, "state.sqlite3-wal"), "frames");
+    const before = await ctx.files(instance);
+    assert.deepEqual(Object.keys(before), ["data/state.sqlite3-wal", "home/repository/objects/object"]);
+    assert.equal(before["home/repository/objects/object"], "ed7002b439e9ac845f22357d822bac1444730fbdb6016d3ec9432297b9ec9f73");
+    const copy = await ctx.clone(instance, "two");
+    assert.equal((await stat(join(copy.home, "repository", "objects"))).mode & 0o777, 0o500);
+    assert.deepEqual(await ctx.files(copy), before);
+    for (const each of [instance, copy]) await chmod(join(each.home, "repository", "objects"), 0o700);
+    await writeFile(join(copy.data, "state.sqlite3-wal"), "");
+    await writeFile(join(copy.home, "yarn.lock"), "content");
+    assert.deepEqual(await ctx.files(instance), before);
+    // An empty write-ahead log says nothing; a lock file of a repository is an ordinary file.
+    assert.deepEqual(Object.keys(await ctx.files(copy)), ["home/repository/objects/object", "home/yarn.lock"]);
+    await symlink(tmpdir(), join(copy.home, "link"));
+    await fails(ctx.files(copy), "instance holds a link or a special file");
+    await fails(ctx.clone(copy, "three"), "instance holds a link or a special file");
+    await rm(copy.state, { recursive: true });
+    await symlink(tmpdir(), copy.state);
+    await fails(ctx.run("0.1.1", copy, ["note"]), "instance directory was replaced");
+  });
+});
+
+/** A stopped instance whose last write is only in its write-ahead log. */
+async function database(root, instance) {
+  const directory = await mkdtemp(join(root, "source-")), path = join(directory, "state.sqlite3"), writer = new Database(path);
+  try {
+    writer.pragma("journal_mode = WAL"); writer.pragma("wal_autocheckpoint = 0");
+    writer.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body BLOB)");
+    writer.pragma("wal_checkpoint(TRUNCATE)");
+    writer.prepare("INSERT INTO notes (body) VALUES (?)").run(Buffer.from("late"));
+    for (const suffix of ["", "-wal"]) await copyFile(`${path}${suffix}`, join(instance.data, `state.sqlite3${suffix}`));
+  } finally { writer.close(); }
+}
+
+test("a read sees the log of a stopped database and can change nothing", only, async t => {
+  await runtime(t, async ctx => {
+    const instance = await ctx.instance("one");
+    await fails(ctx.read(instance, () => {}), "instance has no database");
+    await database(ctx.root, instance);
+    const before = await ctx.files(instance), listing = await readdir(instance.data);
+    assert.ok(before["data/state.sqlite3-wal"]);
+    let kept;
+    const rows = await ctx.read(instance, db => { kept = db; return db.prepare("SELECT id, body FROM notes").all(); });
+    assert.deepEqual(rows.map(({ id, body }) => [id, Buffer.from(body).toString("utf8")]), [[1, "late"]]);
+    assert.equal(kept.open, false);
+    assert.notEqual(kept.name, join(instance.data, "state.sqlite3"));
+    await assert.rejects(ctx.read(instance, db => db.exec("DELETE FROM notes")), { code: "SQLITE_READONLY" });
+    await fails(ctx.read(instance, async () => { throw new Error("late"); }), "database read is not synchronous");
+    for (const leak of [db => db, db => [db.prepare("SELECT 1")], () => ({ call() {} })]) await fails(ctx.read(instance, leak), "database read returned more than plain values");
+    assert.deepEqual(await readdir(instance.data), listing);
+    assert.deepEqual(await ctx.files(instance), before);
+    assert.deepEqual((await readdir(ctx.root)).filter(name => name.startsWith("read-")), []);
+    await writeFile(join(instance.data, "state.sqlite3-journal"), "hot");
+    await fails(ctx.read(instance, () => {}), "instance has an unfinished transaction");
+  });
+});
+
+test("a refusal probe accepts one exact refusal by an older package on a clone", only, async t => {
+  await runtime(t, async ctx => {
+    const instance = await ctx.instance("one"), yes = () => true;
+    await ctx.run("0.2.0", instance, ["note"]);
+    await fails(ctx.refusalProbe("0.1.1", instance, ["exit", "1"], yes), "refusal probe needs a clone");
+    const clone = await ctx.clone(instance, "two");
+    for (const pkg of ["0.2.0", "candidate"]) await fails(ctx.refusalProbe(pkg, clone, ["exit", "1"], yes), "refusal probe needs an older package");
+    await fails(ctx.refusalProbe("0.1.1", clone, ["exit", "1"]), "refusal probe has no expectation");
+    await fails(ctx.refusalProbe("0.1.1", clone, ["start", "--host", "0.0.0.0"], yes), "command is not a finite command on one instance");
+
+    let seen;
+    assert.equal(await ctx.refusalProbe("0.1.1", clone, ["exit", "1"], output => { seen = output; return true; }), undefined);
+    assert.deepEqual(seen, { status: 1, stdout: "out", stderr: "because" });
+    // Locks, shared memory and an empty log are no change.
+    await ctx.refusalProbe("0.1.1", clone, ["touch"], yes);
+    for (const status of ["0", "2"]) await fails(ctx.refusalProbe("0.1.1", clone, ["exit", status], yes), "older package did not refuse the instance");
+    for (const answer of [() => false, () => 1, async () => true]) await fails(ctx.refusalProbe("0.1.1", clone, ["exit", "1"], answer), "older package refused for another reason");
+    await fails(ctx.refusalProbe("0.1.1", clone, ["note", "1"], yes), "refused command changed the instance");
+    // A probe is no run: the clone keeps its package.
+    await fails(ctx.run("0.1.1", clone, ["note"]), "older package on an instance of a newer one");
+    assert.equal((await ctx.run("0.2.0", clone, ["note"])).status, 0);
+  });
+});
+
+test("a probed start must refuse, and one that becomes ready is stopped", only, async t => {
+  await runtime(t, async ctx => {
+    const instance = await ctx.instance("one");
+    await ctx.run("candidate", instance, ["note"]);
+    await plan(instance, { refuses: true });
+    const refusing = await ctx.clone(instance, "refusing");
+    await ctx.refusalProbe("0.2.0", refusing, ["start"], ({ status, stderr }) => status === 1 && stderr === "too new");
+    await plan(instance, {});
+    const starting = await ctx.clone(instance, "starting");
+    await fails(ctx.refusalProbe("0.2.0", starting, ["start"], () => true), "older package started on a newer instance");
+    const { pid, args } = await started(starting);
+    assert.ok(await ended(pid));
+    assert.equal(args[args.indexOf("--host") + 1], "127.0.0.1");
+  });
+});
+
+test("a process that leaves its command blocks the instance and fails the case after its end", only, async t => {
+  let pid;
+  await fails(runtime(t, async ctx => {
+    const instance = await ctx.instance("one");
+    assert.equal((await ctx.run("0.1.1", instance, ["orphan"])).status, 0);
+    pid = Number(await readFile(join(instance.home, "orphan"), "utf8"));
+    await fails(ctx.clone(instance, "two"), "a process still uses the instance");
+  }), "a process outlived its case");
+  assert.ok(await ended(pid));
+});
+
+test("a process that shares a path but has no proof survives, and the cleanup is not confirmed", only, async t => {
+  const listeners = process.listenerCount("exit"), before = new Set(process.listeners("exit"));
+  let working, naming, home;
+  const exitHandler = recorded(async ctx => {
+    const instance = await ctx.instance("one");
+    ({ home } = instance);
+    working = outsider(home); naming = outsider(home, "/");
+    assert.equal((await ctx.run("0.1.1", instance, ["orphan"])).status, 0);
+    const orphan = Number(await readFile(join(home, "orphan"), "utf8"));
+    // The runtime's own exit handler, without an exit: it ends the orphan and nobody else.
+    const added = process.listeners("exit").filter(each => !before.has(each));
+    assert.equal(added.length, 1);
+    assert.equal(await ended(orphan), false);
+    added[0]();
+    // Here and not after the case: its cleanup would end the orphan as well.
+    assert.ok(await endsSoon(orphan), "the exit handler left the orphan");
+    assert.ok(await working.alive() && await naming.alive());
+  });
+  try {
+    await assert.rejects(runtime(t, exitHandler.run), { message: PROCESS_CLEANUP_UNCONFIRMED });
+    exitHandler.passed();
+    assert.ok(await working.alive() && await naming.alive());
+    assert.ok((await stat(home)).isDirectory());
+    // No handler of an unconfirmed runtime stays for the exit.
+    assert.equal(process.listenerCount("exit"), listeners);
+  } finally { await working?.end(); await naming?.end(); }
+});
+
+test("a process that only names a path neither fails the case nor ends with it", only, async t => {
+  let naming;
+  try {
+    assert.equal(await runtime(t, async ctx => {
+      const instance = await ctx.instance("one");
+      naming = outsider(instance.home, "/");
+      assert.equal((await ctx.run("0.1.1", instance, ["note"])).status, 0);
+      return 1;
+    }), 1);
+    assert.ok(await naming.alive());
+  } finally { await naming?.end(); }
+});
+
+test("an orphan without the proof is left alone, and the cleanup is not confirmed", only, async t => {
+  let pid, home, released = false;
+  const stranded = recorded(async ctx => {
+    const instance = await ctx.instance("one");
+    ({ home } = instance);
+    assert.equal((await ctx.run("0.1.1", instance, ["stranger"])).status, 0);
+    pid = Number(await readFile(join(home, "stranger"), "utf8"));
+  });
+  try {
+    await assert.rejects(runtime(t, stranded.run), { message: PROCESS_CLEANUP_UNCONFIRMED });
+    stranded.passed();
+    assert.equal(await ended(pid), false);
+  } finally {
+    // Asked to end, not signalled: this test holds only its number. The private root is removed after this.
+    // Nothing here throws, because that would replace the case's own failure; `released` tells the rest.
+    if (home) { await writeFile(join(home, "release"), "").catch(() => {}); released = isPid(pid) && await endsSoon(pid); }
+  }
+  assert.ok(released, "the stranded process did not end");
+});
+
+test("a descendant that dropped the proof is ended when its parent was seen", only, async t => {
+  let pid;
+  await fails(runtime(t, async ctx => {
+    const instance = await ctx.instance("one");
+    await plan(instance, { strips: true });
+    await ctx.serve("0.2.0", instance, [], async () => { pid = Number(await readFile(join(instance.home, "stripped"), "utf8")); });
+  }), "a process outlived its case");
+  assert.ok(await ended(pid));
+});
+
+test("a root in use by another process is not taken over", only, async t => {
+  const root = await privateRoot(t), candidate = await install(root, "candidate"), other = outsider(root);
+  let calls = 0;
+  try {
+    await assert.rejects(withInstalledRuntime({ root, packages: { candidate } }, () => { calls += 1; }), { message: PROCESS_CLEANUP_UNCONFIRMED });
+    // Counted: the cleanup after a case would fail with the same message.
+    assert.equal(calls, 0);
+    assert.ok(await other.alive());
+  } finally { await other.end(); }
+});
+
+test("a descendant that keeps the output open outranks the first failure", only, async t => {
+  let pid;
+  await assert.rejects(runtime(t, async ctx => {
+    const instance = await ctx.instance("one");
+    await plan(instance, { lingers: true });
+    await ctx.serve("0.2.0", instance, [], async () => {
+      pid = Number(await readFile(join(instance.home, "descendant"), "utf8"));
+      throw new Error("archive: first failure");
+    });
+  }), { message: PROCESS_CLEANUP_UNCONFIRMED });
+  assert.ok(await ended(pid));
+});
+
+test("a call that nothing waits for fails the case after its end", only, async t => {
+  let pid;
+  await fails(runtime(t, async ctx => {
+    const instance = await ctx.instance("one");
+    await new Promise(accept => { ctx.serve("0.2.0", instance, [], () => { accept(); return new Promise(done => setTimeout(done, 300)); }).catch(() => {}); });
+    ({ pid } = await started(instance));
+  }), "a call outlived its case");
+  assert.ok(await ended(pid));
+});
+
+test("an interrupted callback must settle before the cleanup is confirmed", only, async t => {
+  // Emitted, not sent: only the runtime's own listener hears it.
+  const interruptedServe = then => {
+    let pid;
+    return { call: runtime(t, async ctx => {
+      const instance = await ctx.instance("one");
+      await ctx.serve("0.2.0", instance, [], async () => {
+        ({ pid } = await started(instance));
+        process.emit("SIGHUP");
+        await then(ctx, instance);
+      });
+    }), ended: () => ended(pid) };
+  };
+  const settling = interruptedServe((ctx, instance) => ctx.run("0.2.0", instance, ["note"]));
+  await fails(settling.call, "interrupted");
+  assert.ok(await settling.ended());
+  const hanging = interruptedServe(() => new Promise(() => {}));
+  await assert.rejects(hanging.call, { message: PROCESS_CLEANUP_UNCONFIRMED });
+  assert.ok(await hanging.ended());
+  // A signal that the case did not notice still fails it.
+  await fails(runtime(t, () => { process.emit("SIGHUP"); return 1; }), "interrupted");
+});
+
+test("a closed runtime starts nothing", only, async t => {
+  let kept, instance;
+  await runtime(t, async ctx => { kept = ctx; instance = await ctx.instance("one"); });
+  for (const call of [() => kept.instance("two"), () => kept.run("0.1.1", instance, ["note"]), () => kept.files(instance)]) await fails(call(), "runtime is closing");
+});
+
+test("the root must be a private temporary directory and hold its packages", only, async t => {
+  const never = () => assert.fail("the case must not start");
+  const root = await privateRoot(t), candidate = await install(root, "candidate"), old = await install(root, "0.1.1"), wrong = await install(root, "0.2.0", "0.1.0");
+  const refused = (options, message) => fails(withInstalledRuntime({ root, packages: { candidate }, ...options }, never), message);
+  await refused({ root: "relative" }, "runtime needs absolute paths");
+  await refused({ root: dirname(await realpath(tmpdir())) }, "root is not a temporary directory");
+  await refused({ root: await realpath(tmpdir()) }, "root is not a temporary directory");
+  const link = join(root, "link"), open = join(root, "open");
+  await symlink(root, link);
+  await refused({ root: link }, "root is not a temporary directory");
+  await mkdir(open); await chmod(open, 0o755);
+  await refused({ root: open }, "root is not private");
+  await refused({ packages: { "0.1.1": old } }, "runtime needs the candidate package");
+  await refused({ packages: { candidate, "0.3.0": old } }, "unknown package");
+  await refused({ packages: { candidate, "0.2.0": wrong } }, "installed package has another name or version");
+  await refused({ packages: { candidate: join(root, "packages", "missing") } }, "installed package is unreadable");
+  await refused({ packages: { candidate: resolve(import.meta.dirname, "..") } }, "installed package is outside the private root");
+  await writeFile(join(old, "package.json"), JSON.stringify({ name: "worktree-control", version: "0.2.0" }));
+  await refused({ packages: { candidate: old, "0.2.0": old } }, "two package names share one installation");
+  assert.equal(await withInstalledRuntime({ root, packages: { candidate } }, () => 1), 1);
+  await refused({}, "private root already holds instances");
+});
