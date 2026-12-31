@@ -98,7 +98,7 @@ describe("runtime access migration 36", () => {
     const db = unmanagedFixtureDatabase(f.path);
     db.exec("UPDATE schema_migrations SET checksum='wrong' WHERE version=36"); db.close();
     const tampered = readFileSync(f.path);
-    expect(() => openStoreAt(f.path, LEASE_SCHEMA)).toThrow(/^Unsupported or unrecognized database schema \(migration checksum or name\)/);
+    expect(() => openStoreAt(f.path, LEASE_SCHEMA)).toThrowError(expect.objectContaining({ code: "upgrade_history_unrecognized", nextStep: "none", committed: false }));
     expect(readFileSync(f.path)).toEqual(tampered);
     const repaired = unmanagedFixtureDatabase(f.path);
     repaired.prepare("UPDATE schema_migrations SET checksum=? WHERE version=36").run(runtimeAccessChecksum);

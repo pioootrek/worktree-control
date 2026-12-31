@@ -1,6 +1,6 @@
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { establishFixtureSecurity, resumeFixtureSecurity } from "./fixtures/protected-security";
-import { createFencedDatabase, openStoreAt, openStoreAt49 } from "./fixtures/released-schema";
+import { createFencedDatabase, openStoreAt, openStoreAt49, RELEASED_SCHEMA_VERSION } from "./fixtures/released-schema";
 import { LEGACY_INSTALLATION_ACTOR, LEGACY_OWNER_CEILING, seedLegacyOwner, seedLegacyOwnerKnowledge } from "./fixtures/legacy-identity";
 import { legacyKnowledgeAccess } from "./fixtures/token-mode-identity";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -20,21 +20,22 @@ const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 /**
  * A store holding an owner with a Knowledge grant, as an installation left it
- * before step 57 retired owners: built at step 56 with the test-only legacy
- * seed (no product writer creates an owner, or grants it Knowledge access,
- * any more). `current`: a store at the supported schema without an owner,
- * its project created by the installation actor, for tests that need none.
+ * before step 57 retired owners: built at `schema` (56 by default, the last
+ * that takes an owner) with the test-only legacy seed (no product writer
+ * creates an owner, or grants it Knowledge access, any more). `current`: a
+ * store at the supported schema without an owner, its project created by the
+ * installation actor, for tests that need none.
  */
-function fixture(current = false) {
+function fixture(schema: number | "current" = LEGACY_OWNER_CEILING) {
   const root = mkdtempSync(join(tmpdir(), "knowledge-roles-")); roots.push(root);
   const path = join(root, "state.sqlite3");
-  if (current) {
+  if (schema === "current") {
     const store = new SqliteStateStore(path);
     const project = addKnowledgeProject(store, "Kept", LEGACY_INSTALLATION_ACTOR);
     return { root, path, store, owner: "", token: "", project };
   }
-  createFencedDatabase(path, LEGACY_OWNER_CEILING);
-  const store = openStoreAt(path, LEGACY_OWNER_CEILING);
+  createFencedDatabase(path, schema);
+  const store = openStoreAt(path, schema);
   const { principalId: owner, token } = seedLegacyOwner(ownedFixtureDatabase(store));
   const project = seedLegacyOwnerKnowledge(store, owner, { name: "Kept", permissions: ["knowledge:read", "knowledge:write", "knowledge:approve"] });
   return { root, path, store, owner, token, project };
@@ -63,7 +64,7 @@ describe("Knowledge role migration and persistence", () => {
     finally { reopened.close(); }
   });
   it("rejects tampered migration provenance before writes", () => {
-    const f = fixture(true); f.store.close();
+    const f = fixture("current"); f.store.close();
     const db = unmanagedFixtureDatabase(f.path);
     db.exec("UPDATE schema_migrations SET checksum='wrong' WHERE version=35"); db.close();
     const before = readFileSync(f.path);
@@ -71,7 +72,8 @@ describe("Knowledge role migration and persistence", () => {
     expect(readFileSync(f.path)).toEqual(before);
   });
   it("persists CAS tombstones and audit through backup/restore without reviving legacy access", async () => {
-    const f = fixture();
+    // The released schema: a backup at an intermediate one, such as the default fixture's 56, is refused.
+    const f = fixture(RELEASED_SCHEMA_VERSION);
     const target = { principalId: f.owner, projectId: f.project.id };
     const backup = join(f.root, "backup");
     try {

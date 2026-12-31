@@ -91,7 +91,7 @@ describe("human runtime schema46 and durable intents",()=>{
   });
   /** Each corruption with its own refusal at the fixture's schema; the supported version would refuse the sound file too, as intermediate. */
   it.each([
-    ["checksum",/^Unsupported or unrecognized database schema \(migration checksum or name\)/],
+    ["checksum",expect.objectContaining({code:"upgrade_history_unrecognized",nextStep:"none",committed:false})],
     ["premature",/^Unsupported or unrecognized database schema\. /],
     ["permissions",/^SQLite application invariant failed \(runtime membership permissions\); startup stopped\.$/],
     ["marker",/^SQLite application invariant failed \(human lease marker\); startup stopped\.$/],
@@ -106,7 +106,7 @@ describe("human runtime schema46 and durable intents",()=>{
       if(mode==="premature")db.exec("DELETE FROM schema_migrations WHERE version=46");
       if(mode==="permissions")db.exec(`UPDATE runtime_human_memberships SET role='operator',permissions_json='["env:use"]'`);
       if(mode==="marker")db.exec("UPDATE reservations SET provider_bound=1");
-      db.close();const before=readFileSync(path);expect(()=>openStoreAt(path,schema)).toThrow(refusal);expect(readFileSync(path)).toEqual(before);
+      db.close();const before=readFileSync(path);expect(()=>openStoreAt(path,schema)).toThrowError(refusal);expect(readFileSync(path)).toEqual(before);
     }finally{rmSync(root,{recursive:true,force:true});}
   });
 });
