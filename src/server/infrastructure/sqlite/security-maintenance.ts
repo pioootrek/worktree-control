@@ -21,7 +21,7 @@ import { OPERATOR_PRINCIPAL_VERSION, operatorCollision } from "./operator-princi
 import { operatorCollisionFindings } from "./operator-upgrade-acts";
 import { cancelRemoteWork, interruptTestRuns, releaseReservations, revokeCredentials, revokeOldGrants } from "./authority-reset";
 import { bindMaintenanceBackup, type BoundBackup, type MaintenanceBackup } from "./backup-binding";
-import { UpgradeError } from "./upgrade-contract";
+import { UpgradeError, type UpgradeErrorCode } from "./upgrade-contract";
 import { rehearsalReport, rehearseMaintenance } from "./maintenance-rehearsal";
 import type Database from "better-sqlite3";
 
@@ -113,6 +113,9 @@ export function quarantineAuthority(database: Database.Database, receipt: string
   database.prepare("INSERT INTO controller_audit_events(event_type,actor,details_json,created_at) VALUES('authentication.security_quarantined','local-cli',?,?)")
     .run(JSON.stringify({receipt,mode}),now);
 }
+
+/** The opening's own refusals of a schema no fence command can open: each keeps its code and advice. */
+const OPENING_REFUSALS: ReadonlySet<UpgradeErrorCode> = new Set(["upgrade_intermediate_schema", "upgrade_history_unrecognized"]);
 
 /** True only when this run's quarantine committed: its audit event carries the receipt. */
 function quarantineCommitted(database: Database.Database, receipt: string): boolean {
@@ -328,9 +331,10 @@ function* maintenance(paths: AppPaths, command: SecurityMaintenanceCommand, hand
         try { committed = quarantineCommitted(owner.database, receipt); absent = !committed; } catch { /* As above. */ }
       }
     }
-    // The opening's refusal of an intermediate schema, before any status, backup, witness or write, keeps
-    // its own code: as `security_fence_pending` it would advise the fence commands, which all refuse it.
-    if (!owner && error instanceof UpgradeError && error.code === "upgrade_intermediate_schema") throw failure = error;
+    // The opening's refusal of an intermediate schema or an unrecognised migration history, before any
+    // status, backup, witness or write, keeps its own code: as `security_fence_pending` it would advise
+    // the fence commands, which all refuse it.
+    if (!owner && error instanceof UpgradeError && OPENING_REFUSALS.has(error.code)) throw failure = error;
     const commit: FenceCommitKnowledge = committed ? "committed" : !began ? "none" : absent ? "not_committed" : "unknown";
     throw failure = error instanceof ControllerAlreadyRunningError ? new SecurityFenceError("security_fence_owner_running") : maintenanceFailure(error, stage, commit);
   } finally {

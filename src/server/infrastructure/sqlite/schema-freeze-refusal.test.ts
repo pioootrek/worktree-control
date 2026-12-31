@@ -167,15 +167,14 @@ function behindFence(name: string, error: Error): Error {
 }
 function expectOpeningRefused(name: string, error: Error, { history }: State): void {
   expect(error.message, name).not.toMatch(DISCARD);
-  if (history === "frozen") {
-    // The fence commands give the same refusal: any code of their own would advise another fence command.
-    expect(error, name).toBeInstanceOf(UpgradeError);
-    expect(error, name).toMatchObject({ code: "upgrade_intermediate_schema", nextStep: "none", committed: false, state: "upgrade_needed" });
-    return;
-  }
-  const source = name.startsWith("auth fence") ? behindFence(name, error) : error;
-  expect(source.message, name).toMatch(HISTORY);
-  expect(source.message, name).not.toMatch(DISCARD);
+  // The fence commands give the same refusals: any code of their own would advise another fence command.
+  expect(error, name).toBeInstanceOf(UpgradeError);
+  const { code, nextStep, committed, state } = error as UpgradeError;
+  // An unrecognised history says nothing about the state of the installation, so none is named.
+  expect({ code, nextStep, committed, state }, name).toEqual(history === "frozen"
+    ? { code: "upgrade_intermediate_schema", nextStep: "none", committed: false, state: "upgrade_needed" }
+    : { code: "upgrade_history_unrecognized", nextStep: "none", committed: false, state: undefined });
+  if (history === "unfrozen") expect(error.message, name).toMatch(HISTORY);
 }
 async function expectAllRefused(f: Installation, state: State, openings: readonly Opening[]): Promise<void> {
   const expected = preflight(f, state.version), before = files(f.root);

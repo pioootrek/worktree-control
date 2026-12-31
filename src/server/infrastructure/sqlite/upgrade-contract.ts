@@ -107,7 +107,7 @@ export type UpgradeErrorCode =
   | "upgrade_mapping_journal" | "upgrade_mapping_malformed" | "upgrade_mapping_clock"
   | "upgrade_authority_malformed" | "upgrade_authority_unexpected" | "upgrade_operator_collision" | "upgrade_account_id_unsupported" | "upgrade_project_ids_invalid"
   | "upgrade_project_repair_evidence" | "upgrade_legacy_confirmation_required" | "upgrade_authentication_malformed" | "upgrade_authentication_unsupported"
-  | "upgrade_required" | "upgrade_intermediate_schema"
+  | "upgrade_required" | "upgrade_intermediate_schema" | "upgrade_history_unrecognized"
   // The offline project ID repair. All but the last are refusals from before its witness is pending.
   | "project_ids_mapping_invalid" | "project_ids_plan_invalid" | "project_ids_plan_changed" | "project_ids_schedule_refused" | "project_ids_links_refused"
   | "project_ids_evidence_refused" | "project_ids_imports_refused" | "project_ids_backup_failed" | "project_ids_rehearsal_failed" | "project_ids_witness_unchanged"
@@ -163,6 +163,10 @@ const MESSAGES: Readonly<Record<UpgradeErrorCode, string>> = {
   upgrade_required: "This database requires an explicit offline upgrade before ordinary access.",
   upgrade_intermediate_schema: "The database is at an unreleased intermediate schema, which this release neither opens nor upgrades. The database was not changed. "
     + "Keep the database, its witness and backups; restore a backup taken at a released schema, if one exists, or have the database reviewed before anything else is run on it.",
+  // Another build, an edit and damage look the same here, so the text names no cause.
+  upgrade_history_unrecognized: "Unsupported or unrecognized database schema (migration checksum or name): the migration history recorded in the database is not one this release recognizes, so it neither opens nor upgrades it. "
+    + "The database was not changed, and running the command again gives the same refusal. "
+    + "Keep the database, its witness and backups; use a compatible release, restore a backup that this release verifies, if one exists, or have the database reviewed before anything else is run on it.",
   project_ids_mapping_invalid: "The project ID mapping is unreadable, malformed or beyond its limits, or it does not name exactly the projects with an invalid ID, once each, with a valid new ID of its own. "
     + "This command changed no project ID and wrote no plan. Correct the mapping file, {\"format\":1,\"projects\":[{\"from\":\"...\",\"to\":\"...\"}]}, and run project-ids inspect --mapping FILE again.",
   project_ids_plan_invalid: "The project ID repair plan is missing, unreadable, malformed, beyond its limits or of another database, or its directory is unsafe. "

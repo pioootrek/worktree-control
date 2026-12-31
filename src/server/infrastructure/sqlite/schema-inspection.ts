@@ -223,7 +223,19 @@ function knownStructure(ceiling: number): Map<string, TableShape & { sql: string
     return reference;
   } finally { database.close(); }
 }
-function refuse(detail = ""): never { throw new Error(`Unsupported or unrecognized database schema${detail ? ` (${detail})` : ""}. Use a compatible release or inspect an isolated copy; the source was not migrated.`); }
+const refusalText = (detail = "") => `Unsupported or unrecognized database schema${detail ? ` (${detail})` : ""}. Use a compatible release or inspect an isolated copy; the source was not migrated.`;
+function refuse(detail = ""): never { throw new Error(refusalText(detail)); }
+/**
+ * {@link inspectSchema}'s refusal of a recorded migration whose name or checksum
+ * is not this release's: another build, an edit and damage all look like this,
+ * so it claims none of them. The text is that of every other refusal, with a
+ * fixed reason and no stored value. Only the read-only opening of a live
+ * database (`OwnedSqliteDatabase`) gives it a code of its own; every other
+ * reader (backup, restore, rehearsal, transaction) treats it as any failure.
+ */
+export class SchemaHistoryMismatchError extends Error {
+  constructor() { super(refusalText("migration checksum or name")); }
+}
 
 /**
  * Read-only recognition, before persistent PRAGMA, DDL or authentication setup.
@@ -284,7 +296,7 @@ export function inspectSchema(database: Database.Database, ceiling?: number): Sc
       : x.version === 47 ? x.name !== humanTestRunMigration.name || x.checksum !== humanTestRunChecksum
       : x.version === 46 ? x.name !== humanRuntimeMigration.name || x.checksum !== humanRuntimeChecksum
       : x.version === 45 ? x.name !== runtimeMembershipMigration.name || x.checksum !== runtimeMembershipChecksum
-      : true)) refuse("migration checksum or name");
+      : true)) throw new SchemaHistoryMismatchError();
   }
   const tables = new Set(objects.filter(x => x.type === "table").map(x => x.name));
   if (objects.some(x => x.type === "view") || [...tables].some(x => !(x in known))) refuse();
