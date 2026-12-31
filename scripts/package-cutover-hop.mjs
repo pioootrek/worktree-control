@@ -60,6 +60,26 @@ export function checkSummaries(observed, seed, registrations) {
   return { rows: rows.length, coverage: coverage.length, bytes };
 }
 
+/** The operator's decision on both paths: `alpha` keeps the project it is linked to, and `beta` has none to keep. */
+export const mappingOf = ({ projects, registrations }) => ({ accept: { registrationId: registrations.alpha, projectId: projects.rich }, create: registrations.beta });
+
+/**
+ * What the decision left in the database: `alpha` in the project of its accepted link, `beta` in the new project the
+ * applied plan named, one journal row of this plan for each, and no other registration, project or remote identity.
+ */
+export function checkMapping(observed, seed, { projects, registrations }, createdProject) {
+  check(typeof createdProject === "string" && createdProject.length > 0, "upgrade named no created project");
+  const stored = rowsOf(observed, "projects"), alpha = text(registrations.alpha), beta = text(registrations.beta), rich = text(projects.rich), created = text(createdProject);
+  check(stored.length === 2 && isDeepStrictEqual(new Map(stored.map(row => [row.id, row.parent_project_id])), new Map([[alpha, rich], [beta, created]])), "registrations have other parents than decided");
+  check(rowsOf(observed, "remote_project_identities").length === 0, "upgrade mapped a remote identity");
+  const known = rowsOf(seed, "knowledge_projects").map(row => row.id), now = rowsOf(observed, "knowledge_projects").map(row => row.id);
+  check(!known.includes(created) && isDeepStrictEqual(now.sort(), [...known, created].sort()), "upgrade left other projects than decided");
+  const journal = rowsOf(observed, "project_mapping_journal"), [marker] = rowsOf(observed, "upgrade_marker"), incarnations = new Map(stored.map(row => [row.id, row.incarnation]));
+  check(journal.length === 2 && isDeepStrictEqual(new Map(journal.map(row => [row.subject_id, [row.subject_kind, row.project_id, row.basis]])),
+    new Map([[alpha, ["text:registration", rich, "text:accepted_link"]], [beta, ["text:registration", created, "text:created_project"]]])), "mapping journal records another decision");
+  check(journal.every(row => row.plan_hash === marker?.plan_hash && row.subject_incarnation === incarnations.get(row.subject_id) && row.subject_incarnation !== "integer:0"), "mapping journal records another run");
+}
+
 /** 0.2.0 fences the stopped copy with its own steps. Its establishment takes no backup directory. */
 async function establishThrough020(ctx, instance) {
   const answer = async (name, args) => {
@@ -136,7 +156,8 @@ export async function checkHop(ctx, baseline) {
   checkSchema(between, HOP_SCHEMA, "release established another schema");
   checkSummaries(between, before, seeded.registrations);
 
-  const hopped = await upgrade(ctx, hop, HOP_SCHEMA), straight = await upgrade(ctx, direct, SEED_SCHEMA);
+  const mapping = mappingOf(seeded);
+  const hopped = await upgrade(ctx, hop, HOP_SCHEMA, mapping), straight = await upgrade(ctx, direct, SEED_SCHEMA, mapping);
   check(straight.establishmentBackup !== null && hopped.establishmentBackup === null, "paths took other backups");
   // Read before the exports, which open the databases again.
   const lanes = [{ instance: direct, observed: await ctx.read(direct, observe), source: CANDIDATE_SCHEMA }, { instance: hop, observed: await ctx.read(hop, observe), source: HOP_SCHEMA }];
@@ -145,6 +166,7 @@ export async function checkHop(ctx, baseline) {
   check(isDeepStrictEqual(summariesOf(lanes[1].observed), summariesOf(between)), "candidate rewrote the run summaries");
   const summaries = lanes.map(({ observed }) => checkSummaries(observed, before, seeded.registrations));
   check(isDeepStrictEqual(summariesOf(lanes[0].observed), summariesOf(lanes[1].observed)), "run summaries differ between the paths");
+  for (const [index, { createdProject }] of [straight, hopped].entries()) checkMapping(lanes[index].observed, before, seeded, createdProject);
   const compared = compareDatabases({ seed: before, direct: lanes[0], hop: lanes[1] });
   check(compared.created === 1, "upgrade created another number of projects");
   const exports = await compareExports(ctx, lanes, seeded);

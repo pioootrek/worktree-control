@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { safeFailure } from "./package-archive-baselines.mjs";
-import { checkHop, checkSeed, checkSummaries } from "./package-cutover-hop.mjs";
+import { checkHop, checkMapping, checkSeed, checkSummaries, mappingOf } from "./package-cutover-hop.mjs";
 import { RUNS } from "./package-cutover-seed.mjs";
 
 const text = value => `text:${value}`, integer = value => value === null ? "null" : `integer:${value}`;
@@ -68,6 +68,59 @@ test("every run needs its own summary, and coverage is their sum", () => {
   refused(summaries(undefined, ({ coverage }) => coverage.pop()), "database lacks summary coverage");
   refused(summaries(undefined, ({ coverage }) => { coverage[0].records = "integer:6"; }), "summary coverage differs from its summaries");
   refused(summaries(undefined, ({ coverage }) => { coverage[1].evicted = "integer:1"; }), "summary coverage differs from its summaries");
+});
+
+const projects = { rich: "id-rich", gone: "id-gone", empty: "id-empty" }, CREATED = "20000000-0000-4000-8000-000000000000", PLAN = text("a".repeat(64));
+const knowledge = ids => table("knowledge_projects", ids.map(id => ({ id: text(id) })));
+const mappingSeed = { tables: [knowledge(Object.values(projects))] };
+/** The mapping tables after the decided upgrade. `change` may alter their rows before they are stored. */
+function mapped(change = () => {}) {
+  const rows = {
+    registrations: [["alpha", projects.rich], ["beta", CREATED]].map(([name, parent], index) => ({ id: text(registrations[name]), parent_project_id: text(parent), incarnation: integer(index + 1) })),
+    journal: [["alpha", projects.rich, "accepted_link"], ["beta", CREATED, "created_project"]].map(([name, project, basis], index) => ({
+      sequence: integer(index + 1), subject_kind: "text:registration", subject_id: text(registrations[name]), subject_incarnation: integer(index + 1), project_id: text(project), basis: text(basis), plan_hash: PLAN,
+    })),
+    projects: [...Object.values(projects), CREATED], identities: [],
+  };
+  change(rows);
+  return { tables: [table("projects", rows.registrations), table("project_mapping_journal", rows.journal), knowledge(rows.projects),
+    { name: "remote_project_identities", columns: [{ name: "id", key: 1 }], rows: rows.identities.map(id => [text(id)]) }, table("upgrade_marker", [{ singleton: "integer:1", plan_hash: PLAN }])] };
+}
+
+test("the decision accepts the link of alpha and leaves beta to a new project", () => {
+  assert.deepEqual(mappingOf({ projects, registrations, runs }), { accept: { registrationId: "id-alpha", projectId: "id-rich" }, create: "id-beta" });
+});
+
+test("the stored parents and the journal must be exactly the decided ones", () => {
+  const stored = (change, created = CREATED) => () => checkMapping(mapped(change), mappingSeed, { projects, registrations }, created);
+  stored()();
+  // The order of rows is not part of the decision.
+  stored(({ registrations: rows, journal }) => { rows.reverse(); journal.reverse(); })();
+  const parents = "registrations have other parents than decided", journaled = "mapping journal records another decision", left = "upgrade left other projects than decided", run = "mapping journal records another run";
+  const other = "10000000-0000-4000-8000-000000000000";
+  for (const [change, message] of [
+    // The ignored decision: alpha in a second new project.
+    [rows => { rows.registrations[0].parent_project_id = text(other); rows.journal[0].project_id = text(other); rows.journal[0].basis = "text:created_project"; rows.projects.push(other); }, parents],
+    [rows => { rows.registrations[0].parent_project_id = "null"; }, parents],
+    [rows => { rows.registrations[0].parent_project_id = text(projects.gone); }, parents],
+    [rows => { rows.registrations[1].parent_project_id = text(projects.rich); }, parents],
+    [rows => { rows.registrations.push({ ...rows.registrations[1], id: "text:id-other" }); }, parents],
+    [rows => { rows.identities.push("id-remote"); }, "upgrade mapped a remote identity"],
+    [rows => { rows.projects.push(other); }, left],
+    [rows => { rows.projects.shift(); }, left],
+    [rows => { rows.journal[0].basis = "text:created_project"; }, journaled],
+    [rows => { rows.journal[0].project_id = text(projects.gone); }, journaled],
+    [rows => { rows.journal[1].subject_kind = "text:remote_identity"; }, journaled],
+    [rows => { rows.journal.pop(); }, journaled],
+    [rows => { rows.journal.push({ ...rows.journal[1], sequence: "integer:3" }); }, journaled],
+    [rows => { rows.journal[0].plan_hash = text("b".repeat(64)); }, run],
+    [rows => { rows.journal[0].subject_incarnation = "integer:2"; }, run],
+    [rows => { rows.registrations[0].incarnation = rows.journal[0].subject_incarnation = "integer:0"; }, run],
+  ]) refused(stored(change), message);
+  // The plan named another new project than the database holds, or none.
+  refused(stored(undefined, other), parents);
+  refused(stored(undefined, null), "upgrade named no created project");
+  refused(stored(rows => { rows.registrations[1].parent_project_id = text(projects.gone); }, projects.gone), left);
 });
 
 test("only a 0.1 release starts the case", async () => {
