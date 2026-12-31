@@ -2,7 +2,7 @@
 //   node scripts/package-archive.mjs --baseline 0.1.1|0.2.0 [--community <tarball> --community-sha256 <digest>]
 // Without --community the built checkout is packed. The release comes from the public npm registry and is installed only
 // after its pinned digests match. Everything is written below one private temporary directory. The report and the
-// progress lines carry fixed names, versions, digests and durations, never command output, paths or data.
+// progress lines carry fixed names and values, versions, digests and durations, never command output, paths or data.
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -105,9 +105,10 @@ async function acceptance(root, baseline, supplied, expected) {
     report.candidate = { version, sha256: candidate.sha256, source: supplied ? "supplied" : "checkout" };
     return packageRoot;
   });
-  await step("archive-runtime", () => withArchiveRuntime({ root, version: baseline.version, oldRoot, newRoot }, async ctx => {
+  // Set only once every check has passed and the runtime has ended.
+  report.coverage = await step("archive-runtime", () => withArchiveRuntime({ root, version: baseline.version, oldRoot, newRoot }, async ctx => {
     const fixtures = await step("released-bundles", async () => { const seeded = await seedArchives(ctx); await checkWriter(seeded, baseline.schema); return seeded; });
-    await step("candidate-transfers", () => checkArchives(ctx, fixtures));
+    return step("candidate-transfers", () => checkArchives(ctx, fixtures));
   }));
 }
 

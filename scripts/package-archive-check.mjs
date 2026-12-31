@@ -15,6 +15,14 @@ const REFUSALS = Object.freeze({
   bundle_author_missing: "conflict", bundle_integrity: "invalid_request", bundle_project_mismatch: "conflict", bundle_record_conflict: "conflict",
   bundle_unsupported: "invalid_request", project_archived: "conflict", project_exists: "conflict",
 });
+/** The authentication methods of the released history, exactly, and the other closed ones, which these fixtures never hold. */
+const METHODS = Object.freeze(["agent_token", "owner_session"]);
+const METHODS_NOT_COVERED = Object.freeze(["installation_token", "none", "provider_session", "worker_token"]);
+/** How the candidate reads the released owner approval: as consent where it was given, as attribution only where a bundle brought it. */
+const CONSENT = Object.freeze({
+  source: Object.freeze({ ownerConsent: "approved", approvalMethod: "owner_session", findings: Object.freeze([]) }),
+  twin: Object.freeze({ ownerConsent: "approved_method_not_accepted", approvalMethod: "owner_session", findings: Object.freeze(["consent_approval_imported"]) }),
+});
 const lastLine = text => text.trimEnd().split("\n").at(-1);
 
 /** The candidate's CLI on one instance, offline, as its local operator. */
@@ -70,13 +78,44 @@ function checkReleased(version, fixtures, { rich, empty, gone, shared, edited })
     return approval && history.some(entry => entry.record_id === memory.id && entry.operation === "approved" && entry.revision === approval.revision && entry.principal_id === approval.principalId);
   }), "rich bundle lacks an approved memory with its history");
   check(attachments.some(row => /[^ -~]/.test(row.filename)), "rich bundle lacks an attachment with a non-ASCII name");
-  check(version === "0.1.1" || tasks.some(task => typeof task.current_state_json === "string"), "rich bundle lacks a task state");
+  check(isDeepStrictEqual([...new Set(history.map(entry => entry.authentication_method))].sort(), METHODS), "rich bundle history has other authentication methods");
   // The released reader, which knows no author of the source, can import this one.
   check(RECORDS.every(key => empty.snapshot[key].length === 0) && empty.snapshot.requiredPrincipals.length === 0, "empty bundle holds a record or names an author");
   check(gone.snapshot.threads.length > 0 && gone.snapshot.history.some(entry => entry.record_kind === "project" && entry.operation === "archived"), "archived bundle lacks its thread or project history");
   const [before] = shared.snapshot.tasks, [after] = edited.snapshot.tasks;
   check(shared.snapshot.tasks.length === 1 && shared.snapshot.threads.length === 1 && edited.snapshot.tasks.length === 1
     && isDeepStrictEqual(edited.snapshot.threads, shared.snapshot.threads) && after.id === before.id && after.revision > before.revision && after.title !== before.title, "shared bundles do not differ by one task revision");
+}
+
+/**
+ * The one task state of the rich bundle with its task, as `task_state` must answer them: it cites the decision that an
+ * owner session approved at its current revision. Null for 0.1.1, which has no task states.
+ */
+function releasedTaskState(version, { snapshot: { tasks, memories, history } }) {
+  if (version === "0.1.1") {
+    check(tasks.every(task => !Object.hasOwn(task, "current_state_json")), "release without task states exported one");
+    return null;
+  }
+  const stated = tasks.filter(task => typeof task.current_state_json === "string");
+  check(stated.length === 1, "rich bundle does not hold exactly one task state");
+  const [row] = stated, state = parse(row.current_state_json, "rich bundle task state is unreadable");
+  const reference = state?.ownerDecision?.state === "recorded" ? state.ownerDecision.decisionRef : undefined;
+  const decision = memories.find(memory => memory.id === reference?.id);
+  check(decision?.category === "decision" && decision.status === "active" && decision.revision === reference.revision
+    && parse(decision.approval_json, "rich bundle approval is unreadable")?.revision === reference.revision
+    && history.some(entry => entry.record_kind === "memory" && entry.record_id === decision.id && entry.operation === "approved"
+      && entry.revision === reference.revision && entry.authentication_method === "owner_session"), "rich task state does not cite a current owner decision");
+  return { state, task: { id: row.id, projectId: row.project_id, title: row.title, status: row.status, priority: row.priority, revision: row.revision,
+    createdBy: row.created_by, createdAt: row.created_at, updatedAt: row.updated_at } };
+}
+
+/** The candidate reads the released state unchanged and derives exactly `consent` from it. No-op for a release without states. */
+async function checkTaskState(client, released, consent, problem) {
+  if (!released) return;
+  const view = await client.json(["knowledge", "task_state", "--json", JSON.stringify({ projectId: released.task.projectId, taskId: released.task.id })], problem);
+  check(view?.stateUnreadable === false && isDeepStrictEqual(view.task, released.task) && isDeepStrictEqual(view.state, released.state), `${problem} shows another task or state`);
+  const { ownerConsent, approvalMethod, findings } = view.assessment ?? {};
+  check(Array.isArray(findings) && isDeepStrictEqual({ ownerConsent, approvalMethod, findings: findings.map(finding => finding?.code) }, consent), `${problem} shows another owner consent`);
 }
 
 /** Damaged copies of a released bundle. Records stay as the release wrote them: one byte or the format number changes. */
@@ -145,11 +184,12 @@ async function checkReleasedRefuses(ctx, newer, accepted) {
   check(status === 0 && isDeepStrictEqual(parse(stdout, "released import returned no JSON"), accepted.manifest), "released version did not import its own bundle");
 }
 
+/** Returns what the run covered, as fixed values of this file only. */
 export async function checkArchives(ctx, fixtures) {
   await mkdir(join(ctx.root, "transfers"), { mode: 0o700 });
   const released = { rich: await readBundle(fixtures.bRich), empty: await readBundle(fixtures.bEmpty), gone: await readBundle(fixtures.bGone), shared: await readBundle(fixtures.bShared), edited: await readBundle(fixtures.bEdited) };
   checkReleased(ctx.version, fixtures, released);
-  const { rich, empty, gone, shared, edited } = released;
+  const { rich, empty, gone, shared, edited } = released, taskState = releasedTaskState(ctx.version, rich);
   const source = candidate(ctx, ctx.source), twin = candidate(ctx, ctx.twin), fresh = candidate(ctx, ctx.fresh);
 
   // The upgrade keeps every record, history entry and attachment byte, and the format.
@@ -161,6 +201,7 @@ export async function checkArchives(ctx, fixtures) {
     check(after.manifest.formatVersion === 1 && after.manifest.schemaVersion > before.manifest.schemaVersion, "upgraded source export has another format or an old schema");
     checkSame(before, after, "upgrade changed a project");
   }
+  await checkTaskState(source, taskState, CONSENT.source, "upgraded source task state");
 
   // An installation that knows none of the authors.
   await fresh.json(["auth", "token", "generate"], "fresh installation token");
@@ -189,9 +230,11 @@ export async function checkArchives(ctx, fixtures) {
   await twin.transfer(["create", rich.directory], summary(rich), "rich project creation");
   const richCreated = await twin.exported(fixtures.rich, "created project export");
   checkCreated(rich, richCreated);
+  await checkTaskState(twin, taskState, CONSENT.twin, "imported task state");
   await twin.refused(["create", rich.directory], "project_exists", "second creation");
   for (const bundle of [rich, upgraded.rich, richCreated]) await twin.transfer(["import", fixtures.rich, bundle.directory], imported(bundle), "replayed import");
   await checkUnchanged(twin, richCreated, "export after replays");
+  await checkTaskState(twin, taskState, CONSENT.twin, "task state after replays");
   await twin.transfer(["create", empty.directory], summary(empty), "empty project creation");
   checkCreated(empty, await twin.exported(fixtures.empty, "created empty project export"));
   await twin.transfer(["create", operator.directory], summary(operator), "format 2 project creation");
@@ -211,6 +254,7 @@ export async function checkArchives(ctx, fixtures) {
   // The way back: the source takes the twin's format 2 bundle, holds every record already and stays as it was, format 1.
   await source.transfer(["import", fixtures.rich, richCreated.directory], imported(richCreated), "import back into the source");
   await checkUnchanged(source, upgraded.rich, "source export after the import back");
+  await checkTaskState(source, taskState, CONSENT.source, "source task state after the import back");
   // Only a released archival or link writes project history. Restored, that project carries it into a creation.
   await source.json(["projects", "restore", fixtures.gone, "--expected-revision", String(gone.snapshot.project.revision)], "project restoration");
   const restored = await source.exported(fixtures.gone, "restored project export");
@@ -218,4 +262,5 @@ export async function checkArchives(ctx, fixtures) {
   await twin.transfer(["create", restored.directory], summary(restored), "restored project creation");
   checkCreated(restored, await twin.exported(fixtures.gone, "created restored project export"));
   await twin.projects([fixtures.shared, fixtures.rich, fixtures.empty, fixtures.gone, operator.manifest.projectId], "twin holds other projects at the end");
+  return { historyMethods: METHODS, historyMethodsNotCovered: METHODS_NOT_COVERED, taskState: taskState ? CONSENT : "not_in_release" };
 }
