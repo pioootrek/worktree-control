@@ -1250,9 +1250,34 @@ migration remain release gates. The five historical factor negatives remain visi
 
 ### Upgrade marker, schema step 50 (integration branch only)
 
-On `integration/auth-unification`, steps 50 through 64 apply by default.
-They may change until the release candidate. Treat any database migrated by
-an unreleased build as disposable.
+On `integration/auth-unification`, steps 50 through 64 apply by default. They
+are one frozen transition from the released schema 49,
+`worktree-control/auth-unification/49-to-64/v1`. The identity is appended after
+one NUL byte to the input of step 50's checksum. Step names, SQL and numbers are
+unchanged, as is every released step through 49. The freeze is not a release:
+it promises no package and no support for data that earlier integration builds
+migrated.
+
+- A change to the migration semantics, validation or upgrade acts of steps 50 to
+  64 needs a new identity and new evidence before release. A change to acts or
+  validation alone moves no checksum, so review has to catch it.
+- A database whose recorded name or checksum differs is refused as an
+  unrecognized schema. This includes a schema 64 written by a provisional build.
+  Opening a live database reports it as `upgrade_history_unrecognized` (next
+  step `none`); backup and restore readers report a general failure. A mismatch can also mean corruption or an unsupported version, so it does not
+  show where the database came from. The identity proves no authenticity:
+  `schema_migrations` is not fenced.
+- At the supported target, a recognized database at schema 50 to 63 is refused
+  as `upgrade_intermediate_schema` (next step `none`), whatever its marker or
+  fence. Ownership refuses it on the read-only connection, before row
+  validation, the fence, a prepared recovery or the admission check. Backup
+  validation refuses such a snapshot, so it is neither verified nor restored.
+- The backup catalog listing reads manifests only. It marks a copy that declares
+  schema 50 to 63 as unsupported and protects it. A copy listed as supported and
+  `unverified`, at 64 included, can still be refused by verification.
+- Upgrade sources are the released 49 and schema 64 with a pending marker. A
+  pre-fence store establishes its fence first. Internal steps inside one
+  transaction and explicit lower targets (versioned fixtures) are unaffected.
 
 `SUPPORTED_SCHEMA_VERSION` is 64. It sets the default schema target and
 recognition ceiling.
@@ -1320,9 +1345,9 @@ schema-49 triggers, is unchanged.
 ### Project mapping structure, schema step 51 (integration branch only)
 
 This section describes `integration/auth-unification`, not a release. Step 51 is
-applied by the default target and by an explicit target of 51 or more, and may
-still change until the release candidate. A step-51 database is refused like any
-unknown newer schema at ceilings 49 and 50.
+applied by the default target and by an explicit target of 51 or more. It is part
+of the frozen transition. A step-51 database is refused like any unknown newer
+schema at ceilings 49 and 50.
 
 In the project mapping, `knowledge_projects` is the project (a `ProjectId`),
 `projects` is the registration of a repository on this machine (a
@@ -1494,9 +1519,9 @@ quarantine. That is an obligation of the change that adds such a store.
 ### Grants storage, schema step 52 (integration branch only)
 
 This section describes `integration/auth-unification`, not a release. Step 52 is
-applied by default and by an explicit target of 52, and it may still change
-until the release candidate. A step-52 database is refused like any unknown
-newer schema at ceilings 49 to 51.
+applied by default and by an explicit target of 52. It is part of the frozen
+transition. A step-52 database is refused like any unknown newer schema at
+ceilings 49 to 51.
 
 Step 52 adds the table `account_grants`: one row per stored role assignment of
 the authorization contract (`StoredGrant`). A row names an account
@@ -1590,14 +1615,13 @@ records are deleted and every other record that is not `unknown` becomes
 Recognition at ceiling 53 compares the table's and its two indexes' `CREATE`
 text byte for byte, with the step's name and checksum. The step is DDL only.
 
-The explicit upgrade supports the released 49 as its source at a target of 61.
-A trusted database whose marker is `complete` at an intermediate schema (50 to
-60) was built only by an unreleased integration build. `upgrade inspect` and
-`upgrade apply` refuse it as `upgrade_intermediate_schema` (next step `none`)
-after recognition and before any proposal, plan file or backup, because the
-mapping and authority acts depend on the target alone and must not run twice.
-Such a database is disposable. A pending marker keeps its proposal and an
-untrusted fence its own next step.
+The explicit upgrade takes the released 49 as its released source. At the
+supported target every intermediate schema is refused at the opening. At an
+explicit lower target from 53 on (versioned fixtures), a trusted database with a
+`complete` marker between 49 and the target is refused as
+`upgrade_intermediate_schema`, because the mapping and authority acts depend on
+the target alone and must not run twice. There a pending marker keeps its
+proposal and an untrusted fence its own next step.
 
 The controller composes the SQLite adapter once per database-owner lifetime
 (`src/server/bootstrap/operation-retention.ts`): it loads or creates the
@@ -2063,8 +2087,8 @@ controller process. An origin without it cannot start work.
 
 ### Remote worker registrations, schema step 63 (integration branch only)
 
-Step 63 changes structure only and keeps every row. It is provisional until the
-release candidate. It rebuilds three tables and adds one:
+Step 63 changes structure only and keeps every row. It is part of the frozen
+transition. It rebuilds three tables and adds one:
 
 - `remote_workers` gains the executor account (NULL for the installation), the
   generation, and who registered the worker and when. A worker of an earlier
@@ -2091,9 +2115,7 @@ newest first by project or remote identity of mapped old requests, alone, by
 submitter, by worker and by both, and one finds a project's identities. A page
 is merged from these sources without scanning other projects' history or loading
 reports. The indexes add no column and change neither the fence nor the worker
-protocol. Step 63 is
-provisional, so rebuild any disposable database that an earlier build of it
-migrated.
+protocol.
 
 At every controller start, an attempt in phase `preparing` or `running`, or one
 left by an earlier release, becomes `uncertain`. An assignment without a report
@@ -2105,8 +2127,8 @@ The Hub importer derives record IDs from the target project ID, the source ID
 and the source path. A project whose ID changes keeps its record IDs, so their
 derivation needs the former ID. Step 64 adds the table for it,
 `knowledge_import_origins`, with `project_id`, `source_id` and
-`derivation_project_id`, keyed by project and source. It is provisional until
-the release candidate. The step creates the table empty, on a new, upgraded,
+`derivation_project_id`, keyed by project and source. It is part of the frozen
+transition. The step creates the table empty, on a new, upgraded,
 established or resumed database alike, and reads no import. Rows come from the
 upgrade act after an [offline project ID repair](#offline-project-id-repair) and
 from a format 2
@@ -2181,10 +2203,10 @@ below.
 An installation's database is in one of four states. The fence decides trust
 exactly as `SecurityFence.preflight` does. A confirmed witness that carries an
 earlier recovery receipt is trusted like any other confirmed witness. The state
-depends on the target. A completed step-50 database is current at target 50.
-At a higher target it falls into the upgrade-needed state, but inspection
-and application refuse that disposable intermediate build with
-`upgrade_intermediate_schema`. A database above the target is not
+depends on the target. A completed step-50 database is current at target 50, a
+lower target that only versioned fixtures use. At the supported target, opening
+a database at schema 50 to 63 fails with `upgrade_intermediate_schema` before
+its state is read. A database above the target is not
 in any state: ownership's schema ceiling is the target, and it refuses a newer
 schema as unrecognised before the state is read.
 
@@ -2257,7 +2279,7 @@ and refuses links and unknown entries.
    "already applied" and change nothing. An earlier plan for a lower target is
    not already applied at a higher one: it is not the plan inspect wrote there. Refuse
    every other state with its next step.
-3. Reject a completed intermediate build, a reserved operator ID collision
+3. Reject an intermediate schema, a reserved operator ID collision
    or an unsupported account ID, then check owner continuity, then reject an
    invalid Knowledge project ID.
 4. Read the plan. Refuse it when it is missing or malformed, when its hash
@@ -2530,7 +2552,7 @@ only the CLI entry imports the runner (`schema-entry-points.test.ts`).
 
 This section describes `integration/auth-unification`, not a release. In
 "upgrade needed", a Knowledge project ID outside the grammar stops the upgrade.
-The intermediate-build, operator and account refusals come first, and in `apply`
+The intermediate-schema, operator and account refusals come first, and in `apply`
 so does the owner continuity check. `inspect` succeeds
 with the summary report and `nextStep: "project-ids inspect"`, before any
 proposal or reuse of an earlier plan's IDs, and leaves a stale plan in place.

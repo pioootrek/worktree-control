@@ -310,9 +310,9 @@ This is a separate recovery copy, not a rollback of the upgraded installation.
 ## Unreleased integration build: the explicit upgrade to schema 64
 
 This section applies only to `integration/auth-unification`. The released
-versions above have their own upgrade instructions. Schema steps 50 to 64
-may still change until the release candidate. Use disposable test data in
-isolated directories for this build.
+versions above have their own upgrade instructions. Schema steps 50 to 64 are
+frozen as one transition, but the build is unreleased. Use disposable test data
+in isolated directories for this build.
 
 This build runs schema 64. It never migrates an existing database at an
 ordinary start: every ordinary opening of the store (`start`, the service,
@@ -335,11 +335,11 @@ credentials and grants intact. The old checkpoint after a crash
 still requires recovery. See [restart outcomes](authentication.md#after-an-unclean-stop-or-a-storage-failure).
 
 A fence refusal always wins: a rolled-back, restored or pending database goes
-to recovery, never to the upgrade. A database that an earlier integration build
-completed at schema 50 through 63 is not upgraded: `upgrade inspect` and
-`upgrade apply` refuse it as `upgrade_intermediate_schema` before they write a
-plan or a backup. Such a database is disposable; start from a released
-database or a fresh installation. `service install` with a restore handoff
+to recovery, never to the upgrade. A database at schema 50 through 63, or one
+with unrecognized migration history, is refused before any of these states.
+Keep the original and follow
+[databases from earlier integration builds](authentication.md#databases-from-earlier-integration-builds).
+`service install` with a restore handoff
 pending is the one exception to refusing first: it leaves the database to the
 controller, issues no token and starts the service as before; that start
 completes the restore and is then refused until `auth fence resume` and the

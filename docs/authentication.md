@@ -2087,10 +2087,43 @@ with the same paths. Running `upgrade apply` would fail with
 
 A fresh installation is created at schema 64 with the marker `complete`. A
 schema-64 database without a marker row is corrupt and refused by the database
-validation, never treated as needing the upgrade. A database an earlier
-integration build completed at schema 50 through 63 is upgrade needed, but
-`upgrade inspect` and `upgrade apply` refuse it as `upgrade_intermediate_schema`
-before any plan or backup: such a database is disposable.
+validation, never treated as needing the upgrade.
+
+#### Databases from earlier integration builds
+
+Schema steps 50 to 64 are frozen as one transition. The build remains
+unreleased, and the freeze promises no support for data that an earlier build
+migrated. Released versions through schema 49 upgrade as before.
+
+- **Schema 50 to 63** is refused as `upgrade_intermediate_schema`, whatever its
+  marker or fence. Ordinary starts, upgrade and fence commands, backup
+  verification and restore refuse it.
+- **Unrecognized history**, at schema 64 too, is refused as
+  `upgrade_history_unrecognized`. Backup verification and restore report only a
+  general failure. The cause can be a provisional build, an edit, corruption or
+  an unsupported version.
+
+Neither refusal changes the database or its witness. In both cases:
+
+1. Keep the original database, its WAL, the witness, backups and any unfinished
+   restore. Do not edit the migration table, the marker or the witness.
+2. If a backup taken at a released schema exists, restore it into a separate,
+   isolated installation and follow the upgrade from there. Check that it
+   verifies; it does not contain later writes.
+3. Otherwise, have an isolated copy reviewed before running anything else on the
+   original.
+
+The backup catalog listing reads manifests only. It shows a copy that declares
+schema 50 to 63 as unsupported, but only verification reads a copy's database.
+
+A schema 64 database with recognized history and a pending marker is a normal
+upgrade source, for example after `auth fence establish` or `resume`. At schema
+49, `upgrade apply` refuses a plan written by an earlier build as
+`upgrade_step_mismatch`; run `upgrade inspect` again. Older releases refuse
+schema 64. To return to one, restore a backup taken before the upgrade into a
+separate directory; later writes are not in it.
+
+To test the transition, use fresh, isolated synthetic fixtures.
 
 ### Convert a legacy installation (integration branch)
 
@@ -2142,7 +2175,7 @@ The upgrade refuses these cases without converting anything.
 | `upgrade_legacy_confirmation_required` | The mode is `legacy` and the decision is missing. Add it and inspect again. |
 | `upgrade_decisions_invalid` | The value is not `"token"`, or the stored mode is not `legacy`. Correct or remove the key. |
 | `upgrade_authentication_malformed` | The stored policy is damaged, or its generation cannot advance. Keep the database, its witness and backups. |
-| `upgrade_authentication_unsupported` | An unreleased integration build left a completed database in `legacy` mode. That database is disposable. |
+| `upgrade_authentication_unsupported` | A completed database holds the retired `legacy` mode. Keep the database, its witness and backups. See [databases from earlier integration builds](#databases-from-earlier-integration-builds). |
 
 [A protected resume](#protected-operator-workflow) is a different path. It sets
 the mode you give to `auth fence resume --mode` and removes the installation
@@ -2169,9 +2202,9 @@ installation needs no conversion either.
 ### Upgrade an installation from 0.2.0
 
 This is the whole path from a `0.2.0` user service (schema 49) to the
-integration build (schema 64). The build is unreleased and schema steps 50 to
-64 may still change. Use disposable test data in isolated directories, and
-treat the upgraded database as disposable.
+integration build (schema 64). Schema steps 50 to 64 are frozen, but the build
+is unreleased. Use disposable test data in isolated directories, and treat the
+upgraded database as disposable.
 
 Run the commands as the installation's OS user. If you use custom directories,
 add the same `--data-dir` and `--state-dir` to the `backup`, `auth`, `upgrade`,
@@ -2538,7 +2571,7 @@ archived, stops the upgrade:
 - `upgrade apply` refuses with `upgrade_project_ids_invalid` before it reads a
   plan, takes a backup or writes the database or witness.
 
-Other refusals can come first: a completed intermediate build, an
+Other refusals can come first: an intermediate schema, an
 [operator ID collision](#operator-id-collisions), an
 [unsupported account ID](#unsupported-account-ids) and, in `apply`, the owner
 continuity check. A pre-fence or fenced state is also reported first. Follow its
@@ -2568,7 +2601,7 @@ worktree-control project-ids inspect --data-dir /private/installation
 
 It works on a trusted schema 49 database, on a pending upgrade to the supported
 schema and on a current one. A pre-fence or fenced database is refused as
-`upgrade_wrong_state` with its next step. A completed intermediate schema stays
+`upgrade_wrong_state` with its next step. An intermediate schema (50 to 63) is
 refused. The command takes no other option than `--data-dir`, `--state-dir`,
 `--offset` and `--expect`, and reads no input file. A successful listing does not
 mean that the upgrade's other checks pass.
@@ -2614,7 +2647,7 @@ The repair changes the IDs you name, keeps each project's name and revision,
 and is one-way. It runs offline, on a trusted schema 49 database or on a
 pending upgrade to schema 64. A pre-fence `0.1.1` database needs
 `auth fence establish` first, which leaves it pending. A completed upgrade and
-a completed intermediate build are refused. One database takes one repair.
+an intermediate schema are refused. One database takes one repair.
 
 Stop the controller and the service, and keep them stopped until the upgrade is
 complete. **Never start an older version on a repaired installation**, although
