@@ -2,7 +2,7 @@
 // An instance only moves forward: once a package has run on it, no older one does, except in a refusal probe on a clone.
 // Command output goes to the caller only. Every message thrown here is fixed text without output, paths or arguments.
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -32,6 +32,12 @@ const NAME = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,22}[A-Za-z0-9])?$/;
 const DATABASE = "data/state.sqlite3", WAL = `${DATABASE}-wal`;
 /** Files that an opening which writes nothing may still create or leave: the two ownership locks and the shared memory. */
 const TRANSIENT = new Set([`${DATABASE}.owner.lock`, "state/controller.lock", `${DATABASE}-shm`]);
+/**
+ * Holds an instance's random proof in the environment of its processes. The controllers of every package pass `LC_*`, and
+ * little else, to their test jobs. No program reads this name.
+ */
+const PROOF = "LC_WTC_CUTOVER_PROOF";
+const PROC_ABSENT = new Set(["ENOENT", "ESRCH", "EACCES", "EPERM"]);
 
 const fail = message => new Error(`archive: ${message}`);
 const ignore = () => { /* The outcome is reported elsewhere. */ };
@@ -59,37 +65,102 @@ function freePort() {
   });
 }
 
+/** What `read` returns, or null for a process that has ended or belongs to another user. Any other error is a failed look. */
+function fromProc(read) {
+  try { return read(); } catch (error) { if (PROC_ABSENT.has(error?.code)) return null; throw error; }
+}
+/** A process as the kernel reports it, or null after its end, also when nobody has collected it yet. */
+function processOf(pid) {
+  const text = fromProc(() => readFileSync(`/proc/${pid}/stat`, "latin1"));
+  if (text === null) return null;
+  // The program's name stands in parentheses and may hold spaces and parentheses itself.
+  const fields = text.slice(text.lastIndexOf(")") + 2).split(" ");
+  return fields[0] === "Z" || fields[0] === "X" ? null : { pid, parent: Number(fields[1]), start: Number(fields[19]) };
+}
+/** A process number is used again after its process has ended; together with the start time it names one process. */
+const alive = ({ pid, start }) => processOf(pid)?.start === start;
+/** Whether `path` is `directory` or below it. */
+const holds = (directory, path) => `${path}/`.startsWith(`${directory}/`);
+
 /**
- * The other processes that work in `directory` or below it, or were started with a path below it in their environment, as
- * every process of an instance is. It also finds the test jobs of a controller, which lead process groups of their own.
+ * The processes of one runtime. Only these are ever signalled. A process belongs to it when this process spawned it,
+ * when its parent does, or when it carries the random proof of an instance, which nothing but an inherited environment
+ * can hold. A path is no proof: another process may work in an instance or name it. Such a process only counts as a
+ * user of the directory. The returned functions do not throw: a failed look counts as a directory in use.
  */
-function processesBelow(directory) {
-  const prefix = `${directory}/`, found = [];
-  for (const name of readdirSync("/proc")) {
-    if (!/^[0-9]+$/.test(name) || Number(name) === process.pid) continue;
-    let used = false;
-    // An ended process, or one of another user, has neither.
-    try { used = `${readlinkSync(`/proc/${name}/cwd`)}/`.startsWith(prefix); } catch { /* Not readable. */ }
-    try { used ||= readFileSync(`/proc/${name}/environ`).includes(prefix); } catch { /* Not readable. */ }
-    if (used) found.push(Number(name));
+function ownedProcesses(root) {
+  /** The instance directory by proof, and each owned process, with its instance directory, by process number. */
+  const proofs = new Map(), owned = new Map();
+
+  function proofOf(pid) {
+    const environment = fromProc(() => readFileSync(`/proc/${pid}/environ`, "latin1"));
+    const entry = environment?.split("\0").find(each => each.startsWith(`${PROOF}=`));
+    return entry && proofs.get(entry.slice(PROOF.length + 1));
   }
-  return found;
-}
-/** Whether every such process ends by itself within the time. */
-async function quiet(directory, milliseconds = SETTLE_MS) {
-  const deadline = performance.now() + milliseconds;
-  while (processesBelow(directory).length) {
-    if (performance.now() >= deadline) return false;
-    await pause(50);
+  /** Every process, after the owned ones among them have been brought up to date. */
+  function scan() {
+    const all = new Map();
+    for (const name of readdirSync("/proc")) {
+      const found = /^[0-9]+$/.test(name) ? processOf(Number(name)) : null;
+      if (found) all.set(found.pid, { ...found, cwd: fromProc(() => readlinkSync(`/proc/${name}/cwd`)) });
+    }
+    const self = all.get(process.pid);
+    all.delete(process.pid);
+    for (const [pid, { start }] of owned) if (all.get(pid)?.start !== start) owned.delete(pid);
+    // An orphan's new parent is an ancestor of this process or the first process.
+    const adopters = new Set([1]);
+    for (let at = self; at && !adopters.has(at.parent); at = all.get(at.parent)) adopters.add(at.parent);
+    for (const each of all.values()) {
+      // Only an orphan, or a user of the root, that is younger than this process can need its proof read.
+      if (!proofs.size || owned.has(each.pid) || each.start < self.start || !(adopters.has(each.parent) || holds(root, each.cwd))) continue;
+      const base = proofOf(each.pid);
+      if (base && alive(each)) owned.set(each.pid, { ...each, base });
+    }
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const each of all.values()) {
+        const parent = owned.get(each.parent);
+        if (!parent || owned.has(each.pid)) continue;
+        const now = processOf(each.pid);
+        // The parent last: it had its number all the time, so the child named this parent and no later one.
+        if (now?.start === each.start && now.parent === parent.pid && alive(parent)) { owned.set(each.pid, { ...each, base: parent.base }); grew = true; }
+      }
+    }
+    return all;
   }
-  return true;
-}
-function killBelow(directory) {
-  for (const pid of processesBelow(directory)) { try { process.kill(pid, "SIGKILL"); } catch { /* Ended, or found again. */ } }
+  function used(directory) {
+    try { return [...scan().values()].some(({ pid, cwd }) => holds(directory, cwd) || (owned.has(pid) && holds(directory, owned.get(pid).base))); }
+    catch { return true; }
+  }
+  /** Learns the descendants of the owned processes while their parents still live: a descendant may drop the proof. */
+  function observe() { try { scan(); } catch { /* What is known stays known. */ } }
+  return {
+    proof(base) { const proof = randomUUID(); proofs.set(proof, base); return proof; },
+    /** A child that this process has just spawned: it is not collected yet, so its number is its own. */
+    spawned(pid, base) {
+      try { const found = processOf(pid); if (found) owned.set(pid, { ...found, base }); } catch { /* It carries the proof. */ }
+    },
+    observe,
+    /** Whether every process that uses the directory, owned or not, ends by itself within the time. */
+    async quiet(directory, milliseconds = SETTLE_MS) {
+      const deadline = performance.now() + milliseconds;
+      // Twice: a process that starts another and ends during the first look can hide it.
+      while (used(directory) || used(directory)) {
+        if (performance.now() >= deadline) return false;
+        await pause(50);
+      }
+      return true;
+    },
+    /** Kills the owned processes. Each is confirmed directly before its signal, because Node signals by number only. */
+    kill() {
+      observe();
+      for (const each of owned.values()) { try { if (alive(each)) process.kill(each.pid, "SIGKILL"); } catch { /* Found again if it lives. */ } }
+    },
+  };
 }
 
 /** A private temporary directory, canonical, without instances and without a process that uses it. */
-async function checkRoot(root) {
+async function checkRoot(root, processes) {
   if (process.platform !== "linux") throw fail("cutover runtime requires Linux");
   if (typeof root !== "string" || !isAbsolute(root)) throw fail("runtime needs absolute paths");
   await fixed("private root is unreadable", async () => {
@@ -97,8 +168,8 @@ async function checkRoot(root) {
     if (!stat.isDirectory() || await realpath(root) !== root || !inside(await realpath(tmpdir()), root)) throw fail("root is not a temporary directory");
     if ((stat.mode & 0o077) !== 0 || stat.uid !== process.getuid()) throw fail("root is not private");
   });
-  // What works below the root is ended at the end, so nothing may work there before.
-  if (!await quiet(root)) throw fail("private root is in use");
+  // Such a process is not this runtime's to end, and it may still use the files that the caller would remove.
+  if (!await processes.quiet(root)) throw new Error(PROCESS_CLEANUP_UNCONFIRMED);
 }
 async function installedCli(root, id, packageRoot) {
   if (!Object.hasOwn(LINES, id)) throw fail("unknown package");
@@ -130,12 +201,14 @@ function checkPlain(value) {
 
 /**
  * Runs `fn(ctx)` and returns its value. Before this settles, also after a failure or a signal, every process started
- * here has ended and `fn` has settled. When that cannot be confirmed, or a descendant kept a process's output open, it
- * rejects with `PROCESS_CLEANUP_UNCONFIRMED`, whatever failed first. The caller owns `root` and removes it otherwise.
+ * here has ended and `fn` has settled. When that cannot be confirmed, a descendant kept a process's output open, or a
+ * process that is not provably this runtime's works below `root`, it rejects with `PROCESS_CLEANUP_UNCONFIRMED`, whatever
+ * failed first; that process is left alone. The caller owns `root` and removes it otherwise.
  * `packages` names the installed package roots by ID, always with `candidate`.
  */
 export async function withInstalledRuntime({ root, packages }, fn) {
-  await checkRoot(root);
+  const processes = ownedProcesses(root);
+  await checkRoot(root, processes);
   if (packages === null || typeof packages !== "object" || !Object.hasOwn(packages, "candidate")) throw fail("runtime needs the candidate package");
   const installed = new Map();
   for (const [id, packageRoot] of Object.entries(packages)) installed.set(id, await installedCli(root, id, packageRoot));
@@ -184,7 +257,7 @@ export async function withInstalledRuntime({ root, packages }, fn) {
   function register(name, base, origin = null) {
     const instance = Object.freeze({ name, data: join(base, "data"), state: join(base, "state"), home: join(base, "home") });
     // `newest` is the newest package that ran here or on an instance this one was copied from.
-    records.set(instance, { base, instance, cloned: origin !== null, newest: origin?.newest ?? null, users: 0, user: null, exclusive: false, served: false });
+    records.set(instance, { base, instance, proof: processes.proof(base), cloned: origin !== null, newest: origin?.newest ?? null, users: 0, user: null, exclusive: false, served: false });
     return instance;
   }
   async function createInstance(name) {
@@ -218,7 +291,7 @@ export async function withInstalledRuntime({ root, packages }, fn) {
     if (record.exclusive || record.users) throw fail("instance is in use");
     record.exclusive = true;
     try {
-      if (!await quiet(record.base)) throw fail("a process still uses the instance");
+      if (!await processes.quiet(record.base)) throw fail("a process still uses the instance");
       return await action();
     } finally { record.exclusive = false; }
   }
@@ -245,14 +318,15 @@ export async function withInstalledRuntime({ root, packages }, fn) {
   function launch(cli, record, args, variables = {}) {
     assertOpen();
     const { data, state, home } = record.instance;
-    // PATH is the only inherited value.
-    const env = { PATH: process.env.PATH, LANG: "C.UTF-8", NODE_ENV: "production", ...variables, HOME: home, TMPDIR: home };
+    // PATH is the only inherited value. The proof marks the process and its descendants as this runtime's.
+    const env = { PATH: process.env.PATH, LANG: "C.UTF-8", NODE_ENV: "production", ...variables, HOME: home, TMPDIR: home, [PROOF]: record.proof };
     let child;
     // A refused argument would be quoted in Node's own message.
     try { child = spawn(process.execPath, [cli, ...args, "--data-dir", data, "--state-dir", state], { cwd: home, env, stdio: ["ignore", "pipe", "pipe"] }); }
     catch { throw fail("installed CLI could not be started"); }
     const task = { child, record, started: true, lingering: false, cut: null, ready: false };
     running.add(task);
+    if (child.pid !== undefined) processes.spawned(child.pid, record.base);
     let drain;
     task.closed = new Promise(accept => {
       child.once("exit", () => {
@@ -271,8 +345,10 @@ export async function withInstalledRuntime({ root, packages }, fn) {
   const stop = task => task.stopping ??= end(task);
   async function end(task) {
     const { child } = task;
+    processes.observe();
     child.kill("SIGTERM");
     if (!await within(task.closed, STOP_MS)) {
+      processes.observe();
       child.kill("SIGKILL");
       await within(task.closed, 2 * KILL_MS);
       return false;
@@ -283,7 +359,10 @@ export async function withInstalledRuntime({ root, packages }, fn) {
   async function outcome(task, milliseconds) {
     const { child } = task, output = { stdout: "", stderr: "" };
     let size = 0;
-    const cut = reason => { task.cut ??= reason; child.kill("SIGKILL"); };
+    const cut = reason => {
+      if (!task.cut) { task.cut = reason; processes.observe(); }
+      child.kill("SIGKILL");
+    };
     for (const name of ["stdout", "stderr"]) {
       // A process that found no free descriptor has no streams.
       child[name]?.setEncoding("utf8");
@@ -467,7 +546,7 @@ export async function withInstalledRuntime({ root, packages }, fn) {
       if (unconfirmed) throw cleanupUnconfirmed();
       if (task.ready) throw fail("older package started on a newer instance");
       if (ended.status === "rejected") throw ended.reason;
-      if (!await quiet(record.base)) throw fail("refused command left a process");
+      if (!await processes.quiet(record.base)) throw fail("refused command left a process");
       if (ended.value.status !== 1) throw fail("older package did not refuse the instance");
       if (!isDeepStrictEqual(await digests(record), before)) throw fail("refused command changed the instance");
       if (expected(ended.value) !== true) throw fail("older package refused for another reason");
@@ -478,28 +557,33 @@ export async function withInstalledRuntime({ root, packages }, fn) {
   const ctx = Object.freeze({ root, instance: followed(createInstance), run: followed(run), serve: followed(serve), clone: followed(clone),
     files: followed(files), read: followed(read), refusalProbe: followed(refusalProbe) });
 
-  /** The last resort when this process exits without the cleanup below. */
-  const abandon = () => { for (const { child } of running) child.kill("SIGKILL"); killBelow(root); };
+  /** The last resort when this process exits before the cleanup below has ended. The second look finds new orphans. */
+  const abandon = () => { processes.kill(); for (const { child } of running) child.kill("SIGKILL"); processes.kill(); };
   for (const signal of SIGNALS) process.on(signal, interrupt);
   process.on("exit", abandon);
-  let value, failure = null;
+  let value, failure = null, confirmed = false;
   try {
-    value = await Promise.race([follow((async () => fn(ctx))()), interruption]);
-    if (running.size || pending.size) throw fail("a call outlived its case");
-  } catch (error) { failure = { error }; }
-  closing = true;
-  await Promise.all([...running].map(stop));
-  // An interrupted caller fails at its next call. One that does not settle may still write below `root`.
-  await within(Promise.allSettled([...pending]), KILL_MS + 1_000);
-  // What a killed controller left behind, such as its test jobs. An orderly case leaves nothing.
-  if (!await quiet(root)) {
-    failure ??= { error: fail("a process outlived its case") };
-    const deadline = performance.now() + KILL_MS;
-    do { killBelow(root); } while (!await quiet(root, 100) && performance.now() < deadline);
+    try {
+      value = await Promise.race([follow((async () => fn(ctx))()), interruption]);
+      if (running.size || pending.size) throw fail("a call outlived its case");
+    } catch (error) { failure = { error }; }
+    closing = true;
+    await Promise.all([...running].map(stop));
+    // An interrupted caller fails at its next call. One that does not settle may still write below `root`.
+    await within(Promise.allSettled([...pending]), KILL_MS + 1_000);
+    // What a killed controller left behind, such as its test jobs. An orderly case leaves nothing.
+    if (!await processes.quiet(root)) {
+      failure ??= { error: fail("a process outlived its case") };
+      const deadline = performance.now() + KILL_MS;
+      do { processes.kill(); } while (!await processes.quiet(root, 100) && performance.now() < deadline);
+    }
+    confirmed = await processes.quiet(root, 0) && !running.size && !pending.size && !unconfirmed;
+  } finally {
+    // Also without confirmation: every owned process had its SIGKILL, and nothing starts any more.
+    for (const signal of SIGNALS) process.off(signal, interrupt);
+    process.off("exit", abandon);
   }
-  for (const signal of SIGNALS) process.off(signal, interrupt);
-  if (running.size || pending.size || unconfirmed || processesBelow(root).length) throw new Error(PROCESS_CLEANUP_UNCONFIRMED);
-  process.off("exit", abandon);
+  if (!confirmed) throw new Error(PROCESS_CLEANUP_UNCONFIRMED);
   if (interrupted) throw fail("interrupted");
   if (failure) throw failure.error;
   return value;

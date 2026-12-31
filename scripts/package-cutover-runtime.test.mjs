@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -26,12 +27,15 @@ const commands = {
     writeFileSync(data + "/state.sqlite3-shm", "1"); writeFileSync(data + "/state.sqlite3-wal", ""); process.exitCode = 1; },
   flood: () => { const text = "x".repeat(1024 * 1024); const more = () => process.stdout.write(text, more); more(); },
   signal: () => process.kill(process.pid, "SIGKILL"),
-  // Its own group and no shared output: only its directory and its environment show whose it is.
+  // Its own group and no shared output: only the inherited proof shows whose it is.
   orphan: () => { const child = sleeper({ detached: true, stdio: "ignore" }); child.unref(); writeFileSync("orphan", String(child.pid)); },
+  // The same without the proof: once this command has ended, nothing shows whose it is.
+  stranger: () => { const child = sleeper({ detached: true, stdio: "ignore", env: {} }); child.unref(); writeFileSync("stranger", String(child.pid)); },
   start: () => {
     const plan = existsSync("plan.json") ? JSON.parse(readFileSync("plan.json", "utf8")) : {};
     if (plan.refuses) { process.stderr.write("too new"); process.exitCode = 1; return; }
     if (plan.lingers) writeFileSync("descendant", String(sleeper({ stdio: "inherit" }).pid));
+    if (plan.strips) { const child = sleeper({ detached: true, stdio: "ignore", env: {} }); child.unref(); writeFileSync("stripped", String(child.pid)); }
     process.on("SIGTERM", () => process.exit(plan.exit ?? 0));
     setInterval(() => { if (existsSync("end")) process.exit(0); }, 20);
     writeFileSync("started", JSON.stringify({ pid: process.pid, args }));
@@ -66,6 +70,13 @@ const fails = (promise, message) => assert.rejects(promise, { message: `archive:
 async function ended(pid) {
   try { return /^\d+ \(.*\) Z/s.test(await readFile(`/proc/${pid}/stat`, "utf8")); } catch { return true; }
 }
+/** Another program's process, bounded in time and ended by its test: it works in the directory and names it. */
+function outsider(directory, cwd = directory) {
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { cwd, detached: true, stdio: "ignore",
+    env: { HOME: directory, TMPDIR: directory, LC_WTC_CUTOVER_PROOF: "00000000-0000-4000-8000-000000000000" } });
+  const closed = new Promise(accept => { child.once("close", accept); child.once("error", accept); });
+  return { alive: async () => child.exitCode === null && child.signalCode === null && !await ended(child.pid), end: () => { child.kill("SIGKILL"); return closed; } };
+}
 const started = async instance => JSON.parse(await readFile(join(instance.home, "started"), "utf8"));
 
 test("a command gets the instance's directories and nothing else from this process", only, async t => {
@@ -78,7 +89,9 @@ test("a command gets the instance's directories and nothing else from this proce
     for (const each of ["data", "state", "home"]) assert.equal((await stat(instance[each])).mode & 0o777, 0o700);
     const { status, stdout, stderr } = await ctx.run("0.1.1", instance, ["show", "--limit", "5"], { WORKTREE_CONTROL_TOKEN: "synthetic" });
     assert.deepEqual([status, stderr], [0, ""]);
-    assert.deepEqual(JSON.parse(stdout), { args: ["show", "--limit", "5", "--data-dir", instance.data, "--state-dir", instance.state], cwd: instance.home, version: "0.1.1",
+    const shown = JSON.parse(stdout), { LC_WTC_CUTOVER_PROOF: proof, ...env } = shown.env;
+    assert.match(proof, /^[0-9a-f-]{36}$/);
+    assert.deepEqual({ ...shown, env }, { args: ["show", "--limit", "5", "--data-dir", instance.data, "--state-dir", instance.state], cwd: instance.home, version: "0.1.1",
       env: { PATH: process.env.PATH, LANG: "C.UTF-8", NODE_ENV: "production", HOME: instance.home, TMPDIR: instance.home, WORKTREE_CONTROL_TOKEN: "synthetic" } });
     assert.deepEqual(await ctx.run("0.1.1", instance, ["exit", "7"]), { status: 7, stdout: "out", stderr: "because" });
     return { covered: true };
@@ -310,6 +323,78 @@ test("a process that leaves its command blocks the instance and fails the case a
     await fails(ctx.clone(instance, "two"), "a process still uses the instance");
   }), "a process outlived its case");
   assert.ok(await ended(pid));
+});
+
+test("a process that shares a path but has no proof survives, and the cleanup is not confirmed", only, async t => {
+  const listeners = process.listenerCount("exit"), before = new Set(process.listeners("exit"));
+  let working, naming, orphan, home;
+  try {
+    await assert.rejects(runtime(t, async ctx => {
+      const instance = await ctx.instance("one");
+      ({ home } = instance);
+      working = outsider(home); naming = outsider(home, "/");
+      assert.equal((await ctx.run("0.1.1", instance, ["orphan"])).status, 0);
+      orphan = Number(await readFile(join(home, "orphan"), "utf8"));
+      // The runtime's own exit handler, without an exit: it ends the orphan and nobody else.
+      const added = process.listeners("exit").filter(each => !before.has(each));
+      assert.equal(added.length, 1);
+      assert.equal(await ended(orphan), false);
+      added[0]();
+      for (let left = 100; left && !await ended(orphan); left -= 1) await new Promise(accept => setTimeout(accept, 20));
+      assert.ok(await ended(orphan));
+      assert.ok(await working.alive() && await naming.alive());
+    }), { message: PROCESS_CLEANUP_UNCONFIRMED });
+    assert.ok(await working.alive() && await naming.alive());
+    assert.ok((await stat(home)).isDirectory());
+    // No handler of an unconfirmed runtime stays for the exit.
+    assert.equal(process.listenerCount("exit"), listeners);
+  } finally { await working?.end(); await naming?.end(); }
+});
+
+test("a process that only names a path neither fails the case nor ends with it", only, async t => {
+  let naming;
+  try {
+    assert.equal(await runtime(t, async ctx => {
+      const instance = await ctx.instance("one");
+      naming = outsider(instance.home, "/");
+      assert.equal((await ctx.run("0.1.1", instance, ["note"])).status, 0);
+      return 1;
+    }), 1);
+    assert.ok(await naming.alive());
+  } finally { await naming?.end(); }
+});
+
+test("an orphan without the proof is left alone, and the cleanup is not confirmed", only, async t => {
+  let pid;
+  try {
+    await assert.rejects(runtime(t, async ctx => {
+      const instance = await ctx.instance("one");
+      assert.equal((await ctx.run("0.1.1", instance, ["stranger"])).status, 0);
+      pid = Number(await readFile(join(instance.home, "stranger"), "utf8"));
+    }), { message: PROCESS_CLEANUP_UNCONFIRMED });
+    assert.equal(await ended(pid), false);
+  } finally {
+    // This test had it started and it lives for a minute at most, so its number is still its own.
+    if (pid && !await ended(pid)) process.kill(pid, "SIGKILL");
+  }
+});
+
+test("a descendant that dropped the proof is ended when its parent was seen", only, async t => {
+  let pid;
+  await fails(runtime(t, async ctx => {
+    const instance = await ctx.instance("one");
+    await plan(instance, { strips: true });
+    await ctx.serve("0.2.0", instance, [], async () => { pid = Number(await readFile(join(instance.home, "stripped"), "utf8")); });
+  }), "a process outlived its case");
+  assert.ok(await ended(pid));
+});
+
+test("a root in use by another process is not taken over", only, async t => {
+  const root = await privateRoot(t), candidate = await install(root, "candidate"), other = outsider(root);
+  try {
+    await assert.rejects(withInstalledRuntime({ root, packages: { candidate } }, () => assert.fail("the case must not start")), { message: PROCESS_CLEANUP_UNCONFIRMED });
+    assert.ok(await other.alive());
+  } finally { await other.end(); }
 });
 
 test("a descendant that keeps the output open outranks the first failure", only, async t => {
