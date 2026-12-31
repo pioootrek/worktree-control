@@ -143,7 +143,7 @@ test("a refused argument, variable, package or instance starts nothing", only, a
     for (const name of ["", "..", "a/b", "-a", "a-", "a".repeat(25), "a.b", 1]) await fails(ctx.instance(name), "invalid instance name");
     await fails(ctx.instance("one"), "instance name was used before");
     await fails(ctx.clone(instance, "two"), "instance name was used before");
-    for (const args of [["--port", "1"], ["--host=0.0.0.0"], ["--browse-root", ctx.root]]) await fails(ctx.serve("0.1.1", instance, args, () => {}), "arguments name an option of the runtime");
+    for (const args of [["--port", "1"], ["--host=0.0.0.0"], ["--browse-root", other.home]]) await fails(ctx.serve("0.1.1", instance, args, () => {}), "arguments name an option of the runtime");
     assert.deepEqual(await ctx.files(instance), {});
     // Nothing above counts as a run: the oldest package still may be the first.
     assert.equal((await ctx.run("0.1.0", instance, ["note", join(ctx.root, "backups")])).status, 0);
