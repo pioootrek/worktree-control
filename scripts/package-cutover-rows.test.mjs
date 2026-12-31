@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { inspect } from "node:util";
 import { safeFailure } from "./package-archive-baselines.mjs";
 import { compareDatabases, normalizedSql, observe, rowsOf, textOf } from "./package-cutover-rows.mjs";
 
@@ -46,10 +47,13 @@ function lane(name, change = () => {}) {
 }
 const seed = { tables: [table("knowledge_projects", ["id"], [[text(OLD)]])] };
 const compare = (changeHop, changeDirect) => compareDatabases({ seed, direct: lane("direct", changeDirect), hop: lane("hop", changeHop) });
+/** A well-formed identifier that a database could hold and no failure may repeat. */
+const PRIVATE = "acme_private_ledger";
 function refused(message, changeHop, changeDirect) {
   assert.throws(() => compare(changeHop, changeDirect), error => {
     assert.equal(error.message, `archive: ${message}`);
     assert.equal(safeFailure(error), error.message);
+    assert.ok(!inspect(error).includes(PRIVATE));
     return true;
   });
 }
@@ -64,31 +68,55 @@ test("two paths that differ only in their own run's values are equal", () => {
 
 test("an allowed column still refuses every value that the run does not prove", () => {
   const other = text("2026-01-02T04:05:06.790Z");
-  refused("rows differ in schema_migrations.applied_at", ({ set }) => set("schema_migrations", 0, "applied_at", other));
-  refused("rows differ in schema_migrations.applied_at", ({ set }) => set("schema_migrations", 1, "applied_at", text("yesterday")));
-  refused("rows differ in owner_continuity.plan_hash", ({ set }) => set("owner_continuity", 0, "plan_hash", text("c".repeat(64))));
-  refused("rows differ in account_grants.granted_at", ({ set }) => set("account_grants", 0, "granted_at", other));
-  refused("rows differ in knowledge_projects.created_at", ({ set }) => set("knowledge_projects", 0, "created_at", other));
-  refused("rows differ in knowledge_projects.updated_at", ({ set }) => set("knowledge_projects", 1, "updated_at", other));
-  refused("rows differ in principal_credentials.revoked_at", ({ set }) => set("principal_credentials", 0, "revoked_at", "null"));
-  refused("rows differ in reservations.released_at", ({ set }) => set("reservations", 1, "released_at", other));
-  refused("rows differ in reservations.released_by", ({ set }) => set("reservations", 1, "released_by", text("local-user")));
-  refused("rows differ in security_checkpoint.epoch", ({ set }) => set("security_checkpoint", 0, "epoch", text("short")));
-  refused("rows differ in role_revisions.revision", ({ set }) => set("role_revisions", 0, "revision", text("B".repeat(32))));
+  refused("row values differ in schema_migrations.applied_at", ({ set }) => set("schema_migrations", 0, "applied_at", other));
+  refused("row values differ in schema_migrations.applied_at", ({ set }) => set("schema_migrations", 1, "applied_at", text("yesterday")));
+  refused("row values differ in owner_continuity.plan_hash", ({ set }) => set("owner_continuity", 0, "plan_hash", text("c".repeat(64))));
+  refused("row values differ in account_grants.granted_at", ({ set }) => set("account_grants", 0, "granted_at", other));
+  refused("row values differ in knowledge_projects.created_at", ({ set }) => set("knowledge_projects", 0, "created_at", other));
+  refused("row values differ in knowledge_projects.updated_at", ({ set }) => set("knowledge_projects", 1, "updated_at", other));
+  refused("row values differ in principal_credentials.revoked_at", ({ set }) => set("principal_credentials", 0, "revoked_at", "null"));
+  refused("row values differ in reservations.released_at", ({ set }) => set("reservations", 1, "released_at", other));
+  refused("row values differ in reservations.other", ({ set }) => set("reservations", 1, "released_by", text("local-user")));
+  refused("row values differ in security_checkpoint.epoch", ({ set }) => set("security_checkpoint", 0, "epoch", text("short")));
+  refused("row values differ in role_revisions.revision", ({ set }) => set("role_revisions", 0, "revision", text("B".repeat(32))));
   // A project attached to the other registration is another project, although its identifier is as random as before.
-  refused("rows differ in projects.parent_project_id", ({ get, set }) => { set("projects", 0, "parent_project_id", get("projects", 1, "parent_project_id")); set("projects", 1, "parent_project_id", text(OLD)); });
+  refused("row values differ in projects.parent_project_id", ({ get, set }) => { set("projects", 0, "parent_project_id", get("projects", 1, "parent_project_id")); set("projects", 1, "parent_project_id", text(OLD)); });
 });
 
 test("every other column, row, column list and object is compared as stored", () => {
-  refused("rows differ in notes.body", ({ set }) => set("notes", 0, "body", "blob:73616d65"));
-  refused("rows differ in notes.rows", ({ observed }) => observed.tables.at(-1).rows.push([text("more")]));
-  refused("rows differ in notes.columns", ({ observed }) => { observed.tables.at(-1).columns[0].name = "text"; });
-  refused("rows differ in knowledge_projects.name notes.body", ({ set }) => { set("notes", 0, "body", text("x")); set("knowledge_projects", 1, "name", text("x")); });
+  refused("row values differ in other", ({ set }) => set("notes", 0, "body", "blob:73616d65"));
+  refused("row count differs in other", ({ observed }) => observed.tables.at(-1).rows.push([text("more")]));
+  refused("column layout differs in other", ({ observed }) => { observed.tables.at(-1).columns[0].name = "text"; });
+  refused("row values differ in knowledge_projects.other other", ({ set }) => { set("notes", 0, "body", text("x")); set("knowledge_projects", 1, "name", text("x")); });
   refused("databases have another user version", ({ observed }) => { observed.version = 1; });
-  refused("catalogue differs in notes", ({ observed }) => { observed.objects.at(-1).sql = "CREATE TABLE notes (y)"; });
-  refused("catalogue differs in extra", ({ observed }) => observed.objects.push({ type: "index", name: "extra", table: "notes", sql: null }));
-  refused("catalogue differs in notes", ({ observed }) => observed.objects.pop());
+  refused("catalogue definition differs for type table", ({ observed }) => { observed.objects.at(-1).sql = "CREATE TABLE notes (y)"; });
+  refused("one path lacks a catalogue object of type index", ({ observed }) => observed.objects.push({ type: "index", name: "extra", table: "notes", sql: null }));
+  refused("one path lacks a catalogue object of type table", ({ observed }) => observed.objects.pop());
   assert.equal(compare(({ observed }) => { observed.objects.at(-1).sql = "CREATE TABLE notes\n  (x)"; }).reformatted, 1);
+});
+
+test("no name from a database reaches a failure", () => {
+  // The same private table on a path, before `change`.
+  const holding = (change = () => {}) => ({ observed }) => {
+    observed.tables.push(table(PRIVATE, [`${PRIVATE}_key`], [[text("same")]]));
+    observed.objects.push({ type: "table", name: PRIVATE, table: PRIVATE, sql: `CREATE TABLE ${PRIVATE} (${PRIVATE}_key)` });
+    change(observed.tables.at(-1), observed.objects.at(-1));
+  };
+  assert.equal(compare(holding(), holding()).tables, 15);
+  refused("one path lacks a catalogue object of type table", holding());
+  refused("one path lacks a catalogue object of type other", ({ observed }) => observed.objects.push({ type: PRIVATE, name: PRIVATE, table: PRIVATE, sql: null }));
+  refused("catalogue definition differs for type table", holding((_, object) => { object.sql += " STRICT"; }), holding());
+  refused("column layout differs in other", holding(({ columns }) => { columns[0].name = `${PRIVATE}_id`; }), holding());
+  refused("row count differs in other", holding(({ rows }) => rows.push([text(PRIVATE)])), holding());
+  refused("row values differ in other", holding(({ rows }) => { rows[0][0] = text(PRIVATE); }), holding());
+  // A private column of a table that this script knows.
+  const widened = value => ({ observed }) => {
+    const known = observed.tables.find(({ name }) => name === "account_grants");
+    known.columns.push({ name: PRIVATE, key: 0 });
+    known.rows[0].push(text(value));
+  };
+  refused("column layout differs in account_grants", widened("same"));
+  refused("row values differ in account_grants.other", widened("changed"), widened("same"));
 });
 
 test("the run's own facts must hold together", () => {
@@ -106,7 +134,6 @@ test("the run's own facts must hold together", () => {
 test("a long list of differences stays within one accepted message", () => {
   const many = ({ observed }) => { for (const each of observed.tables) if (each.name !== "upgrade_marker") each.columns.push({ name: "added", key: 0 }); };
   assert.throws(() => compare(many), error => error.message.endsWith(" more") && error.message.length <= 120 && safeFailure(error) === error.message);
-  refused("rows differ in unnamed", ({ observed }) => { observed.tables.at(-1).columns[0].name = "a b"; observed.tables.at(-1).rows[0][0] = text("x"); }, ({ observed }) => { observed.tables.at(-1).columns[0].name = "a b"; });
 });
 
 test("only white space outside strings, quoted names and comments is normalized", () => {

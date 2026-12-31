@@ -13,6 +13,7 @@ const git = promisify(execFile);
 const GIT_MS = 20_000, REQUEST_MS = 20_000, POLL_MS = 200;
 /** Longer than any script but the waiting one takes, shorter than the release's own limit for a run. */
 const RUN_MS = 90_000;
+/** The most bytes of one answer that are kept, counted as they arrive. */
 const RESPONSE_BYTES = 4 * 1024 * 1024;
 const GRANTS = "knowledge:read,knowledge:write,knowledge:export,attachments:read,attachments:write";
 const OWNER_GRANTS = `${GRANTS},knowledge:approve,knowledge:import`;
@@ -80,6 +81,23 @@ function released(ctx, baseline, instance) {
   return { run, json, knowledge, write };
 }
 
+/** The text of an answer, or null as soon as it exceeds the limit, whatever length it declares. The rest is cancelled. */
+async function boundedText(response) {
+  if (!response.body) return "";
+  const reader = response.body.getReader(), chunks = [];
+  for (let bytes = 0;;) {
+    const { done, value } = await reader.read();
+    // Decoded as a whole, because a chunk may end within a character.
+    if (done) return new TextDecoder().decode(Buffer.concat(chunks));
+    bytes += value.byteLength;
+    if (bytes > RESPONSE_BYTES) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+}
+
 /** The API of the served instance, on loopback only. An answer with another status is a failure without its text. */
 export function client(url, token) {
   return async (step, method, path, expected, body) => {
@@ -91,10 +109,10 @@ export function client(url, token) {
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
       status = response.status;
-      text = await response.text();
+      text = await boundedText(response);
     } catch { throw new Error(`archive: hop seed ${step} got no answer`); }
     check(status === expected, `hop seed ${step} was refused`);
-    check(text.length <= RESPONSE_BYTES, `hop seed ${step} answered too much`);
+    check(text !== null, `hop seed ${step} answered too much`);
     return parse(text, `hop seed ${step} returned no JSON`);
   };
 }

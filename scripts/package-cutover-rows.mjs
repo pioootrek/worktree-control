@@ -1,6 +1,7 @@
 // Every table and the whole catalogue of two databases that reached the candidate's schema on different paths, compared
 // value by value. A difference is an error unless ALLOWANCES below names its column and the value is one this database
-// itself proves to be the run's own. A failure names tables and columns only, never a value.
+// itself proves to be the run's own. A failure is a fixed text with labels from this file. It never repeats a value, or a
+// name read from a database, which can be as private as a value.
 import { isDeepStrictEqual } from "node:util";
 import { check, parse } from "./package-archive-compare.mjs";
 
@@ -139,12 +140,23 @@ function substituted(table, facts, used, drawn) {
   return rows.sort((a, b) => a.order < b.order ? -1 : a.order > b.order ? 1 : 0).map(({ values }) => values);
 }
 
-/** One failure with as many names as the accepted length holds. Names come from the schema, never from a row. */
-function refuseNamed(problem, names) {
-  if (!names.length) return;
+/** The labels a failure may carry, all written in this file. Whatever a database adds to them is `other`. */
+const OTHER = "other", OBJECT_TYPES = ["table", "index", "trigger", "view"];
+const allowanceLabel = rule => `${rule.table}.${rule.column}`;
+const typeLabel = type => OBJECT_TYPES.find(each => each === type) ?? OTHER;
+const tableLabel = table => ALLOWANCES.find(rule => rule.table === table)?.table ?? OTHER;
+function columnLabel(table, column) {
+  const rule = ALLOWANCES.find(each => each.table === table && each.column === column), known = tableLabel(table);
+  if (rule) return allowanceLabel(rule);
+  return known === OTHER ? OTHER : `${known}.${OTHER}`;
+}
+
+/** One failure with as many labels as the accepted length holds. Callers pass the labels above only. */
+function refuseLabelled(problem, labels) {
+  if (!labels.length) return;
   let message = problem;
-  for (const name of [...new Set(names)].sort()) {
-    const more = ` ${/^[A-Za-z0-9_.]+$/.test(name) ? name : "unnamed"}`;
+  for (const label of [...new Set(labels)].sort()) {
+    const more = ` ${label}`;
     if (PREFIX.length + message.length + more.length > MESSAGE - " more".length) { message += " more"; break; }
     message += more;
   }
@@ -154,14 +166,16 @@ function refuseNamed(problem, names) {
 function compareCatalogue(direct, hop) {
   check(direct.version === hop.version, "databases have another user version");
   const label = object => `${object.type}.${object.name}`, byLabel = observed => new Map(observed.objects.map(object => [label(object), object]));
-  const left = byLabel(direct), right = byLabel(hop), differing = [];
+  const left = byLabel(direct), right = byLabel(hop), missing = [], differing = [];
   let reformatted = 0;
   for (const name of new Set([...left.keys(), ...right.keys()])) {
     const a = left.get(name), b = right.get(name);
-    if (!a || !b || a.table !== b.table || normalizedSql(a.sql) !== normalizedSql(b.sql)) differing.push(a?.name ?? b.name);
+    if (!a || !b) missing.push(typeLabel((a ?? b).type));
+    else if (a.table !== b.table || normalizedSql(a.sql) !== normalizedSql(b.sql)) differing.push(typeLabel(a.type));
     else if (a.sql !== b.sql) reformatted += 1;
   }
-  refuseNamed("catalogue differs in", differing);
+  refuseLabelled("one path lacks a catalogue object of type", missing);
+  refuseLabelled("catalogue definition differs for type", differing);
   return { objects: left.size, reformatted };
 }
 
@@ -173,24 +187,26 @@ function compareCatalogue(direct, hop) {
 export function compareDatabases({ seed, direct, hop }) {
   const { objects, reformatted } = compareCatalogue(direct.observed, hop.observed);
   const paths = [direct, hop].map(({ observed, source }) => ({ observed, facts: factsOf(observed, source, seed), used: new Map(), drawn: [] }));
-  const [left, right] = paths, differing = [];
+  const [left, right] = paths, layouts = [], counts = [], values = [];
   let rows = 0, nonempty = 0;
   for (const table of left.observed.tables) {
     const other = right.observed.tables.find(each => each.name === table.name);
-    if (!isDeepStrictEqual(table.columns, other.columns)) { differing.push(`${table.name}.columns`); continue; }
+    if (!isDeepStrictEqual(table.columns, other.columns)) { layouts.push(tableLabel(table.name)); continue; }
     const a = substituted(table, left.facts, left.used, left.drawn), b = substituted(other, right.facts, right.used, right.drawn);
-    if (a.length !== b.length) { differing.push(`${table.name}.rows`); continue; }
+    if (a.length !== b.length) { counts.push(tableLabel(table.name)); continue; }
     rows += a.length;
     nonempty += a.length > 0 ? 1 : 0;
-    for (const [index, row] of a.entries()) for (const [at, value] of row.entries()) if (value !== b[index][at]) differing.push(`${table.name}.${table.columns[at].name}`);
+    for (const [index, row] of a.entries()) for (const [at, value] of row.entries()) if (value !== b[index][at]) values.push(columnLabel(table.name, table.columns[at].name));
   }
-  refuseNamed("rows differ in", differing);
-  for (const { used } of paths) refuseNamed("no row needs the allowance", ALLOWANCES.filter(rule => !used.has(rule)).map(rule => `${rule.table}.${rule.column}`));
+  refuseLabelled("column layout differs in", layouts);
+  refuseLabelled("row count differs in", counts);
+  refuseLabelled("row values differ in", values);
+  for (const { used } of paths) refuseLabelled("no row needs the allowance", ALLOWANCES.filter(rule => !used.has(rule)).map(allowanceLabel));
   const drawn = [...left.drawn, ...right.drawn];
   check(new Set(drawn).size === drawn.length, "random values repeat");
   return {
     objects, reformatted, tables: left.observed.tables.length, nonempty, rows, created: left.facts.created.size,
     // The comparison above made both paths use every allowance equally often.
-    allowances: Object.fromEntries(ALLOWANCES.map(rule => [`${rule.table}.${rule.column}`, left.used.get(rule)])),
+    allowances: Object.fromEntries(ALLOWANCES.map(rule => [allowanceLabel(rule), left.used.get(rule)])),
   };
 }
