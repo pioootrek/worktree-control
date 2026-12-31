@@ -85,16 +85,14 @@ function collisionPossible(database: Database.Database, target: number): boolean
   try { return operatorCollision(database) !== null; } catch { return true; }
 }
 /**
- * The supported sources of an upgrade to step 53 or above are the released 49
- * and a database whose marker a quarantine or establishment set to pending. A
- * trusted database completed at an intermediate schema (from 50 to the one
- * below the target: 50 to 52 at target 53, 50 to 53 at target 54, 50 to 54 at
- * target 55, 50 to 55 at target 56, 50 to 56 at target 57, 50 to 57 at target 58, 50 to 58
- * at target 59, 50 to 59 at target 60) was built
- * by an unreleased integration build: it is disposable, and the target-only
- * mapping and authority acts must not run on it a second time. It is refused
- * here, after recognition and before any proposal, plan file or backup. An
- * untrusted fence keeps its own next step, and a pending marker its proposal.
+ * At the supported target the opening already refused every intermediate schema
+ * (`intermediateSource`, in `OwnedSqliteDatabase`), whatever its marker or
+ * fence, so this rule decides only at an explicit lower target from 53 on,
+ * which versioned fixtures use. There a trusted database completed between the
+ * fence base and the target is refused, after recognition and before any
+ * proposal, plan file or backup, because the target-only mapping and authority
+ * acts must not run on it a second time. An untrusted fence keeps its own next
+ * step, and a pending marker its proposal.
  */
 export function refuseIntermediate(status: UpgradeStatus): void {
   if (status.state === "upgrade_needed" && status.marker === "complete" && status.target >= OPERATION_IDEMPOTENCY_VERSION
@@ -124,7 +122,8 @@ export function securityCheckpoint(database: Database.Database): { installation:
  * refused as `fenced`; `auth fence inspect` completes it (its ordinary ownership
  * recovers the restore) and reports the preflight for the resume that follows.
  * From target 57, step 57's `owner continuity` or `owner session` invariant
- * refusing this opening is {@link UpgradeOwnerContinuityOpeningError}; every other failure of the
+ * refusing this opening is {@link UpgradeOwnerContinuityOpeningError}; an intermediate schema at
+ * the supported target is the opening's own `upgrade_intermediate_schema`; every other failure of the
  * opening, and every later one, is as it was. The caller releases.
  */
 export function acquireMaintenanceOwnership(paths: AppPaths, target: number): { lock: ControllerLock; owner: OwnedSqliteDatabase } {

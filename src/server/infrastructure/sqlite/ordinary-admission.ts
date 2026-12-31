@@ -44,7 +44,10 @@ export interface OrdinaryAdmissionSource {
  *    `upgrade-state.ts`); otherwise `upgrade_required`. A database from step 50
  *    on without a marker row is corrupt, not one that needs the upgrade: it gets
  *    `validateDatabase`'s own refusal, which ownership already gave when it
- *    opened the database.
+ *    opened the database. At the supported version ownership also refused an
+ *    intermediate schema already (`upgrade_intermediate_schema`), so the
+ *    versions that need the upgrade here are the released ones and the
+ *    supported one with a pending marker.
  * 3. Last, from target 63, a current database must not hold the retired
  *    legacy authentication mode; otherwise `upgrade_authentication_unsupported`.
  *    One that still needs the upgrade was refused as such by the step before.

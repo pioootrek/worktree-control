@@ -6,9 +6,10 @@ import { privateDirectory, privateFile, syncDirectory } from "../../private-stor
 import { inspectSchema, snapshotAttachments, type SchemaInspection } from "./schema-inspection";
 import { getOwnedRestoreStatus, recoverOwnedRestore, restoreRoot } from "./restore-recovery";
 import { validateDatabase } from "./database-validation";
-import { schemaTarget } from "./migration-registry";
+import { intermediateSource, schemaTarget } from "./migration-registry";
 import { assertOrdinaryAdmission } from "./ordinary-admission";
 import { preparedRecoveryRefusal, SecurityFence, type PreparedRecovery } from "./security-fence";
+import { UpgradeError } from "./upgrade-contract";
 
 /** The database and its sidecars, as ownership validates and normalises them. */
 const ownedFiles = (path: string) => [path, `${path}-wal`, `${path}-shm`, `${path}-journal`, `${path}.initializing`];
@@ -115,6 +116,12 @@ export class OwnedSqliteDatabase {
   /**
    * `ceiling` (default `SUPPORTED_SCHEMA_VERSION`) is the highest schema version {@link inspectSchema} recognises.
    *
+   * At the supported version every opening, ordinary or maintenance, refuses a
+   * recognised database at an intermediate schema ({@link intermediateSource})
+   * as `upgrade_intermediate_schema`, on the read-only connection, before its
+   * rows are validated and before the fence, a prepared recovery, the admission
+   * check or the caller reads it.
+   *
    * `inspectOnly` takes ownership as offline inspection does: an unfinished
    * restore is refused ({@link UnfinishedRestoreError}) instead of recovered, and
    * no file mode is normalised. Such an owner never creates a database and
@@ -178,6 +185,7 @@ export class OwnedSqliteDatabase {
       }
       connection = new Database(this.ownership.path, { readonly: true, fileMustExist: true });
       this.inspection = inspectSchema(connection, ceiling);
+      if (intermediateSource(this.inspection.version, this.target)) throw new UpgradeError("upgrade_intermediate_schema", "none", false, "upgrade_needed");
       if (this.inspection.fresh && !(create && initializing)) throw new Error("Unrecognized empty database without a verified initialization marker; startup stopped.");
       validateDatabase(connection, this.inspection.version);
       let recovery: PreparedRecovery = { outcome: "none" };

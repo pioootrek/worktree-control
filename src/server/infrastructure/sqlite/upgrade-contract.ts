@@ -158,9 +158,11 @@ const MESSAGES: Readonly<Record<UpgradeErrorCode, string>> = {
     + "generate a new one offline with auth token generate after the upgrade and before the first start. No plan was written.",
   upgrade_authentication_malformed: "The stored authentication policy is malformed, or its generation cannot advance for the conversion and the new installation token; no plan was written. "
     + "Keep the database, its witness and backups; resolve the policy through a reviewed migration before the upgrade can continue.",
-  upgrade_authentication_unsupported: "The database is complete at this schema but holds the retired legacy authentication mode, which only an unreleased integration build could leave; it is disposable. Nothing was converted or written.",
+  upgrade_authentication_unsupported: "The database is complete at this schema but holds the retired legacy authentication mode, which this release can neither use nor convert at this schema. Nothing was converted or written. "
+    + "Keep the database, its witness and backups; restore a backup taken at a released schema, if one exists, or resolve the policy through a reviewed migration.",
   upgrade_required: "This database requires an explicit offline upgrade before ordinary access.",
-  upgrade_intermediate_schema: "The database was completed at an unreleased intermediate schema; it is disposable and is not upgraded. Nothing was read or written.",
+  upgrade_intermediate_schema: "The database is at an unreleased intermediate schema, which this release neither opens nor upgrades. The database was not changed. "
+    + "Keep the database, its witness and backups; restore a backup taken at a released schema, if one exists, or have the database reviewed before anything else is run on it.",
   project_ids_mapping_invalid: "The project ID mapping is unreadable, malformed or beyond its limits, or it does not name exactly the projects with an invalid ID, once each, with a valid new ID of its own. "
     + "This command changed no project ID and wrote no plan. Correct the mapping file, {\"format\":1,\"projects\":[{\"from\":\"...\",\"to\":\"...\"}]}, and run project-ids inspect --mapping FILE again.",
   project_ids_plan_invalid: "The project ID repair plan is missing, unreadable, malformed, beyond its limits or of another database, or its directory is unsafe. "

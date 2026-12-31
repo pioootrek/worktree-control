@@ -31,6 +31,19 @@ export function schemaTarget(target?: number): number {
   if (!Number.isSafeInteger(value) || value < SECURITY_FENCE_SCHEMA_VERSION || value > SUPPORTED_SCHEMA_VERSION) throw new Error("Unsupported schema target.");
   return value;
 }
+/**
+ * Whether a persisted database at `version` stopped between the fence base and
+ * the supported version, for a run at `target` (validated by `schemaTarget`).
+ * The upgrade from 49 to the supported version is one transition: its internal
+ * steps are never committed on their own, so at the supported target such a
+ * database is no source, whatever its marker, fence or checksums say. An
+ * explicit lower target (versioned fixtures) has its own sources and is
+ * unaffected. This judges a database at rest only; `inspectSchema` still
+ * recognises every step's structure.
+ */
+export function intermediateSource(version: number, target?: number): boolean {
+  return schemaTarget(target) === SUPPORTED_SCHEMA_VERSION && version > SECURITY_FENCE_SCHEMA_VERSION && version < SUPPORTED_SCHEMA_VERSION;
+}
 // Versions 1–27 predate checksums. NULL means provenance was not recorded,
 // including when these frozen transformations run during a later upgrade.
 export const registryMigration = {
