@@ -181,14 +181,21 @@ test("a refused conversion leaves no plan and no changed file", async context =>
   ]) await assert.rejects(attempt(change), refused(message));
 });
 
+/** What every ordinary command of the candidate prints on a 0.2.0 database. */
+const UPGRADE_REQUIRED = { code: "upgrade_required", nextStep: "upgrade inspect", state: "upgrade_needed",
+  error: "upgrade_required: This database requires an explicit offline upgrade before ordinary access. Next step: upgrade inspect." };
+const locksOf = instance => [join(instance.data, "state.sqlite3.owner.lock"), join(instance.state, "controller.lock")];
 const CURRENT = { code: "security_fence_current", trusted: true, establishmentAllowed: false, schemaVersion: 49, nextStep: "upgrade inspect" };
 /**
  * Runs the whole case against released and candidate installations in memory, with real plan files and backup trees.
  * `onPlan`, `onApply` and `onStart` get one installation at their point, to depart from what a correct candidate does.
+ * `onEnd` does so when an ordinary command or start of the candidate has ended, with the name of that step and its answer.
+ * `calls` also holds what ran before a failure. Time passes only where the fixture says so.
  */
-async function modes(context, { onPlan = () => {}, onApply = () => {}, onStart = () => {} } = {}) {
-  const root = await temporary(context), calls = [];
-  let running = null;
+async function modes(context, { onPlan = () => {}, onApply = () => {}, onStart = () => {}, onEnd = () => {}, calls = [] } = {}) {
+  const root = await temporary(context);
+  let running = null, clock = 0;
+  const upgradeRequired = () => ({ status: 1, stdout: "", stderr: `a warning\n${JSON.stringify(UPGRADE_REQUIRED)}\n` });
   const ok = value => ({ status: 0, stdout: JSON.stringify(value), stderr: "" });
   const planFile = instance => join(instance.data, "state.sqlite3.upgrade", "plan.json");
   const released = {
@@ -199,6 +206,18 @@ async function modes(context, { onPlan = () => {}, onApply = () => {}, onStart =
   };
   const candidate = {
     "auth fence": () => ok(CURRENT),
+    "auth status": (instance, args, env) => {
+      assert.deepEqual([args, env], [["auth", "status"], undefined]);
+      clock += instance.applied ? 5 : 4;
+      if (!instance.applied) return upgradeRequired();
+      const { mode, token, generation } = instance.policy;
+      return ok({ mode, activeMode: null, configuredMode: mode, restartRequired: false, token: token && { id: token.id, prefix: token.prefix, createdAt: token.createdAt }, generation });
+    },
+    "session describe": (instance, args, env) => {
+      assert.deepEqual([args, env, instance.applied], [["session", "describe"], undefined, null]);
+      clock += 6;
+      return upgradeRequired();
+    },
     "upgrade inspect": async (instance, args) => {
       if (args.length === 4) return { status: 1, stdout: "", stderr: JSON.stringify(refusedDecision(JSON.parse(await readFile(args[3], "utf8")).convertLegacyTo)) };
       if (instance.applied) return ok({ state: "current", nextStep: "none", schemaVersion: 64, target: 64, marker: "complete", appliedPlan: instance.applied });
@@ -217,6 +236,7 @@ async function modes(context, { onPlan = () => {}, onApply = () => {}, onStart =
       await writeFile(join(backup, "manifest.json"), JSON.stringify({ formatVersion: 1, database: { file: "state.sqlite3", size: bytes.length, sha256: sha256(bytes), schemaVersion: 49 } }));
       await rm(planFile(instance));
       instance.applied = instance.planHash;
+      clock += 7;
       onApply(instance);
       return ok({ state: "current", alreadyApplied: false, planHash: instance.planHash, backup, planRemoved: true, schemaVersion: 64 });
     },
@@ -224,42 +244,77 @@ async function modes(context, { onPlan = () => {}, onApply = () => {}, onStart =
   const ctx = {
     root,
     instance: async name => {
-      const instance = { name, data: join(root, "instances", name, "data"), policy: policyOf("token", null), applied: null };
-      await mkdir(instance.data, { recursive: true, mode: 0o700 });
+      const base = join(root, "instances", name);
+      const instance = { name, data: join(base, "data"), state: join(base, "state"), policy: policyOf("token", null), applied: null, starts: 0 };
+      for (const directory of [instance.data, instance.state]) await mkdir(directory, { recursive: true, mode: 0o700 });
       await writeFile(join(instance.data, "state.sqlite3"), "");
       return instance;
     },
     run: async (pkg, instance, args, env) => {
       const command = args.slice(0, 2).join(" ");
       calls.push(`${instance.name} ${pkg} ${command}${args.includes("--decisions") ? " refused" : ""}`);
-      return ({ "0.2.0": released, candidate })[pkg][command](instance, args, env);
+      const answer = await ({ "0.2.0": released, candidate })[pkg][command](instance, args, env);
+      if (pkg === "candidate" && ["auth status", "session describe"].includes(command)) await onEnd(instance, command, answer);
+      return answer;
     },
-    read: async (instance, query) => query({ prepare: () => ({ all: () => rowsOf(instance.policy) }) }),
-    files: async instance => ({ "data/state.sqlite3": JSON.stringify(instance.policy) }),
+    refuseCandidateStart: async (instance, ...more) => {
+      assert.deepEqual([more, running, instance.applied], [[], null, null]);
+      calls.push(`${instance.name} candidate refused start`);
+      clock += 3;
+      const answer = upgradeRequired();
+      await onEnd(instance, "refused start", answer);
+      return answer;
+    },
+    // Like the runtime, neither is possible beside a controller.
+    read: async (instance, query) => { assert.equal(running, null); return query({ prepare: () => ({ all: () => rowsOf(instance.policy) }) }); },
+    files: async instance => { assert.equal(running, null); return { "data/state.sqlite3": sha256(JSON.stringify(instance.policy)) }; },
     serve: async (pkg, instance, extra, action) => {
       assert.deepEqual(extra, []);
       calls.push(`${instance.name} ${pkg} start`);
       if (pkg === "candidate") onStart(instance);
       running = instance;
-      return action({ port: 4321, url: ADDRESS });
+      // Every start of an installation takes longer than the one before it, and a stop takes longer than any start.
+      instance.starts += 1;
+      clock += 10 * instance.starts;
+      for (const lock of locksOf(instance)) await writeFile(lock, "1", { flag: "wx" });
+      let result;
+      try { result = await action({ port: 4321, url: ADDRESS }); } finally {
+        for (const lock of locksOf(instance)) await rm(lock);
+        clock += 1_000;
+        running = null;
+      }
+      if (pkg === "candidate") await onEnd(instance, "start", null);
+      return result;
     },
   };
   let value;
-  const presented = await served(context, credential => answerOf(running.policy, credential), async () => { value = await checkModes(ctx, "0.2.0"); });
-  return { value, calls, presented };
+  const timed = context.mock.method(performance, "now", () => clock);
+  try {
+    const presented = await served(context, credential => { clock += 500; return answerOf(running.policy, credential); }, async () => { value = await checkModes(ctx, "0.2.0"); });
+    return { value, calls, presented };
+  } finally { timed.mock.restore(); }
 }
 
 test("the three installations keep their policy, and the candidate serves each in its mode", async context => {
-  const { value, calls, presented } = await modes(context), { applyMs, ...counters } = reportableCoverage(value);
+  const { value, calls, presented } = await modes(context), { applyMs, ms, ...counters } = reportableCoverage(value);
   assert.deepEqual(counters, { sourceSchema: 49, keptPolicies: 3, refusedDecisions: 2, refusedCredentials: 4, missingCredentialRefused: true, dormantTokenRefused: true });
-  assert.deepEqual(Object.keys(applyMs), ["open-dormant", "open-bare", "token"]);
-  assert.ok(JSON.stringify(value).length < 2_000);
+  assert.deepEqual(applyMs, { "open-dormant": 7, "open-bare": 7, token: 7 });
+  // Only the last start of the release counts. No time holds a stop or the session checks.
+  const entry = { refusedStart: 3, refusedStatus: 4, refusedDescribe: 6, currentStatus: 5 };
+  assert.deepEqual(ms, {
+    "open-dormant": { releaseReady: 20, ...entry, candidateReady: 30, candidateRestart: 40 },
+    "open-bare": { releaseReady: 10, ...entry, candidateReady: 20, candidateRestart: 30 },
+    token: { releaseReady: 10, ...entry, candidateReady: 20, candidateRestart: 30 },
+  });
+  // Even when every number is the longest time a command may take, 1000 of 2000 characters stay free for the rest of the report.
+  assert.ok(JSON.stringify(value, (_, each) => typeof each === "number" ? 120_000 : each).length < 1_000);
   const of = name => calls.filter(call => call.startsWith(`${name} `)).map(call => call.slice(name.length + 1));
   const seeded = ["0.2.0 identity bootstrap-owner", "0.2.0 identity create-knowledge-project"];
-  const upgraded = ["candidate auth fence", "candidate upgrade inspect", "candidate upgrade apply", "candidate upgrade inspect", "candidate start"];
-  assert.deepEqual(of("open-dormant"), [...seeded, "0.2.0 auth token", "0.2.0 start", "0.2.0 auth mode", "0.2.0 start", ...upgraded]);
-  assert.deepEqual(of("open-bare"), [...seeded, "0.2.0 auth mode", "0.2.0 start", "candidate upgrade inspect refused", ...upgraded]);
-  assert.deepEqual(of("token"), [...seeded, "0.2.0 auth token", "0.2.0 start", "candidate upgrade inspect refused", ...upgraded]);
+  const entered = ["candidate refused start", "candidate auth status", "candidate session describe"];
+  const upgraded = ["candidate auth fence", "candidate upgrade inspect", "candidate upgrade apply", "candidate upgrade inspect", "candidate start", "candidate auth status", "candidate start"];
+  assert.deepEqual(of("open-dormant"), [...seeded, "0.2.0 auth token", "0.2.0 start", "0.2.0 auth mode", "0.2.0 start", ...entered, ...upgraded]);
+  assert.deepEqual(of("open-bare"), [...seeded, "0.2.0 auth mode", "0.2.0 start", ...entered, "candidate upgrade inspect refused", ...upgraded]);
+  assert.deepEqual(of("token"), [...seeded, "0.2.0 auth token", "0.2.0 start", ...entered, "candidate upgrade inspect refused", ...upgraded]);
   assert.deepEqual(presented, [null, OWNER, TOKEN, null, OWNER, TOKEN, null, OWNER]);
 });
 
@@ -274,6 +329,35 @@ test("a policy that the plan, the upgrade or a start changes stops the case", as
   // The sessions are still served as before; only the stored policy shows the change.
   await assert.rejects(modes(context, { onStart: at("open-bare", instance => { instance.policy = policyOf("open", TOKEN); }) }), refused("candidate start changed the authentication policy"));
   await assert.rejects(modes(context, { onStart: at("open-bare", instance => { instance.policy = policyOf("token", TOKEN); }) }), refused("open session was not served to its caller"));
+});
+
+test("a wrong ordinary command or start ends the case at that step", async context => {
+  const { calls: whole } = await modes(context), name = "open-bare";
+  /** Departs from a correct candidate at the `nth` end of `step`, and expects a reportable failure and no later call. */
+  const attempt = async (step, nth, change, expected = error => { assert.equal(safeFailure(error), error.message); return true; }) => {
+    const calls = [];
+    let seen = 0;
+    await assert.rejects(modes(context, { calls, onEnd: async (instance, at, answer) => {
+      if (instance.name === name && at === step && ++seen === nth) await change(answer, instance);
+    } }), expected);
+    assert.equal(seen, nth);
+    const ends = whole.flatMap((call, index) => call === `${name} candidate ${step}` ? [index] : []);
+    assert.deepEqual(calls, whole.slice(0, ends[nth - 1] + 1));
+  };
+  const thrown = () => { throw new Error("archive: controller was not ready in time"); };
+  const lockLeft = index => (_, instance) => writeFile(locksOf(instance)[index], "1");
+  const printed = change => answer => { answer.stderr = `${JSON.stringify({ ...UPGRADE_REQUIRED, ...change })}\n`; };
+
+  for (const step of ["refused start", "auth status", "session describe"]) {
+    for (const change of [thrown, lockLeft(0), lockLeft(1), printed({ code: "upgrade_invalid_input" }), printed({ more: OWNER }),
+      answer => { answer.status = 0; }, answer => { answer.status = 2; }, answer => { answer.stdout = OWNER; }, answer => { answer.stderr = OWNER; },
+      (_, instance) => { instance.policy = { ...instance.policy, generation: 1 }; }]) await attempt(step, 1, change);
+  }
+  for (const nth of [1, 2]) for (const change of [thrown, lockLeft(0), lockLeft(1)]) await attempt("start", nth, change);
+  for (const change of [thrown, lockLeft(0), lockLeft(1), answer => { answer.status = 1; }, answer => { answer.stdout = OWNER; },
+    answer => { answer.stdout = JSON.stringify({ ...JSON.parse(answer.stdout), configuredMode: "token" }); }]) await attempt("auth status", 2, change);
+  // The mode stays as it was, so only the comparison after the last start can tell.
+  await attempt("start", 2, (_, instance) => { instance.policy = { ...instance.policy, generation: 1 }; }, refused("candidate start changed the authentication policy"));
 });
 
 test("another baseline is refused before anything is used", async () => {
