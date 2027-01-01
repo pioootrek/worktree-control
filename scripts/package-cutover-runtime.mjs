@@ -1,6 +1,9 @@
 // The installed CLIs of the cutover acceptance: released versions, the last provisional build and the candidate, on
 // private synthetic instances. An instance only moves forward: once a package has run on it, no older one does, except in a
-// refusal probe on a clone.
+// refusal probe on a clone and after one verified return: 0.2.0 may go on where the candidate was only inspected and
+// interrupted before it wrote any file of the release.
+// The candidate's upgrade can be killed at one of three fixed points. A test-only preload does that inside the child, and
+// only to the child: nothing here signals a process to interrupt it, and no caller chooses the preload or its options.
 // Command output goes to the caller only. Every message thrown here is fixed text without output, paths or arguments.
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -8,7 +11,7 @@ import { constants, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, rmdir } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { PROCESS_CLEANUP_UNCONFIRMED, safeFailure } from "./package-archive-baselines.mjs";
 import { installedSqlite } from "./package-install.mjs";
@@ -37,8 +40,29 @@ const DATABASE = "data/state.sqlite3", WAL = `${DATABASE}-wal`;
 const LEDGER_DIRECTORY = `${DATABASE}.backup-operations`, LEDGER = "user-schedules.json", LEDGERS = new Set([LEDGER, "user-schedules.format-2.json"]);
 /** The bound of the packages' own readers. */
 const LEDGER_BYTES = 4 * 1024 * 1024;
+/** The ownership locks. One that is left shows a process that lives or was killed. */
+const LOCKS = new Set([`${DATABASE}.owner.lock`, "state/controller.lock"]);
 /** Files that an opening which writes nothing may still create or leave: the two ownership locks and the shared memory. */
-const TRANSIENT = new Set([`${DATABASE}.owner.lock`, "state/controller.lock", `${DATABASE}-shm`]);
+const TRANSIENT = new Set([...LOCKS, `${DATABASE}-shm`]);
+/** All that the candidate's inspections and an upgrade killed while it copies for its rehearsal add to an instance. */
+const REMAINS = new Set([`${DATABASE}.upgrade/plan.json`, `${DATABASE}.rehearsal/rehearsal.json`, `${DATABASE}.rehearsal/state.sqlite3`]);
+const REMAINS_DIRECTORIES = new Set([...REMAINS].map(path => dirname(path)));
+/** The only finite commands of the candidate that keep a return point. */
+const INSPECTIONS = [["auth", "fence", "inspect"], ["upgrade", "inspect"]];
+const PLAN_HASH = /^[0-9a-f]{64}$/, BACKUP_NAME = /^backup-[A-Za-z0-9]{6}$/;
+/** The preload that kills its own process, and its one argument. It removes the argument before the CLI loads. */
+const INTERRUPTION_FIXTURE = new URL("./package-cutover-interruption-fixture.mjs", import.meta.url).href, INTERRUPTION_FLAG = "--wtc-fixture-interruption=";
+/** The bound of its evidence, one short line on descriptor 3. */
+const EVIDENCE_BYTES = 1024;
+/** One step of the candidate's copy for the rehearsal. */
+const COPY_STEP_BYTES = 65_536;
+const positive = value => Number.isSafeInteger(value) && value > 0;
+/** The numbers that the evidence of each point must hold, in their order, or null when they do not show that point. */
+const INTERRUPTIONS = new Map([
+  ["backup-copy", ({ total, remaining }) => positive(total) && positive(remaining) && remaining < total ? { total, remaining } : null],
+  ["rehearsal-copy", ({ bytes }) => positive(bytes) && bytes <= COPY_STEP_BYTES ? { bytes } : null],
+  ["rehearsal-transaction", () => ({})],
+]);
 /**
  * Holds an instance's random proof in the environment of its processes. The controllers of every package pass `LC_*`, and
  * little else, to their test jobs. No program reads this name.
@@ -70,6 +94,15 @@ function freePort() {
     server.once("error", refused);
     server.listen(0, "127.0.0.1", () => { const { port } = server.address(); server.close(error => error ? refused() : accept(port)); });
   });
+}
+
+/** The numbers of the one canonical line that the child `pid` writes at `point`, or null for any other text. */
+function evidenceOf(text, pid, point) {
+  let value;
+  try { value = JSON.parse(text); } catch { return null; }
+  const numbers = value !== null && typeof value === "object" ? INTERRUPTIONS.get(point)(value) : null;
+  // The same bytes again: no other field, order, spacing or second line.
+  return numbers && text === `${JSON.stringify({ pid, point, ...numbers })}\n` ? numbers : null;
 }
 
 /** A free port other than `port`: the kernel may offer one again as soon as it is free. */
@@ -272,9 +305,10 @@ export async function withInstalledRuntime({ root, packages }, fn) {
     const instance = Object.freeze({ name, data: join(base, "data"), state: join(base, "state"), home: join(base, "home") });
     // `newest` is the newest package that ran here or on an instance this one was copied from, `starter` the newest that
     // was started as a controller. `restoredBy` is the package whose restore here succeeded, while no later one was launched;
-    // a copy of that is no restore.
+    // a copy of that is no restore. `returnable` is what a return to 0.2.0 compares and brings back, while nothing else
+    // has used the instance; an instance gets one such point in its life.
     records.set(instance, { base, instance, proof: processes.proof(base), cloned: origin !== null, newest: origin?.newest ?? null,
-      starter: origin?.starter ?? null, restoredBy: null, users: 0, user: null, exclusive: false, served: false, restoring: false });
+      starter: origin?.starter ?? null, restoredBy: null, users: 0, user: null, exclusive: false, served: false, restoring: false, returnable: null, hadReturnPoint: false });
     return instance;
   }
   async function createInstance(name) {
@@ -283,6 +317,12 @@ export async function withInstalledRuntime({ root, packages }, fn) {
     return register(name, base);
   }
 
+  /** A command follows a link out of the private root; a copy or a digest refuses it by itself. */
+  async function checkDirectories(record) {
+    for (const each of ["data", "state", "home"]) {
+      if (!await fixed("instance directory was replaced", async () => (await lstat(record.instance[each])).isDirectory())) throw fail("instance directory was replaced");
+    }
+  }
   /** Commands and a controller of one package may share an instance. Its package is recorded before anything starts. */
   async function shared(record, pkg, action) {
     assertOpen();
@@ -295,10 +335,7 @@ export async function withInstalledRuntime({ root, packages }, fn) {
     record.newest = record.user = pkg;
     record.users += 1;
     try {
-      // A command follows a link out of the private root; a copy or a digest refuses it by itself.
-      for (const each of ["data", "state", "home"]) {
-        if (!await fixed("instance directory was replaced", async () => (await lstat(record.instance[each])).isDirectory())) throw fail("instance directory was replaced");
-      }
+      await checkDirectories(record);
       return await action();
     } finally { record.users -= 1; }
   }
@@ -333,14 +370,16 @@ export async function withInstalledRuntime({ root, packages }, fn) {
   const startArguments = (record, port, mcpPort = null) => ["start", "--service-mode", "--no-open",
     ...(mcpPort === null ? ["--no-mcp"] : ["--mcp-port", String(mcpPort)]), "--host", "127.0.0.1", "--port", String(port), "--browse-root", record.instance.home];
 
-  function launch(cli, record, args, variables = {}) {
+  /** `point` starts the command under the interruption preload, with a fourth descriptor for its evidence. */
+  function launch(cli, record, args, variables = {}, point = null) {
     assertOpen();
     const { data, state, home } = record.instance;
     // PATH is the only inherited value. The proof marks the process and its descendants as this runtime's.
     const env = { PATH: process.env.PATH, LANG: "C.UTF-8", NODE_ENV: "production", ...variables, HOME: home, TMPDIR: home, [PROOF]: record.proof };
+    const command = point === null ? [cli, ...args] : ["--import", INTERRUPTION_FIXTURE, cli, `${INTERRUPTION_FLAG}${point}`, ...args];
     let child;
     // A refused argument would be quoted in Node's own message.
-    try { child = spawn(process.execPath, [cli, ...args, "--data-dir", data, "--state-dir", state], { cwd: home, env, stdio: ["ignore", "pipe", "pipe"] }); }
+    try { child = spawn(process.execPath, [...command, "--data-dir", data, "--state-dir", state], { cwd: home, env, stdio: ["ignore", "pipe", "pipe", ...(point === null ? [] : ["pipe"])] }); }
     catch { throw fail("installed CLI could not be started"); }
     const task = { child, record, started: true, lingering: false, cut: null, ready: false };
     running.add(task);
@@ -349,7 +388,7 @@ export async function withInstalledRuntime({ root, packages }, fn) {
     task.closed = new Promise(accept => {
       child.once("exit", () => {
         // A descendant that keeps the pipes open would delay "close" without end.
-        drain = setTimeout(() => { task.lingering = unconfirmed = true; child.stdout?.destroy(); child.stderr?.destroy(); }, KILL_MS);
+        drain = setTimeout(() => { task.lingering = unconfirmed = true; for (const stream of child.stdio ?? []) stream?.destroy(); }, KILL_MS);
       });
       child.on("error", () => { if (child.pid === undefined) { task.started = false; accept(); } });
       child.once("close", () => accept());
@@ -373,9 +412,9 @@ export async function withInstalledRuntime({ root, packages }, fn) {
     }
     return task.started && child.exitCode === 0 && !task.lingering;
   }
-  /** The end of one finite command. Any exit code is a result; a timeout, a signal, too much output or a failed start is not. */
-  async function outcome(task, milliseconds) {
-    const { child } = task, output = { stdout: "", stderr: "" };
+  /** The output of one finite command after its end, of any kind. A timeout, too much output or a failed start is a failure. */
+  async function finished(task, milliseconds) {
+    const { child } = task, output = { stdout: "", stderr: "", evidence: "" };
     let size = 0;
     const cut = reason => {
       if (!task.cut) { task.cut = reason; processes.observe(); }
@@ -389,18 +428,36 @@ export async function withInstalledRuntime({ root, packages }, fn) {
         if (size > OUTPUT_BYTES) cut("wrote too much output"); else output[name] += text;
       });
     }
+    // Only an interruption has this descriptor. Its text is ASCII, so any other byte shows as another character.
+    const evidence = child.stdio?.[3];
+    evidence?.setEncoding("latin1");
+    evidence?.on("error", ignore);
+    evidence?.on("data", text => { if (output.evidence.length + text.length > EVIDENCE_BYTES) cut("wrote too much output"); else output.evidence += text; });
     const timer = setTimeout(() => cut("timed out"), milliseconds);
     try { if (!await within(task.closed, milliseconds + 3 * KILL_MS)) throw cleanupUnconfirmed(); } finally { clearTimeout(timer); }
     if (!task.started) throw fail("installed CLI could not be started");
     if (task.cut) throw fail(`installed CLI ${task.cut}`);
-    if (child.exitCode === null) throw fail("installed CLI ended by a signal");
+    return output;
+  }
+  /** The end of one finite command. Any exit code is a result; a signal is not. */
+  async function outcome(task, milliseconds) {
+    const { stdout, stderr } = await finished(task, milliseconds);
+    if (task.child.exitCode === null) throw fail("installed CLI ended by a signal");
     if (task.lingering) throw cleanupUnconfirmed();
-    return { status: child.exitCode, ...output };
+    return { status: task.child.exitCode, stdout, stderr };
   }
 
   async function run(pkg, instance, args, env = {}) {
     const record = recordOf(instance), cli = cliOf(pkg), checked = finiteArguments(record, args), variables = syntheticEnvironment(env);
-    const finish = () => outcome(launch(cli, record, checked, variables), COMMAND_MS);
+    const inspects = pkg === "candidate" && INSPECTIONS.some(each => isDeepStrictEqual(each, checked));
+    const finish = async () => {
+      let kept = false;
+      try {
+        const result = await outcome(launch(cli, record, checked, variables), COMMAND_MS);
+        kept = inspects && result.status === 0;
+        return result;
+      } finally { if (!kept) record.returnable = null; }
+    };
     // The released CLI also takes its key option before the operation. A directory or a key named `restore` is no verb.
     const verb = checked[1] === "--idempotency-key" ? 3 : 1;
     const restores = checked[0] === "backup" && checked[verb] === "restore";
@@ -457,6 +514,7 @@ export async function withInstalledRuntime({ root, packages }, fn) {
       if (record.served) throw fail("instance already has a controller");
       record.served = true;
       record.starter = pkg;
+      record.returnable = null;
       try {
         const port = await freePort(), mcpPort = mcp ? await anotherPort(port) : null, mcpUrl = mcp ? `http://127.0.0.1:${mcpPort}/mcp` : null;
         const task = launch(cli, record, [...startArguments(record, port, mcpPort), ...extra]);
@@ -488,7 +546,7 @@ export async function withInstalledRuntime({ root, packages }, fn) {
         const path = parent ? `${parent}/${name}` : name, stat = await lstat(join(base, path)), directory = stat.isDirectory();
         if (!directory && !stat.isFile()) throw fail("instance holds a link or a special file");
         bytes += directory ? 0 : stat.size;
-        entries.push({ path, directory, size: stat.size, mode: stat.mode & 0o777 });
+        entries.push({ path, directory, size: stat.size, mode: stat.mode & 0o7777 });
         if (entries.length > TREE_ENTRIES || bytes > TREE_BYTES) throw fail("instance is too large");
         if (directory) await visit(path);
       }
@@ -521,8 +579,9 @@ export async function withInstalledRuntime({ root, packages }, fn) {
   }
 
   /**
-   * A copy of every byte and mode. The security fence of 0.2.0 and the candidate binds a database to its path and file, so
-   * they report a copy of a fenced instance as one that needs recovery. A copy from before the fence has no such state.
+   * A copy of every byte and permission, without special mode bits. The security fence of 0.2.0 and the candidate binds a
+   * database to its path and file, so they report a copy of a fenced instance as one that needs recovery. A copy from
+   * before the fence has no such state.
    */
   async function clone(from, name) {
     const origin = recordOf(from);
@@ -536,7 +595,7 @@ export async function withInstalledRuntime({ root, packages }, fn) {
           else await copyFile(join(origin.base, path), join(base, path), constants.COPYFILE_EXCL);
         }
         // Children first: a directory that is not writable could not be filled.
-        for (const { path, mode } of entries.reverse()) await chmod(join(base, path), mode);
+        for (const { path, mode } of entries.reverse()) await chmod(join(base, path), mode & 0o777);
       });
       return register(name, base, origin);
     });
@@ -650,6 +709,7 @@ export async function withInstalledRuntime({ root, packages }, fn) {
       if (name === LEDGER && source.starter !== null && LINES[source.starter] > LINES["0.2.0"]) throw fail("ledger belongs to a newer package");
       const bytes = await ledgerBytes(source, name);
       if (bytes === null) throw fail("ledger to copy does not exist");
+      target.returnable = null;
       await writeLedger(target, bytes);
     }));
   }
@@ -690,10 +750,93 @@ export async function withInstalledRuntime({ root, packages }, fn) {
     });
   }
 
+  /** An empty private directory directly in the root, as the cases make one for each backup. */
+  async function checkBackupDirectory(directory) {
+    await fixed("backup directory is unreadable", async () => {
+      const stat = await lstat(directory);
+      if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o7777) !== 0o700 || await realpath(directory) !== directory
+        || (await readdir(directory)).length) throw fail("backup directory is not new and private");
+    });
+  }
+  /**
+   * Runs the candidate's `upgrade apply` until it kills itself at `point`, and returns the elapsed time and the numbers of
+   * its evidence. Accepted is only the child's own SIGKILL together with its one exact line: any other end is a failure, and
+   * so is a signal from here, which only the deadline or the closing runtime sends. The command's output is dropped.
+   */
+  async function interruptApply(instance, args, point) {
+    const record = recordOf(instance), cli = cliOf("candidate");
+    if (!INTERRUPTIONS.has(point)) throw fail("unknown interruption point");
+    const checked = finiteArguments(record, args), [, , , hash, , directory] = checked;
+    if (!isDeepStrictEqual(checked, ["upgrade", "apply", "--expect", hash, "--backup-dir", directory]) || !PLAN_HASH.test(hash)
+      || !BACKUP_NAME.test(basename(directory)) || join(root, basename(directory)) !== directory) throw fail("only an upgrade into a directory of the root can be interrupted");
+    return exclusively(record, async () => {
+      await checkDirectories(record);
+      await checkBackupDirectory(directory);
+      // Given back only after the one interruption that writes nothing of the release's.
+      const { returnable } = record;
+      record.returnable = null;
+      record.newest = record.user = "candidate";
+      const begun = performance.now(), task = launch(cli, record, checked, {}, point);
+      const { evidence } = await finished(task, COMMAND_MS), ms = Math.round(performance.now() - begun), { child } = task;
+      if (task.lingering) throw cleanupUnconfirmed();
+      if (child.exitCode !== null && evidence === "") throw fail("interruption point was not reached");
+      if (child.exitCode !== null || child.signalCode !== "SIGKILL" || task.stopping) throw fail("interrupted command ended another way");
+      const numbers = evidenceOf(evidence, child.pid, point);
+      if (!numbers) throw fail("interruption evidence is not valid");
+      if (!await processes.quiet(record.base)) throw fail("interrupted command left a process");
+      assertOpen();
+      if (returnable && point === "rehearsal-copy") record.returnable = { ...returnable, interrupted: true };
+      return { ms, point, ...numbers };
+    });
+  }
+
+  /** What a return compares: the digests and modes of the tracked files, and the modes of all directories, "" for the base. */
+  const snapshot = record => fixed("instance files are unreadable", async () => {
+    const entries = await entriesOf(record.base), files = await digests(record), { mode } = await lstat(record.base);
+    const tracked = entries.filter(({ path, directory }) => directory || Object.hasOwn(files, path));
+    return { files, modes: Object.fromEntries([["", mode & 0o7777], ...tracked.map(each => [each.path, each.mode])]),
+      locked: entries.some(({ path }) => LOCKS.has(path)), database: entries.some(({ path, size, directory }) => path === DATABASE && !directory && size > 0) };
+  });
+  /** Remembers a stopped 0.2.0 instance, before the candidate runs there, for the one return that `returnTo` may allow. */
+  async function returnPoint(instance) {
+    const record = recordOf(instance);
+    return exclusively(record, async () => {
+      if (record.hadReturnPoint) throw fail("instance had a return point before");
+      if (record.cloned || record.newest !== "0.2.0") throw fail("return point needs an instance of 0.2.0 that is no clone");
+      const { files, modes, locked, database } = await snapshot(record);
+      if (!database) throw fail("instance has no database");
+      if (locked) throw fail("instance holds an ownership lock");
+      record.hadReturnPoint = true;
+      record.returnable = { files, modes, newest: record.newest, starter: record.starter, interrupted: false };
+    });
+  }
+  /**
+   * Lets 0.2.0 follow the candidate on its own instance, once, and only after an upgrade killed at `rehearsal-copy`. Since
+   * the return point nothing but such interruptions and successful inspections ran here, every file of the release has its
+   * bytes, every file and directory its mode, exactly the plan and the unfinished rehearsal were added, and the candidate
+   * has replaced and released the dead process's locks. This is no way back from an upgrade: after a refusal the instance
+   * stays the candidate's for good.
+   */
+  async function returnTo(instance) {
+    const record = recordOf(instance);
+    return exclusively(record, async () => {
+      const { returnable } = record;
+      if (!returnable?.interrupted) throw fail("instance has no return point after an interrupted rehearsal");
+      record.returnable = null;
+      const { files, modes, locked } = await snapshot(record);
+      if (locked) throw fail("instance holds an ownership lock");
+      const released = found => Object.fromEntries(Object.entries(found).filter(([path]) => !REMAINS.has(path) && !REMAINS_DIRECTORIES.has(path)));
+      if (![...REMAINS].every(path => Object.hasOwn(files, path)) || !isDeepStrictEqual(released(files), returnable.files)
+        || !isDeepStrictEqual(released(modes), returnable.modes)) throw fail("instance changed since its return point");
+      Object.assign(record, { newest: returnable.newest, starter: returnable.starter });
+    });
+  }
+
   const followed = call => (...args) => follow(call(...args));
   // `assertOpen` only looks, at once: a case that waits without another call here learns from it that the runtime is closing.
   const ctx = Object.freeze({ root, assertOpen, instance: followed(createInstance), run: followed(run), serve: followed(serve), clone: followed(clone),
-    files: followed(files), read: followed(read), readLedger: followed(readLedger), copyLedger: followed(copyLedger), refusalProbe: followed(refusalProbe) });
+    files: followed(files), read: followed(read), readLedger: followed(readLedger), copyLedger: followed(copyLedger), refusalProbe: followed(refusalProbe),
+    interrupt: followed(interruptApply), returnPoint: followed(returnPoint), returnTo: followed(returnTo) });
 
   /** The last resort when this process exits before the cleanup below has ended. The second look finds new orphans. */
   const abandon = () => { processes.kill(); for (const { child } of running) child.kill("SIGKILL"); processes.kill(); };

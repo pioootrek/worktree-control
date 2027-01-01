@@ -55,7 +55,7 @@ export async function backupDirectory(ctx) {
   try { return await mkdtemp(join(ctx.root, "backup-")); } catch { throw new Error("archive: backup directory could not be created"); }
 }
 /** The one backup the candidate wrote into `directory`: its generated name, its own manifest and its database bytes. */
-async function checkBackup(path, directory, kind, schema) {
+export async function checkBackup(path, directory, kind, schema) {
   const problem = `candidate ${kind} backup is not in its directory`;
   check(typeof path === "string" && dirname(path) === directory && new RegExp(`^${kind}-v${schema}-${UUID}$`).test(basename(path)), problem);
   const tree = await entry(path, problem);
@@ -94,7 +94,7 @@ export async function confirmCurrent(ctx, instance, appliedPlan) {
 }
 
 /** The stored plan is the one inspect named, by its content, and holds exactly the literal steps from `source`. Returns its payload. */
-async function checkPlan(path, planHash, source) {
+export async function checkPlan(path, planHash, source) {
   const plan = await readJson(path, "candidate plan file is unreadable");
   check(plan?.sha256 === planHash && sha256Of(canonical(plan.payload)) === planHash, "candidate plan file is another plan");
   const { kind, format, source: from, target, steps } = plan.payload;

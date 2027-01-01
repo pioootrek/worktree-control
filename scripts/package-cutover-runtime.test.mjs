@@ -1,10 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import childProcess, { execFileSync, spawn } from "node:child_process";
 import fsPromises, { chmod, copyFile, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { PROCESS_CLEANUP_UNCONFIRMED } from "./package-archive-baselines.mjs";
 import { withInstalledRuntime } from "./package-cutover-runtime.mjs";
 
@@ -14,7 +15,7 @@ const only = { skip: process.platform !== "linux" };
 
 /** Stands in for every installed CLI. `start` follows `plan.json` in the instance's home; the other commands are named below. */
 const CLI = `
-const { appendFileSync, existsSync, readFileSync, writeFileSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
 const { spawn } = require("node:child_process");
 const args = process.argv.slice(2), [command, value] = args, option = name => args[args.indexOf(name) + 1];
 const data = option("--data-dir"), state = option("--state-dir"), code = /^[0-9]$/.test(value) ? Number(value) : 0;
@@ -27,6 +28,16 @@ const commands = {
     if (args[2] === "killed") process.kill(process.pid, "SIGKILL");
     process.exitCode = args.includes("broken") || args.includes("held") ? 1 : 0;
     if (args[2] === "held") { writeFileSync("held", ""); const wait = setInterval(() => { if (existsSync("release")) clearInterval(wait); }, 20); }
+  },
+  // An inspection replaces and releases the locks of a dead process, keeps the plan and may leave shared memory. It fails
+  // when "refuse" is in the instance's home. An apply that nothing interrupts ends by itself.
+  upgrade: () => {
+    if (value !== "inspect") return;
+    for (const lock of [data + "/state.sqlite3.owner.lock", state + "/controller.lock"]) rmSync(lock, { force: true });
+    mkdirSync(data + "/state.sqlite3.upgrade", { recursive: true, mode: 0o700 });
+    writeFileSync(data + "/state.sqlite3.upgrade/plan.json", "plan", { mode: 0o600 });
+    writeFileSync(data + "/state.sqlite3-shm", "1");
+    process.exitCode = existsSync("refuse") ? 1 : 0;
   },
   // As after a restore: the first status is refused, everything else succeeds.
   auth: () => { process.exitCode = value === "status" ? 1 : 0; },
@@ -96,7 +107,7 @@ async function endsSoon(pid) {
 /** A case whose own failure an unconfirmed cleanup would replace. `passed` throws it, also when the case never completed. */
 function recorded(fn) {
   let failure = new Error("the case did not complete");
-  return { run: async ctx => { try { await fn(ctx); failure = null; } catch (error) { failure = error; throw error; } }, passed: () => { if (failure) throw failure; } };
+  return { run: async (...given) => { try { await fn(...given); failure = null; } catch (error) { failure = error; throw error; } }, passed: () => { if (failure) throw failure; } };
 }
 /** Another program's process, bounded in time and ended by its test: it works in the directory and names it. */
 function outsider(directory, cwd = directory) {
@@ -759,6 +770,313 @@ test("a candidate that does not refuse a clone of the provisional build keeps it
   }, PROVISIONAL);
 });
 
+/**
+ * Stands in for the interruption preload, whose arguments and evidence it shares. `fixture.json` beside it says what it
+ * leaves, writes to descriptor 3, with its process number for PID, and how it ends. Every signal goes to itself.
+ */
+const PRELOAD = `
+import { spawn } from "node:child_process";
+import { mkdirSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
+const beside = name => new URL(name, import.meta.url), option = name => process.argv[process.argv.indexOf(name) + 1];
+const { left, text, heir, end } = JSON.parse(readFileSync(beside("fixture.json"), "utf8")), argv = process.argv.slice(1);
+const { LC_WTC_CUTOVER_PROOF: proof, ...env } = process.env;
+process.argv.splice(2, 1);
+if (left) {
+  const data = option("--data-dir"), scratch = data + "/state.sqlite3.rehearsal";
+  for (const lock of [data + "/state.sqlite3.owner.lock", option("--state-dir") + "/controller.lock"]) writeFileSync(lock, "1");
+  mkdirSync(scratch, { recursive: true, mode: 0o700 });
+  for (const name of ["rehearsal.json", "state.sqlite3"]) writeFileSync(scratch + "/" + name, "short", { mode: 0o600 });
+}
+process.stdout.write("dropped");
+if (text) writeSync(3, text.replaceAll("PID", String(process.pid)));
+const pid = heir ? spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: ["ignore", "ignore", "ignore", 3] }).pid : process.pid;
+// Whole under its name, because a test may end this process as soon as it sees the file.
+writeFileSync(beside("seen.new"), JSON.stringify({ pid, argv, cwd: process.cwd(), env, proof: typeof proof }));
+renameSync(beside("seen.new"), beside("seen.json"));
+if (end === "exit") process.exit(0);
+if (end === "SIGKILL" || end === "SIGTERM") process.kill(process.pid, end);
+if (end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+`;
+const FIXTURE = pathToFileURL(resolve(import.meta.dirname, "package-cutover-interruption-fixture.mjs")).href, HASH = "a".repeat(64);
+const line = (point, numbers = {}) => `${JSON.stringify({ pid: "PID", point, ...numbers }).replace('"PID"', "PID")}\n`;
+const COPIED = line("rehearsal-copy", { bytes: 65_536 });
+const backupDirectory = ctx => mkdtemp(join(ctx.root, "backup-"));
+const applying = directory => ["upgrade", "apply", "--expect", HASH, "--backup-dir", directory];
+/** A runtime whose interruptions load the stand-in. Only the preload's address is replaced, in the one place that names it. */
+async function interrupting(t, fn) {
+  const launches = [], start = childProcess.spawn;
+  let preload;
+  const mocked = t.mock.method(childProcess, "spawn", (file, args, options) => {
+    if (args[1] !== FIXTURE) return start(file, args, options);
+    launches.push({ file, args, stdio: options.stdio });
+    return start(file, [args[0], preload, ...args.slice(2)], options);
+  });
+  syncBuiltinESMExports();
+  try {
+    return await runtime(t, async ctx => {
+      const path = join(ctx.root, "preload.mjs");
+      preload = pathToFileURL(path).href;
+      await writeFile(path, PRELOAD);
+      /** One interruption into a new backup directory. */
+      const interrupt = async (instance, point, { text = COPIED, end = "SIGKILL", left = false, heir = false } = {}) => {
+        await writeFile(join(ctx.root, "fixture.json"), JSON.stringify({ text, end, left, heir }));
+        return ctx.interrupt(instance, applying(await backupDirectory(ctx)), point);
+      };
+      return fn(ctx, { interrupt, launches, seen: async () => JSON.parse(await readFile(join(ctx.root, "seen.json"), "utf8")) });
+    });
+  } finally { mocked.mock.restore(); syncBuiltinESMExports(); }
+}
+
+test("an interruption runs one exact command of the candidate and returns the evidence of its own end", only, async t => {
+  await interrupting(t, async (ctx, { interrupt, launches, seen }) => {
+    const instance = await ctx.instance("one"), cli = join(ctx.root, "packages", "candidate", "dist", "cli", "index.js");
+    await ctx.run("0.2.0", instance, ["note"]);
+    for (const [point, numbers] of [["backup-copy", { total: 201, remaining: 1 }], ["rehearsal-copy", { bytes: 1 }], ["rehearsal-copy", { bytes: 65_536 }], ["rehearsal-transaction", {}]]) {
+      const { ms, ...found } = await interrupt(instance, point, { text: line(point, numbers) });
+      assert.deepEqual(found, { point, ...numbers });
+      assert.ok(Number.isSafeInteger(ms) && ms >= 0);
+      const { file, args, stdio } = launches.at(-1), command = [`--wtc-fixture-interruption=${point}`, ...applying(args.at(-5)), "--data-dir", instance.data, "--state-dir", instance.state];
+      assert.equal(file, process.execPath);
+      assert.match(args.at(-5), /\/backup-[A-Za-z0-9]{6}$/);
+      assert.deepEqual(args, ["--import", FIXTURE, cli, ...command]);
+      assert.deepEqual(stdio, ["ignore", "pipe", "pipe", "pipe"]);
+      const { pid, ...shown } = await seen();
+      assert.deepEqual(shown, { argv: [cli, ...command], cwd: instance.home, proof: "string",
+        env: { PATH: process.env.PATH, LANG: "C.UTF-8", NODE_ENV: "production", HOME: instance.home, TMPDIR: instance.home } });
+      assert.ok(await ended(pid));
+    }
+    assert.equal(launches.length, 4);
+    // It counts as a run of the candidate, and the instance is free again.
+    await fails(ctx.run("0.2.0", instance, ["note"]), "older package on an instance of a newer one");
+    assert.equal((await ctx.run("candidate", instance, ["note"])).status, 0);
+  });
+});
+
+test("an interruption of another command, point or backup directory starts nothing", only, async t => {
+  await interrupting(t, async (ctx, { launches }) => {
+    const instance = await ctx.instance("one"), good = await backupDirectory(ctx), shape = "only an upgrade into a directory of the root can be interrupted", unsafe = "backup directory is not new and private";
+    for (const point of ["witness", "", "constructor", undefined, ["backup-copy"]]) await fails(ctx.interrupt(instance, applying(good), point), "unknown interruption point");
+    const nested = join(good, "backup-abcdef"), named = join(ctx.root, "other-abcdef");
+    for (const args of [["upgrade", "inspect"], applying(good).slice(0, 4), [...applying(good), "--verbose"], ["project-ids", ...applying(good).slice(1)], ["upgrade", "apply", "--backup-dir", good, "--expect", HASH],
+      ["upgrade", "apply", "--expect", HASH.toUpperCase(), "--backup-dir", good], ["upgrade", "apply", "--expect", HASH.slice(1), "--backup-dir", good],
+      applying(nested), applying(named), applying(`${good}/`), applying(join("..", "..", "..", "backup-abcdef"))]) await fails(ctx.interrupt(instance, args, "backup-copy"), shape);
+    await fails(ctx.interrupt(instance, applying("/backup-abcdef"), "backup-copy"), "argument names a path outside the private root");
+    await fails(ctx.interrupt(instance, [...applying(good), "--data-dir", instance.data], "backup-copy"), "arguments name an option of the runtime");
+    await fails(ctx.interrupt(instance, ["start"], "backup-copy"), "command is not a finite command on one instance");
+    await fails(ctx.interrupt({ ...instance }, applying(good), "backup-copy"), "unknown instance");
+
+    const link = join(ctx.root, "backup-linked"), file = join(ctx.root, "backup-afile1"), used = await backupDirectory(ctx), open = await backupDirectory(ctx);
+    await symlink(good, link); await writeFile(file, ""); await writeFile(join(used, "entry"), ""); await chmod(open, 0o750);
+    for (const directory of [link, file, used, open]) await fails(ctx.interrupt(instance, applying(directory), "backup-copy"), unsafe);
+    await fails(ctx.interrupt(instance, applying(join(ctx.root, "backup-absent")), "backup-copy"), "backup directory is unreadable");
+    await ctx.serve("0.1.0", instance, [], () => fails(ctx.interrupt(instance, applying(good), "backup-copy"), "instance is in use"));
+    assert.deepEqual(launches, []);
+    // None of them counts as a run.
+    assert.equal((await ctx.run("0.1.0", instance, ["note"])).status, 0);
+  });
+});
+
+test("an end without the exact evidence of its point is no interruption", only, async t => {
+  await interrupting(t, async (ctx, { interrupt }) => {
+    const instance = await ctx.instance("one"), invalid = "interruption evidence is not valid", other = "interrupted command ended another way", missed = "interruption point was not reached";
+    const copy = (total, remaining) => line("backup-copy", { total, remaining }), bytes = value => line("rehearsal-copy", { bytes: value });
+    for (const [point, text] of [
+      ["rehearsal-copy", ""], ["rehearsal-copy", "null\n"], ["rehearsal-copy", COPIED.trimEnd()], ["rehearsal-copy", COPIED + COPIED], ["rehearsal-copy", ` ${COPIED}`],
+      ["rehearsal-copy", COPIED.replace("PID", "1")], ["rehearsal-copy", COPIED.replace("PID", '"PID"')], ["rehearsal-copy", line("rehearsal-copy", { bytes: 1, more: 1 })],
+      ["rehearsal-copy", '{"point":"rehearsal-copy","pid":PID,"bytes":1}\n'], ["rehearsal-copy", line("backup-copy", { bytes: 1 })],
+      ["rehearsal-copy", bytes(0)], ["rehearsal-copy", bytes(65_537)], ["rehearsal-copy", bytes("1")], ["rehearsal-copy", bytes(1.5)], ["rehearsal-copy", line("rehearsal-copy")],
+      ["backup-copy", copy(200, 200)], ["backup-copy", copy(200, 0)], ["backup-copy", copy(200, -1)], ["backup-copy", copy(2 ** 53, 1)], ["backup-copy", line("backup-copy", { remaining: 1, total: 2 })],
+      ["rehearsal-transaction", line("rehearsal-transaction", { bytes: 1 })], ["rehearsal-transaction", COPIED],
+    ]) await fails(interrupt(instance, point, { text }), invalid);
+    // The command goes on to its own end, or ends before the point.
+    for (const end of [null, "exit"]) await fails(interrupt(instance, "rehearsal-copy", { text: "", end }), missed);
+    for (const end of [null, "exit", "SIGTERM"]) await fails(interrupt(instance, "rehearsal-copy", { end }), other);
+    await fails(interrupt(instance, "rehearsal-copy", { text: "", end: "SIGTERM" }), other);
+    await fails(interrupt(instance, "rehearsal-copy", { text: "x".repeat(1_025) }), "installed CLI wrote too much output");
+    // Every failure leaves the instance free, and to the candidate.
+    assert.equal((await interrupt(instance, "rehearsal-copy")).bytes, 65_536);
+    await fails(ctx.run("0.2.0", instance, ["note"]), "older package on an instance of a newer one");
+  });
+});
+
+test("the deadline's own signal is no interruption, whatever the evidence", only, async t => {
+  await interrupting(t, async (ctx, { interrupt }) => {
+    const instance = await ctx.instance("one"), timer = globalThis.setTimeout;
+    // Only the deadline of a command is shortened.
+    const mocked = t.mock.method(globalThis, "setTimeout", (action, milliseconds, ...rest) => timer(action, milliseconds === 120_000 ? 500 : milliseconds, ...rest));
+    try { await fails(interrupt(instance, "rehearsal-copy", { end: "never" }), "installed CLI timed out"); } finally { mocked.mock.restore(); }
+    assert.equal((await interrupt(instance, "rehearsal-copy")).point, "rehearsal-copy");
+  });
+});
+
+test("a descendant that keeps the evidence open leaves the cleanup unconfirmed", only, async t => {
+  let pid;
+  const held = recorded(async (ctx, { interrupt, seen }) => {
+    await assert.rejects(interrupt(await ctx.instance("one"), "rehearsal-copy", { heir: true }), { message: PROCESS_CLEANUP_UNCONFIRMED });
+    ({ pid } = await seen());
+  });
+  await assert.rejects(interrupting(t, held.run), { message: PROCESS_CLEANUP_UNCONFIRMED });
+  held.passed();
+  assert.ok(await ended(pid));
+});
+
+test("a closing runtime ends an interrupted command, and its signal is no interruption", only, async t => {
+  let pid, message = null;
+  await fails(interrupting(t, async (ctx, { interrupt, seen }) => {
+    const call = interrupt(await ctx.instance("one"), "rehearsal-copy", { end: "never" }).catch(error => { ({ message } = error); });
+    for (let left = 250; left && !(await readdir(ctx.root)).includes("seen.json"); left -= 1) await new Promise(accept => setTimeout(accept, 20));
+    // Emitted, not sent: only the runtime's own listener hears it.
+    process.emit("SIGHUP");
+    await call;
+    ({ pid } = await seen());
+  }), "interrupted");
+  assert.equal(message, "archive: interrupted command ended another way");
+  assert.ok(await ended(pid));
+});
+
+const OLDER = "older package on an instance of a newer one", NO_RETURN = "instance has no return point after an interrupted rehearsal";
+const inspect = async (ctx, instance) => { for (const args of [["auth", "fence", "inspect"], ["upgrade", "inspect"]]) assert.equal((await ctx.run("candidate", instance, args)).status, 0); };
+/** A stopped 0.2.0 instance with a database, which is private as in an installation: the copy has the mode of its source. */
+async function releasedInstance(ctx, name) {
+  const instance = await ctx.instance(name);
+  await ctx.serve("0.2.0", instance, [], () => {});
+  await database(ctx.root, instance);
+  await chmod(join(instance.data, "state.sqlite3"), 0o600);
+  return instance;
+}
+
+test("0.2.0 goes on once after an interrupted rehearsal that changed none of its files", only, async t => {
+  await interrupting(t, async (ctx, { interrupt }) => {
+    const instance = await releasedInstance(ctx, "one"), before = await ctx.files(instance);
+    assert.equal(await ctx.returnPoint(instance), undefined);
+    // Looking is no use of the instance.
+    await ctx.read(instance, db => db.prepare("SELECT count(*) FROM notes").pluck().get());
+    const early = await ctx.clone(instance, "early");
+    await inspect(ctx, instance);
+    await fails(ctx.run("0.2.0", instance, ["note"]), OLDER);
+    for (let times = 2; times; times -= 1) { await interrupt(instance, "rehearsal-copy", { left: true }); await inspect(ctx, instance); }
+    const late = await ctx.clone(instance, "late");
+    assert.equal(await ctx.returnTo(instance), undefined);
+    const after = await ctx.files(instance), added = ["rehearsal/rehearsal.json", "rehearsal/state.sqlite3", "upgrade/plan.json"].map(path => `data/state.sqlite3.${path}`);
+    assert.deepEqual(Object.keys(after).filter(path => !(path in before)), added);
+    assert.deepEqual(Object.fromEntries(Object.entries(after).filter(([path]) => path in before)), before);
+    await fails(ctx.returnTo(instance), NO_RETURN);
+    await fails(ctx.returnPoint(instance), "instance had a return point before");
+
+    assert.equal(await ctx.serve("0.2.0", instance, [], () => 1), 1);
+    await fails(ctx.run("0.1.1", instance, ["note"]), OLDER);
+    assert.equal((await ctx.run("candidate", instance, ["note"])).status, 0);
+    await fails(ctx.run("0.2.0", instance, ["note"]), OLDER);
+    // The point belongs to the instance and not to a copy of it.
+    for (const copy of [early, late]) await fails(ctx.returnTo(copy), NO_RETURN);
+    await fails(ctx.run("0.2.0", late, ["note"]), OLDER);
+  });
+});
+
+test("a return point needs a stopped 0.2.0 instance with a database, and no clone", only, async t => {
+  const wrong = "return point needs an instance of 0.2.0 that is no clone";
+  await interrupting(t, async ctx => {
+    const blank = await ctx.instance("blank"), old = await ctx.instance("old"), newer = await ctx.instance("newer"), empty = await ctx.instance("empty"), instance = await releasedInstance(ctx, "one");
+    for (const [each, pkg] of [[old, "0.1.1"], [newer, "candidate"], [empty, "0.2.0"]]) await ctx.run(pkg, each, ["note"]);
+    await database(ctx.root, newer);
+    for (const each of [blank, old, newer, await ctx.clone(instance, "copy")]) await fails(ctx.returnPoint(each), wrong);
+    await fails(ctx.returnPoint(empty), "instance has no database");
+    await writeFile(join(empty.data, "state.sqlite3"), "");
+    await fails(ctx.returnPoint(empty), "instance has no database");
+    for (const call of [ctx.returnPoint, ctx.returnTo]) await fails(call({ ...instance }), "unknown instance");
+    await ctx.serve("0.2.0", instance, [], async () => { for (const call of [ctx.returnPoint, ctx.returnTo]) await fails(call(instance), "instance is in use"); });
+    const lock = join(instance.state, "controller.lock");
+    await writeFile(lock, "1");
+    await fails(ctx.returnPoint(instance), "instance holds an ownership lock");
+    await rm(lock);
+    // No refusal uses the one point up.
+    await ctx.returnPoint(instance);
+    await fails(ctx.returnPoint(instance), "instance had a return point before");
+  });
+});
+
+test("a changed instance does not go back to 0.2.0", only, async t => {
+  const changed = "instance changed since its return point", locked = "instance holds an ownership lock";
+  const data = (instance, name) => join(instance.data, `state.sqlite3${name}`);
+  const changes = [
+    ["database", each => writeFile(data(each, ""), "other"), changed],
+    ["log", each => rm(data(each, "-wal")), changed],
+    ["journal", each => writeFile(data(each, "-journal"), "hot"), changed],
+    ["removed", each => rm(join(each.home, "started")), changed],
+    ["home", each => writeFile(join(each.home, "note"), ""), changed],
+    ["directory", each => mkdir(join(each.state, "controller.lock.acquiring")), changed],
+    ["scratch", each => writeFile(data(each, ".rehearsal/state.sqlite3-wal"), "frames"), changed],
+    ["plan", each => writeFile(data(each, ".upgrade/other.json"), ""), changed],
+    ["no-plan", each => rm(data(each, ".upgrade/plan.json")), changed],
+    ["no-copy", each => rm(data(each, ".rehearsal/state.sqlite3")), changed],
+    ["database-mode", each => chmod(data(each, ""), 0o644), changed],
+    ["data-mode", each => chmod(each.data, 0o750), changed],
+    // The instance's own directory, and a bit beyond the permissions.
+    ["instance-mode", each => chmod(dirname(each.data), 0o1700), changed],
+    ["controller-lock", each => writeFile(join(each.state, "controller.lock"), "1"), locked],
+    ["owner-lock", each => writeFile(data(each, ".owner.lock"), "1"), locked],
+  ];
+  await interrupting(t, async (ctx, { interrupt }) => {
+    for (const [name, change, message] of changes) {
+      const instance = await releasedInstance(ctx, name);
+      await ctx.returnPoint(instance);
+      await inspect(ctx, instance);
+      await interrupt(instance, "rehearsal-copy", { left: true });
+      await inspect(ctx, instance);
+      await change(instance);
+      await fails(ctx.returnTo(instance), message);
+      // The refusal is final.
+      await fails(ctx.returnTo(instance), NO_RETURN);
+      await fails(ctx.run("0.2.0", instance, ["exit", "0"]), OLDER);
+    }
+    // Without a later inspection the dead process's own locks are still there.
+    const instance = await releasedInstance(ctx, "unchecked");
+    await ctx.returnPoint(instance);
+    await inspect(ctx, instance);
+    await interrupt(instance, "rehearsal-copy", { left: true });
+    await fails(ctx.returnTo(instance), locked);
+  });
+});
+
+test("any other use of the instance ends its return point", only, async t => {
+  await interrupting(t, async (ctx, { interrupt }) => {
+    const source = await ctx.instance("source"), good = { left: true };
+    await putLedger(source, CURRENT, "content");
+    const uses = [
+      ["none", null],
+      ["command", each => ctx.run("candidate", each, ["exit", "0"])],
+      ["apply", async each => ctx.run("candidate", each, applying(await backupDirectory(ctx)))],
+      ["decisions", each => ctx.run("candidate", each, ["upgrade", "inspect", "--decisions", "decisions.json"])],
+      ["restore", each => ctx.run("candidate", each, ["backup", "restore", "broken"])],
+      ["controller", each => ctx.serve("candidate", each, [], () => {})],
+      ["released", each => ctx.run("0.2.0", each, ["exit", "0"])],
+      ["refused", async each => { await writeFile(join(each.home, "refuse"), ""); assert.equal((await ctx.run("candidate", each, ["upgrade", "inspect"])).status, 1); await rm(join(each.home, "refuse")); }],
+      ["backup-copy", each => interrupt(each, "backup-copy", { text: line("backup-copy", { total: 2, remaining: 1 }) })],
+      ["transaction", each => interrupt(each, "rehearsal-transaction", { text: line("rehearsal-transaction") })],
+      ["failed", each => fails(interrupt(each, "rehearsal-copy", { text: "" }), "interruption evidence is not valid")],
+    ];
+    for (const [name, use] of uses) {
+      const instance = await releasedInstance(ctx, name);
+      await ctx.returnPoint(instance);
+      await use?.(instance);
+      // A correct interruption afterwards does not bring the point back.
+      if (use) await interrupt(instance, "rehearsal-copy", good);
+      await inspect(ctx, instance);
+      await fails(ctx.returnTo(instance), NO_RETURN);
+      await fails(ctx.run("0.2.0", instance, ["exit", "0"]), OLDER);
+    }
+
+    // A ledger that the runtime itself copies is a change as well.
+    const target = await restored(ctx, "target");
+    await database(ctx.root, target);
+    await ctx.returnPoint(target);
+    await ctx.copyLedger(source, target, CURRENT);
+    await interrupt(target, "rehearsal-copy", good);
+    await inspect(ctx, target);
+    await fails(ctx.returnTo(target), NO_RETURN);
+  });
+});
+
 test("a process that leaves its command blocks the instance and fails the case after its end", only, async t => {
   let pid;
   await fails(runtime(t, async ctx => {
@@ -914,7 +1232,8 @@ test("a closed runtime starts nothing", only, async t => {
   let kept, instance;
   await runtime(t, async ctx => { kept = ctx; instance = await ctx.instance("one"); });
   assert.throws(() => kept.assertOpen(), { message: "archive: runtime is closing" });
-  for (const call of [() => kept.instance("two"), () => kept.run("0.1.1", instance, ["note"]), () => kept.files(instance), () => kept.readLedger(instance, CURRENT)]) await fails(call(), "runtime is closing");
+  for (const call of [() => kept.instance("two"), () => kept.run("0.1.1", instance, ["note"]), () => kept.files(instance), () => kept.readLedger(instance, CURRENT),
+    () => kept.returnPoint(instance), () => kept.returnTo(instance), () => kept.interrupt(instance, applying(join(kept.root, "backup-abcdef")), "backup-copy")]) await fails(call(), "runtime is closing");
 });
 
 test("the root must be a private temporary directory and hold its packages", only, async t => {
