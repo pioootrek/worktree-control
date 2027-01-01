@@ -261,9 +261,10 @@ export async function withInstalledRuntime({ root, packages }, fn) {
   function register(name, base, origin = null) {
     const instance = Object.freeze({ name, data: join(base, "data"), state: join(base, "state"), home: join(base, "home") });
     // `newest` is the newest package that ran here or on an instance this one was copied from, `starter` the newest that
-    // was started as a controller. `restoredBy` is the package that last restored a backup here; a copy of that is no restore.
+    // was started as a controller. `restoredBy` is the package whose restore here succeeded, while no later one was launched;
+    // a copy of that is no restore.
     records.set(instance, { base, instance, proof: processes.proof(base), cloned: origin !== null, newest: origin?.newest ?? null,
-      starter: origin?.starter ?? null, restoredBy: null, users: 0, user: null, exclusive: false, served: false });
+      starter: origin?.starter ?? null, restoredBy: null, users: 0, user: null, exclusive: false, served: false, restoring: false });
     return instance;
   }
   async function createInstance(name) {
@@ -388,10 +389,21 @@ export async function withInstalledRuntime({ root, packages }, fn) {
 
   async function run(pkg, instance, args, env = {}) {
     const record = recordOf(instance), cli = cliOf(pkg), checked = finiteArguments(record, args), variables = syntheticEnvironment(env);
+    const finish = () => outcome(launch(cli, record, checked, variables), COMMAND_MS);
+    // An option may precede the operation, so the word counts anywhere after `backup`.
+    const restores = checked[0] === "backup" && checked.includes("restore");
     return shared(record, pkg, async () => {
-      const result = await outcome(launch(cli, record, checked, variables), COMMAND_MS);
-      if (result.status === 0 && checked[0] === "backup" && checked[1] === "restore") record.restoredBy = pkg;
-      return result;
+      if (!restores) return finish();
+      // One at a time: of two restores, the end of one says nothing about what the other leaves behind.
+      if (record.restoring) throw fail("instance already has a restore");
+      record.restoring = true;
+      // Before the launch: a restore that fails in any way may have replaced what an earlier one left.
+      record.restoredBy = null;
+      try {
+        const result = await finish();
+        if (result.status === 0 && checked[1] === "restore") record.restoredBy = pkg;
+        return result;
+      } finally { record.restoring = false; }
     });
   }
 

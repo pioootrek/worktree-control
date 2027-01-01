@@ -22,7 +22,12 @@ const sleeper = options => spawn(process.execPath, ["-e", "setTimeout(() => {}, 
 const commands = {
   show: () => process.stdout.write(JSON.stringify({ args, cwd: process.cwd(), env: process.env, version: require("../../package.json").version })),
   exit: () => { process.stdout.write("out"); process.stderr.write("because"); process.exitCode = code; },
-  backup: () => { process.exitCode = args[2] === "broken" ? 1 : 0; },
+  // "held" fails as well, but only once its test writes "release" to the instance's home.
+  backup: () => {
+    if (args[2] === "killed") process.kill(process.pid, "SIGKILL");
+    process.exitCode = args.includes("broken") || args.includes("held") ? 1 : 0;
+    if (args[2] === "held") { writeFileSync("held", ""); const wait = setInterval(() => { if (existsSync("release")) clearInterval(wait); }, 20); }
+  },
   // As after a restore: the first status is refused, everything else succeeds.
   auth: () => { process.exitCode = value === "status" ? 1 : 0; },
   note: () => { appendFileSync(data + "/notes", "x"); process.exitCode = code; },
@@ -459,6 +464,59 @@ test("a ledger needs a restore by 0.2.0 itself, on an instance that is no clone"
     // What an operator runs between the restore and the copy: the refused status, the resume and the new token.
     assert.equal((await ctx.run("0.2.0", target, ["auth", "status"])).status, 1);
     for (const args of [["fence", "inspect"], ["fence", "resume", "--expect", "0", "--mode", "token"], ["token", "generate"]]) await succeeds("0.2.0", target, ["auth", ...args]);
+    await ctx.copyLedger(source, target, CURRENT);
+    assert.equal(await readFile(ledgerPath(target, CURRENT), "utf8"), "content");
+  });
+});
+
+test("a restore that fails ends what an earlier one allowed, until another succeeds", only, async t => {
+  await runtime(t, async ctx => {
+    const source = await ctx.instance("source"), target = await restored(ctx, "target");
+    await putLedger(source, CURRENT, "content");
+    const backup = (...args) => ctx.run("0.2.0", target, ["backup", ...args]);
+    const refused = async () => {
+      await fails(ctx.copyLedger(source, target, CURRENT), NOT_RESTORED);
+      assert.deepEqual(await readdir(target.data), []);
+    };
+    assert.equal((await backup("restore", "broken")).status, 1);
+    await refused();
+    // Another command that succeeds is no restore.
+    assert.equal((await backup("list")).status, 0);
+    await refused();
+
+    // A restore without an exit code, and one whose option comes first.
+    assert.equal((await backup("restore", "kept")).status, 0);
+    await fails(backup("restore", "killed"), "installed CLI ended by a signal");
+    await refused();
+    assert.equal((await backup("restore", "kept")).status, 0);
+    assert.equal((await backup("--idempotency-key", "key", "restore", "broken")).status, 1);
+    await refused();
+
+    assert.equal((await backup("restore", "kept")).status, 0);
+    await ctx.copyLedger(source, target, CURRENT);
+    assert.equal(await readFile(ledgerPath(target, CURRENT), "utf8"), "content");
+  });
+});
+
+test("restores of one instance do not overlap, and other commands still may", only, async t => {
+  await runtime(t, async ctx => {
+    const source = await ctx.instance("source"), target = await restored(ctx, "target");
+    await putLedger(source, CURRENT, "content");
+    const restore = name => ctx.run("0.2.0", target, ["backup", "restore", name]);
+    const held = restore("held"), settled = held.catch(() => {});
+    try {
+      for (let left = 250; left && !(await readdir(target.home)).includes("held"); left -= 1) await new Promise(accept => setTimeout(accept, 20));
+      assert.ok((await readdir(target.home)).includes("held"));
+      // Its success would otherwise hide the later failure of the one that still runs.
+      await fails(restore("kept"), "instance already has a restore");
+      assert.equal((await ctx.run("0.2.0", target, ["backup", "list"])).status, 0);
+      await fails(ctx.copyLedger(source, target, CURRENT), "instance is in use");
+    } finally { await writeFile(join(target.home, "release"), ""); await settled; }
+    assert.equal((await held).status, 1);
+    await fails(ctx.copyLedger(source, target, CURRENT), NOT_RESTORED);
+    assert.deepEqual(await readdir(target.data), []);
+    // The refused restore and the failed one leave the instance usable.
+    assert.equal((await restore("kept")).status, 0);
     await ctx.copyLedger(source, target, CURRENT);
     assert.equal(await readFile(ledgerPath(target, CURRENT), "utf8"), "content");
   });
