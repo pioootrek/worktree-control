@@ -460,9 +460,12 @@ using a new private directory and the same checkout as the controller.
 Both provider archives have the same filename. Stop if the replacement tarball
 has SHA-256 `a8262b7b2dabef296b0171ac4e748ddcbf6c886615974e68b4b300d68e6139cc`.
 That is the [0.2.0 provider](authentication.md#the-optional-provider-artifact).
-It can pass startup checks even though enrollment and recovery fail. The
-installed upgrade trials have yet to cover this mode or the fate of existing
-browser sessions.
+It can pass startup checks even though enrollment and recovery fail.
+
+**Do not count on the upgrade to sign people out.** In the installed trial,
+both session cookies issued by `0.2.0` still worked after the upgrade. The
+former owner had administrator permissions. The other person could sign in
+but saw no projects. Check the new roles even for people who stayed signed in.
 
 If you ran `auth fence resume`, use
 [its own credential steps](#when-the-fence-asks-for-a-resume) instead.
@@ -904,6 +907,12 @@ this branch that is not a release, covered the following.
 - Upgrades from `0.1.0`, `0.1.1` and `0.2.0`. The mapping decisions covered one
   accepted link and one new project.
 - `0.2.0` in `token` and `open` mode, and its live and expired claims.
+- `0.2.0` already in `better-auth` mode. Replacing the provider preserved the
+  signing secret. Both existing accounts signed in with their old passwords,
+  and a newly enrolled person signed in too. The controller refused the old
+  owner and agent tokens. It also refused the stored installation token
+  because it was in account mode. The trial used HTTP requests over loopback
+  to check the session cookies.
 - Killing `upgrade apply` during the backup copy, the rehearsal copy and the
   rehearsal transaction, then applying the same plan. In one further case, after
   a kill during the rehearsal copy and a check that no file or permission of
@@ -913,7 +922,8 @@ this branch that is not a release, covered the following.
   installation.
 
 Not covered by these package runs are real data, accepted bindings, `isolate`
-entries, a `legacy` conversion, `better-auth`, loss of power, a kill after the
+entries, a `legacy` conversion, second factors, passkeys, a browser, a return
+from `better-auth`, loss of power, a kill after the
 fence changed, a renamed data directory, a user service moved between two
 prefixes or installed beside a returned copy, and the untested returns named
 above. Treat each as unknown, not as supported. The shell commands of this guide
