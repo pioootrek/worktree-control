@@ -235,8 +235,13 @@ out is removed. Then send `values` with the literals you want to change. Use
 `null` to unset a value. In account mode the two calls need different roles. The
 `secrets` role covers values.
 
-Both accept `expectedRevision`. The first call returns the new `revision`. Pass it
-to the second one.
+- **Selected environment.** Both `config.environment_structure_set` and
+  `config.environment_values_set` accept `expectedRevision`. To guard the
+  second write, pass the `revision` returned by the first as `expectedRevision`.
+- **Named profiles.** `profile.structure_save` and `test_profile.structure_save`
+  accept `expectedRevision`. Omit it from `profile.values_set` and
+  `test_profile.values_set`. Both reject that field. Send the same
+  `registrationId` and profile `name` with the `values` object.
 
 ## Routes that chose an action in the body
 
@@ -366,7 +371,7 @@ operations shown below.
 | `update_task_state` | `knowledge.update_task_state` | | 7.29 |
 | `attachments` | `knowledge.attachments` | | 7.33 |
 | `attachment_policy` | `knowledge.attachment_policy` | | 7.34 |
-| `check_attachment_batch` | `knowledge.check_attachment_batch` | Keys of the entries stay in the body | 7.35 |
+| `check_attachment_batch` | `knowledge.check_attachment_batch` | Keep each entry's key in the body. The check requires both `attachments:read` and `attachments:write` on the active project. | 7.35 |
 | `attachment` | `knowledge.attachment` | | 7.36 |
 | `create_attachment` | `knowledge.create_attachment` | | 7.37 |
 | `project` | `project.status` | Returns the project and its registrations | 7.13 |

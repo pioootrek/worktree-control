@@ -234,7 +234,7 @@ These 32 tools have the same name on the new endpoint. The
 | `knowledge_update_task_state` | `knowledge_update_task_state` | Common rules only | 7.29 |
 | `knowledge_attachments` | `knowledge_attachments` | Needs `attachments:read` | 7.33 |
 | `knowledge_attachment_policy` | `knowledge_attachment_policy` | Needs `attachments:read` | 7.34 |
-| `knowledge_check_attachment_batch` | `knowledge_check_attachment_batch` | Needs `attachments:read` | 7.35 |
+| `knowledge_check_attachment_batch` | `knowledge_check_attachment_batch` | Needs both `attachments:read` and `attachments:write` on the active project. The `operator` role includes both. A `reader` alone cannot check a batch. | 7.35 |
 | `knowledge_attachment` | `knowledge_attachment` | Needs `attachments:read` | 7.36 |
 | `knowledge_create_attachment` | `knowledge_create_attachment` | Needs `attachments:write` | 7.37 |
 
