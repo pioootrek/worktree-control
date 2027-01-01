@@ -1,11 +1,16 @@
 ---
 audience: "people running Worktree Control and choosing how callers authenticate"
-last_reviewed: "2026-12-28"
+last_reviewed: "2027-01-01"
 source_of_truth: "authentication modes, identities, optional account mode and protected recovery for the 0.2.0 release candidate"
 status: "active"
 ---
 
 # Authentication
+
+To upgrade with the unreleased integration build, recover an interrupted
+upgrade or return to a previous release, follow the
+[authorization upgrade guide](authorization-upgrade.md). This page keeps the
+detailed reference.
 
 This guide describes the `0.2.0` release candidate. It covers the three
 authentication modes, owner and agent identities, the optional individual
@@ -2001,7 +2006,8 @@ prefix. Rotate the token if it may have leaked.
 These notes describe `0.2.0` and the move from installations created before
 modes existed (schema 25). For `0.1.1` to `0.2.0`, follow
 [Upgrade from 0.1.1 to 0.2.0](package-trial.md#upgrade-from-011-to-020). The
-unreleased integration build's explicit upgrade to schema 64 is described in
+unreleased integration build's explicit upgrade to schema 64 has its own
+[upgrade guide](authorization-upgrade.md). Reference details are in
 [The explicit upgrade (unreleased integration build)](#the-explicit-upgrade-unreleased-integration-build).
 
 Upgrading an existing installation keeps it in `legacy` mode. The pairing link,
@@ -2131,8 +2137,12 @@ typically answers `upgrade_step_mismatch`; after a change it answers
 `upgrade_base_changed`, and a plan in an older shape is `upgrade_plan_invalid`.
 A repair plan is a separate case, see
 [repair the project IDs](#repair-the-project-ids). Older releases refuse
-schema 64. To return to one, restore a backup taken before the upgrade into a
-separate directory; later writes are not in it.
+schema 64. To return to one, follow
+[Return to a previous release](authorization-upgrade.md#return-to-a-previous-release).
+It restores a backup taken before the upgrade into a separate installation,
+and later writes are not in it. After a project ID repair, the upgrade's own
+backup already holds the new IDs. Read
+[the pre-repair backup](#the-pre-repair-backup-and-rollback).
 
 To test the transition, use fresh, isolated synthetic fixtures.
 
@@ -2212,9 +2222,11 @@ installation needs no conversion either.
 
 ### Upgrade an installation from 0.2.0
 
-This is the whole path from a `0.2.0` user service (schema 49) to the
-integration build (schema 64). Schema steps 50 to 64 are frozen, but the build
-is unreleased. Use disposable test data in isolated directories, and treat the
+These are the commands that move a `0.2.0` user service (schema 49) to the
+integration build (schema 64). Read
+[Before you start](authorization-upgrade.md#before-you-start) and
+[Review the plan](authorization-upgrade.md#review-the-plan) first. Schema steps
+50 to 64 are frozen, but the build is unreleased. Use disposable test data in isolated directories, and treat the
 upgraded database as disposable.
 
 Run the commands as the installation's OS user. If you use custom directories,
@@ -2339,6 +2351,9 @@ verification brokers and workers must be upgraded together. See
 [worker registration](remote-verification-plan.md#upgrade-an-existing-worker-integration-branch).
 
 #### If apply fails
+
+Start with [After an interruption](authorization-upgrade.md#after-an-interruption).
+The commands below are the `0.2.0` case.
 
 After `upgrade_outcome_uncertain`, the database is fenced and no ordinary start
 works. `details` name the refusal that stopped the upgrade, when there was one.
@@ -2663,8 +2678,12 @@ an intermediate schema are refused. One database takes one repair.
 Stop the controller and the service, and keep them stopped until the upgrade is
 complete. **Never start an older version on a repaired installation**, although
 its database can still be at schema 49. The repair writes a format 2 security
-witness, which `0.2.0` does not accept. Do not delete or edit the witness to get
-past that. The only way back to an older version is
+witness, which `0.2.0` cannot read. **Do not run `auth fence resume` with
+`0.2.0` on a repaired installation**, even when its refusal asks for it. The
+witness is not a proven barrier. From its source, that resume would replace the
+unreadable witness and could then adopt the repaired database. This has not
+been tested. Do not delete or edit the witness either. The only supported way
+back to an older version is a separate installation restored from
 [a backup from before the repair](#the-pre-repair-backup-and-rollback).
 Give every command the same `--data-dir` and `--state-dir`.
 
@@ -2763,9 +2782,11 @@ or schedule file is refused; inspect the mapping again. On success it reports
 
 The repair only reads `user-schedules.json`, its kept `format-1` and `format-2`
 copies and `user-export-recovery.json` beside the database. It rewrites none of
-them. A schedule on an old ID no longer has a project, so it cannot run there
-(`project_unavailable`), and its history keeps the old ID. After the upgrade,
-save it with the new project ID or create a new one.
+them. A schedule keeps the old ID, as does its history. The integration build
+suspends every enabled schedule from `0.2.0` as `upgraded` at its first start.
+A schedule that names a missing project cannot run
+(`project_unavailable`). After the upgrade, do not only save the old settings
+again. Save the schedule with the new project ID or create a new one.
 
 `review.schedules` gives each file's format, size, digest and reference counts,
 the number of affected projects and up to 256 of them, with `truncated`. A new
@@ -2844,20 +2865,55 @@ It holds the database and attachments, not the export schedule files. It is a
 deletes it. Keep it, and any `pre-establishment-` backup, until you no longer
 need to return.
 
-The upgrade's own backup already has the new IDs. To return to `0.2.0` with the
-old ones, follow the separate-installation steps in
-[Upgrading from an earlier version](../README.md#upgrading-from-an-earlier-version),
-with the old controller stopped, and restore the schema 49 pre-repair backup by
-its absolute directory path. A bare name is read as a catalogue ID by newer
-versions. A `v64` backup cannot be opened by an older version; an installation
-that started on `0.1.1` returns through its `pre-establishment-` backup.
+The upgrade's own backup already has the new IDs. To get the old ones back with
+`0.2.0`, follow
+[Return to a previous release](authorization-upgrade.md#return-to-a-previous-release)
+and restore the schema 49 pre-repair backup. Older versions cannot open a
+`v64` backup. An installation that started on `0.1.1` can return to `0.1.1`
+through its `pre-establishment-` backup.
 
-A database restore does not rewind the schedule files. Before the integration
-build's first start, `user-schedules.json` is still the old one. After it, use
-the kept `user-schedules.format-<n>.json`, as those steps describe; without
-such a file there was no earlier ledger to restore. Schedules and exports made
-later are not in it. These rollback steps have not yet been
-exercised against released package bytes with a pre-repair backup.
+For the repair case, keep to these rules.
+
+- Use the published `0.2.0` package in its own prefix. The integration build
+  also reports `0.2.0`.
+- Stop the upgraded controller. Give the returned installation new, empty data
+  and state directories, and pass the same two on every command.
+- Restore the backup by its absolute directory path. Newer versions read a bare
+  name as a catalogue ID.
+- Run `backup restore`, `auth fence inspect`,
+  `auth fence resume --expect <preflight> --mode token`, `auth token generate`
+  and `identity recover-owner`, then copy the schedule ledger as below, all
+  before the first start. The resume is required. It revokes every credential
+  and grant.
+- Do not move or copy the restored installation afterwards. `0.2.0` refuses
+  such a copy.
+
+All database writes, attachments and exports made after the pre-repair backup
+are missing from the returned installation.
+
+A database restore does not rewind the schedule files, and no backup holds
+them. Before the integration build's first start, consider saving a private copy
+of `user-schedules.json` beside the pre-repair backup. Copy one file from
+`<database>.backup-operations/` of the repaired installation to
+`user-schedules.json` in the same directory of the returned one. The directory
+needs mode `0700` and the file mode `0600`.
+
+| State of the repaired installation | File to copy |
+| --- | --- |
+| The integration build never started | `user-schedules.json` |
+| It started and kept a copy | `user-schedules.format-<n>.json` |
+| `0.2.0` never started there, so there was no ledger | none |
+
+If a file is missing for any other reason, stop. Do not write one by hand.
+Schedules saved and exports made later are not in the old ledger. Returned
+schedules are listed to their owner as records, and their runs are refused as
+`forbidden`. Review them before you enable any user backup option.
+
+This return has been exercised only with synthetic data, against released
+`0.2.0` package bytes and a provisional build of the integration branch. It
+covered a repair of a trusted schema 49 database in `token` mode. A repair on a
+pending schema 64 upgrade, a return to `0.1.x`, other modes and real data have
+not been tested.
 
 A restore into the integration build is a fenced restore. It brings the old IDs
 back and allows a new repair; if a later schedule file names an earlier new ID,
@@ -2891,6 +2947,9 @@ The upgrade resets the old authorization model and keeps everything else:
 
 Remote verification brokers and workers must be upgraded together, and each
 worker [registered again](remote-verification-plan.md#upgrade-an-existing-worker-integration-branch).
+
+Returning to an earlier release is not a downgrade in place. Follow
+[Return to a previous release](authorization-upgrade.md#return-to-a-previous-release).
 
 After a restore, run resume, inspect and apply in that order before
 recovering credentials. Recovery can clear authentication material that
@@ -4475,8 +4534,9 @@ accounts, principals, history and audit, but it removes authority:
 - claims are released;
 - running test runs are marked interrupted.
 
-On this unreleased integration build, resume is not the last step. After it,
-the start and every offline `auth` and `auth provider` command are
+On this unreleased integration build, resume is not the last step. See
+[After an interruption](authorization-upgrade.md#after-an-interruption). After
+resume, the start and every offline `auth` and `auth provider` command are
 refused with `upgrade_required` until the explicit upgrade has run. The order
 is: resume, `upgrade inspect`, `upgrade apply`, then credentials and grants,
 as in
