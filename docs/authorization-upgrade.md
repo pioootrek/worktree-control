@@ -118,6 +118,9 @@ BUILD=/path/to/checkout/dist/package-trial/worktree-control-0.2.0.tgz
 Stop if the check fails or if the checksum is one from the table. Otherwise
 paste the one you wrote down and install.
 
+Keep the original tarball. Repacking the same files with different permissions
+can change the checksum. Keep `umask 077` for the private rehearsal files.
+
 ```bash
 BUILD_SHA256=PASTE_THE_CHECKSUM
 echo "$BUILD_SHA256  $BUILD" | sha256sum --check - &&
@@ -135,7 +138,8 @@ controller can print the installation token once. Keep the token private.
 ```
 
 Add invented projects, Knowledge records, an attachment and whatever else you
-want to follow through the upgrade.
+want to follow through the upgrade. For a service rehearsal, now
+[install the release as a user service](#use-a-service-on-a-disposable-machine).
 
 ### Record what you will have to restore
 
@@ -177,11 +181,10 @@ queue, and stop each worker normally before its broker.
 
 ### Stop and back up with the release
 
-1. Stop a foreground controller with `Ctrl-C` and wait for it to exit. If the
-   source runs as a user service, read
-   [Use a service on a disposable machine](#use-a-service-on-a-disposable-machine)
-   first, then run `"$OLD" service stop` and check with `"$OLD" service status`
-   that it is inactive. Keep it stopped.
+1. Stop a foreground controller with `Ctrl-C` and wait for it to exit. If you
+   installed a service, [disable it and verify the stop](#keep-the-service-offline)
+   before making any copies. Check with `"$OLD" service status "${SOURCE[@]}"`
+   that it is inactive.
 2. Create the release backup.
 
    ```bash
@@ -472,7 +475,7 @@ If you ran `auth fence resume`, use
 
 ### Start and check
 
-If you stopped a user service, [refresh that service](#use-a-service-on-a-disposable-machine)
+If you disabled a user service, [refresh that service](#refresh-the-service-after-the-upgrade)
 and skip the foreground start below. Use its configured MCP port for the checks.
 Otherwise start one foreground controller on separate ports, without any
 `--user-backup-*` option yet.
@@ -504,16 +507,60 @@ refused. Stop and start once more, and read the same thread again.
 
 ### Use a service on a disposable machine
 
-Each OS user has one Worktree Control service with a fixed name. A `service`
-command of either package acts on that one service, whatever data directory you
-pass to it. So read the definition before you stop, start or install anything.
-`"$OLD" service status` only reads, and prints where the definition is. Its
-`ExecStart` must name the executable below `$WORK/release` and the two `SOURCE`
-paths. If it names anything else, leave the service alone.
+Both packages control the same user service, even with separate data paths.
+These steps use the standard Linux systemd user unit, a `0.2.0` source in
+`token` mode and two package prefixes. For a replacement in the same prefix,
+follow the [separate procedure](authentication.md#upgrade-an-installation-from-020).
 
-`service install --refresh` writes the executable that runs it into the
-definition. With the two prefixes of this guide, the service moves from
-`$WORK/release` to `$WORK/candidate`. After the upgrade, preview that first.
+After the first interactive start, stop the foreground controller with `Ctrl-C`
+and wait for it to exit. Check both unit names as the disposable OS user.
+
+```bash
+systemctl --user show -p LoadState worktree-control.service worktree-switcher.service
+```
+
+Continue only if both report `LoadState=not-found`. If the user manager is
+unavailable or either service exists, leave it alone. Otherwise install the
+release, which starts and enables the service.
+
+```bash
+"$OLD" service install --host 127.0.0.1 --port 47931 --mcp-port 47932 "${SOURCE[@]}"
+systemctl --user is-enabled worktree-control.service   # enabled
+"$OLD" service status "${SOURCE[@]}"                    # active/running
+```
+
+Return to [recording what to restore](#record-what-you-will-have-to-restore).
+
+#### Keep the service offline
+
+A stopped service can start again at login or reboot. Before backup or return,
+inspect the unit as the installation's OS user.
+
+```bash
+systemctl --user cat worktree-control.service
+systemctl --user show worktree-control.service -p FragmentPath -p DropInPaths -p NeedDaemonReload
+```
+
+Check the unit file, the controller executable in `ExecStart`, its options and
+the absolute paths to the data and state directories. In this guide, expect `$WORK/release`
+before the upgrade and `$WORK/candidate` after a successful refresh, both
+with the same `SOURCE` paths. Stop if anything is unexpected, the manager
+needs a reload, or there are drop-ins or other ways to start the unit.
+For the standard enabled unit, disable autostart and stop it together.
+
+```bash
+systemctl --user disable --now worktree-control.service
+systemctl --user is-enabled worktree-control.service   # disabled, exit 1
+systemctl --user is-active worktree-control.service    # inactive, exit 3
+```
+
+Run the checks separately. The two nonzero exits shown here are expected.
+Continue only with both `disabled` and `inactive`. Leave the unit file in place.
+
+#### Refresh the service after the upgrade
+
+After the upgrade reports `current`, check again that the service is disabled
+and inactive. Preview the definition with the new package.
 
 ```bash
 "$NEW" service install --print "${SOURCE[@]}"
@@ -521,15 +568,46 @@ definition. With the two prefixes of this guide, the service moves from
 
 The new `ExecStart` must name the executable below `$WORK/candidate` and the same
 two `SOURCE` paths, and the listed changes must be ones you want. Only then
-refresh the definition, which also starts the service.
+refresh the definition. This also starts and enables the service.
 
 ```bash
 "$NEW" service install --refresh "${SOURCE[@]}"
 ```
 
-The [service procedure](authentication.md#upgrade-an-installation-from-020)
-instead replaces the package in the prefix that the service already uses, so its
-path stays the same. Do not mix the two ways.
+After a successful refresh, check the definition and the state. The service must
+be enabled, so that it starts again after a reboot.
+
+```bash
+systemctl --user cat worktree-control.service
+systemctl --user is-enabled worktree-control.service   # enabled
+systemctl --user is-active worktree-control.service    # active
+"$NEW" service status "${SOURCE[@]}"
+```
+
+#### If the refresh fails
+
+**Do not start or enable the service.** A failed refresh can restore the old
+definition. In a separate prefix that can point to the release, which must
+never run on upgraded data. The error alone does not tell you what is running.
+
+```bash
+systemctl --user cat worktree-control.service
+systemctl --user is-enabled worktree-control.service
+systemctl --user is-active worktree-control.service
+journalctl --user -u worktree-control.service
+```
+
+If the unit is enabled or active, [disable and stop it](#keep-the-service-offline)
+after verifying its identity. Fix the cause, such as an occupied port. Only
+if the unit is `failed` or the journal says `Start request repeated too quickly`,
+clear the failure before retrying.
+
+```bash
+systemctl --user reset-failed worktree-control.service
+```
+
+Check for `disabled` and `inactive` again, then repeat the preview and refresh
+with the new package.
 
 ### Restore access
 
@@ -665,7 +743,8 @@ f 600 ./data/state.sqlite3.upgrade/plan.json
 ```
 
 If anything differs, or you lack one of these proofs, do not start `0.2.0` here.
-If all of it holds, start it with the same paths.
+If all of it holds, start it in the foreground with the same paths. Leave any
+user service disabled.
 
 ```bash
 "$OLD" start --host 127.0.0.1 --port 47931 --mcp-port 47932 --no-open "${SOURCE[@]}"
@@ -755,9 +834,11 @@ These cases have no supported return here.
 
 ### Restore the copy
 
-1. Stop the upgraded controller. If it runs as a service, stop it and keep its
-   definition. Do not run any `service` command of the returned package, because
-   it would act on that same service.
+1. Stop the upgraded controller. For a service,
+   [disable it and verify the stop](#keep-the-service-offline), then check
+   `"$NEW" service status "${SOURCE[@]}"`. Keep the definition and leave the
+   service disabled throughout the return. Never run a `service` command of
+   the returned package. It would act on the same unit.
 2. Set the version and its checksum from
    [the table](#choose-the-artifacts), and the new paths.
 
@@ -805,15 +886,29 @@ If this does not end with `Ready`, stop. Otherwise resume.
 "$BACK" auth fence resume --expect "${BACK_HASH:?run the check first}" --mode token "${RETURNED[@]}"
 ```
 
-It must report `quarantined: true`. Only then create the new credentials.
+It must report `quarantined: true`. Only then create a new installation token.
 
 ```bash
 "$BACK" auth token generate "${RETURNED[@]}"
+```
+
+If the backup has an active owner, recover a session for that owner while the
+copy is stopped.
+
+```bash
 "$BACK" identity recover-owner "${RETURNED[@]}"
 ```
 
-Each of these prints a secret once. Store both privately, then
-[put the ledger back](#put-the-schedule-ledger-back).
+Without an active owner, skip `recover-owner`. The installation token alone
+works. If the source never had an owner and you want to add one, run this
+while the copy is stopped.
+
+```bash
+"$BACK" identity bootstrap-owner --label "Owner" "${RETURNED[@]}"
+```
+
+Each of these commands prints a secret once when it succeeds. Store it
+privately, then [put the ledger back](#put-the-schedule-ledger-back).
 
 ### Finish 0.1.1
 
@@ -899,6 +994,22 @@ so never run both at once. Its MCP address is `/mcp` again. Create agent tokens
 and grants anew. Keep the backups, both ledgers and the upgraded directories
 until you no longer need either side.
 
+To return to the upgraded service, first stop the returned copy with `Ctrl-C`
+and wait for it to exit. [Inspect the unit](#keep-the-service-offline).
+Continue only if the upgrade completed and `ExecStart` names the controller
+under `$WORK/candidate` with both `SOURCE` paths. If it names `$WORK/release`,
+leave it disabled and follow the [failed refresh procedure](#if-the-refresh-fails).
+
+```bash
+systemctl --user enable --now worktree-control.service
+systemctl --user is-enabled worktree-control.service   # enabled
+systemctl --user is-active worktree-control.service    # active
+"$NEW" service status "${SOURCE[@]}"
+```
+
+Use `enable --now`. `service start` leaves the unit disabled, so it would not
+start after a reboot.
+
 ### What has been tested
 
 Installed packages on Linux x64, with small synthetic databases and a build of
@@ -921,10 +1032,21 @@ this branch that is not a release, covered the following.
   brought back only to `0.2.0` after an ID repair, from the files in the upgraded
   installation.
 
-Not covered by these package runs are real data, accepted bindings, `isolate`
+Two disposable Ubuntu 24.04 machines with systemd 255 exercised parts of this
+guide with `0.2.0` in `token` mode and open claims. With two prefixes, the
+disabled service stayed offline across reboots before upgrade, after a failed
+refresh on an occupied port and during a return. A successful refresh enabled
+the new build. After a foreground return without an owner, the new token worked
+alone. We also tested creating a first owner and re-enabling the upgraded
+service after stopping the copy.
+
+The trials used a supplied release tarball, additional service options and
+fixture-specific mapping decisions. They did not run the entire guide verbatim.
+
+Not covered by any of these runs are real data, accepted bindings, `isolate`
 entries, a `legacy` conversion, second factors, passkeys, a browser, a return
 from `better-auth`, loss of power, a kill after the
-fence changed, a renamed data directory, a user service moved between two
-prefixes or installed beside a returned copy, and the untested returns named
-above. Treat each as unknown, not as supported. The shell commands of this guide
-were not run as written.
+fence changed, a renamed data directory, platforms other than those named above,
+custom units and drop-ins, the older `worktree-switcher` unit, a service for a
+returned copy, and the untested returns named above. Treat each as unknown, not
+as supported.
