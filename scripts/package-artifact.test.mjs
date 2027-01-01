@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { HISTORICAL_COMMIT, PUBLIC_BASELINE, verifyHistoricalArtifact, verifyPublicBaseline, verifyTrialFiles } from "./package-artifact.mjs";
@@ -53,11 +53,15 @@ test("current manifest is a publishable pre-1.0 worktree-control package whose f
   for (const required of ["package.json", "CHANGELOG.md", "LICENSE", "README.md", "skills/worktree-control/SKILL.md", "docs/dev-environment-vault.md", "docs/environment-runtime-plan.md", "docs/godot-web.md", "docs/authorization-upgrade.md"]) assert(files.includes(required), `missing ${required}`);
   const allowed = /^(?:package\.json|CHANGELOG\.md|LICENSE|README\.md|THIRD_PARTY_NOTICES\.md|dist\/cli\/|out\/|skills\/|docs\/(?:authentication|authorization-upgrade|controller-https|dependency-licenses|dev-environment-vault|environment-runtime-plan|package-trial|release-packaging|user-service|reservations-and-mcp|knowledge-evidence|godot-web|test-sandbox)\.md$)/;
   assert.deepEqual(files.filter(file => !allowed.test(file)), []);
-  const readme = await readFile(join(root, "README.md"), "utf8");
-  for (const [, link] of readme.matchAll(/\[[^\]]*\]\(([^)]+)\)/g)) {
-    if (/^(?:https?:|mailto:|#)/.test(link)) continue;
-    const target = decodeURIComponent(link.split(/[?#]/, 1)[0]).replace(/^\.\//, "");
-    assert(files.includes(target), `README link is missing from the npm archive: ${link}`);
+  for (const source of ["README.md", "docs/authorization-upgrade.md"]) {
+    const markdown = await readFile(join(root, source), "utf8");
+    for (const [, link] of markdown.matchAll(/\[[^\]]*\]\(([^)]+)\)/g)) {
+      if (/^(?:https?:|mailto:|#)/.test(link)) continue;
+      const path = decodeURIComponent(link.split(/[?#]/, 1)[0]);
+      assert(!posix.isAbsolute(path), `${source} link is absolute: ${link}`);
+      const target = source === "README.md" ? path.replace(/^\.\//, "") : posix.join(posix.dirname(source), path);
+      assert(files.includes(target), `${source} link is missing from the npm archive: ${link}`);
+    }
   }
   assert.deepEqual(files.filter(file => /(?:^|\/)(?:site|tests?|\.claude|\.github|src|scripts|measurements|node_modules|\.env[^/]*|state\.sqlite3[^/]*|[^/]*\.log)(?:\/|$)/.test(file)), []);
 });
