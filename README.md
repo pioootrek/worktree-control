@@ -666,8 +666,10 @@ that an agent owned cannot be resumed.
 
 There is no downgrade in place.
 [Return to a previous release](docs/authorization-upgrade.md#return-to-a-previous-release)
-in the upgrade guide has the full procedure and what it loses. To read the old
-schedules with the previous version, set up a separate installation:
+in the upgrade guide has the full procedure and what it loses. Stop the upgraded
+controller and [keep its service offline](docs/authorization-upgrade.md#keep-the-service-offline)
+throughout the return. To read the old schedules with the previous version,
+set up a separate installation.
 
 1. Install that version separately and give it new, empty data and state
    directories. Isolate it from clients and the network before you restore.
@@ -698,8 +700,9 @@ schedules with the previous version, set up a separate installation:
    0.1.1 has not been tested.
 
 The ledger holds the schedules, their results and the names of exported files.
-0.2.0 lists a schedule only to its owner, so sign in with a new owner session
-from `worktree-control identity recover-owner`. In the tested 0.2.0 return, that
+0.2.0 lists a schedule only to its owner. If the backup has an active owner,
+[recover an owner session](docs/authorization-upgrade.md#finish-020) before
+starting the copy. In the tested 0.2.0 return, that
 owner saw the schedules with the reason `forbidden`, after the resume had revoked
 the old credentials and grants. No export run was tested.
 

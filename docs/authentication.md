@@ -2249,10 +2249,12 @@ moves the MCP endpoint. Plan the change with the people whose agents connect.
    pnpm install --frozen-lockfile
    pnpm build
    pnpm package:trial
+   (cd dist/package-trial && sha256sum --check SHA256SUMS)
    ```
 
+   Keep this build and its checksums for comparison. Stop if verification fails.
    The tarball is `dist/package-trial/worktree-control-0.2.0.tgz`. That
-   directory must be empty before the last command. The integration build
+   directory must be empty before `pnpm package:trial`. The integration build
    reports version `0.2.0`, like the release, so `--version` cannot tell them
    apart.
 
@@ -2263,18 +2265,24 @@ moves the MCP endpoint. Plan the change with the people whose agents connect.
    [confirm the conversion](#convert-a-legacy-installation-integration-branch)
    in steps 5 and 6.
 
-3. **Stop the service and back up** with `0.2.0`. Stop a foreground controller
-   with `Ctrl-C` instead. The parent of the new backup directory must be private
-   (mode `0700`) or not exist yet.
+3. **Keep the controller offline and back up** with `0.2.0`. A stopped but
+   enabled unit can restart during the package swap or upgrade. For a standard
+   systemd user service, [inspect, disable and stop the unit](authorization-upgrade.md#keep-the-service-offline).
+   Here the executable must be in the **one prefix** you replace in step 4,
+   with this installation's data and state paths. Confirm `disabled` and
+   `inactive` before proceeding.
+
+   For a foreground controller, stop it with `Ctrl-C` and wait for it to exit.
+   These systemd instructions do not cover launchd or custom units. Do not
+   proceed if another login or reboot could start the controller.
+
+   The parent of the new backup directory must be private (mode `0700`) or
+   not exist yet.
 
    ```bash
-   worktree-control service stop
-   worktree-control service status
    umask 077
    worktree-control backup create "$HOME/worktree-control-backups/0.2.0-before-upgrade"
    ```
-
-   The status must show the service as inactive.
 
 4. **Replace the package** in the prefix that holds `0.2.0`. Do not start it.
 
@@ -2282,6 +2290,16 @@ moves the MCP endpoint. Plan the change with the people whose agents connect.
    npm install --global --prefix "$HOME/.local/worktree-control" \
      ./dist/package-trial/worktree-control-0.2.0.tgz
    ```
+
+   Check that the CLI resolves to this prefix and matches the build from step 1.
+   Repeat this check before re-enabling the service after a return.
+
+   ```bash
+   command -v worktree-control
+   diff -qr dist/cli "$HOME/.local/worktree-control/lib/node_modules/worktree-control/dist/cli"
+   ```
+
+   Stop if the path is unexpected or the comparison fails.
 
 5. **Inspect the upgrade.**
 
@@ -2319,30 +2337,50 @@ moves the MCP endpoint. Plan the change with the people whose agents connect.
    [configure the new module](#protected-provider-maintenance) with the same
    origin and `"signingSecret":{"kind":"preserve"}`.
 
-8. **Refresh the service definition**, which also starts the service:
+8. **Refresh the service definition.** For a foreground controller, run
+   `worktree-control start` with your usual options instead and go to step 9.
+
+   Confirm the unit is still disabled and inactive. Use the new package to
+   preview the definition.
 
    ```bash
    worktree-control service install --print
+   ```
+
+   The preview lists each [retired MCP option](#installed-services-and-old-mcp-options)
+   that the refresh removes. Check the executable, remaining options and both
+   paths. Only then refresh, which starts and enables the service.
+
+   ```bash
    worktree-control service install --refresh
    ```
 
-   The preview lists each
-   [retired MCP option](#installed-services-and-old-mcp-options) that the
-   refresh removes. For a foreground controller, skip both commands and run
-   `worktree-control start` with your usual options.
+   If the [refresh fails](authorization-upgrade.md#if-the-refresh-fails),
+   follow the systemd recovery checks there. Keep using this prefix for the
+   preview and refresh. Never run an older package against upgraded data.
 
-9. **Check.**
+9. **Check the service and access.** For systemd, run these checks twice,
+   about ten seconds apart. Expect `enabled`, `active`, the same controller PID
+   and a `Dashboard:` line both times. If startup fails, follow the
+   [failed refresh procedure](authorization-upgrade.md#if-the-refresh-fails).
 
    ```bash
+   systemctl --user is-enabled worktree-control.service
+   systemctl --user is-active worktree-control.service
    worktree-control service status
+   ```
+
+   For both service and foreground installations, check the mode, projects and
+   MCP address.
+
+   ```bash
    worktree-control auth status
    worktree-control projects list
    worktree-control config mcp
    ```
 
-   The service is active, the mode is the one you had (`token` after a
-   conversion), your projects are listed and the MCP address ends in
-   `/mcp/operations`.
+   The mode is the one you had (`token` after a conversion), your projects are
+   listed and the MCP address ends in `/mcp/operations`.
 
 10. **Move the MCP clients.** Change each address to `/mcp/operations` and give
     each client the [credential for the mode](#change-the-client). The upgrade
@@ -2356,6 +2394,10 @@ Sign in to the dashboard again and claim again where you need to. Remote
 verification brokers and workers must be upgraded together. See
 [worker registration](remote-verification-plan.md#upgrade-an-existing-worker-integration-branch).
 
+The one-prefix Ubuntu trial covered a reboot after the package swap and a
+failed refresh with the unit enabled. The [reboots with the unit disabled](authorization-upgrade.md#what-has-been-tested)
+used two prefixes.
+
 #### If apply fails
 
 Start with [After an interruption](authorization-upgrade.md#after-an-interruption).
@@ -2366,8 +2408,8 @@ the integration build's CLI on the same isolated instance, not with the released
 
 After `upgrade_outcome_uncertain`, the database is fenced and no ordinary start
 works. `details` name the refusal that stopped the upgrade, when there was one.
-With the service still stopped, resume the fence with your mode (`token`,
-`open` or `better-auth`), then inspect and apply again. Skip the apply if the
+With the service still disabled and stopped, resume the fence with your mode
+(`token`, `open` or `better-auth`), then inspect and apply again. Skip the apply if the
 inspection reports `state: "current"`.
 
 ```bash
@@ -2885,15 +2927,16 @@ For the repair case, keep to these rules.
 
 - Use the published `0.2.0` package in its own prefix. The integration build
   also reports `0.2.0`.
-- Stop the upgraded controller. Give the returned installation new, empty data
-  and state directories, and pass the same two on every command.
+- Stop the upgraded controller and [keep its service offline](authorization-upgrade.md#keep-the-service-offline).
+  Give the returned installation new, empty data and state directories, and
+  pass the same two on every command.
 - Restore the backup by its absolute directory path. Newer versions read a bare
   name as a catalogue ID.
 - Run `backup restore`, `auth fence inspect`,
-  `auth fence resume --expect <preflight> --mode token`, `auth token generate`
-  and `identity recover-owner`, then copy the schedule ledger as below, all
-  before the first start. The resume is required. It revokes every credential
-  and grant.
+  `auth fence resume --expect <preflight> --mode token` and `auth token generate`.
+  [Recover an owner session](authorization-upgrade.md#finish-020) only if the
+  backup has an active owner. Copy the schedule ledger as below before the first
+  start. The resume is required. It revokes every credential and grant.
 - Do not move or copy the restored installation afterwards. `0.2.0` refuses
   such a copy.
 
