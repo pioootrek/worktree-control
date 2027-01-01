@@ -15,46 +15,67 @@ the old release if you need it.
 these steps on a live installation, its data or its service. The evidence behind
 this guide is [listed at the end](#what-has-been-tested).
 
-The upgrade has no downgrade in place. Four commands are one-way for the
-installation they run on.
+The upgrade has no downgrade in place. Four commands of the integration build
+make changes that you cannot take back on that installation.
 
-| Command of the integration build | What it makes final |
+| Command | What it makes final |
 | --- | --- |
 | `auth fence establish` | A `0.1.x` database moves to schema 64 |
 | `auth fence resume` | The database moves to schema 64 and every credential and grant ends |
 | `project-ids apply` | Knowledge project IDs change, even while the schema stays at 49 |
 | `upgrade apply` | The old authorization model is reset |
 
-After any of them, never run an older version on that installation.
+After you have run any of them, do not run an older version on that
+installation, also when the command failed or was cut off. The one tested
+exception is an `upgrade apply` killed while it copied its rehearsal. It needs
+[proof that nothing changed](#keep-using-020-instead).
 
 ## Before you start
 
-You need Linux, `bash`, Node.js 22 or newer, npm and `jq`. Run everything as one
-OS user.
+You need Linux, `bash`, Node.js 22 or newer, npm, `jq` and the GNU core tools.
 
 ### Set the paths
 
-Keep each package in its own prefix, and keep the backups outside the data
-directory. Use the same shell for the whole guide, or set these values again.
+Work as a throwaway OS user, or in a throwaway VM or container, that cannot
+reach a live installation. Every line of this check must say that the file does
+not exist. If one exists, you are in the wrong place.
+
+```bash
+ls -d "$HOME"/.local/{share,state}/worktree-{control,switcher} \
+  "$HOME"/.config/systemd/user/worktree-{control,switcher}.service
+```
+
+Set these values in every shell that you use for this guide. They keep each
+package in its own prefix and the backups outside the data directory. The
+`unset` removes settings that would select another installation or credential.
 
 ```bash
 umask 077
+unset ${!WORKTREE_CONTROL_@} ${!WORKTREE_SWITCHER_@}
 WORK="$HOME/wtc-rehearsal"
 OLD="$WORK/release/bin/worktree-control"
 NEW="$WORK/candidate/bin/worktree-control"
 SOURCE=(--data-dir "$WORK/source/data" --state-dir "$WORK/source/state")
 LEDGER="$WORK/source/data/state.sqlite3.backup-operations"
-mkdir "$WORK" "$WORK/source" "$WORK/backups" "$WORK/answers"
 ```
 
-No parent of `$WORK` may be writable by group or others. Keep the path short,
-because the state directory holds a Unix socket. Create the synthetic source
-with `"$OLD"` and the `SOURCE` paths. Pass those paths to **every** command. A
-command without them uses the default installation of this OS user.
+Create the directories once.
+
+```bash
+mkdir "$WORK" && mkdir "$WORK/source" "$WORK/backups" "$WORK/answers"
+```
+
+If `mkdir` fails because the directory exists, choose another `WORK`. Never
+reuse one. No parent of `$WORK` may be writable by group or others. Keep the path
+short, because the state directory holds a Unix socket.
+
+Pass the `SOURCE` paths to **every** command. A command without them uses the
+default installation of this OS user.
 
 Save answers with `> file 2>&1`, as shown below. With `>` or a pipe alone, an
 interactive terminal still gets the answer and the file stays empty. Check the
-exit code each time. An error is saved to the same file.
+exit code each time. An error is saved to the same file. Names and IDs in an
+answer come from stored data, so print them with `jq -a` and not with `jq -r`.
 
 ### Choose the artifacts
 
@@ -67,25 +88,49 @@ version `0.2.0`, so `--version` cannot tell it from the release.
 | `0.1.1` | 28 | `f6ddd1216a285d083055c15cafc117a7d2a621c5c0414491596180f152cb5c48` |
 | `0.2.0` | 49 | `d48e297a26174ca350a9e8ac1171f36dbc0420fa19d59dcffef6ac18af06e6d5` |
 
+Set the version and its checksum from the table, then download the package. The
+last command installs it only if the checksum matches.
+
 ```bash
 VERSION=0.2.0
+SHA256=d48e297a26174ca350a9e8ac1171f36dbc0420fa19d59dcffef6ac18af06e6d5
 (cd "$WORK" && npm pack "worktree-control@$VERSION" --ignore-scripts)
-sha256sum "$WORK/worktree-control-$VERSION.tgz"
-npm install --global --prefix "$WORK/release" "$WORK/worktree-control-$VERSION.tgz"
+```
+
+```bash
+echo "$SHA256  $WORK/worktree-control-$VERSION.tgz" | sha256sum --check - &&
+  npm install --global --prefix "$WORK/release" "$WORK/worktree-control-$VERSION.tgz"
 ```
 
 [Build the integration package](authentication.md#upgrade-an-installation-from-020)
-with step 1 of that section, from a clean checkout. Write down its commit and
-checksum, then install it by its full path.
+with step 1 of that section, from a clean checkout. Check it where it was built,
+and write down the commit and the checksum.
 
 ```bash
-sha256sum /path/to/checkout/dist/package-trial/worktree-control-0.2.0.tgz
-npm install --global --prefix "$WORK/candidate" \
-  /path/to/checkout/dist/package-trial/worktree-control-0.2.0.tgz
+BUILD=/path/to/checkout/dist/package-trial/worktree-control-0.2.0.tgz
+(cd "$(dirname "$BUILD")" && sha256sum --check SHA256SUMS) && sha256sum "$BUILD"
 ```
 
-Stop if a release checksum differs. Stop too if the integration build's checksum
-equals one in the table.
+Stop if the check fails or if the checksum is one from the table. Otherwise
+paste the one you wrote down and install.
+
+```bash
+BUILD_SHA256=PASTE_THE_CHECKSUM
+echo "$BUILD_SHA256  $BUILD" | sha256sum --check - &&
+  npm install --global --prefix "$WORK/candidate" "$BUILD"
+```
+
+### Create the synthetic source
+
+For `0.1.0`, first run `"$OLD" auth token generate "${SOURCE[@]}"`. The newer
+releases print the installation token once, at their first start.
+
+```bash
+"$OLD" start --host 127.0.0.1 --port 47931 --mcp-port 47932 --no-open "${SOURCE[@]}"
+```
+
+Add invented projects, Knowledge records, an attachment and whatever else you
+want to follow through the upgrade.
 
 ### Record what you will have to restore
 
@@ -124,9 +169,11 @@ queue, and stop each worker normally before its broker.
 
 ### Stop and back up with the release
 
-1. Stop a foreground controller with `Ctrl-C` and wait for it to exit. On a
-   disposable machine with a user service, run `"$OLD" service stop` and check
-   with `"$OLD" service status` that it is inactive. Keep it stopped.
+1. Stop a foreground controller with `Ctrl-C` and wait for it to exit. If the
+   source runs as a user service, read
+   [Use a service on a disposable machine](#use-a-service-on-a-disposable-machine)
+   first, then run `"$OLD" service stop` and check with `"$OLD" service status`
+   that it is inactive. Keep it stopped.
 2. Create the release backup.
 
    ```bash
@@ -139,16 +186,32 @@ queue, and stop each worker normally before its broker.
    database.
 
    ```bash
-   if [ -e "$LEDGER/user-schedules.json" ]; then
-     install -m 600 "$LEDGER/user-schedules.json" "$WORK/backups/user-schedules.release.json"
-   else
-     echo "no ledger" > "$WORK/backups/user-schedules.none"
-   fi
+   install -m 600 "$LEDGER/user-schedules.json" "$WORK/backups/user-schedules.release.json"
+   jq -a '.payload.format' "$WORK/backups/user-schedules.release.json"
    ```
 
-The two belong together. If the release runs again, create both again under new
-names. They hold credentials and project data, so keep them as private as the
-database. Nothing deletes them for you.
+   The format must be `2` for all three releases. They write this file at every
+   start, also without any schedule. If it is missing and the source has ever
+   been started, stop and find out why. Only a source that was never started has
+   none, and then write that down in your notes.
+4. For a `0.2.0` source, list its files with their permissions and checksums
+   before the first command of the integration build. Without this list you
+   cannot [keep using 0.2.0](#keep-using-020-instead) later.
+
+   ```bash
+   list_source() (
+     cd "$WORK/source" || exit 1
+     skip=(! -path ./data/state.sqlite3-shm ! '(' -path ./data/state.sqlite3-wal -empty ')')
+     find . "${skip[@]}" -printf '%y %m %p\n' | LC_ALL=C sort
+     find . -type f "${skip[@]}" -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+   )
+   list_source > "$WORK/answers/files.before"
+   ```
+
+The backup, the ledger and the list belong together. If the release runs again,
+create all of them again under new names. They hold credentials and project data
+or describe them, so keep them as private as the database. Nothing deletes them
+for you.
 
 ### Check the security fence
 
@@ -157,21 +220,31 @@ copied database.
 
 ```bash
 "$NEW" auth fence inspect "${SOURCE[@]}" > "$WORK/answers/fence.json" 2>&1
-jq '{code, trusted, establishmentAllowed, schemaVersion, nextStep, preflight}' "$WORK/answers/fence.json"
+jq -a '{code, trusted, establishmentAllowed, schemaVersion, nextStep, preflight}' "$WORK/answers/fence.json"
 ```
 
 | Source | Answer you need | Continue with |
 | --- | --- | --- |
-| `0.2.0` | `security_fence_current`, `trusted: true`, schema 49 | [Review the plan](#review-the-plan) |
-| `0.1.0` or `0.1.1` | `security_fence_establishment_required`, `establishmentAllowed: true`, schema 28 | Establish the fence below |
+| `0.2.0` | `security_fence_current`, `trusted: true`, schema 49, `nextStep: "upgrade inspect"` | [Review the plan](#review-the-plan) |
+| `0.1.0` or `0.1.1` | `security_fence_establishment_required`, `establishmentAllowed: true`, schema 28, `nextStep: "auth fence establish"` | Establish the fence below |
 | Any, with `security_fence_recovery_required` | none | Stop and read below |
 
 **Establish only an installation that was never upgraded before.** An old copy
 without its fence record looks the same, and establishing it would revive
-credentials revoked since. For a true `0.1.x` source, run this.
+credentials revoked since. For a true `0.1.x` source, run this check. It must
+end with `Ready`.
 
 ```bash
-"$NEW" auth fence establish --expect "$(jq -er .preflight "$WORK/answers/fence.json")" \
+FENCE_HASH=""
+test -f "$WORK/backups/release/manifest.json" &&
+  FENCE_HASH="$(jq -er 'select(.establishmentAllowed == true and .schemaVersion == 28 and .nextStep == "auth fence establish") | .preflight' "$WORK/answers/fence.json")" &&
+  echo Ready
+```
+
+Then establish the fence. Without a passed check, the command does not run.
+
+```bash
+"$NEW" auth fence establish --expect "${FENCE_HASH:?run the check first}" \
   --backup-dir "$WORK/backups/establish" "${SOURCE[@]}"
 ```
 
@@ -183,11 +256,11 @@ later backups of this installation are not.
 **Do not resume out of habit.** On a first inspection,
 `security_fence_recovery_required` means that the installation was copied,
 moved, restored or not stopped cleanly. Find out which. `auth fence resume` is
-valid there, but it ends every credential and grant and moves the database to
-schema 64. If you accept that, follow
+valid there only if `nextStep` names it, and it ends every credential and grant
+and moves the database to schema 64. If you accept that, follow
 [When the fence asks for a resume](#when-the-fence-asks-for-a-resume).
 
-Any other `nextStep` needs its own page before you go on.
+Any other answer needs its own page before you go on.
 
 - `resolve the operator ID collision` is described in
   [Operator ID collisions](authentication.md#operator-id-collisions).
@@ -198,9 +271,9 @@ Any other `nextStep` needs its own page before you go on.
 
 ## Review the plan
 
-`upgrade inspect` writes a plan beside the database and changes nothing else.
-`upgrade apply` runs exactly the plan whose hash you give it. It takes no
-decisions file.
+`upgrade inspect` changes no stored data. When an upgrade is possible, it writes
+a plan beside the database and prints its hash. `upgrade apply` runs exactly the
+plan whose hash you give it. It takes no decisions file.
 
 ### First inspection
 
@@ -220,10 +293,12 @@ of `legacy` in this build, and other modes refuse the key.
 
 | Answer | What to do |
 | --- | --- |
-| `state: "upgrade_needed"`, `nextStep: "upgrade apply"` | Review it below |
-| `nextStep: "project-ids inspect"` | Repair the project IDs, then inspect again |
+| `state: "upgrade_needed"`, `nextStep: "upgrade apply"` and a `planHash` | Review it below |
+| `state: "upgrade_needed"`, `nextStep: "project-ids inspect"` | Repair the project IDs, then inspect again |
+| `state` is `pre_fence` or `fenced` | Go back to [the security fence](#check-the-security-fence) |
+| `state: "current"` | Stop. This is not a source that still needs the upgrade |
 | `upgrade_mapping_divergent` | Put the named remote identities into `isolate` for now and inspect again, so that you can see their bindings |
-| Any other `upgrade_…` code | Stop. No plan was written. Read `details` and the [stop conditions](architecture.md#stop-conditions) |
+| Any other `upgrade_…` code | Stop. Read `details` and the [stop conditions](https://github.com/pioootrek/worktree-control/blob/3810255d01062f56a11cc658466c1cc795a05f1e/docs/architecture.md#stop-conditions) |
 
 ### Repair project IDs separately
 
@@ -239,13 +314,13 @@ installation again. That includes its `auth fence resume`, even if an error of
 
 ### Decide the project mapping
 
-Without decisions, every registration gets a **new, empty** project. An existing
-link to a Knowledge project is not accepted by itself, because an agent could
-have created it. List what the plan would do.
+Without decisions, a registration of a released database gets a **new, empty**
+project. An existing link to a Knowledge project is not accepted by itself,
+because an agent could have created it. List what the plan would do.
 
 ```bash
-jq '.review.mapping.registrations[] | {id, name, link, outcome}' "$WORK/answers/inspect-1.json"
-jq '.review.mapping.remoteIdentities[] | {id, name, bindings, outcome}' "$WORK/answers/inspect-1.json"
+jq -a '.review.mapping.registrations[] | {id, name, link, outcome}' "$WORK/answers/inspect-1.json"
+jq -a '.review.mapping.remoteIdentities[] | {id, name, bindings, outcome}' "$WORK/answers/inspect-1.json"
 ```
 
 Take each ID from this output, never from a name or a path. Then choose one
@@ -253,16 +328,20 @@ option per row.
 
 | Row | Keep the old relation | Give it a project of its own |
 | --- | --- | --- |
-| Registration with a `link` | `links`, with its `id` and `link.projectId` | `isolate.registrations`, or no entry |
+| Registration with a `link` | `links`, with its `id` and `link.projectId` | `isolate.registrations` |
 | Remote identity with `bindings` | `bindings`, with its `id` and a `registrationId` from its bindings | `isolate.remoteIdentities` |
 
 - Ask the person who owns the project whether the link is right.
-  `link.lastChange` shows who made it, which is not an approval.
+  `link.lastChange` names who last changed it, which is not an approval. It is
+  `null` when the history has no such entry.
 - Accepting and isolating the same row is refused. So is one registration in two
   projects.
 - Several bindings of one remote identity are allowed only if their
   registrations end in the same project.
 - A `0.1.x` source has no remote identities. Leave those keys out.
+- A database that was upgraded once and then resumed also keeps a record of its
+  earlier mapping. A row without a decision can then return to that project,
+  with `basis: "journal_reuse"`. Use `isolate` if you do not want it.
 
 This example keeps the web shop registration in its Knowledge project, joins the
 remote identity of the same repository to it, and separates a scratch
@@ -294,18 +373,26 @@ keys are optional, and unknown keys are refused.
 
 ### Approve the final plan
 
-Save the file as `$WORK/decisions.json` and inspect again.
+Save the file as `$WORK/decisions.json` and inspect again. If you need no
+decisions, set `DECISIONS=()` instead.
 
 ```bash
-"$NEW" upgrade inspect --decisions "$WORK/decisions.json" "${SOURCE[@]}" > "$WORK/answers/inspect.json" 2>&1
-jq -r '.acts[]' "$WORK/answers/inspect.json"
-jq '{state, nextStep, schemaVersion, marker, planHash, decisions, authority: .review.authority, accounts: .review.accounts, authentication: .review.authentication}' "$WORK/answers/inspect.json"
+DECISIONS=(--decisions "$WORK/decisions.json")
+"$NEW" upgrade inspect "${DECISIONS[@]}" "${SOURCE[@]}" > "$WORK/answers/inspect.json" 2>&1
+```
+
+```bash
+jq -a '{state, nextStep, schemaVersion, marker, planHash, decisions}' "$WORK/answers/inspect.json"
+jq -a '.review.mapping | (.registrations[], .remoteIdentities[]) | {id, name, outcome}' "$WORK/answers/inspect.json"
+jq -a '.review | {authority, accounts, authentication}' "$WORK/answers/inspect.json"
+jq -a '.acts[]' "$WORK/answers/inspect.json"
 ```
 
 Check all of this before you go on.
 
-- Accepted links say `basis: "accepted_link"` and accepted bindings say
-  `basis: "accepted_binding"`. Every `created_project` is one you want.
+- Each `outcome.projectId` is the project you want. Accepted links say
+  `basis: "accepted_link"` and accepted bindings `basis: "accepted_binding"`.
+  You want every `created_project` and every `journal_reuse`.
 - `review.authority.reservations` counts the claims that will be released, and
   `review.authority.testRuns` the runs that will be interrupted.
 - `review.authority.admin` says whether the one active owner becomes an
@@ -313,16 +400,33 @@ Check all of this before you go on.
   explains the other answers.
 - `review.authentication` says `keep` with your mode, or `convert` for `legacy`.
 
-**Every inspection replaces the stored plan.** Always repeat the same
-`--decisions` file. An inspection without it stores a plan that accepts no link,
-under another hash. If anything here is wrong, stop now. Nothing has changed.
+**Use only the hash from the answer you reviewed.** An inspection that prints a
+`planHash` replaces the stored plan. So an inspection without your decisions
+stores a plan that accepts no link, under another hash. Any other inspection,
+also a failed one, leaves an older plan in place, and that plan can still be
+applied with its own hash. If anything here is wrong, stop now. The inspection
+itself changed no stored data.
 
 ### Apply the plan
 
+This check must end with `Ready` and the hash you reviewed.
+
 ```bash
-PLAN_HASH="$(jq -er .planHash "$WORK/answers/inspect.json")"
-"$NEW" upgrade apply --expect "$PLAN_HASH" --backup-dir "$WORK/backups/upgrade" "${SOURCE[@]}" > "$WORK/answers/apply.json" 2>&1
-jq . "$WORK/answers/apply.json"
+PLAN_HASH=""
+test -f "$WORK/backups/release/manifest.json" &&
+  PLAN_HASH="$(jq -er 'select(.state == "upgrade_needed" and .nextStep == "upgrade apply") | .planHash' "$WORK/answers/inspect.json")" &&
+  echo "Ready $PLAN_HASH"
+```
+
+Then apply it.
+
+```bash
+"$NEW" upgrade apply --expect "${PLAN_HASH:?run the check first}" \
+  --backup-dir "$WORK/backups/upgrade" "${SOURCE[@]}" > "$WORK/answers/apply.json" 2>&1
+```
+
+```bash
+jq -a . "$WORK/answers/apply.json"
 ```
 
 It must report `state: "current"`, `schemaVersion: 64`, your `planHash` and the
@@ -354,14 +458,9 @@ ports, and add no `--user-backup-*` option yet.
 ```
 
 In `better-auth`, add your `--public-url`. For a Vault, set the same key file as
-before. There is one user service per OS user with a fixed name, so install the
-service only on a disposable machine. There, preview with
-`"$NEW" service install --print` and then run
-`"$NEW" service install --refresh`, which also starts it. The
-[service procedure](authentication.md#upgrade-an-installation-from-020) has the
-details.
+before.
 
-In a second shell with the same variables, run these.
+In a second shell with the same values, run these.
 
 ```bash
 "$NEW" auth status "${SOURCE[@]}"
@@ -373,6 +472,35 @@ The mode is the one you expect, every project is listed, and each accepted
 registration is in its old project. Open a Knowledge thread and an attachment.
 Check that an old agent token is refused. Stop and start once more, and read the
 same thread again.
+
+### Use a service on a disposable machine
+
+Each OS user has one Worktree Control service with a fixed name. A `service`
+command of either package acts on that one service, whatever data directory you
+pass to it. So read the definition before you stop, start or install anything.
+`"$OLD" service status` only reads, and prints where the definition is. Its
+`ExecStart` must name the executable below `$WORK/release` and the two `SOURCE`
+paths. If it names anything else, leave the service alone.
+
+`service install --refresh` writes the executable that runs it into the
+definition. With the two prefixes of this guide, the service moves from
+`$WORK/release` to `$WORK/candidate`. After the upgrade, preview that first.
+
+```bash
+"$NEW" service install --print "${SOURCE[@]}"
+```
+
+The new `ExecStart` must name the executable below `$WORK/candidate` and the same
+two `SOURCE` paths, and the listed changes must be ones you want. Only then
+refresh the definition, which also starts the service.
+
+```bash
+"$NEW" service install --refresh "${SOURCE[@]}"
+```
+
+The [service procedure](authentication.md#upgrade-an-installation-from-020)
+instead replaces the package in the prefix that the service already uses, so its
+path stays the same. Do not mix the two ways.
 
 ### Restore access
 
@@ -392,7 +520,7 @@ Nothing restores old access for you. Use the notes you took at the start.
   [retired owner and identity commands](authentication.md#retire-owner-sessions-integration-branch).
 - **Workers.** Upgrade the broker and each worker as separate installations with
   this guide, then
-  [register every worker again](remote-verification-plan.md#upgrade-an-existing-worker-integration-branch).
+  [register every worker again](https://github.com/pioootrek/worktree-control/blob/3810255d01062f56a11cc658466c1cc795a05f1e/docs/remote-verification-plan.md#upgrade-an-existing-worker-integration-branch).
   Cancelled work has to be submitted again.
 - **Export schedules.** The first start suspends each enabled schedule as
   `upgraded` and keeps the old ledger as `user-schedules.format-<n>.json`.
@@ -403,26 +531,29 @@ Nothing restores old access for you. Use the notes you took at the start.
 
 Do not start any controller. Do not delete or edit the database, its `-wal`
 file, the plan, the backups or anything in `state.sqlite3.security`. Check that
-no command still runs, then ask for the state, with the same decisions file as
-before.
+no command still runs, then ask for the state, with the same `DECISIONS` as for
+the plan you approved.
 
 ```bash
-"$NEW" upgrade inspect --decisions "$WORK/decisions.json" "${SOURCE[@]}" > "$WORK/answers/after.json" 2>&1
-jq '{code, state, nextStep, schemaVersion, marker, planHash, appliedPlan, committed, details}' "$WORK/answers/after.json"
+"$NEW" upgrade inspect "${DECISIONS[@]}" "${SOURCE[@]}" > "$WORK/answers/after.json" 2>&1
+jq -a '{code, state, nextStep, schemaVersion, marker, preflight, planHash, appliedPlan, details}' "$WORK/answers/after.json"
 ```
 
-Leave `--decisions` out only if you approved the plan without it.
+The answer describes the installation now. It does not approve the next change.
+Before each change, run the check that belongs to it in this guide.
 
 | Answer | Meaning | Next |
 | --- | --- | --- |
 | `current`, `appliedPlan` is your hash | The upgrade finished | Continue at [Prepare the credential](#prepare-the-credential) |
-| `upgrade_needed`, same `planHash` | It stopped before changing anything | Fix the cause and repeat the same `upgrade apply` |
+| `current`, another or no `appliedPlan` | This is not the upgrade you approved | Stop and keep everything |
+| `upgrade_needed`, `nextStep: "upgrade apply"`, the same `planHash` and `preflight` as in `inspect.json` | The database is still the one you reviewed | Fix the cause and repeat the same `upgrade apply` |
 | `upgrade_needed`, another `planHash` | The database or the decisions changed | Review the new plan before you apply it |
-| `pre_fence` | Establishment changed nothing | Inspect the fence and establish again |
+| `pre_fence`, `nextStep: "auth fence establish"` | The fence was not established | [Inspect the fence](#check-the-security-fence) and run its check again |
 | `fenced`, `nextStep: "auth fence resume"` | A change started and its result needs recovery | [Resume](#when-the-fence-asks-for-a-resume) |
-| `fenced`, `nextStep: "start the controller"` | A normal write of an upgraded installation was cut off | Start `"$NEW"` once. Do not resume |
+| `fenced`, `nextStep: "start the controller"` | A normal write of an upgraded installation was cut off | If you had already finished the upgrade, start `"$NEW"` once. Do not resume |
 | `upgrade_owner_running` | A controller or command still runs | Stop it. See [lock files](authentication.md#a-start-refused-by-a-lock-file) |
 | `upgrade_restore_unfinished` | A restore was cut off | Run `auth fence inspect`, which finishes it, then follow its `nextStep` |
+| Anything else | Not covered here | Stop and keep everything |
 
 For an interrupted repair, use
 [its own recovery table](authentication.md#recover-an-interrupted-repair). Losing
@@ -431,65 +562,126 @@ reports `alreadyApplied: true` and changes nothing.
 
 ### Errors before any change
 
-After these errors the database, its fence, the credentials and the plan are
-unchanged. No resume is needed.
+After these errors the database, its fence and the credentials are unchanged. No
+resume is needed.
 
 - **`upgrade_backup_failed`.** Fix what
   [`backupCategory`](authentication.md#why-a-backup-failed) names and repeat the
   same hash. A hidden `.partial-` directory is not a backup. Never restore it.
 - **`upgrade_rehearsal_failed`.** Fix what `details` names, inspect again and
-  apply the hash it prints. Repeating it unchanged usually fails again. A
-  `storage` finding means that `state.sqlite3.rehearsal` holds something the
-  command does not recognize. [Move it away](authentication.md#rehearsal-before-the-database-is-fenced),
-  do not delete it.
+  review the plan before you apply its hash. Repeating it unchanged usually fails
+  again. A `storage` finding means that `state.sqlite3.rehearsal` holds something
+  the command does not recognize.
+  [Move it away](authentication.md#rehearsal-before-the-database-is-fenced), do
+  not delete it.
 - **`upgrade_witness_unchanged`.** Repeat the same hash.
 - **`upgrade_base_changed`, `upgrade_plan_mismatch`, `upgrade_plan_missing`,
   `upgrade_plan_invalid`, `upgrade_plan_foreign` or `upgrade_step_mismatch`.**
   The plan is out of date or is not the one you named. Inspect and review again.
   Never reuse the old hash.
 - **`security_fence_backup_failed` or `security_fence_rehearsal_failed`.** Fix
-  the cause, run `auth fence inspect` and establish with the new `preflight`.
+  the cause, then [inspect the fence](#check-the-security-fence) and run its
+  check again.
 
 ### Keep using 0.2.0 instead
 
-You can go back to `0.2.0` on the same installation only if all of this is true.
+Usually, fix the cause and try the new build again, or make a
+[separate copy of 0.2.0](#return-to-a-previous-release). Going on with `0.2.0` on
+the same installation was tested for one case only, an `upgrade apply` killed
+while it copied its rehearsal. Schema 49 and an absent marker do not prove that
+case. You need all of this.
 
-- The source was `0.2.0`, and you ran no repair and no resume.
-- The inspection above reports `upgrade_needed`, `schemaVersion: 49` and
-  `marker: "absent"`. Running it also clears the locks of a dead command, which
-  `0.2.0` may not recognize.
+- The source was `0.2.0`. You ran no repair and no resume, no upgrade of it ever
+  finished, and no controller of the integration build was started on it.
+- The apply was killed and gave no answer.
+- You saved `files.before` before the first command of the integration build,
+  and `0.2.0` has not run since.
+- The inspection under [After an interruption](#after-an-interruption) was the
+  last command. It also removes the locks of the killed command, which `0.2.0`
+  cannot always recognize.
 
-Then start `"$OLD"`. Any later write makes the plan and the release backup out of
-date. Stop it, back up again and begin with a new inspection.
+This check must print `true`. It compares that inspection with the plan you
+approved.
+
+```bash
+jq -e --slurpfile plan "$WORK/answers/inspect.json" \
+  '.state == "upgrade_needed" and .schemaVersion == 49 and .marker == "absent"
+   and .planHash == $plan[0].planHash and .preflight == $plan[0].preflight' "$WORK/answers/after.json"
+```
+
+Then list the files again, with `list_source` from
+[the backup step](#stop-and-back-up-with-the-release), and compare.
+
+```bash
+list_source > "$WORK/answers/files.after"
+diff "$WORK/answers/files.before" "$WORK/answers/files.after"
+```
+
+The comparison must show exactly these eight added lines and nothing removed or
+changed. The three checksums differ from run to run. A `.lock` file is one line
+too many.
+
+```text
+d 700 ./data/state.sqlite3.rehearsal
+d 700 ./data/state.sqlite3.upgrade
+f 600 ./data/state.sqlite3.rehearsal/rehearsal.json
+f 600 ./data/state.sqlite3.rehearsal/state.sqlite3
+f 600 ./data/state.sqlite3.upgrade/plan.json
+<checksum>  ./data/state.sqlite3.rehearsal/rehearsal.json
+<checksum>  ./data/state.sqlite3.rehearsal/state.sqlite3
+<checksum>  ./data/state.sqlite3.upgrade/plan.json
+```
+
+If anything differs, or you lack one of these proofs, do not start `0.2.0` here.
+If all of it holds, start it with the same paths.
+
+```bash
+"$OLD" start --host 127.0.0.1 --port 47931 --mcp-port 47932 --no-open "${SOURCE[@]}"
+```
+
+Leave the added files where they are. Before you try the upgrade again, stop
+`0.2.0`, repeat [the backup step](#stop-and-back-up-with-the-release) and begin
+with a new inspection. The old plan and the old backup are out of date.
 
 ### When the fence asks for a resume
 
 This is the expected way on after `upgrade_outcome_uncertain` and
-`upgrade_source_changed`. `committed: true` proves that the change was stored.
-Without it, assume nothing.
+`upgrade_source_changed`. `committed: true` in the failed answer proves that the
+change was stored. Without it, assume nothing.
 
 **Resume costs all access.** It revokes every credential, grant and role,
 releases all claims, cancels remote work, removes the installation token, and in
 `better-auth` also deletes passwords, sessions and second factors. Projects,
 accounts, Knowledge and history stay. It also moves the database to schema 64,
-so later backups cannot go back to `0.2.0`. Check first that the release backup
-is still in `$WORK/backups/release`.
+so later backups cannot go back to `0.2.0`.
 
 ```bash
 "$NEW" auth fence inspect "${SOURCE[@]}" > "$WORK/answers/fence-2.json" 2>&1
-jq '{code, nextStep, schemaVersion, preflight, witness}' "$WORK/answers/fence-2.json"
-"$NEW" auth fence resume --expect "$(jq -er .preflight "$WORK/answers/fence-2.json")" --mode token "${SOURCE[@]}"
+jq -a '{code, nextStep, schemaVersion, preflight, witness}' "$WORK/answers/fence-2.json"
 ```
 
-Run the resume only if `nextStep` is `auth fence resume`. Choose `token`, `open`
-or `better-auth`. `open` removes all sign-in, so never pick it just to get past
-an error.
+This check must end with `Ready`.
+
+```bash
+RESUME_HASH=""
+test -f "$WORK/backups/release/manifest.json" &&
+  RESUME_HASH="$(jq -er 'select(.nextStep == "auth fence resume") | .preflight' "$WORK/answers/fence-2.json")" &&
+  echo Ready
+```
+
+Choose `token`, `open` or `better-auth`, then resume. `open` removes all sign-in,
+so never pick it just to get past an error.
+
+```bash
+"$NEW" auth fence resume --expect "${RESUME_HASH:?run the check first}" --mode token "${SOURCE[@]}"
+```
 
 1. Remove `convertLegacyTo` from the decisions file. The resume has already set
    the mode.
 2. Run `upgrade inspect` with the remaining decisions. If it reports `current`,
    skip the next step.
-3. Review the new plan and apply its new hash.
+3. [Review the new plan](#approve-the-final-plan), also each `journal_reuse`,
+   and apply its new hash.
 4. Only now create credentials, because the apply revokes them. In `token` mode
    run `"$NEW" auth token generate "${SOURCE[@]}"`. In `better-auth`
    [restore each person's sign-in](authentication.md#after-an-unclean-stop-or-a-storage-failure)
@@ -531,22 +723,30 @@ These cases have no supported return here.
 
 ### Restore the copy
 
-1. Stop the upgraded controller. On a disposable machine with a service, stop
-   it and keep its definition. Do not run any `service` command of the old
-   package, because both share one service name.
-2. Check the checksum of the published package again and install it into a new
-   prefix. Use new, empty directories.
+1. Stop the upgraded controller. If it runs as a service, stop it and keep its
+   definition. Do not run any `service` command of the returned package, because
+   it would act on that same service.
+2. Set the version and its checksum from
+   [the table](#choose-the-artifacts), and the new paths.
 
    ```bash
-   VERSION=0.2.0   # or 0.1.1
-   sha256sum "$WORK/worktree-control-$VERSION.tgz"
-   npm install --global --prefix "$WORK/returned/release" "$WORK/worktree-control-$VERSION.tgz"
+   VERSION=0.2.0
+   SHA256=d48e297a26174ca350a9e8ac1171f36dbc0420fa19d59dcffef6ac18af06e6d5
    BACK="$WORK/returned/release/bin/worktree-control"
    RETURNED=(--data-dir "$WORK/returned/data" --state-dir "$WORK/returned/state")
-   mkdir "$WORK/returned/data" "$WORK/returned/state"
    ```
 
-3. Restore by the full path of the backup directory. These releases take no
+3. Check the published package again and install it into a new prefix. If
+   `$WORK/returned` exists from an earlier attempt, use another name in both
+   blocks.
+
+   ```bash
+   echo "$SHA256  $WORK/worktree-control-$VERSION.tgz" | sha256sum --check - &&
+     mkdir "$WORK/returned" && mkdir "$WORK/returned/data" "$WORK/returned/state" &&
+     npm install --global --prefix "$WORK/returned/release" "$WORK/worktree-control-$VERSION.tgz"
+   ```
+
+4. Restore by the full path of the backup directory. These releases take no
    `--confirm`.
 
    ```bash
@@ -563,21 +763,31 @@ credential and grant, also those you never revoked.
 
 ```bash
 "$BACK" auth fence inspect "${RETURNED[@]}" > "$WORK/answers/returned.json" 2>&1
-jq '{code, schemaVersion, preflight}' "$WORK/answers/returned.json"
-"$BACK" auth fence resume --expect "$(jq -er .preflight "$WORK/answers/returned.json")" --mode token "${RETURNED[@]}"
+BACK_HASH="$(jq -er 'select(.code == "security_fence_recovery_required" and .schemaVersion == 49) | .preflight' "$WORK/answers/returned.json")" &&
+  echo Ready
+```
+
+If this does not end with `Ready`, stop. Otherwise resume.
+
+```bash
+"$BACK" auth fence resume --expect "${BACK_HASH:?run the check first}" --mode token "${RETURNED[@]}"
+```
+
+It must report `quarantined: true`. Only then create the new credentials.
+
+```bash
 "$BACK" auth token generate "${RETURNED[@]}"
 "$BACK" identity recover-owner "${RETURNED[@]}"
 ```
 
-Expect `security_fence_recovery_required` and schema 49 from the inspection. The
-resume must report `quarantined: true`. The last two commands each print a secret
-once. Store both privately, then
+Each of these prints a secret once. Store both privately, then
 [put the ledger back](#put-the-schedule-ledger-back).
 
 ### Finish 0.1.1
 
-**`0.1.1` has no fence. Every credential in the backup works again, including
-those you revoked later.** Keep the copy offline until you have ended them.
+**`0.1.1` has no fence. Every credential in the backup that has not expired when
+you restore works again, including those you revoked after the backup.** Keep the
+controller stopped and do these steps before its first start.
 
 1. Replace the installation token. Paste the new one at the prompt, which does
    not show it. These commands accept it as the owner credential.
@@ -600,36 +810,49 @@ those you revoked later.** Keep the copy offline until you have ended them.
 4. Run `unset WORKTREE_CONTROL_OWNER_TOKEN`.
 
 `0.1.1` cannot list owner sessions, and one created without a lifetime never
-expires. If you cannot account for all of them, do not start this copy.
+expires. These steps do not cover worker tokens. If you cannot account for every
+credential, do not start this copy.
 
 ### Put the schedule ledger back
 
-No restore brings the ledger back. Copy one file before the first start.
+No restore brings the ledger back. Choose one file yourself, before the first
+start.
 
-| Situation | File to copy |
+| Situation | File |
 | --- | --- |
 | You saved it with the release backup | `$WORK/backups/user-schedules.release.json` |
 | Not saved, and the integration build never started | `$LEDGER/user-schedules.json` |
-| Not saved, and it has started | `$LEDGER/user-schedules.format-2.json` for `0.2.0`, `format-1` for `0.1.1` |
-| There never was a ledger | none |
+| Not saved, and it has started | `$LEDGER/user-schedules.format-2.json` |
+| The source was never started, and your notes say so | none, skip this section |
 
-If a file is missing for any other reason, stop. Do not use the current
-`user-schedules.json` of a started integration build, and do not write one by
-hand.
+A missing file does not prove that there never was a ledger. If you cannot say
+why it is missing, stop. Do not use the current `user-schedules.json` of a
+started integration build, and do not write one by hand.
+
+Set the file you chose and check it. The format must be `2`, which `0.1.1` and
+`0.2.0` both write. The last line must be `Ready`.
 
 ```bash
+CHOSEN="$WORK/backups/user-schedules.release.json"
 TARGET="$WORK/returned/data/state.sqlite3.backup-operations"
-install -d -m 700 "$TARGET"
-test ! -e "$TARGET/user-schedules.json" &&
-  install -m 600 "$WORK/backups/user-schedules.release.json" "$TARGET/user-schedules.json"
+LEDGER_FILE=""
+jq -e '.payload.format == 2' "$CHOSEN" && test ! -e "$TARGET/user-schedules.json" &&
+  LEDGER_FILE="$CHOSEN" && echo Ready
 ```
 
-In `0.2.0` the schedules come back as records, their runs are refused as
-`forbidden`, and only the new owner session sees them. Bringing a ledger back to
-`0.1.1` has not been tested. Files exported after the backup stay on disk, and
-the old release does not know them. Before you enable any `--user-backup-*`
-option, make sure that the two installations do not share a target directory,
-because each deletes files that the other still lists.
+```bash
+install -d -m 700 "$TARGET"
+install -m 600 "${LEDGER_FILE:?run the check first}" "$TARGET/user-schedules.json"
+```
+
+In the tested return to `0.2.0`, the new owner session saw the schedules in the
+overview with the reason `forbidden`. No export run was tried. Only the owner of
+a schedule sees it. Bringing a ledger back to `0.1.1` has not been tested.
+
+Files exported after the backup stay on disk, and the old release does not know
+them. Before you enable any `--user-backup-*` option, make sure that the two
+installations do not share a target directory, because each deletes files that
+the other still lists.
 
 ### Start the returned copy
 
@@ -653,13 +876,16 @@ this branch that is not a release, covered the following.
   accepted link and one new project.
 - `0.2.0` in `token` and `open` mode, and its live and expired claims.
 - Killing `upgrade apply` during the backup copy, the rehearsal copy and the
-  rehearsal transaction, then applying the same plan. In one further case
-  `0.2.0` continued on its own database.
+  rehearsal transaction, then applying the same plan. In one further case, after
+  a kill during the rehearsal copy and a check that no file or permission of
+  `0.2.0` had changed, `0.2.0` continued on its own database.
 - The returns marked "Yes" above, started in the foreground. The ledger was
-  brought back only after an ID repair, from the files in the upgraded
+  brought back only to `0.2.0` after an ID repair, from the files in the upgraded
   installation.
 
 Not covered by these package runs are real data, accepted bindings, `isolate`
 entries, a `legacy` conversion, `better-auth`, loss of power, a kill after the
-fence changed, a renamed data directory, a user service installed beside a returned copy, and the
-untested returns named above. Treat each as unknown, not as supported.
+fence changed, a renamed data directory, a user service moved between two
+prefixes or installed beside a returned copy, and the untested returns named
+above. Treat each as unknown, not as supported. The shell commands of this guide
+were not run as written.
