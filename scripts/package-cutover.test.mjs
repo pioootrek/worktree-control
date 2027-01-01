@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -49,17 +49,21 @@ test("every preset checks the build and names a supported case, and only the pro
 
 const RELEASED = "1".repeat(64), CANDIDATE = "2".repeat(64), ENTRIES = { releasedEntry: "/private/released.js", candidateEntry: "/private/candidate.js" };
 /**
- * The entry with synthetic modules for the case, the runtime and the providers, and an `npm` that only writes small files.
- * Nothing is downloaded and no package runs. `events` is the order in which the entry reached each of them. `verify` is
+ * An unmodified copy of the entry in a synthetic checkout. The modules for the case, the runtime and the providers beside
+ * it are synthetic, the others pass on the real ones, and its `npm` only writes small files. Nothing is downloaded and no
+ * package runs. `line` is the report as written. `events` is the order in which the entry reached each of them. `verify` is
  * the body of the synthetic `verifyProviders`. Without `trusted` the synthetic release meets its real pinned digests.
  */
 async function wired(t, args, { verify = "", trusted = true } = {}) {
   const root = await mkdtemp(join(tmpdir(), "wtc-cut-wire-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const bin = join(root, "bin"), stubs = join(root, "stubs"), temporary = join(root, "tmp"), log = join(root, "events");
-  for (const each of [bin, stubs, temporary]) await mkdir(each);
+  const bin = join(root, "bin"), scripts = join(root, "scripts"), temporary = join(root, "tmp"), log = join(root, "events");
+  for (const each of [bin, scripts, temporary]) await mkdir(each);
   await writeFile(log, "");
   const { version } = JSON.parse(await readFile(join(import.meta.dirname, "..", "package.json"), "utf8"));
+  // Without a module type, because the `npm` below is CommonJS and has no extension.
+  await writeFile(join(root, "package.json"), JSON.stringify({ version }));
+  await copyFile(entry, join(scripts, "package-cutover.mjs"));
   await writeFile(join(bin, "npm"), `#!${process.execPath}
 const { appendFileSync, mkdirSync, writeFileSync } = require("node:fs"), { basename, join } = require("node:path");
 const [command, ...args] = process.argv.slice(2), after = name => args[args.indexOf(name) + 1];
@@ -78,7 +82,12 @@ if (command === "pack") {
 `, { mode: 0o700 });
   const event = `import { appendFileSync } from "node:fs";\nconst event = text => appendFileSync(${JSON.stringify(log)}, text + "\\n");\n`;
   const checked = name => `${event}export async function ${name}(ctx, baseline, entries) { event("case " + JSON.stringify([ctx.packages, baseline, entries ?? null])); return { checks: 1 }; }\n`;
+  const real = name => `export * from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, name)).href)};\n`;
   const modules = {
+    "package-cutover-baselines.mjs": real("package-cutover-baselines.mjs"),
+    "package-install.mjs": real("package-install.mjs"),
+    // The module's own export takes precedence over the one it passes on.
+    "package-archive-baselines.mjs": real("package-archive-baselines.mjs") + (trusted ? "export const verifyRelease = () => {};\n" : ""),
     "package-cutover-provider.mjs": checked("checkProvider"),
     "package-cutover-modes.mjs": checked("checkModes"),
     "package-cutover-runtime.mjs": "export const withInstalledRuntime = ({ packages }, action) => action({ packages: Object.keys(packages).sort() });\n",
@@ -90,29 +99,19 @@ export async function verifyProviders({ root, env, bounded }) {
   return { releasedSha256: ${JSON.stringify(RELEASED)}, candidateSha256: ${JSON.stringify(CANDIDATE)}, install: async () => { event("install providers"); return ${JSON.stringify(ENTRIES)}; } };
 }
 `,
-    ...(trusted ? { "package-archive-baselines.mjs": `export * from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "package-archive-baselines.mjs")).href)};\nexport const verifyRelease = () => {};\n` } : {}),
   };
-  for (const [name, source] of Object.entries(modules)) await writeFile(join(stubs, name), source);
-  const hooks = join(root, "hooks.mjs"), directory = `${pathToFileURL(stubs).href}/`;
-  // A synthetic module may import the real one of its name, so its own imports are left alone.
-  await writeFile(hooks, `import { registerHooks } from "node:module";
-const names = new Set(${JSON.stringify(Object.keys(modules))}), directory = ${JSON.stringify(directory)};
-registerHooks({ resolve(specifier, context, next) {
-  const name = specifier.slice(specifier.lastIndexOf("/") + 1);
-  return names.has(name) && !context.parentURL?.startsWith(directory) ? { url: directory + name, shortCircuit: true } : next(specifier, context);
-} });
-`);
-  const { status, stdout, stderr } = spawnSync(process.execPath, ["--import", pathToFileURL(hooks).href, entry, ...args], { cwd: root, env: { PATH: bin, TMPDIR: temporary }, encoding: "utf8", timeout: 30_000 });
+  for (const [name, source] of Object.entries(modules)) await writeFile(join(scripts, name), source);
+  const { status, stdout, stderr } = spawnSync(process.execPath, [join(scripts, "package-cutover.mjs"), ...args], { cwd: root, env: { PATH: bin, TMPDIR: temporary }, encoding: "utf8", timeout: 30_000 });
   for (const text of [stdout, stderr]) assert(!text.includes("/private/") && !text.includes(root));
   const report = JSON.parse(stdout);
   assert.equal(report.cleanup, "clean");
   assert.deepEqual(await readdir(temporary), []);
-  return { status, report, steps: report.steps.map(({ name }) => name), events: (await readFile(log, "utf8")).trim().split("\n") };
+  return { status, line: stdout, report, steps: report.steps.map(({ name }) => name), events: (await readFile(log, "utf8")).trim().split("\n") };
 }
 const PROVIDER = ["--case", "provider", "--baseline", "0.2.0"], VERIFIED = "verify providers [0,448]";
 
 test("the provider case verifies every artifact before it installs one, and gets both entries", async t => {
-  const { status, report, steps, events } = await wired(t, PROVIDER);
+  const { status, line, report, steps, events } = await wired(t, PROVIDER);
   assert.equal(report.error, undefined);
   assert.equal(status, 0);
   assert.equal(report.result, "passed");
@@ -122,6 +121,8 @@ test("the provider case verifies every artifact before it installs one, and gets
   assert.deepEqual(report.providers, { released: RELEASED, candidate: CANDIDATE });
   assert.equal(report.candidate.source, "checkout");
   assert.deepEqual(report.coverage, { checks: 1 });
+  assert.match(line, /^[^\n]+\n$/);
+  assert(line.length < 2_000);
 });
 
 test("a refused provider ends the case before any download or install", async t => {
