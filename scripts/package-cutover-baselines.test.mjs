@@ -33,11 +33,12 @@ test("a case installs only the releases it needs", () => {
   assert.deepEqual(plan("--case", "schema"), ["schema", undefined, ["0.1.0", "0.1.1", "0.2.0"]]);
   for (const baseline of ["0.1.0", "0.1.1"]) assert.deepEqual(plan("--case", "hop", "--baseline", baseline), ["hop", baseline, [baseline, "0.2.0"]]);
   for (const baseline of ["0.1.1", "0.2.0"]) assert.deepEqual(plan("--case", "return", "--baseline", baseline), ["return", baseline, [baseline]]);
+  assert.deepEqual(plan("--case", "repair", "--baseline", "0.2.0"), ["repair", "0.2.0", ["0.2.0"]]);
 });
 
 test("other cases, baselines and arguments are refused without repeating them", () => {
-  for (const args of [[], ["--case", "toString"], ["--case", "repair"], ["--case", ""]]) assert.throws(() => cutoverOptions(args), refusal("unsupported cutover case"));
-  for (const args of [["schema", "--baseline", "0.2.0"], ["hop"], ["hop", "--baseline", "0.2.0"], ["return"], ["return", "--baseline", "0.1.0"], ["return", "--baseline", "candidate"]]) {
+  for (const args of [[], ["--case", "toString"], ["--case", "restore"], ["--case", ""]]) assert.throws(() => cutoverOptions(args), refusal("unsupported cutover case"));
+  for (const args of [["schema", "--baseline", "0.2.0"], ["hop"], ["hop", "--baseline", "0.2.0"], ["return"], ["return", "--baseline", "0.1.0"], ["return", "--baseline", "candidate"], ["repair"], ["repair", "--baseline", "0.1.0"], ["repair", "--baseline", "0.1.1"], ["repair", "--baseline", "candidate"]]) {
     assert.throws(() => cutoverOptions(["--case", ...args]), refusal("unsupported baseline for this cutover case"));
   }
   for (const args of [["--case"], ["--case", "schema", "/private/path"], ["--case", "schema", "--secret", "value"]]) assert.throws(() => cutoverOptions(args), refusal("invalid arguments"));

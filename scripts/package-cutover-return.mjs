@@ -24,7 +24,7 @@ const SCHEMA_REFUSED = "Unsupported or unrecognized database schema. Use a compa
 const MANIFEST_REFUSED = "Unsupported or invalid backup manifest (types, paths, versions or limits).";
 const INSPECTION_REFUSED = JSON.stringify({ code: "security_fence_pending", error: "Security checkpoint publication is unconfirmed; use protected offline auth fence inspect." });
 /** 0.2.0 on its own database when the fence does not recognise the installation, as after a copy or a restore. */
-const FENCE_REFUSED = "security_fence_recovery_required: Use protected offline auth fence inspect, then establish or resume with its current preflight. Preserve recovery evidence.";
+export const FENCE_REFUSED = "security_fence_recovery_required: Use protected offline auth fence inspect, then establish or resume with its current preflight. Preserve recovery evidence.";
 const CREDENTIAL_REFUSED = JSON.stringify({ code: "invalid_credential", error: "An active knowledge credential is required." });
 
 const digest = data => createHash("sha256").update(data).digest("hex");
@@ -75,7 +75,7 @@ export async function treeDigests(root) {
 }
 
 /** A backup tree below the private root that holds the expected schema, with the digests of its files. */
-async function readTree(ctx, path, schema) {
+export async function readTree(ctx, path, schema) {
   const inside = typeof path === "string" && isAbsolute(path) ? relative(ctx.root, path) : "";
   check(inside && inside !== ".." && !inside.startsWith(`..${sep}`) && !isAbsolute(inside), "backup tree is outside the private root");
   const files = await treeDigests(path);
@@ -110,7 +110,7 @@ const laterRecords = ({ threadId, laterProject }) => db => ({
 });
 
 /** One installed CLI on one instance. `problem` is always a literal of this file. */
-function client(ctx, pkg, instance) {
+export function client(ctx, pkg, instance) {
   const json = async (args, problem, env) => {
     const { status, stdout } = await ctx.run(pkg, instance, args, env);
     check(status === 0, `${problem} failed`);
@@ -207,7 +207,7 @@ async function goOn(ctx, source, seeded) {
 }
 
 /** A restored 0.2.0 installation is fenced. Only its own protected resume opens it, and that ends every old credential. */
-async function resumeFence(ctx, baseline, instance, old) {
+export async function resumeFence(ctx, baseline, instance, old) {
   check(refusedWith(FENCE_REFUSED)(await ctx.run(baseline, instance, ["auth", "status"])), "restored installation was not fenced");
   const fence = await old.json(["auth", "fence", "inspect"], "restored fence inspection");
   check(fence.code === "security_fence_recovery_required" && fence.trusted === false && fence.establishmentAllowed === false
