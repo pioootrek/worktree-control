@@ -33,14 +33,14 @@ test("a case installs only the releases it needs", () => {
   assert.deepEqual(plan("--case", "schema"), ["schema", undefined, ["0.1.0", "0.1.1", "0.2.0"]]);
   for (const baseline of ["0.1.0", "0.1.1"]) assert.deepEqual(plan("--case", "hop", "--baseline", baseline), ["hop", baseline, [baseline, "0.2.0"]]);
   for (const baseline of ["0.1.1", "0.2.0"]) assert.deepEqual(plan("--case", "return", "--baseline", baseline), ["return", baseline, [baseline]]);
-  for (const name of ["repair", "claims", "modes"]) assert.deepEqual(plan("--case", name, "--baseline", "0.2.0"), [name, "0.2.0", ["0.2.0"]]);
+  for (const name of ["repair", "claims", "modes", "interruption"]) assert.deepEqual(plan("--case", name, "--baseline", "0.2.0"), [name, "0.2.0", ["0.2.0"]]);
   assert.deepEqual(plan("--case", "provisional"), ["provisional", undefined, ["0.2.0"]]);
 });
 
 test("other cases, baselines and arguments are refused without repeating them", () => {
   for (const args of [[], ["--case", "toString"], ["--case", "restore"], ["--case", ""]]) assert.throws(() => cutoverOptions(args), refusal("unsupported cutover case"));
   for (const args of [["schema", "--baseline", "0.2.0"], ["hop"], ["hop", "--baseline", "0.2.0"], ["return"], ["return", "--baseline", "0.1.0"], ["return", "--baseline", "candidate"], ["provisional", "--baseline", "0.2.0"],
-    ...["repair", "claims", "modes"].flatMap(name => [[name], ...["0.1.0", "0.1.1", "candidate"].map(baseline => [name, "--baseline", baseline])])]) {
+    ...["repair", "claims", "modes", "interruption"].flatMap(name => [[name], ...["0.1.0", "0.1.1", "candidate"].map(baseline => [name, "--baseline", baseline])])]) {
     assert.throws(() => cutoverOptions(["--case", ...args]), refusal("unsupported baseline for this cutover case"));
   }
   for (const args of [["--case"], ["--case", "schema", "/private/path"], ["--case", "schema", "--secret", "value"],
@@ -68,7 +68,7 @@ test("a candidate matches its stated digest and is no release", () => {
 
 test("only the provisional case reads the staged package, always from one directory", () => {
   assert.equal(cutoverOptions(["--case", "provisional"]).provisional, resolve(import.meta.dirname, "..", "dist", "cutover-provisional"));
-  for (const args of [["schema"], ["hop", "--baseline", "0.1.0"], ["return", "--baseline", "0.2.0"], ["repair", "--baseline", "0.2.0"], ["claims", "--baseline", "0.2.0"], ["modes", "--baseline", "0.2.0"]]) {
+  for (const args of [["schema"], ["hop", "--baseline", "0.1.0"], ["return", "--baseline", "0.2.0"], ["repair", "--baseline", "0.2.0"], ["claims", "--baseline", "0.2.0"], ["modes", "--baseline", "0.2.0"], ["interruption", "--baseline", "0.2.0"]]) {
     assert.equal(cutoverOptions(["--case", ...args]).provisional, undefined);
   }
 });
