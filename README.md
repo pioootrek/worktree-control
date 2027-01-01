@@ -659,28 +659,32 @@ in the upgrade guide has the full procedure and what it loses. To read the old
 schedules with the previous version, set up a separate installation:
 
 1. Install that version separately and give it new, empty data and state
-   directories.
+   directories. Isolate it from clients and the network before you restore.
 2. Restore the backup that the upgrade wrote with that version's
-   `backup restore`: `pre-establishment-…` for 0.1.x, `pre-upgrade-…` for 0.2.0.
+   `backup restore`: `pre-establishment-…` for 0.1.1, `pre-upgrade-…` for 0.2.0.
    After a [project ID repair](docs/authentication.md#the-pre-repair-backup-and-rollback),
    0.2.0 gets the old IDs from `pre-project-id-repair-v49-…` instead. Never run
    0.2.0, including `auth fence resume`, on the repaired or upgraded
-   installation itself.
-3. For 0.2.0, run `auth fence inspect`, `auth fence resume` and
-   `auth token generate`. This revokes every old credential and grant.
-4. Before the first start, copy the old ledger to
+   installation itself. The tested returns were in `token` mode. No return to
+   0.1.0 was run.
+3. For 0.2.0, keep the controller stopped and run `auth fence inspect`,
+   `auth fence resume` and `auth token generate`. This revokes every old
+   credential and grant.
+4. For 0.1.1, the restore can revive old credentials, including ones revoked
+   after the backup. With the controller still stopped, follow
+   [Finish 0.1.1](docs/authorization-upgrade.md#finish-011) to rotate the
+   installation token and revoke every agent token and owner session. If you
+   cannot account for all old owner credentials, do not start this copy
+   normally.
+5. Before the first start, copy the old ledger to
    `<database>.backup-operations/user-schedules.json` of the new installation,
    in a private directory (mode `0700`) and as a private file (mode `0600`).
-   Take `user-schedules.format-<n>.json` if the integration build has started.
-   If it never started, for example right after a project ID repair, take its
-   `user-schedules.json`. If there was never a ledger, copy nothing. If the file
-   is missing for any other reason, stop.
-5. For 0.1.1, keep the new installation isolated from clients and the network
-   until this step is done. The restore can revive old credentials, including
-   ones revoked after the backup. Start it, rotate its installation token with
-   `auth token rotate`, and revoke the restored agent and owner credentials with
-   `identity revoke-token` before you reconnect anything. The tested return used
-   0.1.1. No return to 0.1.0 was run.
+   Use a copy that you saved with the restored backup if you have one.
+   Otherwise take `user-schedules.format-<n>.json` if the integration build has
+   started. If it never started, for example right after a project ID repair,
+   take its `user-schedules.json`. If there was never a ledger, copy nothing. If
+   the file is missing for any other reason, stop. Bringing a ledger back to
+   0.1.1 has not been tested.
 
 The ledger holds the schedules, their results and the names of exported files.
 0.2.0 lists a schedule only to its owner, so sign in with a new owner session

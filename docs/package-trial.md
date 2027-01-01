@@ -335,7 +335,7 @@ other one before it writes anything:
 | --- | --- | --- | --- |
 | Current | trusted fence, schema 64, upgrade marker `complete` | none | start |
 | Upgrade needed | trusted fence, and schema below 64 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply` |
-| Pre-fence (`0.1.1`) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish` |
+| Pre-fence (`0.1.0` or `0.1.1`) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish` |
 | Fenced | an unresolved or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume` |
 
 After an interrupted ordinary write, check `auth fence inspect` for
@@ -390,6 +390,9 @@ each worker
 
 ### From `0.1.1` (pre-fence)
 
+The [authorization upgrade guide](authorization-upgrade.md) has the full path.
+It also covers the tested forward upgrade from `0.1.0`.
+
 With the controller stopped and every command on the same data and state
 directories:
 
@@ -424,7 +427,7 @@ directories:
 
 ### From `0.2.0` (fenced schema 49)
 
-Follow
+Use the [authorization upgrade guide](authorization-upgrade.md), or follow
 [Upgrade an installation from 0.2.0](authentication.md#upgrade-an-installation-from-020).
 It has the whole path, from the package build to reconnecting MCP clients. The
 fence is already trusted, so there is no establishment step.
