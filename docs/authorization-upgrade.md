@@ -325,10 +325,13 @@ installation again. That includes its `auth fence resume`, even if an error of
 
 ### Decide the project mapping
 
-Without decisions, each registration and each remote identity in a released
-database gets a **separate new project**. A worker binding alone does not join
-them. An existing link to a Knowledge project needs approval because an agent
-could have created it. Review the plan on each installation.
+On the first upgrade, the default is a **separate new project** for each
+registration and each remote identity. A worker binding alone does not join
+them. If a remote identity has bindings that lead to different projects,
+inspection stops with `upgrade_mapping_divergent` until you choose consistent
+bindings or isolate that identity. An existing link to a Knowledge project
+needs approval because an agent could have created it. Review the plan on
+each installation.
 
 ```bash
 jq -a '.review.mapping.registrations[] | {id, name, link, outcome}' "$WORK/answers/inspect-1.json"
