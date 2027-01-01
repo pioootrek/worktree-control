@@ -835,9 +835,10 @@ export async function withInstalledRuntime({ root, packages }, fn) {
 
   /**
    * The candidate's ordinary start on a stopped 0.2.0 instance with a database, as its first command there, which it must
-   * refuse. It must exit with 1 by itself, without readiness, and leave no process, no ownership lock and every tracked
-   * file and mode as it was. Returns what `run` returns. The caller must match the exact refusal, because a crash can also
-   * exit with 1. The instance is the candidate's from before the launch and stays so, whatever happens.
+   * refuse. It must exit with 1 by itself, without observed readiness (polled every 100 ms), and leave no process, no
+   * ownership lock and every tracked file and mode as it was. Returns what `run` returns. The caller must match the
+   * exact refusal, because a crash can also exit with 1. The instance is the candidate's from before the launch and
+   * stays so, whatever happens.
    */
   async function refuseCandidateStart(instance) {
     const record = recordOf(instance), cli = cliOf("candidate");

@@ -1179,7 +1179,7 @@ test("a start of the candidate that is no clean refusal fails and keeps the inst
     ["controller-lock", { refuses, leaves: "../state/controller.lock" }, LEFT_LOCK],
     ["database", { refuses, leaves: "../data/state.sqlite3" }, LEFT_CHANGE],
     ["log", { refuses, leaves: "../data/state.sqlite3-wal" }, LEFT_CHANGE],
-    // Readiness that ended before anybody looked shows in the access record.
+    // An access record left behind fails, even if the poll missed readiness. An orderly shutdown may remove it.
     ["access", { refuses, leaves: "../state/service-access.json" }, LEFT_CHANGE],
     ["file", { refuses, leaves: "note" }, LEFT_CHANGE],
     ["directory", { refuses, makes: "../state/logs" }, LEFT_CHANGE],
