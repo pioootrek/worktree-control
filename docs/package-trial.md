@@ -1,6 +1,6 @@
 ---
 audience: "people installing Worktree Control from the npm registry or a verified tarball"
-last_reviewed: "2026-12-27"
+last_reviewed: "2027-01-01"
 source_of_truth: "release artifact installation, first run, upgrade, and removal"
 status: "active"
 ---
@@ -316,7 +316,9 @@ synthetic data in isolated directories, with pinned release artifacts. A local
 build can report the same version as a release, so identify each artifact by its
 checksum.
 
-Follow the [authorization upgrade guide](authorization-upgrade.md). Read
+Follow the [authorization upgrade guide](authorization-upgrade.md). If you have
+only `INSTALL.md`, the guide is `package/docs/authorization-upgrade.md` inside
+the candidate package archive. Read
 [Before you start](authorization-upgrade.md#before-you-start) and
 [Review the plan](authorization-upgrade.md#review-the-plan) first. If a command
 is cut off, go to
@@ -472,7 +474,9 @@ database this build migrated or repaired.
 
 To return to an earlier release, install it separately and restore a backup
 taken before the change into new data and state directories. Later writes are
-missing there. Follow
+missing there. A `0.1.1` restore can also revive old credentials, including ones
+revoked after the backup, so keep it isolated until you have replaced or revoked
+them. Follow
 [Return to a previous release](authorization-upgrade.md#return-to-a-previous-release).
 
 `--backup-before-migration` is still accepted, because installed service

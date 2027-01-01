@@ -675,13 +675,20 @@ schedules with the previous version, set up a separate installation:
    If it never started, for example right after a project ID repair, take its
    `user-schedules.json`. If there was never a ledger, copy nothing. If the file
    is missing for any other reason, stop.
+5. For 0.1.1, keep the new installation isolated from clients and the network
+   until this step is done. The restore can revive old credentials, including
+   ones revoked after the backup. Start it, rotate its installation token with
+   `auth token rotate`, and revoke the restored agent and owner credentials with
+   `identity revoke-token` before you reconnect anything. The tested return used
+   0.1.1. No return to 0.1.0 was run.
 
 The ledger holds the schedules, their results and the names of exported files.
-0.2.0 refuses the runs of returned schedules as `forbidden`, because the resume
-revoked their credential and grants. It lists a schedule only to its owner, so
-sign in with a new owner session from `worktree-control identity recover-owner`.
-If both installations use the same
-target directory, switch the schedules of the new one off first, because each
+0.2.0 lists a schedule only to its owner, so sign in with a new owner session
+from `worktree-control identity recover-owner`. In the tested 0.2.0 return, that
+owner saw the schedules with the reason `forbidden`, after the resume had revoked
+the old credentials and grants. No export run was tested.
+
+If both installations use the same target directory, switch the schedules of the new one off first, because each
 prunes files that the other still names. Files exported after
 the upgrade are not in the old ledger, so the old version does not manage them.
 

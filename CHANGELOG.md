@@ -15,8 +15,8 @@ runs schema 64. Use it only with disposable synthetic data. The
 - **Downtime.** Stop the controller and the service, and keep them stopped until
   the upgrade completes.
 - **Explicit command.** An ordinary start refuses an older database. Run
-  `upgrade inspect`, review the plan, then `upgrade apply`. A `0.1.1` database
-  needs `auth fence establish` first.
+  `upgrade inspect`, review the plan, then `upgrade apply`. A `0.1.0` or `0.1.1`
+  database is pre-fence and needs `auth fence establish` first.
 - **Reset.** Old grants, agent tokens, worker tokens, owner sessions and claims
   end, and pending work stops.
 - **Kept.** Projects, Knowledge and history, accounts, and in `open`, `token`
@@ -25,8 +25,11 @@ runs schema 64. Use it only with disposable synthetic data. The
   decisions file confirms it. No token is kept, so generate one before the
   first start.
 - **Return costs.** Going back takes a separate installation restored from an
-  earlier backup. Later writes are missing there, and credentials need
-  attention. See
+  earlier backup. Later writes are missing there. A `0.1.1` restore can revive
+  old credentials, including ones revoked after the backup. Keep it isolated,
+  rotate the installation token and revoke restored agent and owner credentials
+  before reconnecting. For `0.2.0`, the protected resume on the separate restored
+  installation revokes its credentials and grants. See
   [Return to a previous release](docs/authorization-upgrade.md#return-to-a-previous-release).
 
 ### Added
