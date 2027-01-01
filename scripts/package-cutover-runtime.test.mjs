@@ -483,6 +483,12 @@ test("a restore that fails ends what an earlier one allowed, until another succe
     // Another command that succeeds is no restore.
     assert.equal((await backup("list")).status, 0);
     await refused();
+    // A directory or a key named like the verb is no restore.
+    const unrelated = async () => {
+      assert.equal((await backup("create", "restore")).status, 0);
+      assert.equal((await backup("list", "--idempotency-key", "restore")).status, 0);
+      assert.equal((await backup("--idempotency-key", "restore", "list")).status, 0);
+    };
 
     // A restore without an exit code, and one whose option comes first.
     assert.equal((await backup("restore", "kept")).status, 0);
@@ -491,13 +497,14 @@ test("a restore that fails ends what an earlier one allowed, until another succe
     assert.equal((await backup("restore", "kept")).status, 0);
     assert.equal((await backup("--idempotency-key", "key", "restore", "broken")).status, 1);
     await refused();
+    // They allow nothing again after a failed restore.
+    await unrelated();
+    await refused();
 
     // An option-first restore that succeeds allows the copy again.
     assert.equal((await backup("--idempotency-key", "key", "restore", "kept")).status, 0);
-    // A directory or a key named like the verb is no restore, and takes nothing away.
-    assert.equal((await backup("create", "restore")).status, 0);
-    assert.equal((await backup("list", "--idempotency-key", "restore")).status, 0);
-    assert.equal((await backup("--idempotency-key", "restore", "list")).status, 0);
+    // Nor do they take anything away.
+    await unrelated();
     await ctx.copyLedger(source, target, CURRENT);
     assert.equal(await readFile(ledgerPath(target, CURRENT), "utf8"), "content");
   });
