@@ -306,9 +306,10 @@ export async function withInstalledRuntime({ root, packages }, fn) {
     // `newest` is the newest package that ran here or on an instance this one was copied from, `starter` the newest that
     // was started as a controller. `restoredBy` is the package whose restore here succeeded, while no later one was launched;
     // a copy of that is no restore. `returnable` is what a return to 0.2.0 compares and brings back, while nothing else
-    // has used the instance; an instance gets one such point in its life.
+    // has used the instance; an instance gets one such point in its life. `returned` stays after that return: the
+    // candidate has run there, whatever `newest` says.
     records.set(instance, { base, instance, proof: processes.proof(base), cloned: origin !== null, newest: origin?.newest ?? null,
-      starter: origin?.starter ?? null, restoredBy: null, users: 0, user: null, exclusive: false, served: false, restoring: false, returnable: null, hadReturnPoint: false });
+      starter: origin?.starter ?? null, restoredBy: null, users: 0, user: null, exclusive: false, served: false, restoring: false, returnable: null, hadReturnPoint: false, returned: false });
     return instance;
   }
   async function createInstance(name) {
@@ -790,7 +791,7 @@ export async function withInstalledRuntime({ root, packages }, fn) {
     });
   }
 
-  /** What a return compares: the digests and modes of the tracked files, and the modes of all directories, "" for the base. */
+  /** What a return and a refused start compare: the digests and modes of the tracked files, and the modes of all directories, "" for the base. */
   const snapshot = record => fixed("instance files are unreadable", async () => {
     const entries = await entriesOf(record.base), files = await digests(record), { mode } = await lstat(record.base);
     const tracked = entries.filter(({ path, directory }) => directory || Object.hasOwn(files, path));
@@ -828,7 +829,40 @@ export async function withInstalledRuntime({ root, packages }, fn) {
       const released = found => Object.fromEntries(Object.entries(found).filter(([path]) => !REMAINS.has(path) && !REMAINS_DIRECTORIES.has(path)));
       if (![...REMAINS].every(path => Object.hasOwn(files, path)) || !isDeepStrictEqual(released(files), returnable.files)
         || !isDeepStrictEqual(released(modes), returnable.modes)) throw fail("instance changed since its return point");
-      Object.assign(record, { newest: returnable.newest, starter: returnable.starter });
+      Object.assign(record, { newest: returnable.newest, starter: returnable.starter, returned: true });
+    });
+  }
+
+  /**
+   * The candidate's ordinary start on a stopped 0.2.0 instance with a database, as its first command there, which it must
+   * refuse. It must exit with 1 by itself, without readiness, and leave no process, no ownership lock and every tracked
+   * file and mode as it was. Returns what `run` returns: the caller must match the exact refusal, because a crash can also
+   * exit with 1. The instance is the candidate's from before the launch and stays so, whatever happens.
+   */
+  async function refuseCandidateStart(instance) {
+    const record = recordOf(instance), cli = cliOf("candidate");
+    return exclusively(record, async () => {
+      if (record.cloned || record.returned || record.newest !== "0.2.0") throw fail("candidate refusal needs an instance of 0.2.0 that is no clone");
+      await checkDirectories(record);
+      const before = await snapshot(record);
+      if (!before.database) throw fail("instance has no database");
+      if (before.locked) throw fail("instance holds an ownership lock");
+      const port = await freePort();
+      assertOpen();
+      Object.assign(record, { newest: "candidate", starter: "candidate", user: "candidate", returnable: null });
+      const task = launch(cli, record, startArguments(record, port));
+      const [ended] = await Promise.allSettled([outcome(task, READY_MS), endStarted(task, port)]);
+      if (unconfirmed) throw cleanupUnconfirmed();
+      if (task.ready) throw fail("candidate started on an instance of 0.2.0");
+      if (ended.status === "rejected") throw ended.reason;
+      if (!await processes.quiet(record.base)) throw fail("refused candidate start left a process");
+      // A candidate that the closing runtime stopped has refused nothing, whatever its exit code.
+      assertOpen();
+      if (ended.value.status !== 1) throw fail("candidate did not refuse the instance");
+      const after = await snapshot(record);
+      if (after.locked) throw fail("refused candidate start left an ownership lock");
+      if (!isDeepStrictEqual(after, before)) throw fail("refused candidate start changed the instance");
+      return ended.value;
     });
   }
 
@@ -836,7 +870,8 @@ export async function withInstalledRuntime({ root, packages }, fn) {
   // `assertOpen` only looks, at once: a case that waits without another call here learns from it that the runtime is closing.
   const ctx = Object.freeze({ root, assertOpen, instance: followed(createInstance), run: followed(run), serve: followed(serve), clone: followed(clone),
     files: followed(files), read: followed(read), readLedger: followed(readLedger), copyLedger: followed(copyLedger), refusalProbe: followed(refusalProbe),
-    interrupt: followed(interruptApply), returnPoint: followed(returnPoint), returnTo: followed(returnTo) });
+    interrupt: followed(interruptApply), returnPoint: followed(returnPoint), returnTo: followed(returnTo),
+    refuseCandidateStart: followed(refuseCandidateStart) });
 
   /** The last resort when this process exits before the cleanup below has ended. The second look finds new orphans. */
   const abandon = () => { processes.kill(); for (const { child } of running) child.kill("SIGKILL"); processes.kill(); };
