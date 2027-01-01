@@ -455,10 +455,14 @@ Run `upgrade inspect` once more. It must report `state: "current"`,
 
 In `better-auth`, **replace the provider before the first start**. Follow step 7
 of [the service procedure](authentication.md#upgrade-an-installation-from-020)
-using a new private directory and the same checkout as the controller. The
-[released provider](authentication.md#the-optional-provider-artifact) can pass
-startup checks even though enrollment and recovery fail. The installed upgrade
-trials have yet to cover this mode or the fate of existing browser sessions.
+using a new private directory and the same checkout as the controller.
+
+Both provider archives have the same filename. Stop if the replacement tarball
+has SHA-256 `a8262b7b2dabef296b0171ac4e748ddcbf6c886615974e68b4b300d68e6139cc`.
+That is the [0.2.0 provider](authentication.md#the-optional-provider-artifact).
+It can pass startup checks even though enrollment and recovery fail. The
+installed upgrade trials have yet to cover this mode or the fate of existing
+browser sessions.
 
 If you ran `auth fence resume`, use
 [its own credential steps](#when-the-fence-asks-for-a-resume) instead.
