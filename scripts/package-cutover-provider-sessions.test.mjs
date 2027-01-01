@@ -14,6 +14,9 @@ const SEED = Object.freeze({
 const ENROLLED = Object.freeze({ id: "enrolled-1", email: "enrolled@example.test", password: "synthetic enrolled password" });
 const PEOPLE = [SEED.owner, SEED.human, ENROLLED];
 const COOKIES = Object.freeze({ owner: "released-owner-session.c2lnbmVk%3D", human: "released-human-session.c2lnbmVk%3D" });
+/** Sign-ins of hours ago, which are no fresh logins. */
+const HOURS_AGO = Object.freeze({ owner: Date.now() - 3 * 3_600_000, human: Date.now() - 2 * 3_600_000 });
+const STALE = Object.freeze({ state: "stale", validUntil: null });
 const INSTALLATION_PERMISSIONS = ["accounts:manage", "projects:create", "capacity:read", "capacity:write", "settings:write", "backups:manage", "workers:manage", "diagnostics:read", "vault:recover"];
 // Written out here, so that neither the module nor the product can change what these tests expect.
 const PROJECT_PERMISSIONS = ["project:read", "project:manage", "logs:read", "storage:read", "storage:manage", "config:read", "config:write",
@@ -123,10 +126,10 @@ async function candidate(t, { inherited = ["owner", "human"], fault = () => unde
     if (id === undefined) return refusal("invalid_credential");
     const body = description(id, id === SEED.owner.id);
     // A session of hours ago is a session, and no fresh login.
-    return { status: 200, body: Object.values(COOKIES).includes(seen.cookie) ? { ...body, freshLogin: { state: "stale", validUntil: null } } : body };
+    return { status: 200, body: Object.values(COOKIES).includes(seen.cookie) ? { ...body, freshLogin: STALE } : body };
   };
   const { url, requests } = await controller(t, seen => { const normal = answer(seen); return fault(seen, normal) ?? normal; });
-  return { url, requests, run: (seed = SEED, cookies = COOKIES, enrolled = ENROLLED) => checkProviderSessions(url, seed, cookies, enrolled) };
+  return { url, requests, run: (seed = SEED, cookies = COOKIES, enrolled = ENROLLED, authenticatedAt = HOURS_AGO) => checkProviderSessions(url, seed, cookies, enrolled, authenticatedAt) };
 }
 
 test("the released controller signs both people in and names them by their cookies", async t => {
@@ -228,6 +231,78 @@ test("an old session with another identity, authority or refusal is no result", 
   }
 });
 
+/** Noon on a clock that only a test moves. The instants below are written out, so that no test repeats the module's sum. */
+const NOON = Date.parse("2027-01-01T12:00:00.000Z"), MINUTE = 60_000;
+const satisfied = validUntil => ({ state: "satisfied", validUntil });
+/** A candidate with these fresh logins for the two old sessions. `during` runs while the request with one of them is under way. */
+const withOld = (t, freshLogins, during = () => {}) => candidate(t, { fault: (seen, normal) => {
+  const who = Object.keys(COOKIES).find(name => COOKIES[name] === seen.cookie);
+  if (who === undefined) return undefined;
+  during(who);
+  return { ...normal, body: { ...normal.body, freshLogin: freshLogins[who] } };
+} });
+const PASSED = Object.freeze({ ownerCookie: 200, humanCookie: 200, freshLogins: 3, rejectedTokens: 3 });
+
+test("an old session is a fresh login until ten minutes after its own sign-in", async t => {
+  t.mock.method(Date, "now", () => NOON);
+  for (const [owner, human, ownerFresh, humanFresh] of [
+    [NOON - 5 * MINUTE, NOON - 4 * MINUTE, satisfied("2027-01-01T12:05:00.000Z"), satisfied("2027-01-01T12:06:00.000Z")],
+    [NOON, NOON - 10 * MINUTE + 1, satisfied("2027-01-01T12:10:00.000Z"), satisfied("2027-01-01T12:00:00.001Z")],
+    [NOON - 10 * MINUTE, NOON - 1, STALE, satisfied("2027-01-01T12:09:59.999Z")],
+    [NOON - 1, NOON - 10 * MINUTE, satisfied("2027-01-01T12:09:59.999Z"), STALE],
+    [NOON - 180 * MINUTE, NOON - 120 * MINUTE, STALE, STALE],
+  ]) assert.deepEqual(await (await withOld(t, { owner: ownerFresh, human: humanFresh })).run(SEED, COOKIES, ENROLLED, { owner, human }), PASSED);
+  // A refused session has no fresh login to compare, however recent its sign-in is.
+  assert.deepEqual(await (await candidate(t, { inherited: [] })).run(SEED, COOKIES, ENROLLED, { owner: NOON, human: NOON }), { ...PASSED, ownerCookie: 401, humanCookie: 401 });
+});
+
+test("an old session with a renewed, foreign or missing deadline, or another state, is refused", async t => {
+  t.mock.method(Date, "now", () => NOON);
+  const recent = { owner: NOON - 5 * MINUTE, human: NOON - 4 * MINUTE }, ended = { owner: NOON - 10 * MINUTE, human: NOON - 11 * MINUTE };
+  const kept = { owner: satisfied("2027-01-01T12:05:00.000Z"), human: satisfied("2027-01-01T12:06:00.000Z") }, renewed = satisfied("2027-01-01T12:10:00.000Z");
+  const passed = { owner: satisfied("2027-01-01T12:00:00.000Z"), human: satisfied("2027-01-01T11:59:00.000Z") };
+  for (const [who, other] of [["owner", "human"], ["human", "owner"]]) {
+    const { validUntil } = kept[who], instant = Date.parse(validUntil);
+    for (const [times, right, wrong] of [
+      // Within the window only the one deadline is right.
+      ...[renewed, kept[other], satisfied(new Date(instant + 1).toISOString()), satisfied(new Date(instant - 1).toISOString()), satisfied(validUntil.replace(".000Z", "Z")), satisfied(instant), satisfied(null),
+        STALE, { state: "stale", validUntil }, { state: "exempt", validUntil: null }, { state: "unavailable", validUntil: null },
+        { state: "satisfied" }, { validUntil }, { ...kept[who], renewed: true }, {}, null, undefined].map(wrong => [recent, kept, wrong]),
+      // After it nothing makes the session fresh again, not even the deadline that was right.
+      ...[renewed, passed[who], satisfied(null), { ...STALE, validUntil: passed[who].validUntil }, { state: "stale" }, undefined].map(wrong => [ended, { owner: STALE, human: STALE }, wrong]),
+    ]) {
+      const { run, requests } = await withOld(t, { ...right, [who]: wrong });
+      await assert.rejects(run(SEED, COOKIES, ENROLLED, times), refused(`inherited ${who} session has another fresh login`));
+      assert.ok(requests.every(({ path }) => path !== "/api/auth/sign-in/email"), "no sign-in follows a failed old session");
+    }
+  }
+});
+
+test("a request that spans the end of the window may find either state, and no other deadline", async t => {
+  let clock = NOON;
+  t.mock.method(Date, "now", () => clock);
+  const right = satisfied("2027-01-01T12:00:00.002Z"), ending = NOON - 10 * MINUTE + 2, renewed = satisfied("2027-01-01T12:10:00.000Z");
+  for (const [who, other] of [["owner", "human"], ["human", "owner"]]) {
+    // Each request starts at noon. `moved` is how far the clock goes until the answer.
+    for (const [at, moved, freshLogin, accepted] of [
+      [ending, 2, right, true], [ending, 2, STALE, true], [ending, 2, renewed, false], [ending, 2, satisfied("2027-01-01T12:00:00.003Z"), false], [ending, 2, satisfied(null), false],
+      [ending, 2, { ...STALE, validUntil: right.validUntil }, false],
+      // The answer came before the end, so the session was still fresh.
+      [ending, 1, right, true], [ending, 1, STALE, false],
+      // The request started at the end, so the session was stale already.
+      [NOON - 10 * MINUTE, 2, satisfied("2027-01-01T12:00:00.000Z"), false], [NOON - 10 * MINUTE, 2, STALE, true],
+      // A clock that was set back proves neither state.
+      [NOON - 10 * MINUTE, -1, satisfied("2027-01-01T12:00:00.000Z"), false], [NOON - 10 * MINUTE, -1, STALE, false],
+    ]) {
+      clock = NOON;
+      const { run } = await withOld(t, { [who]: freshLogin, [other]: STALE }, asked => { if (asked === who) clock = NOON + moved; });
+      const result = run(SEED, COOKIES, ENROLLED, { [who]: at, [other]: NOON - 120 * MINUTE });
+      if (accepted) assert.deepEqual(await result, PASSED);
+      else await assert.rejects(result, refused(`inherited ${who} session has another fresh login`));
+    }
+  }
+});
+
 test("a candidate that serves an invented cookie is refused", async t => {
   const at = reply => ({ fault: seen => seen.cookie === "invented-session-value" ? reply : undefined });
   await assert.rejects((await candidate(t, at({ status: 200, body: description(SEED.owner.id, true) }))).run(), refused("candidate served an invented cookie"));
@@ -268,7 +343,7 @@ test("an answer that is missing, too long or not JSON is a fixed failure", async
 test("unusable arguments are refused before any request", async t => {
   const { url, requests, run } = await candidate(t), { run: release, served } = await released(t);
   for (const address of [undefined, "http://example.test:80", "http://127.0.0.1", "http://localhost:4321", "https://127.0.0.1:4321", `${url}/`, "http://127.0.0.1:1@example.test", "http://127.0.0.1:65536", "http://127.0.0.1:0"]) {
-    await assert.rejects(checkProviderSessions(address, SEED, COOKIES, ENROLLED), refused("provider sessions need a loopback address"));
+    await assert.rejects(checkProviderSessions(address, SEED, COOKIES, ENROLLED, HOURS_AGO), refused("provider sessions need a loopback address"));
   }
   const account = "provider sessions lack an account", separate = "provider sessions need separate accounts", cookie = "provider sessions lack a released cookie", token = "provider sessions lack a released token";
   for (const [seed, cookies, enrolled, message] of [
@@ -280,6 +355,13 @@ test("unusable arguments are refused before any request", async t => {
     [{ ...SEED, ownerToken: SEED.installationToken }, COOKIES, ENROLLED, token], [{ ...SEED, agent: null }, COOKIES, ENROLLED, token],
     [{ ...SEED, agent: { ...SEED.agent, token: SEED.ownerToken } }, COOKIES, ENROLLED, token], [{ ...SEED, installationToken: `${SEED.installationToken}\n` }, COOKIES, ENROLLED, token],
   ]) await assert.rejects(run(seed, cookies, enrolled), refused(message));
+  const time = refused("provider sessions lack a released sign-in time");
+  await assert.rejects(checkProviderSessions(url, SEED, COOKIES, ENROLLED), time);
+  for (const times of [null, {}, [HOURS_AGO.owner, HOURS_AGO.human], HOURS_AGO.owner]) await assert.rejects(run(SEED, COOKIES, ENROLLED, times), time);
+  for (const who of ["owner", "human"]) {
+    for (const at of [undefined, null, "", String(HOURS_AGO[who]), new Date(HOURS_AGO[who]).toISOString(), new Date(HOURS_AGO[who]), BigInt(HOURS_AGO[who]), true, NaN, Infinity, -Infinity, 0, -1,
+      HOURS_AGO[who] + 0.5, Number.MAX_SAFE_INTEGER, Date.now() + 3_600_000]) await assert.rejects(run(SEED, COOKIES, ENROLLED, { ...HOURS_AGO, [who]: at }), time);
+  }
   for (const [seed, message] of [[null, account], [{ owner: SEED.owner }, account], [{ owner: SEED.owner, human: { ...SEED.human, email: SEED.owner.email } }, separate]]) await assert.rejects(release(seed), refused(message));
   assert.deepEqual([requests, served], [[], []]);
 });

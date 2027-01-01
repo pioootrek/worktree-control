@@ -11,6 +11,8 @@ const BASELINE = "0.2.0", ORIGIN = "https://controller.test", AUTHORITY = "contr
 const REQUEST_MS = 20_000;
 /** The candidate's own ceiling for one answer of an operation. */
 const RESPONSE_BYTES = 256 * 1024;
+/** How long the candidate calls a sign-in fresh, from the sign-in itself and not from the upgrade or a later request. */
+const FRESH_LOGIN_MS = 600_000;
 const LOOPBACK = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/;
 const SESSION_COOKIE = "__Secure-wtc.session_token";
 /** The cookie value both versions let out, within the size a browser keeps. */
@@ -135,33 +137,50 @@ function checkDescription(body, id, admin, who) {
   for (const { permissions } of body.projects) same(permissions, ADMIN_PROJECT_PERMISSIONS, `${who} session has other project permissions`);
 }
 
-/** The candidate takes a cookie of 0.2.0 for the same account with its present authority, or plainly refuses it. Both are results. */
-async function inheritedStatus(port, cookie, { id }, admin, who) {
-  const { status, body } = await describe(port, { cookie });
+/**
+ * A session keeps the age of its own sign-in at `at`, and the candidate decides at one instant from `before` to `after`.
+ * So it may be fresh only if it still was before the request, and stale only if it was by the answer. Both hold when the
+ * request spans the end of the window. Each state has one deadline.
+ */
+function checkInheritedFreshness(freshLogin, at, before, after, who) {
+  const allowed = [];
+  if (before >= at && before - at < FRESH_LOGIN_MS) allowed.push({ state: "satisfied", validUntil: new Date(at + FRESH_LOGIN_MS).toISOString() });
+  if (after - at >= FRESH_LOGIN_MS) allowed.push({ state: "stale", validUntil: null });
+  check(allowed.some(expected => isDeepStrictEqual(freshLogin, expected)), `${who} session has another fresh login`);
+}
+/** The candidate takes a cookie of 0.2.0 for the same account with its present authority and its first sign-in time, or plainly refuses it. Both are results. */
+async function inheritedStatus(port, cookie, at, { id }, admin, who) {
+  const before = Date.now(), { status, body } = await describe(port, { cookie }), after = Date.now();
   check(status === 200 || status === 401, `${who} session was neither served nor refused`);
-  if (status === 200) checkDescription(body, id, admin, who); else same(body, refusal("invalid_credential"), `${who} session was refused differently`);
+  if (status === 200) {
+    checkDescription(body, id, admin, who);
+    checkInheritedFreshness(body.freshLogin, at, before, after, who);
+  } else same(body, refusal("invalid_credential"), `${who} session was refused differently`);
   return status;
 }
 
 /**
  * Checks a served candidate whose provider was replaced. `cookies` are those of `releasedSessions`, and `enrolled` is an
- * account made and enrolled by the candidate, which holds no role. The old sessions come before any new sign-in, and only
- * the public status, which takes no credential, comes before them. Returns numbers only.
+ * account made and enrolled by the candidate, which holds no role. `authenticatedAt` is `{ owner, human }`, the sign-in
+ * times in epoch milliseconds that the released installation stored for those cookies. The old sessions come before any
+ * new sign-in, and only the public status, which takes no credential, comes before them. Returns numbers only.
  */
-export async function checkProviderSessions(url, seed, cookies, enrolled) {
+export async function checkProviderSessions(url, seed, cookies, enrolled, authenticatedAt) {
   const port = portOf(url);
   checkPeople([seed?.owner, seed?.human, enrolled]);
   const old = [cookies?.owner, cookies?.human], identities = [seed.ownerToken, seed.agent?.token];
   check(old.every(cookie => typeof cookie === "string" && COOKIE_VALUE.test(cookie)) && old[0] !== old[1], "provider sessions lack a released cookie");
   check(identities.every(token => typeof token === "string" && IDENTITY.test(token)) && identities[0] !== identities[1]
     && typeof seed.installationToken === "string" && INSTALLATION.test(seed.installationToken), "provider sessions lack a released token");
+  const ownerAt = authenticatedAt?.owner, humanAt = authenticatedAt?.human, now = Date.now();
+  check([ownerAt, humanAt].every(at => Number.isSafeInteger(at) && at > 0 && at <= now), "provider sessions lack a released sign-in time");
 
   const served = await call(port, "GET", "/api/auth/status");
   check(served.status === 200, "candidate sign-in status was not served");
   same(served.body, { mode: "better-auth", loginAvailable: true }, "candidate does not offer account sign-in");
 
-  const ownerCookie = await inheritedStatus(port, cookies.owner, seed.owner, true, "inherited owner");
-  const humanCookie = await inheritedStatus(port, cookies.human, seed.human, false, "inherited human");
+  const ownerCookie = await inheritedStatus(port, cookies.owner, ownerAt, seed.owner, true, "inherited owner");
+  const humanCookie = await inheritedStatus(port, cookies.human, humanAt, seed.human, false, "inherited human");
   // Nobody was given this cookie. Its refusal shows that a session served above was served for its value.
   const invented = await describe(port, { cookie: "invented-session-value" });
   check(invented.status === 401, "candidate served an invented cookie");
