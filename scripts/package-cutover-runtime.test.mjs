@@ -52,7 +52,8 @@ const commands = {
     process.on("SIGTERM", () => process.exit(plan.exit ?? 0));
     setInterval(() => { if (existsSync("end")) process.exit(0); }, 20);
     writeFileSync("started", JSON.stringify({ pid: process.pid, args }));
-    writeFileSync(state + "/service-access.json", JSON.stringify({ pid: process.pid, localDashboardEndpoint: "http://127.0.0.1:" + option("--port") }));
+    const mcpEndpoint = "mcpEndpoint" in plan ? plan.mcpEndpoint : args.includes("--no-mcp") ? null : "http://127.0.0.1:" + option("--mcp-port") + "/mcp";
+    writeFileSync(state + "/service-access.json", JSON.stringify({ pid: process.pid, localDashboardEndpoint: "http://127.0.0.1:" + option("--port"), mcpEndpoint }));
   },
 };
 commands[command]();
@@ -153,7 +154,7 @@ test("a refused argument, variable, package or instance starts nothing", only, a
     for (const name of ["", "..", "a/b", "-a", "a-", "a".repeat(25), "a.b", 1]) await fails(ctx.instance(name), "invalid instance name");
     await fails(ctx.instance("one"), "instance name was used before");
     await fails(ctx.clone(instance, "two"), "instance name was used before");
-    for (const args of [["--port", "1"], ["--host=0.0.0.0"], ["--browse-root", other.home]]) await fails(ctx.serve("0.1.1", instance, args, () => {}), "arguments name an option of the runtime");
+    for (const args of [["--port", "1"], ["--host=0.0.0.0"], ["--browse-root", other.home], ["--mcp-port", "1"], ["--mcp-port=1"], ["--no-mcp"]]) await fails(ctx.serve("0.1.1", instance, args, () => {}), "arguments name an option of the runtime");
     assert.deepEqual(await ctx.files(instance), {});
     // Nothing above counts as a run: the oldest package still may be the first.
     assert.equal((await ctx.run("0.1.0", instance, ["note", join(ctx.root, "backups")])).status, 0);
@@ -223,6 +224,62 @@ test("a controller shares its instance with commands of its own package only", o
     assert.ok(await ended((await started(instance)).pid));
     // The refused candidate did not count as a run.
     assert.equal((await ctx.run("0.2.0", instance, ["note"])).status, 0);
+  });
+});
+
+test("the released 0.2.0 starts with MCP on a port of its own, and only on request", only, async t => {
+  await runtime(t, async ctx => {
+    const instance = await ctx.instance("one"), mcp = { mcp: true };
+    const value = await ctx.serve("0.2.0", instance, ["--user-backup-enabled"], async given => {
+      const { port, url, mcpUrl } = given, { args } = await started(instance), mcpPort = args[args.indexOf("--mcp-port") + 1];
+      assert.ok(Object.isFrozen(given));
+      assert.deepEqual(given, { port, url: `http://127.0.0.1:${port}`, mcpUrl: `http://127.0.0.1:${mcpPort}/mcp` });
+      assert.match(mcpPort, /^[1-9][0-9]{3,4}$/);
+      assert.notEqual(mcpPort, String(port));
+      assert.deepEqual(args, ["start", "--service-mode", "--no-open", "--mcp-port", mcpPort, "--host", "127.0.0.1", "--port", String(port), "--browse-root", instance.home,
+        "--user-backup-enabled", "--data-dir", instance.data, "--state-dir", instance.state]);
+      assert.equal(JSON.parse(await readFile(join(instance.state, "service-access.json"), "utf8")).mcpEndpoint, mcpUrl);
+      return "value";
+    }, mcp);
+    assert.equal(value, "value");
+    assert.ok(await ended((await started(instance)).pid));
+    // The request holds for one start, and without it the action gets what it always got.
+    await ctx.serve("0.2.0", instance, [], async given => {
+      assert.deepEqual(Object.keys(given), ["port", "url"]);
+      const { args } = await started(instance);
+      assert.ok(args.includes("--no-mcp") && !args.includes("--mcp-port"));
+    });
+  });
+});
+
+test("MCP is refused for every other package, option and listener argument before a start", only, async t => {
+  await runtime(t, async ctx => {
+    const instance = await ctx.instance("one"), never = () => assert.fail("the controller must not start"), mcp = { mcp: true };
+    for (const pkg of ["0.1.0", "0.1.1", "provisional", "candidate"]) await fails(ctx.serve(pkg, instance, [], never, mcp), "only the released 0.2.0 may start with MCP");
+    for (const options of [null, true, {}, [], { mcp: false }, { mcp: 1 }, { mcp: true, port: 1 }, { mcpPort: 1 }]) await fails(ctx.serve("0.2.0", instance, [], never, options), "unknown controller option");
+    for (const args of [["--mcp-port", "1"], ["--mcp-port=1"], ["--no-mcp"], ["--no-mcp=1"], ["--port", "1"]]) await fails(ctx.serve("0.2.0", instance, args, never, mcp), "arguments name an option of the runtime");
+    assert.deepEqual(await ctx.files(instance), {});
+    // None of them counts as a run.
+    assert.equal((await ctx.run("0.1.0", instance, ["note"])).status, 0);
+  }, ["0.1.0", ...PROVISIONAL]);
+});
+
+test("a controller that publishes another MCP endpoint is stopped before the callback", only, async t => {
+  await runtime(t, async ctx => {
+    const instance = await ctx.instance("one"), never = () => assert.fail("not ready"), mcp = { mcp: true };
+    // No endpoint, another port, another path. Each fails at once and not at the deadline for readiness.
+    for (const mcpEndpoint of [null, "http://127.0.0.1:1/mcp", "http://127.0.0.1:1/"]) {
+      await plan(instance, { mcpEndpoint });
+      const begun = performance.now();
+      await fails(ctx.serve("0.2.0", instance, [], never, mcp), "controller published another MCP endpoint");
+      assert.ok(performance.now() - begun < 15_000);
+      assert.ok(await ended((await started(instance)).pid));
+    }
+    await plan(instance, { refuses: true });
+    await fails(ctx.serve("0.2.0", instance, [], never, mcp), "controller ended before readiness");
+    // The instance is free again.
+    await plan(instance, {});
+    assert.equal(await ctx.serve("0.2.0", instance, [], () => 1, mcp), 1);
   });
 });
 
