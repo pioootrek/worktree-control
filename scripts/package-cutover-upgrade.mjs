@@ -162,11 +162,14 @@ function checkMapping(answer, payload, { accept, create }) {
  * `{ accept: { registrationId, projectId }, create }` the inspection reads that one link from a decisions file, and the
  * plan is applied only if it accepts exactly this link and creates exactly one project, for the registration `create`.
  *
+ * `verifyPlan(plan, payload)` is a case's own check of the inspected plan: the printed answer and the stored payload,
+ * which passed the checks above. It is awaited before anything is applied, and its failure ends the upgrade there.
+ *
  * Returns the absolute paths of the candidate's own backups, outside the instance and each alone in a private directory
  * below the root (`establishmentBackup` is null from 49), and how long the apply took; with `mapping` also
  * `createdProject`, the identifier of the new project the applied plan names.
  */
-export async function upgrade(ctx, instance, sourceSchema, mapping = null) {
+export async function upgrade(ctx, instance, sourceSchema, mapping = null, verifyPlan = null) {
   const expected = SOURCES.get(sourceSchema);
   check(expected, "unsupported upgrade source schema");
   if (mapping !== null) checkRequest(mapping);
@@ -194,6 +197,7 @@ export async function upgrade(ctx, instance, sourceSchema, mapping = null) {
   const planFile = join(instance.data, `${DATABASE}.upgrade`, "plan.json");
   const payload = await checkPlan(planFile, plan.planHash, planned);
   const decided = mapping === null ? {} : { createdProject: checkMapping(plan, payload, mapping) };
+  if (verifyPlan !== null) await verifyPlan(plan, payload);
 
   const directory = await backupDirectory(ctx), started = performance.now();
   const applied = await maintain(ctx, instance, "upgrade", ["upgrade", "apply", "--expect", plan.planHash, "--backup-dir", directory]);

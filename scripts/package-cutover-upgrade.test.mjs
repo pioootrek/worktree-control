@@ -56,8 +56,9 @@ async function writeBackup(directory, kind, schemaVersion) {
  * Runs `upgrade` against a stand-in for the runtime and the installed candidate, which answers as the real one and
  * writes a real plan file and real backup trees. `change(name, answer, context)` may alter one answer or its files.
  * With `mapping` the stand-in proposes what the decisions file says; `edit` may alter that before the plan is written.
+ * `verify` is passed on as the case's own plan check.
  */
-async function run(t, source, change = () => {}, prepare = () => {}, { mapping, edit = () => {} } = {}) {
+async function run(t, source, change = () => {}, prepare = () => {}, { mapping, edit = () => {}, verify } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "wtc-cut-up-")));
   t.after(() => rm(root, { recursive: true, force: true }));
   const instance = { name: "case", data: join(root, "instances", "case", "data") };
@@ -100,7 +101,7 @@ async function run(t, source, change = () => {}, prepare = () => {}, { mapping, 
   } };
   await prepare(ctx, instance);
   let value = null, message = null;
-  try { value = await (mapping === undefined ? upgrade(ctx, instance, source) : upgrade(ctx, instance, source, mapping)); }
+  try { value = await (mapping === undefined && verify === undefined ? upgrade(ctx, instance, source) : upgrade(ctx, instance, source, mapping ?? null, verify)); }
   catch (error) { ({ message } = error); assert.equal(safeFailure(error), message); }
   return { value, message, calls, root, instance };
 }
@@ -212,6 +213,51 @@ test("a plan that ignores the decision or decides anything else is never applied
   const result = await run(t, 49, printed, undefined, { mapping: MAPPING });
   assert.equal(result.message, "archive: candidate plan file holds another review");
   assert.equal(result.calls.length, 2);
+});
+
+test("a case checks the printed and the stored plan once, before the apply and its backup directory", async t => {
+  for (const [source, mapping] of [[28, undefined], [49, undefined], [49, MAPPING]]) {
+    const seen = [];
+    let context;
+    const inspected = (name, _, each) => { if (name === "upgrade inspect") context = each; };
+    const verify = async (plan, payload) => {
+      // A pending check holds the apply back, so the plan file is still there.
+      await new Promise(accept => setImmediate(accept));
+      const stored = JSON.parse(await readFile(context.plan, "utf8")), backups = (await readdir(context.root)).filter(name => name.startsWith("backup-"));
+      seen.push({ plan, payload, stored, backups: backups.length });
+    };
+    const { value, message, calls } = await run(t, source, inspected, undefined, { mapping, verify });
+    assert.equal(message, null);
+    assert.deepEqual(Object.keys(value).sort(), ["applyMs", "backup", ...(mapping ? ["createdProject"] : []), "establishmentBackup"]);
+    assert.equal(seen.length, 1);
+    const [{ plan, payload, stored, backups }] = seen;
+    assert.equal(plan.state, "upgrade_needed");
+    assert.equal(plan.planHash, stored.sha256);
+    assert.deepEqual(payload, stored.payload);
+    // From 28 only the establishment has made its own.
+    assert.equal(backups, source === 28 ? 1 : 0);
+    assert.deepEqual(calls.at(-2).slice(0, 4), ["upgrade", "apply", "--expect", plan.planHash]);
+  }
+});
+
+test("a plan the case refuses is never applied, and the case sees no plan refused before", async t => {
+  const refused = "archive: synthetic case refuses the plan";
+  for (const mapping of [undefined, MAPPING]) {
+    for (const verify of [() => { throw new Error(refused); }, () => Promise.reject(new Error(refused))]) {
+      const { value, message, calls, root } = await run(t, 49, undefined, undefined, { mapping, verify });
+      assert.equal(value, null);
+      assert.equal(message, refused);
+      assert.equal(calls.length, 2);
+      assert.ok(!(await readdir(root)).some(name => name.startsWith("backup-")));
+    }
+  }
+  let asked = 0;
+  const verify = () => { asked += 1; };
+  const missing = (name, _, { plan }) => name === "upgrade inspect" ? rm(plan) : undefined;
+  assert.equal(await failure(t, 49, missing, undefined, { verify }), "archive: candidate plan file is unreadable");
+  const edit = proposed => Object.assign(proposed, proposal([]));
+  assert.equal(await failure(t, 49, undefined, undefined, { mapping: MAPPING, edit, verify }), "archive: candidate normalized another mapping decision");
+  assert.equal(asked, 0);
 });
 
 test("a decision the candidate refuses ends the upgrade without its output", async t => {

@@ -3,6 +3,8 @@
 //   node --import tsx scripts/package-cutover.mjs --case hop --baseline 0.1.0|0.1.1
 //   node --import tsx scripts/package-cutover.mjs --case return --baseline 0.1.1|0.2.0
 //   node --import tsx scripts/package-cutover.mjs --case repair --baseline 0.2.0
+//   node --import tsx scripts/package-cutover.mjs --case claims --baseline 0.2.0
+//   node --import tsx scripts/package-cutover.mjs --case modes --baseline 0.2.0
 //   node --import tsx scripts/package-cutover.mjs --case provisional
 // Each takes [--community <tarball> --community-sha256 <digest>]; without them the built checkout is packed. Only the
 // schema case needs tsx, for its reference built from the source. The releases come from the public npm registry. The
@@ -29,6 +31,8 @@ const CHECKS = {
   hop: async () => (await import("./package-cutover-hop.mjs")).checkHop,
   return: async () => (await import("./package-cutover-return.mjs")).checkReturn,
   repair: async () => (await import("./package-cutover-repair.mjs")).checkRepair,
+  claims: async () => (await import("./package-cutover-claims.mjs")).checkClaims,
+  modes: async () => (await import("./package-cutover-modes.mjs")).checkModes,
   provisional: async () => (await import("./package-cutover-provisional.mjs")).checkProvisional,
 };
 async function loadCase(name) {
