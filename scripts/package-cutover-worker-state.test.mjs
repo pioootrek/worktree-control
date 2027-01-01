@@ -48,7 +48,7 @@ function releasedDatabase(seed) {
     CREATE TABLE remote_worker_project_grants(worker_id TEXT NOT NULL, project_id TEXT NOT NULL, local_project_id TEXT NOT NULL, preset_ids_json TEXT NOT NULL, revoked_at TEXT, PRIMARY KEY(worker_id, project_id));
     CREATE TABLE remote_principal_project_grants(principal_id TEXT NOT NULL, project_id TEXT NOT NULL, permissions_json TEXT NOT NULL, revoked_at TEXT, PRIMARY KEY(principal_id, project_id));
     CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, repository_path TEXT NOT NULL, port INTEGER NOT NULL, launch_preset TEXT NOT NULL);
-    CREATE TABLE knowledge_projects(id TEXT PRIMARY KEY, status TEXT NOT NULL);
+    CREATE TABLE knowledge_projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL);
     CREATE TABLE remote_verification_requests(id TEXT PRIMARY KEY);
     CREATE TABLE remote_verification_attempts(id TEXT PRIMARY KEY);
     CREATE TABLE controller_settings(key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -95,7 +95,7 @@ function upgradeDatabase(db, { ownerId, remoteId, registrationId }) {
     ALTER TABLE ${table} ADD COLUMN mapping_version INTEGER NOT NULL DEFAULT 0;`);
   insert(db, "account_grants", { account_id: ownerId, role: "admin", scope_kind: "installation", project_id: null, granted_at: APPLIED });
   for (const [index, [table, kind, id, projectId]] of [["projects", "registration", registrationId, MAPPING.localProjectId], ["remote_project_identities", "remote_identity", remoteId, MAPPING.remoteProjectId]].entries()) {
-    insert(db, "knowledge_projects", { id: projectId, status: "active" });
+    insert(db, "knowledge_projects", { id: projectId, name: db.prepare(`SELECT name FROM ${table} WHERE id = ?`).pluck().get(id), status: "active" });
     db.prepare(`UPDATE ${table} SET parent_project_id = ?, incarnation = ?, mapping_version = ? WHERE id = ?`).run(projectId, index + 1, index + 1, id);
     insert(db, "project_mapping_journal", { subject_kind: kind, subject_id: id, subject_incarnation: index + 1, project_id: projectId, basis: "created_project", plan_hash: PLAN, run_receipt: uuid(40), recorded_at: APPLIED });
   }
@@ -243,7 +243,10 @@ const KEPT = [
   [`UPDATE remote_worker_project_grants SET revoked_at = '${at(101)}'`, "former worker grant is not revoked as it was"],
   ["UPDATE remote_worker_project_grants SET preset_ids_json = '[]'", "former worker grant is not revoked as it was"],
   ["DELETE FROM knowledge_projects", "upgrade created other projects"],
-  [`INSERT INTO knowledge_projects VALUES('${uuid(93)}', 'active')`, "upgrade created other projects"],
+  [`INSERT INTO knowledge_projects VALUES('${uuid(93)}', 'Other', 'active')`, "upgrade created other projects"],
+  // Each of the two under the name of the other subject.
+  [`UPDATE knowledge_projects SET name = 'Cutover remote' WHERE id = '${MAPPING.localProjectId}'`, "upgrade created other projects"],
+  [`UPDATE knowledge_projects SET name = 'synthetic-worker' WHERE id = '${MAPPING.remoteProjectId}'`, "upgrade created other projects"],
   ["UPDATE projects SET port = 1", "upgrade changed the local registration"],
   ["UPDATE projects SET parent_project_id = NULL", "local registration has another project"],
   [`UPDATE remote_project_identities SET parent_project_id = '${MAPPING.localProjectId}'`, "remote project has another project"],

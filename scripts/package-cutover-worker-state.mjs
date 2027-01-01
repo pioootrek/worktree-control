@@ -35,7 +35,7 @@ const sharedRecords = db => ({
   workerGrants: all(db, "SELECT * FROM remote_worker_project_grants"),
   callerGrants: all(db, "SELECT * FROM remote_principal_project_grants"),
   registrations: all(db, "SELECT id, name, repository_path, port, launch_preset FROM projects"),
-  projects: all(db, "SELECT id, status FROM knowledge_projects"),
+  projects: all(db, "SELECT id, name, status FROM knowledge_projects"),
   requests: db.prepare("SELECT count(*) FROM remote_verification_requests").pluck().get(),
   attempts: db.prepare("SELECT count(*) FROM remote_verification_attempts").pluck().get(),
   policy: all(db, "SELECT value_json, updated_at FROM controller_settings WHERE key = 'authentication'"),
@@ -106,14 +106,17 @@ function checkMarker({ marker }, { credentials }) {
   return { at: run.changed_at, plan: run.plan_hash };
 }
 
-/** Each of the two subjects has its own new project, and the journal names the same one. */
+/** Each of the two subjects has its own new project under its own name, and the journal names the same one. */
 function checkMapping(before, after, { remoteId, registrationId }, { remoteProjectId, localProjectId }, { at, plan }) {
-  same(byId(after.projects), byId([...before.projects, { id: remoteProjectId, status: "active" }, { id: localProjectId, status: "active" }]), "upgrade created other projects");
   same(byId(after.registrations), byId(before.registrations), "upgrade changed the local registration");
   const [local] = after.mapped, [identity] = after.identities;
   const stamped = row => Number.isSafeInteger(row.incarnation) && row.incarnation > 0 && Number.isSafeInteger(row.mapping_version) && row.mapping_version >= row.incarnation;
   check(after.mapped.length === 1 && local.id === registrationId && local.parent_project_id === localProjectId && stamped(local), "local registration has another project");
   check(after.identities.length === 1 && identity.id === remoteId && identity.parent_project_id === remoteProjectId && stamped(identity), "remote project has another project");
+  // Each new project copies the name its subject had in the release.
+  const [{ name: localName }] = before.registrations, [{ name: remoteName }] = before.identities;
+  same(byId(after.projects), byId([...before.projects, { id: remoteProjectId, name: remoteName, status: "active" }, { id: localProjectId, name: localName, status: "active" }]),
+    "upgrade created other projects");
   same(after.identities, before.identities.map(row => ({ ...row, parent_project_id: remoteProjectId, incarnation: identity.incarnation, mapping_version: identity.mapping_version })),
     "upgrade changed the remote project");
   const entry = (kind, row, projectId) => ({ subject_kind: kind, subject_id: row.id, subject_incarnation: row.incarnation, project_id: projectId, basis: "created_project", plan_hash: plan, recorded_at: at });
