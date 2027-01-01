@@ -39,6 +39,7 @@
     "out",
     "skills",
     "docs/authentication.md",
+    "docs/authorization-upgrade.md",
     "docs/dev-environment-vault.md",
     "docs/environment-runtime-plan.md",
     "docs/controller-https.md",
