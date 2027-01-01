@@ -46,6 +46,8 @@ const CASES = Object.freeze({
   hop: { baselines: ["0.1.0", "0.1.1"], releases: baseline => [baseline, "0.2.0"] },
   return: { baselines: ["0.1.1", "0.2.0"], releases: baseline => [baseline] },
   repair: { baselines: ["0.2.0"], releases: baseline => [baseline] },
+  claims: { baselines: ["0.2.0"], releases: baseline => [baseline] },
+  modes: { baselines: ["0.2.0"], releases: baseline => [baseline] },
   provisional: { baselines: null, releases: () => ["0.2.0"], staged: true },
 });
 

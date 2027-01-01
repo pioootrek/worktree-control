@@ -37,5 +37,5 @@ test("every preset checks the build and names a supported case", async () => {
     const { name: selected, baseline } = cutoverOptions(script.slice(command.length).split(" "));
     return [name.slice("test:package:cutover:".length), selected, baseline];
   });
-  assert.deepEqual(presets, [["schema", "schema", undefined], ["hop:010", "hop", "0.1.0"], ["hop:011", "hop", "0.1.1"], ["return:011", "return", "0.1.1"], ["return:020", "return", "0.2.0"], ["repair:020", "repair", "0.2.0"], ["provisional", "provisional", undefined]]);
+  assert.deepEqual(presets, [["schema", "schema", undefined], ["hop:010", "hop", "0.1.0"], ["hop:011", "hop", "0.1.1"], ["return:011", "return", "0.1.1"], ["return:020", "return", "0.2.0"], ["repair:020", "repair", "0.2.0"], ["claims:020", "claims", "0.2.0"], ["modes:020", "modes", "0.2.0"], ["provisional", "provisional", undefined]]);
 });

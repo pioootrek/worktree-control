@@ -30,7 +30,7 @@ const PROVISIONAL_VERSION = "0.2.0";
 const VARIABLES = new Set(["WORKTREE_CONTROL_OWNER_TOKEN", "WORKTREE_CONTROL_KNOWLEDGE_TOKEN", "WORKTREE_CONTROL_TOKEN"]);
 /** `start` has its own entries. `service` acts on the user's service manager, `sandbox` on directories of its own. */
 const COMMANDS_REFUSED = new Set(["start", "service", "sandbox"]);
-const DIRECTORY_OPTIONS = /^--(?:data-dir|state-dir)(?:=|$)/, LISTENER_OPTIONS = /^--(?:host|port|browse-root)(?:=|$)/;
+const DIRECTORY_OPTIONS = /^--(?:data-dir|state-dir)(?:=|$)/, LISTENER_OPTIONS = /^--(?:host|port|mcp-port|no-mcp|browse-root)(?:=|$)/;
 const NAME = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,22}[A-Za-z0-9])?$/;
 const DATABASE = "data/state.sqlite3", WAL = `${DATABASE}-wal`;
 /** Schedules are in no backup. A package keeps them here, and the candidate keeps a copy of the 0.2.0 file it replaces. */
@@ -70,6 +70,12 @@ function freePort() {
     server.once("error", refused);
     server.listen(0, "127.0.0.1", () => { const { port } = server.address(); server.close(error => error ? refused() : accept(port)); });
   });
+}
+
+/** A free port other than `port`: the kernel may offer one again as soon as it is free. */
+async function anotherPort(port) {
+  for (let left = 16; left; left -= 1) { const other = await freePort(); if (other !== port) return other; }
+  throw fail("no free loopback port");
 }
 
 /** What `read` returns, or null for a process that has ended or belongs to another user. Any other error is a failed look. */
@@ -324,7 +330,8 @@ export async function withInstalledRuntime({ root, packages }, fn) {
     if (COMMANDS_REFUSED.has(name)) throw fail("command is not a finite command on one instance");
     return checked;
   }
-  const startArguments = (record, port) => ["start", "--service-mode", "--no-open", "--no-mcp", "--host", "127.0.0.1", "--port", String(port), "--browse-root", record.instance.home];
+  const startArguments = (record, port, mcpPort = null) => ["start", "--service-mode", "--no-open",
+    ...(mcpPort === null ? ["--no-mcp"] : ["--mcp-port", String(mcpPort)]), "--host", "127.0.0.1", "--port", String(port), "--browse-root", record.instance.home];
 
   function launch(cli, record, args, variables = {}) {
     assertOpen();
@@ -412,38 +419,52 @@ export async function withInstalledRuntime({ root, packages }, fn) {
     });
   }
 
-  /** The controller publishes its access record, with its own process ID, after its listener and its admin socket. */
+  /**
+   * The access record of this controller, or null while there is none. The controller publishes it, with its own process
+   * ID, after its listeners and its admin socket.
+   */
   async function published({ child, record }, port) {
     try {
       const access = JSON.parse(await readFile(join(record.instance.state, "service-access.json"), "utf8"));
-      return access.pid === child.pid && access.localDashboardEndpoint === `http://127.0.0.1:${port}`;
-    } catch { return false; }
+      return access.pid === child.pid && access.localDashboardEndpoint === `http://127.0.0.1:${port}` ? access : null;
+    } catch { return null; }
   }
-  async function ready(task, port) {
+  async function ready(task, port, mcpUrl) {
     const deadline = performance.now() + READY_MS;
     while (performance.now() < deadline) {
       assertOpen();
       if (!running.has(task)) throw fail(task.started ? "controller ended before readiness" : "installed CLI could not be started");
-      if (await published(task, port)) return;
+      const access = await published(task, port);
+      // The record is replaced as a whole, so another address in it is final: waiting would not change it.
+      if (access && mcpUrl !== null && access.mcpEndpoint !== mcpUrl) throw fail("controller published another MCP endpoint");
+      if (access) return;
       await pause(100);
     }
     throw fail("controller was not ready in time");
   }
-  async function serve(pkg, instance, extraArgs, action) {
+  /**
+   * Runs `action` beside a controller. `{ mcp: true }` also starts the MCP listener of the released 0.2.0, on a loopback
+   * port of its own, and adds its `mcpUrl` to what the action gets. Every other start is without MCP.
+   */
+  async function serve(pkg, instance, extraArgs, action, options) {
     const record = recordOf(instance), cli = cliOf(pkg), extra = checkedArguments(record, extraArgs);
     if (extra.some(arg => LISTENER_OPTIONS.test(arg))) throw fail("arguments name an option of the runtime");
     if (typeof action !== "function") throw fail("controller has no callback");
+    const mcp = options !== undefined;
+    if (mcp && !isDeepStrictEqual(options, { mcp: true })) throw fail("unknown controller option");
+    if (mcp && pkg !== "0.2.0") throw fail("only the released 0.2.0 may start with MCP");
     return shared(record, pkg, async () => {
       if (record.served) throw fail("instance already has a controller");
       record.served = true;
       record.starter = pkg;
       try {
-        const port = await freePort(), task = launch(cli, record, [...startArguments(record, port), ...extra]);
+        const port = await freePort(), mcpPort = mcp ? await anotherPort(port) : null, mcpUrl = mcp ? `http://127.0.0.1:${mcpPort}/mcp` : null;
+        const task = launch(cli, record, [...startArguments(record, port, mcpPort), ...extra]);
         task.child.stdout?.resume(); task.child.stderr?.resume();
         let value, failure = null, settled = Promise.resolve();
         try {
-          await ready(task, port);
-          const call = follow((async () => action(Object.freeze({ port, url: `http://127.0.0.1:${port}` })))());
+          await ready(task, port, mcpUrl);
+          const call = follow((async () => action(Object.freeze({ port, url: `http://127.0.0.1:${port}`, ...(mcp ? { mcpUrl } : {}) })))());
           settled = call.then(ignore, ignore);
           value = await Promise.race([call, task.closed.then(() => { throw fail("controller ended early"); })]);
         } catch (error) { failure = { error }; }
@@ -670,7 +691,8 @@ export async function withInstalledRuntime({ root, packages }, fn) {
   }
 
   const followed = call => (...args) => follow(call(...args));
-  const ctx = Object.freeze({ root, instance: followed(createInstance), run: followed(run), serve: followed(serve), clone: followed(clone),
+  // `assertOpen` only looks, at once: a case that waits without another call here learns from it that the runtime is closing.
+  const ctx = Object.freeze({ root, assertOpen, instance: followed(createInstance), run: followed(run), serve: followed(serve), clone: followed(clone),
     files: followed(files), read: followed(read), readLedger: followed(readLedger), copyLedger: followed(copyLedger), refusalProbe: followed(refusalProbe) });
 
   /** The last resort when this process exits before the cleanup below has ended. The second look finds new orphans. */

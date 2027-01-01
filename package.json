@@ -148,6 +148,8 @@
     "test:package:cutover:return:011": "node scripts/build-fingerprint.mjs --check && node --import tsx scripts/package-cutover.mjs --case return --baseline 0.1.1",
     "test:package:cutover:return:020": "node scripts/build-fingerprint.mjs --check && node --import tsx scripts/package-cutover.mjs --case return --baseline 0.2.0",
     "test:package:cutover:repair:020": "node scripts/build-fingerprint.mjs --check && node --import tsx scripts/package-cutover.mjs --case repair --baseline 0.2.0",
+    "test:package:cutover:claims:020": "node scripts/build-fingerprint.mjs --check && node --import tsx scripts/package-cutover.mjs --case claims --baseline 0.2.0",
+    "test:package:cutover:modes:020": "node scripts/build-fingerprint.mjs --check && node --import tsx scripts/package-cutover.mjs --case modes --baseline 0.2.0",
     "test:package:cutover:provisional": "node scripts/build-fingerprint.mjs --check && node --import tsx scripts/package-cutover.mjs --case provisional",
     "test:service-safety": "vitest run src/cli/service-options.test.ts src/cli/service-install.test.ts src/cli/service-manager.test.ts src/cli/systemd-drop-ins.test.ts src/server/bootstrap/offline-backups.test.ts",
     "test:integration:service-safety": "node scripts/build-fingerprint.mjs --check && vitest run --config vitest.integration.config.ts tests/integration/service-safety.test.ts tests/integration/backup-operations.test.ts",
