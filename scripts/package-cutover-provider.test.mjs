@@ -1,12 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { setImmediate as turn } from "node:timers/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { safeFailure } from "./package-archive-baselines.mjs";
 import { reportableCoverage } from "./package-cutover-baselines.mjs";
-import { checkProvider, loadSteps, proveProvider } from "./package-cutover-provider.mjs";
+import { checkProvider, proveProvider } from "./package-cutover-provider.mjs";
 
 const ORIGIN = "https://controller.test", SECRET = Buffer.alloc(32, 7).toString("base64url"), OTHER_SECRET = Buffer.alloc(32, 8).toString("base64url");
 const SEED = { owner: { id: "owner-id" }, human: { id: "human-id" }, agent: { id: "agent-id" } };
@@ -84,10 +85,12 @@ async function run(t, edits = {}, change = {}) {
     async snapshotProvider(...args) { assert.deepEqual(args, [ctx, instance, SEED]); return step("snapshot", SNAPSHOT); },
     async upgrade(passed, on, schema, mapping, verify) {
       assert.deepEqual([passed, on, schema, mapping], [ctx, instance, 49, null]);
+      // As in the real upgrade, nothing is applied before the callback has settled, and its failure ends the upgrade.
       if (!change.unverified) await verify("plan", "payload");
       return step("apply", { backup: join(root, "backup"), applyMs: 5 });
     },
-    verifyProviderPlan(...args) { assert.deepEqual(args, ["plan", "payload", SEED]); labels.push("plan"); edits.plan?.(); },
+    // Not async itself, so that an edit decides whether this verifier throws, returns or hands back a promise, which the case must await.
+    verifyProviderPlan(...args) { assert.deepEqual(args, ["plan", "payload", SEED]); labels.push("plan"); return edits.plan?.(); },
     async verifyProviderUpgrade(...args) { assert.deepEqual(args, [ctx, instance, SEED, SNAPSHOT]); return step("verify", undefined); },
     async checkProviderSessions(...args) {
       assert.ok(running);
@@ -110,9 +113,8 @@ async function failure(t, label, edit, change) {
 const answer = fields => ({ stdout }) => ok({ ...JSON.parse(stdout), ...fields });
 const configured = fields => async (result, { write, current }) => { await write({ ...await current(), ...fields }); return result; };
 
-test("only the released 0.2.0 is a baseline, and every step of the case exists", async () => {
+test("only the released 0.2.0 is a baseline", async () => {
   for (const baseline of [undefined, null, "0.1.1", "0.2", "candidate"]) await assert.rejects(checkProvider({}, baseline, {}), { message: "archive: unsupported provider baseline" });
-  for (const [name, step] of Object.entries(await loadSteps())) assert.equal(typeof step, "function", name);
 });
 
 test("the module is replaced and a person enrolled after the upgrade and before the first start", async t => {
@@ -148,9 +150,49 @@ test("a configuration that the release, the upgrade, a refusal or a start leaves
   assert.deepEqual(await failure(t, "stop", configured({ secret: OTHER_SECRET })), ["archive: candidate start changed the provider configuration", "stop"]);
 });
 
+test("a configuration is read only within its bound, and one that changes while it is read is refused", async t => {
+  const refused = "archive: provider configuration is not a private file of a valid size", bound = 8 * 1024;
+  const padded = size => async (value, { file }) => { await appendFile(file, " ".repeat(size - (await stat(file)).size)); return value; };
+  assert.equal((await run(t, { snapshot: padded(bound) })).message, null);
+  assert.deepEqual(await failure(t, "snapshot", padded(bound + 1)), [refused, "snapshot"]);
+
+  // The case reads through a file handle, so its class is where the file can change between the check and the read.
+  const probe = await open(fileURLToPath(import.meta.url)), prototype = Object.getPrototypeOf(probe);
+  await probe.close();
+  const { stat: statOf, read: readOf } = prototype;
+  // Added spaces keep the JSON valid, so only the size tells.
+  for (const [alter, expected] of [[file => appendFile(file, " "), size => size + 1], [file => appendFile(file, " ".repeat(1024 * 1024)), size => size + 1], [file => truncate(file, 10), () => 10]]) {
+    let size = null, received = 0;
+    const mocks = [];
+    const edit = (value, { file }) => {
+      mocks.push(t.mock.method(prototype, "stat", async function (...args) {
+        const result = await statOf.apply(this, args);
+        ({ size } = result);
+        await alter(file);
+        return result;
+      }), t.mock.method(prototype, "read", async function (...args) {
+        const result = await readOf.apply(this, args);
+        received += result.bytesRead;
+        return result;
+      }));
+      return value;
+    };
+    try { assert.deepEqual(await failure(t, "snapshot", edit), [refused, "snapshot"]); } finally { for (const { mock } of mocks) mock.restore(); }
+    assert.ok(size > 10 && size < bound);
+    assert.equal(received, expected(size));
+  }
+});
+
 test("a plan that is not approved is never applied, and one that was not checked ends the case", async t => {
-  const { message, labels } = await run(t, { plan: () => { throw new Error("archive: another plan"); } });
-  assert.deepEqual([message, labels.at(-1)], ["archive: another plan", "plan"]);
+  const refuse = () => { throw new Error("archive: another plan"); };
+  // The second verifier fails only after its call has returned.
+  for (const plan of [refuse, async () => { await turn(); refuse(); }]) {
+    const { message, labels } = await run(t, { plan });
+    assert.deepEqual([message, labels.at(-1)], ["archive: another plan", "plan"]);
+  }
+  let verified = false;
+  const { message } = await run(t, { plan: async () => { await turn(); verified = true; }, apply: value => { assert.ok(verified, "applied before the verification settled"); return value; } });
+  assert.equal(message, null);
   assert.equal((await run(t, {}, { unverified: true })).message, "archive: upgrade plan was not verified");
 });
 

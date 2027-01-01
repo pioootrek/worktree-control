@@ -9,6 +9,10 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { check, parse } from "./package-archive-compare.mjs";
+// Static named imports make a missing step fail when the entry loads this case, before any download or install.
+import { seedProvider, snapshotProvider, verifyProviderPlan, verifyProviderUpgrade } from "./package-cutover-provider-seed.mjs";
+import { checkProviderSessions, releasedSessions } from "./package-cutover-provider-sessions.mjs";
+import { upgrade } from "./package-cutover-upgrade.mjs";
 
 const BASELINE = "0.2.0", SCHEMA = 49;
 /** Released and candidate serve the same origin: passkeys, cookies and the configuration are bound to it. */
@@ -29,13 +33,6 @@ function record(output, problem) {
   return value;
 }
 
-/** Loaded with the case, not with this module, which so stays usable without the others. */
-export async function loadSteps() {
-  const [{ seedProvider, snapshotProvider, verifyProviderPlan, verifyProviderUpgrade }, { releasedSessions, checkProviderSessions }, { upgrade }] =
-    await Promise.all([import("./package-cutover-provider-seed.mjs"), import("./package-cutover-provider-sessions.mjs"), import("./package-cutover-upgrade.mjs")]);
-  return { seedProvider, snapshotProvider, verifyProviderPlan, verifyProviderUpgrade, releasedSessions, checkProviderSessions, upgrade };
-}
-
 /** Two different built modules below the private root, in the spelling that the configuration stores. */
 function checkEntries(ctx, entries) {
   const paths = [entries?.releasedEntry, entries?.candidateEntry];
@@ -53,7 +50,11 @@ async function readConfiguration(instance) {
     handle = await open(join(instance.data, CONFIGURATION), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stat = await handle.stat();
     if (stat.isFile() && stat.nlink === 1 && stat.uid === process.getuid() && (stat.mode & 0o777) === 0o600 && stat.size > 0 && stat.size <= CONFIGURATION_BYTES) {
-      content = await handle.readFile("utf8");
+      // One byte more than the size, which stays within the bound, so that a file that grows meanwhile is refused and not read on.
+      const buffer = Buffer.alloc(stat.size + 1);
+      let length = 0;
+      for (let count = 1; count > 0 && length < buffer.length; length += count) ({ bytesRead: count } = await handle.read(buffer, length, buffer.length - length));
+      if (length === stat.size) content = buffer.toString("utf8", 0, length);
     }
   } catch { /* Refused below, without the path. */ }
   finally { await handle?.close().catch(() => {}); }
@@ -143,7 +144,7 @@ function sessionCoverage(result) {
   return { ownerCookie, humanCookie, freshLogins, rejectedTokens };
 }
 
-/** The whole case with the given steps. The order is the operator's: nothing of the candidate starts with the old module. */
+/** The whole case with the given steps, which only a test replaces. The order is the operator's: nothing of the candidate starts with the old module. */
 export async function proveProvider(ctx, entries, steps) {
   checkEntries(ctx, entries);
   const { releasedEntry, candidateEntry } = entries, instance = await ctx.instance("provider");
@@ -154,7 +155,8 @@ export async function proveProvider(ctx, entries, steps) {
   checkConfiguration(before, releasedEntry);
 
   let planned = false;
-  const { applyMs } = await steps.upgrade(ctx, instance, SCHEMA, null, (plan, payload) => { steps.verifyProviderPlan(plan, payload, seed); planned = true; });
+  // The upgrade waits for this callback before it applies, so the callback waits for the verification.
+  const { applyMs } = await steps.upgrade(ctx, instance, SCHEMA, null, async (plan, payload) => { await steps.verifyProviderPlan(plan, payload, seed); planned = true; });
   check(planned, "upgrade plan was not verified");
   await steps.verifyProviderUpgrade(ctx, instance, seed, snapshot);
   await checkUnchanged(instance, before, "upgrade changed the provider configuration");
@@ -174,5 +176,5 @@ export async function proveProvider(ctx, entries, steps) {
 /** `entries` are the installed modules `{ releasedEntry, candidateEntry }`. Returns counters, booleans, a time and HTTP status numbers only. */
 export async function checkProvider(ctx, baseline, entries) {
   check(baseline === BASELINE, "unsupported provider baseline");
-  return proveProvider(ctx, entries, await loadSteps());
+  return proveProvider(ctx, entries, { seedProvider, releasedSessions, snapshotProvider, upgrade, verifyProviderPlan, verifyProviderUpgrade, checkProviderSessions });
 }
