@@ -2229,6 +2229,12 @@ integration build (schema 64). Read
 50 to 64 are frozen, but the build is unreleased. Use disposable test data in isolated directories, and treat the
 upgraded database as disposable.
 
+**Stop unless the installation is isolated and disposable.** The commands below
+act on the current OS user's installation by default. Use a separate throwaway
+OS user, VM or container with its own `HOME`, npm prefix and user service, and
+a `0.2.0` installation there that holds only synthetic data. No live service or
+real installation may be reachable from it.
+
 Run the commands as the installation's OS user. If you use custom directories,
 add the same `--data-dir` and `--state-dir` to the `backup`, `auth`, `upgrade`,
 `service status`, `account`, `role`, `admin-role`, `projects` and `config mcp`
@@ -2353,7 +2359,10 @@ verification brokers and workers must be upgraded together. See
 #### If apply fails
 
 Start with [After an interruption](authorization-upgrade.md#after-an-interruption).
-The commands below are the `0.2.0` case.
+The commands below recover an interrupted upgrade from `0.2.0`. Run them with
+the integration build's CLI on the same isolated instance, not with the released
+`0.2.0` CLI. Going back to `0.2.0` is a separate procedure, described in
+[Return to a previous release](authorization-upgrade.md#return-to-a-previous-release).
 
 After `upgrade_outcome_uncertain`, the database is fenced and no ordinary start
 works. `details` name the refusal that stopped the upgrade, when there was one.
@@ -2901,19 +2910,21 @@ needs mode `0700` and the file mode `0600`.
 | State of the repaired installation | File to copy |
 | --- | --- |
 | The integration build never started | `user-schedules.json` |
-| It started and kept a copy | `user-schedules.format-<n>.json` |
+| It started and kept a copy | `user-schedules.format-<n>.json`, which is `user-schedules.format-2.json` for a `0.2.0` ledger |
 | `0.2.0` never started there, so there was no ledger | none |
 
 If a file is missing for any other reason, stop. Do not write one by hand.
-Schedules saved and exports made later are not in the old ledger. Returned
-schedules are listed to their owner as records, and their runs are refused as
-`forbidden`. Review them before you enable any user backup option.
+Schedules saved and exports made later are not in the old ledger. Review the
+returned schedules before you enable any user backup option.
 
-This return has been exercised only with synthetic data, against released
-`0.2.0` package bytes and a provisional build of the integration branch. It
-covered a repair of a trusted schema 49 database in `token` mode. A repair on a
-pending schema 64 upgrade, a return to `0.1.x`, other modes and real data have
-not been tested.
+This sequence was tested only with synthetic data in `token` mode, with the
+published `0.2.0` package, a provisional build of the integration branch and a
+format 2 ledger (`user-schedules.format-2.json` when a kept copy was used). It
+covered a repair of a trusted schema 49 database. The recovered owner saw the
+schedules listed with the reason `forbidden`. No export run was tried. A repair
+on a pending schema 64 upgrade, a return to `0.1.x` after an ID repair, other
+modes and real data have not been tested. The ordinary return to `0.1.1`,
+without an ID repair, is tested separately.
 
 A restore into the integration build is a fenced restore. It brings the old IDs
 back and allows a new repair; if a later schedule file names an earlier new ID,
