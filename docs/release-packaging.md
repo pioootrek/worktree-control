@@ -1,6 +1,6 @@
 ---
 audience: "maintainers building, verifying and handing over Worktree Control release artifacts, and operators installing the optional account provider"
-last_reviewed: "2026-12-22"
+last_reviewed: "2027-01-01"
 source_of_truth: "release artifact contract for the Community package and the optional account provider"
 status: "active"
 ---
@@ -330,6 +330,32 @@ The table describes the script in this checkout, which on the
 `0.2.0` release was accepted with the earlier script, which migrated the
 public `0.1.1` installation to schema 49 at start and preserved its grants and
 tokens.
+
+### Rehearse an upgrade from account mode on 0.2.0
+
+On `integration/auth-unification`, use a clean checkout and a private umask
+(`077`). From the [0.2.0 release](https://github.com/pioootrek/worktree-control/releases/tag/v0.2.0),
+copy just these three assets into `dist/cutover-provider-020/`. Give the
+directory mode `0700` and the files mode `0600`.
+
+```text
+worktree-control-auth-provider-better-auth-proof-0.0.0.tgz
+worktree-control-provider-npm-shrinkwrap.json
+worktree-control-provider-provenance.json
+```
+
+Run `pnpm build`, then `pnpm test:package:cutover:provider:020`. The latter
+replaces `dist/provider-release/` with the provider built from that checkout.
+It checks the three release digests and the new provider's provenance before
+installing the packages. It needs npm registry access and uses a disposable
+installation with synthetic accounts.
+
+The final JSON line records both provider checksums. In `coverage`,
+`ownerCookie` and `humanCookie` give the HTTP status for each session from
+before the upgrade. A `200` means the session still identifies the same person
+with their current permissions. A `401` means the controller refused it.
+The trial checks fresh sign-ins separately. It tests a locally packed build
+and does not accept a CI tarball.
 
 ## Release delivery
 

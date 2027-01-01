@@ -39,7 +39,8 @@ const PROVISIONAL_BYTES = 16 * 1024 * 1024, PROVENANCE_BYTES = 32 * 1024;
 
 /**
  * The baselines a case accepts, null for a case without one, and the releases it installs beside the candidate. A
- * `staged` case also installs the provisional package.
+ * `staged` case also installs the provisional package. A case with `providers` also installs the released provider and
+ * the one built from this checkout, so it takes no supplied candidate.
  */
 const CASES = Object.freeze({
   schema: { baselines: null, releases: () => ["0.1.0", "0.1.1", "0.2.0"] },
@@ -49,12 +50,13 @@ const CASES = Object.freeze({
   claims: { baselines: ["0.2.0"], releases: baseline => [baseline] },
   modes: { baselines: ["0.2.0"], releases: baseline => [baseline] },
   interruption: { baselines: ["0.2.0"], releases: baseline => [baseline] },
+  provider: { baselines: ["0.2.0"], releases: baseline => [baseline], providers: true },
   provisional: { baselines: null, releases: () => ["0.2.0"], staged: true },
 });
 
 /**
  * The case, its releases and the supplied candidate that these arguments name, and for a staged case the directory of
- * the provisional package. A refusal never repeats an argument.
+ * the provisional package. `providers` is true for a case with the two providers. A refusal never repeats an argument.
  */
 export function cutoverOptions(args) {
   let values;
@@ -64,11 +66,18 @@ export function cutoverOptions(args) {
   } catch { throw fail("invalid arguments"); }
   const { case: name, baseline, community, "community-sha256": sha256 } = values;
   if (name === undefined || !Object.hasOwn(CASES, name)) throw fail("unsupported cutover case");
-  const { baselines, releases, staged } = CASES[name];
+  const { baselines, releases, staged, providers = false } = CASES[name];
   if (baselines ? !baselines.includes(baseline) : baseline !== undefined) throw fail("unsupported baseline for this cutover case");
   if ((community === undefined) !== (sha256 === undefined) || community === "" || (sha256 !== undefined && !/^[a-f0-9]{64}$/.test(sha256))) throw fail("a supplied candidate needs its path and its sha256");
+  if (providers && community !== undefined) throw fail("this cutover case takes only the built checkout");
   return { name, baseline, releases: releases(baseline).map(version => CUTOVER_RELEASES[version]), supplied: community && resolve(community), expected: sha256,
-    provisional: staged && PROVISIONAL_DIRECTORY };
+    provisional: staged && PROVISIONAL_DIRECTORY, providers };
+}
+
+/** The digests of the two verified providers, for the report. Any other text could be a path, and equal ones name one provider. */
+export function providerDigests({ releasedSha256: released, candidateSha256: candidate }) {
+  check([released, candidate].every(sha256 => typeof sha256 === "string" && /^[a-f0-9]{64}$/.test(sha256)) && released !== candidate, "provider artifacts have no two distinct digests");
+  return { released, candidate };
 }
 
 /** Whether the digest is that of a published release, 0.1.0 included. */
