@@ -542,11 +542,14 @@ systemctl --user show worktree-control.service -p FragmentPath -p DropInPaths -p
 ```
 
 Check the unit file, the controller executable in `ExecStart`, its options and
-the absolute paths to the data and state directories. In this guide, expect `$WORK/release`
-before the upgrade and `$WORK/candidate` after a successful refresh, both
-with the same `SOURCE` paths. Stop if anything is unexpected, the manager
-needs a reload, or there are drop-ins or other ways to start the unit.
-For the standard enabled unit, disable autostart and stop it together.
+the absolute paths to the data and state directories. In the two-prefix
+rehearsal, the controller is under `$WORK/release` before the upgrade and
+`$WORK/candidate` after a successful refresh. **After a failed refresh, either
+prefix is possible.** Both must use the same `SOURCE` paths.
+
+Leave an unrelated unit alone. Once you identify this installation's unit,
+disable autostart and stop it immediately. Do this even if a failed refresh
+put the release definition back.
 
 ```bash
 systemctl --user disable --now worktree-control.service
@@ -555,7 +558,10 @@ systemctl --user is-active worktree-control.service    # inactive, exit 3
 ```
 
 Run the checks separately. The two nonzero exits shown here are expected.
-Continue only with both `disabled` and `inactive`. Leave the unit file in place.
+Check the words too. A failed unit can also give exit 3. Continue only with
+both `disabled` and `inactive`. Leave the unit file in place.
+Stop the rehearsal if the manager needs a reload, there are drop-ins or other
+ways to start the unit, or you cannot verify the settings.
 
 #### Refresh the service after the upgrade
 
@@ -574,8 +580,9 @@ refresh the definition. This also starts and enables the service.
 "$NEW" service install --refresh "${SOURCE[@]}"
 ```
 
-After a successful refresh, check the definition and the state. The service must
-be enabled, so that it starts again after a reboot.
+After a successful refresh, verify that the definition names the new build
+and the service is active and enabled. It starts at the next login, or at
+boot with [lingering](user-service.md#linux-login-sessions-and-linger).
 
 ```bash
 systemctl --user cat worktree-control.service
@@ -594,13 +601,13 @@ never run on upgraded data. The error alone does not tell you what is running.
 systemctl --user cat worktree-control.service
 systemctl --user is-enabled worktree-control.service
 systemctl --user is-active worktree-control.service
-journalctl --user -u worktree-control.service
 ```
 
 If the unit is enabled or active, [disable and stop it](#keep-the-service-offline)
-after verifying its identity. Fix the cause, such as an occupied port. Only
-if the unit is `failed` or the journal says `Start request repeated too quickly`,
-clear the failure before retrying.
+after verifying its identity. Read the latest failure in
+`journalctl --user -u worktree-control.service` and fix the cause, such as
+an occupied port. Only if `is-active` still reports `failed`, clear the failure
+and start counter before retrying. An inactive unit may already be unloaded.
 
 ```bash
 systemctl --user reset-failed worktree-control.service
@@ -892,22 +899,29 @@ It must report `quarantined: true`. Only then create a new installation token.
 "$BACK" auth token generate "${RETURNED[@]}"
 ```
 
-If the backup has an active owner, recover a session for that owner while the
-copy is stopped.
+Store the token privately. Check the owner in the stopped copy.
+
+```bash
+"$BACK" auth provider status "${RETURNED[@]}"
+```
+
+Only if `owner.state` is `single` and `owner.principal.status` is `active`,
+recover a session for that owner.
 
 ```bash
 "$BACK" identity recover-owner "${RETURNED[@]}"
 ```
 
-Without an active owner, skip `recover-owner`. The installation token alone
-works. If the source never had an owner and you want to add one, run this
-while the copy is stopped.
+If `owner.state` is `none`, skip recovery. The installation token alone works.
+To add a first owner in this case, run the following optional command while
+the copy is stopped. For an ambiguous or inactive owner, stop and investigate
+before attempting either identity command.
 
 ```bash
 "$BACK" identity bootstrap-owner --label "Owner" "${RETURNED[@]}"
 ```
 
-Each of these commands prints a secret once when it succeeds. Store it
+Each identity command prints a session token once on success. Store it
 privately, then [put the ledger back](#put-the-schedule-ledger-back).
 
 ### Finish 0.1.1
@@ -1003,12 +1017,18 @@ leave it disabled and follow the [failed refresh procedure](#if-the-refresh-fail
 ```bash
 systemctl --user enable --now worktree-control.service
 systemctl --user is-enabled worktree-control.service   # enabled
-systemctl --user is-active worktree-control.service    # active
-"$NEW" service status "${SOURCE[@]}"
 ```
 
-Use `enable --now`. `service start` leaves the unit disabled, so it would not
-start after a reboot.
+`service start` alone leaves autostart disabled. The unit can briefly appear
+active before startup fails. Once it starts, run the checks below twice,
+about ten seconds apart. Look for `active`, the same controller PID and a
+`Dashboard:` line both times. Confirm that the expected projects are available.
+
+```bash
+systemctl --user is-active worktree-control.service
+"$NEW" service status "${SOURCE[@]}"
+"$NEW" projects list "${SOURCE[@]}"
+```
 
 ### What has been tested
 
