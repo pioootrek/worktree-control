@@ -371,6 +371,34 @@ JSON line, `coverage.brokerRegistrations` must be `1` after two calls with the
 same key, and `coverage.workerRegistrations` must be `0`. The trial uses
 loopback controllers. It does not start a worker listener or submit work.
 
+### Check ordinary startup before and after the 0.2.0 upgrade
+
+On `integration/auth-unification`, run `pnpm build`, then
+`pnpm test:package:cutover:modes:020`. The test needs npm registry access.
+It installs the pinned release and a locally packed candidate. The release
+creates three small synthetic installations in `token` mode, in `open` mode
+with a dormant token (`open-dormant`) and in `open` mode without a token
+(`open-bare`).
+
+On each stopped installation the candidate first tries `start`, then
+`auth status` and `session describe`. Each must exit with status 1, write
+nothing to standard output and end standard error with the expected
+`upgrade_required` JSON directing the operator to `upgrade inspect`. The test
+checks tracked file digests and both ownership locks after each refusal.
+After the explicit upgrade it checks sessions on the first start, stops
+the controller, checks the configured mode with `auth status` and starts
+the controller again.
+
+The final JSON line gives elapsed milliseconds per installation in
+`coverage.ms`. Read `releaseReady`, `candidateReady` and `candidateRestart`
+as time to observed readiness on the last release start and the two
+candidate starts. They include port selection and polling at 100 ms
+intervals, and exclude session checks and shutdown. The other fields time
+calls to the test harness. In particular, `refusedStart` includes file
+snapshots and process checks. `coverage.applyMs` measures the upgrade
+separately. These observations have no pass threshold and cannot predict
+downtime on a real installation.
+
 ## Release delivery
 
 Before the next breaking release, which ships the authorization unification
