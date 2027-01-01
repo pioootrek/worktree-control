@@ -1,5 +1,6 @@
-// The installed CLIs of the cutover acceptance: released versions and the candidate, on private synthetic instances.
-// An instance only moves forward: once a package has run on it, no older one does, except in a refusal probe on a clone.
+// The installed CLIs of the cutover acceptance: released versions, the last provisional build and the candidate, on
+// private synthetic instances. An instance only moves forward: once a package has run on it, no older one does, except in a
+// refusal probe on a clone.
 // Command output goes to the caller only. Every message thrown here is fixed text without output, paths or arguments.
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -22,7 +23,9 @@ const TREE_ENTRIES = 20_000, TREE_BYTES = 512 * 1024 * 1024;
 const SOCKET_PATH_BYTES = 107;
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
 /** The order in which packages may write one instance. The two releases of one line never share an instance. */
-const LINES = Object.freeze({ "0.1.0": 1, "0.1.1": 1, "0.2.0": 2, candidate: 3 });
+const LINES = Object.freeze({ "0.1.0": 1, "0.1.1": 1, "0.2.0": 2, provisional: 3, candidate: 4 });
+/** The unreleased build from before the schema freeze has an ID of its own, because its manifest has a release's version. */
+const PROVISIONAL_VERSION = "0.2.0";
 /** The only variables a case may set: credentials of its own synthetic installation. */
 const VARIABLES = new Set(["WORKTREE_CONTROL_OWNER_TOKEN", "WORKTREE_CONTROL_KNOWLEDGE_TOKEN", "WORKTREE_CONTROL_TOKEN"]);
 /** `start` has its own entries. `service` acts on the user's service manager, `sandbox` on directories of its own. */
@@ -182,8 +185,9 @@ async function installedCli(root, id, packageRoot) {
   await fixed("installed package is unreadable", async () => {
     if (await realpath(cli) !== cli || !(await lstat(cli)).isFile()) throw fail("installed package is outside its prefix");
     const metadata = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));
-    // The candidate may carry the version of a release, so only a release's version says something.
-    if (metadata?.name !== "worktree-control" || (id !== "candidate" && metadata.version !== id)) throw fail("installed package has another name or version");
+    // The candidate may carry the version of a release, so its version says nothing.
+    const version = id === "provisional" ? PROVISIONAL_VERSION : id;
+    if (metadata?.name !== "worktree-control" || (id !== "candidate" && metadata.version !== version)) throw fail("installed package has another name or version");
   });
   return cli;
 }
@@ -639,24 +643,29 @@ export async function withInstalledRuntime({ root, packages }, fn) {
   /**
    * An older package on a clone that a newer one has written: the only way to run it there. It must exit with 1, for the
    * reason that `expected` recognises, and leave every file as it was. The output reaches `expected` only.
+   * The one newer package is the candidate on a clone last written by the provisional build, whose history it must refuse.
+   * Until it has left every file as it was, the clone counts as the candidate's, so no older package follows it there.
    */
   async function refusalProbe(pkg, instance, args, expected) {
     const record = recordOf(instance), cli = cliOf(pkg);
     if (!record.cloned) throw fail("refusal probe needs a clone");
-    if (record.newest === null || LINES[pkg] >= LINES[record.newest]) throw fail("refusal probe needs an older package");
+    const forward = pkg === "candidate" && record.newest === "provisional", subject = forward ? "candidate" : "older package";
+    if (record.newest === null || (!forward && LINES[pkg] >= LINES[record.newest])) throw fail("refusal probe needs an older package");
     if (typeof expected !== "function") throw fail("refusal probe has no expectation");
     const starts = Array.isArray(args) && args.length === 1 && args[0] === "start", finite = starts ? null : finiteArguments(record, args);
     return exclusively(record, async () => {
-      const before = await digests(record), port = starts ? await freePort() : null;
+      const before = await digests(record), port = starts ? await freePort() : null, { newest, starter } = record;
+      if (forward) { record.newest = pkg; if (starts) record.starter = pkg; }
       const task = launch(cli, record, finite ?? startArguments(record, port));
       const [ended] = await Promise.allSettled([outcome(task, starts ? READY_MS : COMMAND_MS), starts ? endStarted(task, port) : null]);
       if (unconfirmed) throw cleanupUnconfirmed();
-      if (task.ready) throw fail("older package started on a newer instance");
+      if (task.ready) throw fail(forward ? "candidate started on a provisional instance" : "older package started on a newer instance");
       if (ended.status === "rejected") throw ended.reason;
       if (!await processes.quiet(record.base)) throw fail("refused command left a process");
-      if (ended.value.status !== 1) throw fail("older package did not refuse the instance");
+      if (ended.value.status !== 1) throw fail(`${subject} did not refuse the instance`);
       if (!isDeepStrictEqual(await digests(record), before)) throw fail("refused command changed the instance");
-      if (expected(ended.value) !== true) throw fail("older package refused for another reason");
+      Object.assign(record, { newest, starter });
+      if (expected(ended.value) !== true) throw fail(`${subject} refused for another reason`);
     });
   }
 
