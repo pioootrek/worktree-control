@@ -159,6 +159,12 @@ before changing modes or credentials. The unreleased integration branch has no
 only after you confirm it. Before you try that build on disposable data, read
 the [authorization upgrade guide](docs/authorization-upgrade.md#before-you-start).
 
+To update an existing client for the integration build, look up the old
+[MCP tool](docs/authorization-mcp-migration.md),
+[HTTP route](docs/authorization-http-migration.md) or
+[CLI command](docs/authorization-cli-migration.md). Check the required
+credentials and inputs even when the name stays the same.
+
 ### Run it in the background
 
 Stop the foreground controller first, then:
@@ -185,7 +191,8 @@ worktree-control config mcp
 In token mode, this prints a bearer-token placeholder. Supply the installation
 token privately in your client's configuration. In `0.2.0` you can instead set
 `WORKTREE_CONTROL_TOKEN` before running the command to include it in the output.
-Do not commit that output. The integration branch always prints a placeholder.
+Do not commit that output. On the integration branch, protected modes print a
+placeholder and `open` omits the authorization header.
 
 On the **authorization integration branch**, MCP is served only at
 `/mcp/operations`; see
@@ -213,7 +220,7 @@ list_projects → list_worktrees → get_project_status → claim_project
   → get_project_status → work with the server → release_project_claim
 ```
 
-For a finite check:
+For a finite check on the released controller:
 
 ```text
 list_test_presets → run_test → get_test_run_status → get_test_run
@@ -225,10 +232,14 @@ session; an agent cannot force-release someone else's reservation. Automatic
 renewal stops 15 minutes after the session's last tool call, so a claim lapses
 at most 45 minutes after an agent stops using MCP.
 
-The [bundled agent skill](https://github.com/pioootrek/worktree-control/blob/main/skills/worktree-control/SKILL.md)
-teaches this workflow. It is included in the npm package. For Codex, copy it
-from the installed package, found through the `worktree-control` command so a
-user-owned `--prefix` works too (or copy `skills/worktree-control` from a checkout):
+Use the [bundled agent skill](skills/worktree-control/SKILL.md) from the
+package that runs your controller. Keep the released skill for `/mcp`.
+Switch to the integration skill when you move to `/mcp/operations`. See the
+[MCP migration table](docs/authorization-mcp-migration.md) for changes to
+tools, arguments and permissions.
+
+For Codex, first check that `worktree-control` resolves to the intended
+installation. The following example also works with a user-owned `--prefix`.
 
 ```bash
 codex_skill_dir="${CODEX_HOME:-$HOME/.codex}/skills"

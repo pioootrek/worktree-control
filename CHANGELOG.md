@@ -19,6 +19,12 @@ runs schema 64. Use it only with disposable synthetic data. The
   database is pre-fence and needs `auth fence establish` first.
 - **Reset.** Old grants, agent tokens, worker tokens, owner sessions and claims
   end, and pending work stops.
+- **Clients.** Move MCP clients to `/mcp/operations`. The package includes
+  migration tables for [MCP tools](docs/authorization-mcp-migration.md),
+  [HTTP routes](docs/authorization-http-migration.md) and
+  [CLI commands](docs/authorization-cli-migration.md). They identify changes
+  in authority and arguments and flag operations with no replacement. Use
+  the bundled agent skill with the matching controller.
 - **Kept.** Projects, Knowledge and history, accounts, and in `open`, `token`
   and `better-auth` mode the mode and installation token.
 - **Legacy exception.** `legacy` mode converts to `token` only when the
