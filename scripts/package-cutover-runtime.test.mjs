@@ -1086,7 +1086,7 @@ test("any other use of the instance ends its return point", only, async t => {
 
 const NOT_RELEASED = "candidate refusal needs an instance of 0.2.0 that is no clone";
 const LEFT_LOCK = "refused candidate start left an ownership lock", LEFT_CHANGE = "refused candidate start changed the instance";
-/** The instance is the candidate's for good: no older release and no second refusal, also after a failed one. */
+/** The instance is the candidate's for good, with no older release and no second refusal, also after a failed one. */
 async function staysCandidate(ctx, instance) {
   await fails(ctx.run("0.2.0", instance, ["exit", "0"]), OLDER);
   await fails(ctx.serve("0.2.0", instance, [], () => assert.fail("the controller must not start")), OLDER);
@@ -1249,7 +1249,7 @@ test("a closing runtime ends a start of the candidate, and its exit is no refusa
     await rm(join(instance.home, "started"));
     const call = ctx.refuseCandidateStart(instance).catch(error => { ({ message } = error); });
     for (let left = 250; left && !(await readdir(instance.home)).includes("started"); left -= 1) await new Promise(accept => setTimeout(accept, 20));
-    // Emitted, not sent: only the runtime's own listener hears it.
+    // Emitted and not sent, so only the runtime's own listener hears it.
     process.emit("SIGHUP");
     await call;
     ({ pid } = await started(instance));

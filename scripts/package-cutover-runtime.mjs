@@ -306,8 +306,8 @@ export async function withInstalledRuntime({ root, packages }, fn) {
     // `newest` is the newest package that ran here or on an instance this one was copied from, `starter` the newest that
     // was started as a controller. `restoredBy` is the package whose restore here succeeded, while no later one was launched;
     // a copy of that is no restore. `returnable` is what a return to 0.2.0 compares and brings back, while nothing else
-    // has used the instance; an instance gets one such point in its life. `returned` stays after that return: the
-    // candidate has run there, whatever `newest` says.
+    // has used the instance; an instance gets one such point in its life. `returned` stays after that return,
+    // because the candidate has run there, whatever `newest` says.
     records.set(instance, { base, instance, proof: processes.proof(base), cloned: origin !== null, newest: origin?.newest ?? null,
       starter: origin?.starter ?? null, restoredBy: null, users: 0, user: null, exclusive: false, served: false, restoring: false, returnable: null, hadReturnPoint: false, returned: false });
     return instance;
@@ -836,7 +836,7 @@ export async function withInstalledRuntime({ root, packages }, fn) {
   /**
    * The candidate's ordinary start on a stopped 0.2.0 instance with a database, as its first command there, which it must
    * refuse. It must exit with 1 by itself, without readiness, and leave no process, no ownership lock and every tracked
-   * file and mode as it was. Returns what `run` returns: the caller must match the exact refusal, because a crash can also
+   * file and mode as it was. Returns what `run` returns. The caller must match the exact refusal, because a crash can also
    * exit with 1. The instance is the candidate's from before the launch and stays so, whatever happens.
    */
   async function refuseCandidateStart(instance) {
