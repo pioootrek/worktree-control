@@ -450,8 +450,10 @@ If you ran `auth fence resume`, use
 
 ### Start and check
 
-A foreground controller is enough for a rehearsal. Keep it away from the default
-ports, and add no `--user-backup-*` option yet.
+If you stopped a user service, [refresh that service](#use-a-service-on-a-disposable-machine)
+and skip the foreground start below. Use its configured MCP port for the checks.
+Otherwise start one foreground controller on separate ports, without any
+`--user-backup-*` option yet.
 
 ```bash
 "$NEW" start --host 127.0.0.1 --port 47931 --mcp-port 47932 --no-open "${SOURCE[@]}"
@@ -468,10 +470,15 @@ In a second shell with the same values, run these.
 "$NEW" config mcp --mcp-port 47932 "${SOURCE[@]}"
 ```
 
-The mode is the one you expect, every project is listed, and each accepted
-registration is in its old project. Open a Knowledge thread and an attachment.
-Check that an old agent token is refused. Stop and start once more, and read the
-same thread again.
+Check the mode and compare the projects and registrations with the approved
+plan. Repeat `projects list --cursor CURSOR` with each `nextCursor` until it is
+`null`. If a project has `registrationsTruncated: true`, run
+`projects status PROJECT_ID --compact --after-registration-id ID` with the last
+`registrationId` you saw for that project. Repeat until the flag is false.
+Keep the same `SOURCE` paths on every page.
+
+Open a Knowledge thread and an attachment. Check that an old agent token is
+refused. Stop and start once more, and read the same thread again.
 
 ### Use a service on a disposable machine
 
@@ -591,8 +598,8 @@ the same installation was tested for one case only, an `upgrade apply` killed
 while it copied its rehearsal. Schema 49 and an absent marker do not prove that
 case. You need all of this.
 
-- The source was `0.2.0`. You ran no repair and no resume, no upgrade of it ever
-  finished, and no controller of the integration build was started on it.
+- The source was `0.2.0` in `token` mode. You ran no repair or resume. No upgrade
+  ever finished, and you never started the integration controller on it.
 - The apply was killed and gave no answer.
 - You saved `files.before` before the first command of the integration build,
   and `0.2.0` has not run since.
