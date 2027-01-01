@@ -558,8 +558,10 @@ systemctl --user is-active worktree-control.service    # inactive, exit 3
 ```
 
 Run the checks separately. The two nonzero exits shown here are expected.
-Check the words too. A failed unit can also give exit 3. Continue only with
-both `disabled` and `inactive`. Leave the unit file in place.
+Check the words too. A failed unit can also give exit 3. If you see `failed`,
+[clear the failure after fixing its cause](#clear-a-service-failure) and
+repeat the checks. Continue only with both `disabled` and `inactive`. Leave
+the unit file in place.
 Stop the rehearsal if the manager needs a reload, there are drop-ins or other
 ways to start the unit, or you cannot verify the settings.
 
@@ -580,9 +582,16 @@ refresh the definition. This also starts and enables the service.
 "$NEW" service install --refresh "${SOURCE[@]}"
 ```
 
-After a successful refresh, verify that the definition names the new build
-and the service is active and enabled. It starts at the next login, or at
-boot with [lingering](user-service.md#linux-login-sessions-and-linger).
+After a successful refresh, check readiness before reconnecting clients.
+
+#### Check service readiness
+
+Verify that the definition names the new build and the service is enabled.
+It starts at the next login, or at boot with
+[lingering](user-service.md#linux-login-sessions-and-linger). The unit can
+briefly appear active before startup fails. Run the checks twice, about ten
+seconds apart. Look for `active`, the same controller PID and a `Dashboard:`
+line both times. A project list alone can come from an offline command.
 
 ```bash
 systemctl --user cat worktree-control.service
@@ -590,6 +599,9 @@ systemctl --user is-enabled worktree-control.service   # enabled
 systemctl --user is-active worktree-control.service    # active
 "$NEW" service status "${SOURCE[@]}"
 ```
+
+If the service does not become ready, [keep it offline](#keep-the-service-offline)
+and follow the steps below.
 
 #### If the refresh fails
 
@@ -604,17 +616,23 @@ systemctl --user is-active worktree-control.service
 ```
 
 If the unit is enabled or active, [disable and stop it](#keep-the-service-offline)
-after verifying its identity. Read the latest failure in
-`journalctl --user -u worktree-control.service` and fix the cause, such as
-an occupied port. Only if `is-active` still reports `failed`, clear the failure
-and start counter before retrying. An inactive unit may already be unloaded.
+after verifying its identity. Clear any failure as described below. Once the
+unit is disabled and inactive, repeat the preview and refresh with the new
+package.
+
+#### Clear a service failure
+
+Read the latest failure in `journalctl --user -u worktree-control.service`
+and fix the cause, such as an occupied port. Only if `is-active` still reports
+`failed`, clear the failure and start counter before retrying. An inactive
+unit may already be unloaded.
 
 ```bash
 systemctl --user reset-failed worktree-control.service
 ```
 
-Check for `disabled` and `inactive` again, then repeat the preview and refresh
-with the new package.
+Check for `disabled` and `inactive` again before resuming the interrupted step.
+Clearing a failure does not start the service.
 
 ### Restore access
 
@@ -1010,8 +1028,12 @@ until you no longer need either side.
 
 To return to the upgraded service, first stop the returned copy with `Ctrl-C`
 and wait for it to exit. [Inspect the unit](#keep-the-service-offline).
-Continue only if the upgrade completed and `ExecStart` names the controller
-under `$WORK/candidate` with both `SOURCE` paths. If it names `$WORK/release`,
+Continue only if the upgrade completed and `ExecStart` names the new build
+with the original data and state paths. With two prefixes, that means
+`$WORK/candidate` and both `SOURCE` paths. With one prefix, repeat the
+[CLI comparison from step 4](authentication.md#upgrade-an-installation-from-020).
+The path alone cannot
+distinguish the two versions. If the definition still points to the release,
 leave it disabled and follow the [failed refresh procedure](#if-the-refresh-fails).
 
 ```bash
@@ -1019,16 +1041,11 @@ systemctl --user enable --now worktree-control.service
 systemctl --user is-enabled worktree-control.service   # enabled
 ```
 
-`service start` alone leaves autostart disabled. The unit can briefly appear
-active before startup fails. Once it starts, run the checks below twice,
-about ten seconds apart. Look for `active`, the same controller PID and a
-`Dashboard:` line both times. Confirm that the expected projects are available.
-
-```bash
-systemctl --user is-active worktree-control.service
-"$NEW" service status "${SOURCE[@]}"
-"$NEW" projects list "${SOURCE[@]}"
-```
+`service start` alone leaves autostart disabled. [Check readiness](#check-service-readiness)
+again, then confirm that the expected projects are available. For the
+[single-prefix procedure](authentication.md#upgrade-an-installation-from-020),
+use its step 9 instead. If startup fails, disable the service again and
+[diagnose the failure](#if-the-refresh-fails) before retrying.
 
 ### What has been tested
 

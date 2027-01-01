@@ -2249,10 +2249,12 @@ moves the MCP endpoint. Plan the change with the people whose agents connect.
    pnpm install --frozen-lockfile
    pnpm build
    pnpm package:trial
+   (cd dist/package-trial && sha256sum --check SHA256SUMS)
    ```
 
+   Keep this build and its checksums for comparison. Stop if verification fails.
    The tarball is `dist/package-trial/worktree-control-0.2.0.tgz`. That
-   directory must be empty before the last command. The integration build
+   directory must be empty before `pnpm package:trial`. The integration build
    reports version `0.2.0`, like the release, so `--version` cannot tell them
    apart.
 
@@ -2288,6 +2290,16 @@ moves the MCP endpoint. Plan the change with the people whose agents connect.
    npm install --global --prefix "$HOME/.local/worktree-control" \
      ./dist/package-trial/worktree-control-0.2.0.tgz
    ```
+
+   Check that the CLI resolves to this prefix and matches the build from step 1.
+   Repeat this check before re-enabling the service after a return.
+
+   ```bash
+   command -v worktree-control
+   diff -qr dist/cli "$HOME/.local/worktree-control/lib/node_modules/worktree-control/dist/cli"
+   ```
+
+   Stop if the path is unexpected or the comparison fails.
 
 5. **Inspect the upgrade.**
 
@@ -2347,11 +2359,14 @@ moves the MCP endpoint. Plan the change with the people whose agents connect.
    follow the systemd recovery checks there. Keep using this prefix for the
    preview and refresh. Never run an older package against upgraded data.
 
-9. **Check the service and access.** For systemd, verify the unit is enabled
-   and the service is active.
+9. **Check the service and access.** For systemd, run these checks twice,
+   about ten seconds apart. Expect `enabled`, `active`, the same controller PID
+   and a `Dashboard:` line both times. If startup fails, follow the
+   [failed refresh procedure](authorization-upgrade.md#if-the-refresh-fails).
 
    ```bash
    systemctl --user is-enabled worktree-control.service
+   systemctl --user is-active worktree-control.service
    worktree-control service status
    ```
 
