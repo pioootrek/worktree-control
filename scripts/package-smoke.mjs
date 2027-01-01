@@ -273,6 +273,7 @@ async function main() {
       "package/out/index.html",
       "package/skills/worktree-control/SKILL.md",
       "package/docs/authentication.md",
+      "package/docs/authorization-upgrade.md",
       "package/docs/package-trial.md",
       "package/docs/user-service.md",
       "package/docs/test-sandbox.md",
@@ -317,6 +318,7 @@ async function main() {
   check(await realpath(join(prefix, "bin", "wtc")) === await realpath(cli), "Installed wtc alias does not resolve to the worktree-control CLI.");
   check(!existsSync(join(prefix, "bin", "worktree-switcher")), "The package must not install a worktree-switcher command.");
   check((await stat(join(packageRoot, "docs", "controller-https.md"))).isFile(), "Installed HTTPS guide is missing.");
+  check((await stat(join(packageRoot, "docs", "authorization-upgrade.md"))).isFile(), "Installed authorization upgrade guide is missing.");
   check((await stat(join(packageRoot, "skills", "worktree-control", "SKILL.md"))).isFile(), "Installed agent skill is missing.");
   const metadata = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));
   check(metadata.name === "worktree-control" && /^0\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(metadata.version), "Package lost its worktree-control pre-1.0 identity.");

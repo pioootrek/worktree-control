@@ -156,7 +156,8 @@ until explicitly migrated; read the
 before changing modes or credentials. The unreleased integration branch has no
 `legacy` mode. Its explicit upgrade
 [converts such an installation to token mode](docs/authentication.md#convert-a-legacy-installation-integration-branch)
-only after you confirm it.
+only after you confirm it. Before you try that build on disposable data, read
+the [authorization upgrade guide](docs/authorization-upgrade.md#before-you-start).
 
 ### Run it in the background
 
@@ -652,24 +653,46 @@ first, and roles can be granted only in `better-auth` mode. Without it, switch
 the schedule off and create a new one, which the installation owns. A schedule
 that an agent owned cannot be resumed.
 
-There is no downgrade in place. To read the old schedules with the previous
-version, set up a separate installation:
+There is no downgrade in place.
+[Return to a previous release](docs/authorization-upgrade.md#return-to-a-previous-release)
+in the upgrade guide has the full procedure and what it loses. To read the old
+schedules with the previous version, set up a separate installation:
 
 1. Install that version separately and give it new, empty data and state
-   directories.
+   directories. Isolate it from clients and the network before you restore.
 2. Restore the backup that the upgrade wrote with that version's
-   `backup restore`: `pre-establishment-…` for 0.1.x, `pre-upgrade-…` for 0.2.0.
+   `backup restore`: `pre-establishment-…` for 0.1.1, `pre-upgrade-…` for 0.2.0.
    After a [project ID repair](docs/authentication.md#the-pre-repair-backup-and-rollback),
-   0.2.0 gets the old IDs from `pre-project-id-repair-v49-…` instead.
-3. For 0.2.0, run `auth fence inspect`, `auth fence resume` and
-   `auth token generate`. This revokes every old credential and grant.
-4. Copy `user-schedules.format-<n>.json` of the upgraded installation to
-   `<database>.backup-operations/user-schedules.json` of the new one, in a private
-   directory (mode `0700`), before the first start.
+   0.2.0 gets the old IDs from `pre-project-id-repair-v49-…` instead. Never run
+   0.2.0, including `auth fence resume`, on the repaired or upgraded
+   installation itself. The tested returns were in `token` mode. No return to
+   0.1.0 was run.
+3. For 0.2.0, keep the controller stopped and run `auth fence inspect`,
+   `auth fence resume` and `auth token generate`. This revokes every old
+   credential and grant.
+4. For 0.1.1, the restore can revive old credentials, including ones revoked
+   after the backup. With the controller still stopped, follow
+   [Finish 0.1.1](docs/authorization-upgrade.md#finish-011) to rotate the
+   installation token and revoke every agent token and owner session. If you
+   cannot account for all old owner credentials, do not start this copy
+   normally.
+5. Before the first start, copy the old ledger to
+   `<database>.backup-operations/user-schedules.json` of the new installation,
+   in a private directory (mode `0700`) and as a private file (mode `0600`).
+   Use a copy that you saved with the restored backup if you have one.
+   Otherwise take `user-schedules.format-<n>.json` if the integration build has
+   started. If it never started, for example right after a project ID repair,
+   take its `user-schedules.json`. If there was never a ledger, copy nothing. If
+   the file is missing for any other reason, stop. Bringing a ledger back to
+   0.1.1 has not been tested.
 
-The old version then keeps the schedules, their results and the files they still
-name. Their runs are refused as `forbidden`. If both installations use the same
-target directory, switch the schedules of the new one off first, because each
+The ledger holds the schedules, their results and the names of exported files.
+0.2.0 lists a schedule only to its owner, so sign in with a new owner session
+from `worktree-control identity recover-owner`. In the tested 0.2.0 return, that
+owner saw the schedules with the reason `forbidden`, after the resume had revoked
+the old credentials and grants. No export run was tested.
+
+If both installations use the same target directory, switch the schedules of the new one off first, because each
 prunes files that the other still names. Files exported after
 the upgrade are not in the old ledger, so the old version does not manage them.
 
@@ -1286,6 +1309,7 @@ intended to remain complete and independent. Read Knowledge memory `570757852db1
 | Guide | What it covers |
 | --- | --- |
 | [Authentication](docs/authentication.md) | Tokens, open mode, agent credentials, optional accounts, security fence and recovery |
+| [Authorization upgrade](docs/authorization-upgrade.md) | Plan review, interruption and return for the unreleased authorization integration build |
 | [Dashboard](https://github.com/pioootrek/worktree-control/blob/main/docs/dashboard.md) | Views, project choice, command palette and shortcuts (authorization integration branch) |
 | [User service](docs/user-service.md) | Installation, lifecycle, logs and removal |
 | [Installation](docs/package-trial.md) | npm install, verified tarball, checksums, user-prefix installation and the 0.1.1 → 0.2.0 upgrade |
