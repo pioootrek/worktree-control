@@ -22,8 +22,8 @@ owns its address and credential.
 - **Tools missing.** Report "The worktree-control MCP server is not connected
   in this session" in the user's language and stop the Worktree Control
   operation. To connect it, the user can run `worktree-control config mcp` on
-  the controller host. It prints the address and a placeholder for the
-  credential.
+  the controller host. It prints the address and, in protected modes, a
+  placeholder for the credential. Open mode takes no authorization header.
 - **`410 Gone`.** The client still uses the address `/mcp`. Report that it has
   to change to `/mcp/operations`.
 - **Access refused.** Report the reason the tool returned. Do not switch
@@ -47,10 +47,14 @@ project yourself with `pnpm`, `npm`, `yarn`, `bun` or a framework CLI.
 
 ## Permission is not a request
 
-`session_describe` shows your account, your permissions on each project and
-whether you have full authority. In open and token mode every connected client
-has full authority, so tools for accounts, roles, backups and restore may all
-work. Being allowed to call a tool does not mean the user asked for it.
+`session_describe` shows your identity, permissions and whether you have full
+authority. If `projectsTruncated` is true, the list omits some visible projects.
+Each operation checks access again.
+
+In open and token mode every connected client has full authority, including
+backup and restore. Account and role tools can appear in the list but return
+`accounts_not_enabled`. Being allowed to call a tool does not mean the user
+asked for it.
 
 In account mode the project roles decide. An agent can hold these.
 
@@ -61,8 +65,8 @@ In account mode the project roles decide. An agent can hold these.
 | `secrets` | Read and write literal values and Vault entries, and nothing else |
 | `executor` | Carry out work assigned to a verification worker, and nothing else |
 
-Agents cannot change configuration structure or preset timeouts, administer
-projects, roles or backups, or own export schedules. When a permission is
+Agent accounts cannot change configuration structure or preset timeouts,
+administer projects, roles or backups, or own export schedules. When a permission is
 missing, name it and ask the project's administrator. `not_found` can also mean
 that you may not see the resource.
 
@@ -150,10 +154,11 @@ it. Do not stop another project's server to make room without the user's word.
 A claim, and the right to cancel a run, belong to the MCP session that created
 them. Keep one session for discovery, claims, server control and tests.
 
-- **Automatic renewal.** The controller renews a claim while you use the session
-  and stops 15 minutes after the last tool call or resource read. Listing
-  tools, pings and `claim_renew` itself do not count as use. Once it has
-  stopped, later calls do not start it again.
+- **Automatic renewal.** The controller can renew a claim for 15 minutes after
+  the last accepted tool call or resource read. Listing tools, pings and
+  `claim_renew` itself do not count as use. Automatic renewal never extends the
+  claim beyond 45 minutes from that activity. Once tracking stops, ordinary
+  calls do not restart it.
 - **Work without MCP calls.** During a long edit or build, call `claim_renew`
   with `registrationId` and `claimId` well before `expiresAt`. After a pause of
   more than 15 minutes, keep renewing by hand until you release the claim.
@@ -209,10 +214,10 @@ presets.
 **Claims and tests.** A run needs no claim and does not start or move the
 server. If you hold the claim on the registration, pass its `claimId` as
 `reservationId` and use the claimed worktree. Keep that claim and session until
-the run is final. If you release it, or if anyone claims the registration while
-your unclaimed run waits, the controller refuses to start the run. If a test
-needs the managed server, claim it, start it on the same worktree and then queue
-the test.
+the run is final. If you release it before dispatch, or if a claim is present
+when an unclaimed run reaches dispatch, the controller refuses to start the run.
+If a test needs the managed server, claim it, confirm it is running on the same
+worktree and then queue the test.
 
 **Waiting.** On the controller host, under the controller's OS user, prefer one
 background command after you have queued every run. It takes up to 16 IDs,
@@ -245,7 +250,8 @@ run. The run may continue while it cleans up. Wait for `releaseSafe: true`
 before you reuse its worktree. Use `test_run_admin_stop` on somebody else's run
 only when the user asks for it.
 
-**Environment.** A run never inherits the controller's variables, nor the
+**Environment.** Agent accounts can only enqueue runs with a `clean` profile.
+A run never inherits the controller's variables, nor the
 development server's unless its test profile says so. It gets a fixed system set
 and those of its test profile. `test_profile_list` shows their names. Report a
 missing variable instead of running the command in a terminal. Write temporary
@@ -256,9 +262,10 @@ failed or MCP is missing. If the registration has no suitable preset, follow the
 repository's own verification instructions and the host's resource policy.
 
 `remote_verification_submit` runs a preset on another machine for a pushed
-commit. Use it when the user or the repository asks for it. After an uncertain
-answer, look for the request with `remote_verification_list` before you submit
-again.
+commit. Use it when the user or the repository asks for it. After a lost or
+uncertain answer, do not submit again. Use `remote_verification_list` with
+`mine: true`, compare the time, commit, preset and worker, then read the match
+with `remote_verification_get`. A new key would create another request.
 
 ## Change configuration
 
@@ -266,10 +273,11 @@ Configuration changes need the user's request. `config_read`, `profile_list` and
 `test_profile_list` show names and settings without values. If the registration
 is claimed, only the holding session can write.
 
-- **Select a profile.** Read the `revision` with `profile_list`. Stop the server
-  if you are authorized to, call `profile_select` with an existing `name` and
-  the revision as `expectedRevision`, then start the server yourself. Selecting
-  never restarts it.
+- **Select a profile.** Read the `revision` with `profile_list`. The server must
+  be stopped. If it is running, use `runtime_stop` only with authorization.
+  Call `profile_select` with an existing `name` and the revision as
+  `expectedRevision`. It leaves the server stopped. Use `runtime_start` only
+  if the task also authorizes starting it.
 - **Set a timeout.** Call `preset_timeout_set` with the exact `worktreePath`,
   `presetId`, `timeoutMs` and `expectedRevision`. Use `null` to remove the
   override. It needs `config:write`, which no agent role has.
@@ -289,8 +297,8 @@ transcript. Never repeat a value in a reply, log, file, commit or issue.
 `vault_update` changes only the variables you send. It needs the `entryId` and,
 as `expectedRevision`, the revision you last read. `null` removes a variable.
 Never import staging or production credentials. The Vault does not deliver
-values to servers or tests. If access is refused, report that the `secrets` role
-is missing. No request can be filed.
+values to servers or tests. Report the reason for a refusal. If you need the
+`secrets` role, ask the project administrator. The Vault has no access requests.
 
 ## Godot Web previews
 
