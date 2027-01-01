@@ -62,6 +62,7 @@ async function setup(t, point, size = 1024 * 1024) {
   const packageRoot = join(root, "packages", "candidate"), cli = join(packageRoot, "dist", "cli", "index.js"), base = join(root, "instances", "one");
   const [data, state, home] = ["data", "state", "home"].map(name => join(base, name));
   for (const path of [join(packageRoot, "dist", "cli"), join(packageRoot, "node_modules"), data, state, home]) await mkdir(path, { recursive: true, mode: 0o700 });
+  // A link on purpose: the preload and the CLI share one driver only when both resolve it to its canonical path.
   await symlink(DRIVER, join(packageRoot, "node_modules", "better-sqlite3"));
   await writeFile(join(packageRoot, "package.json"), JSON.stringify({ name: "worktree-control", version: "0.2.0", type: "module" }));
   await writeFile(cli, CLI);

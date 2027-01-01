@@ -74,7 +74,9 @@ function prepare() {
       // The package's own driver: without it, Node would look for one in the directories above.
       && lstatSync(join(packageRoot, "node_modules", "better-sqlite3", "package.json")).isFile()), "is not beside the installed CLI");
   // Node gives a child a socket for a pipe. Without one, the number belongs to something else or to nothing.
-  check(holds(() => fstatSync(EVIDENCE).isSocket()), "has no evidence descriptor");
+  // Asked with BigInts: Node 24 keeps the plain numbers of the last stat in one buffer, and while they describe a socket, its
+  // module resolution stops before it follows links. `require` would then load the driver a second time, under a linked path.
+  check(holds(() => fstatSync(EVIDENCE, { bigint: true }).isSocket()), "has no evidence descriptor");
   return { point, packageRoot, backups, database, scratch: join(`${database}.rehearsal`, DATABASE) };
 }
 
@@ -113,8 +115,11 @@ function arm({ point, packageRoot, backups, database, scratch }) {
     return;
   }
 
-  // The CLI's import resolves to this same CommonJS module.
-  const Database = createRequire(join(packageRoot, "package.json"))("better-sqlite3");
+  // The CLI's import is this same CommonJS module only under its canonical path: every evaluation of the driver makes a class
+  // of its own, and functions wrapped on another one would never be called.
+  const owner = join(packageRoot, "package.json");
+  check(canonical(createRequire(owner).resolve("better-sqlite3")), "resolved the driver to another path than the CLI");
+  const Database = createRequire(owner)("better-sqlite3");
   if (point === "backup-copy") {
     const backup = Database.prototype.backup;
     const staged = path => typeof path === "string" && basename(path) === DATABASE && dirname(dirname(path)) === backups && STAGING.test(basename(dirname(path)))
