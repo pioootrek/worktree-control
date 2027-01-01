@@ -311,8 +311,17 @@ This is a separate recovery copy, not a rollback of the upgraded installation.
 
 This section applies only to `integration/auth-unification`. The released
 versions above have their own upgrade instructions. Schema steps 50 to 64 are
-frozen as one transition, but the build is unreleased. Use disposable test data
-in isolated directories for this build.
+frozen as one transition, but the build is unreleased. Use only disposable
+synthetic data in isolated directories, with pinned release artifacts. A local
+build can report the same version as a release, so identify each artifact by its
+checksum.
+
+Follow the [authorization upgrade guide](authorization-upgrade.md). Read
+[Before you start](authorization-upgrade.md#before-you-start) and
+[Review the plan](authorization-upgrade.md#review-the-plan) first. If a command
+is cut off, go to
+[After an interruption](authorization-upgrade.md#after-an-interruption). The
+notes below are a short reference for this build.
 
 This build runs schema 64. It never migrates an existing database at an
 ordinary start: every ordinary opening of the store (`start`, the service,
@@ -355,9 +364,12 @@ The upgrade is a one-way reset of the old authorization model:
   claims are released, pending remote work is cancelled, and queued and
   running tests are interrupted. Runtime credential scope rows stay as inert
   rows; their credentials are revoked.
-- **Kept.** The installation token and the authentication mode, principals
-  and their IDs, provider accounts, passwords and factors, registered
-  projects, Knowledge and its history.
+- **Kept.** Principals and their IDs, provider accounts, passwords and
+  factors, registered projects, Knowledge and its history. In `open`, `token`
+  and `better-auth` mode, also the authentication mode and installation token.
+- **Legacy exception.** A `legacy` installation becomes `token` only after a
+  [confirmed conversion](authentication.md#convert-a-legacy-installation-integration-branch),
+  which keeps no token.
 - **Converted.** Each owner becomes a human account with the same ID and
   status. Only a source with exactly one owner in total, and that owner
   active, receives an installation `admin` grant. Check
@@ -395,14 +407,18 @@ directories:
    project, and how many grants and credentials the reset revokes. To accept
    existing links or bindings, or to isolate a registration, write a decisions
    file with the keys `links`, `bindings` and `isolate` and run
-   `upgrade inspect --decisions <file>` again.
+   `upgrade inspect --decisions <file>` again. A `legacy` installation also
+   needs `"convertLegacyTo": "token"` in that file, and other modes refuse it.
 6. Review it, then `worktree-control upgrade apply --expect <plan hash> --backup-dir <dir>`.
-   It writes `pre-upgrade-v64-<UUID>` and completes the marker.
+   It takes no `--decisions`, so use the hash from the inspection that read the
+   file. It writes `pre-upgrade-v64-<UUID>` and completes the marker.
 7. Check the [replacements for retired identity commands](authentication.md#retire-owner-sessions-integration-branch).
    In account mode, enroll or recover the converted human through the provider.
    Use the local operator for account administration. An old owner session
    cannot be renewed. Runtime delegation issuance is unavailable in this build.
-8. Start the controller or the service.
+8. After converting `legacy`, run `worktree-control auth token generate` and
+   store the token privately. Until then `start` and `service install` refuse.
+9. Start the controller or the service.
 
 ### From `0.2.0` (fenced schema 49)
 
@@ -415,7 +431,10 @@ fence is already trusted, so there is no establishment step.
 
 If `upgrade inspect` reports `nextStep: "project-ids inspect"`, stay offline and
 [repair the project IDs](authentication.md#repair-the-project-ids) before
-`upgrade apply`.
+`upgrade apply`. The repair is one-way in place. Never run an older version on a
+repaired installation, even before the upgrade. Going back needs the
+[pre-repair backup](authentication.md#the-pre-repair-backup-and-rollback) in a
+separate installation.
 
 ### After a restore
 
@@ -448,8 +467,13 @@ copies. Nothing rotates or removes them: remove them yourself when you no
 longer need them. In the configured backup directory the catalogue lists them
 as protected, counts them toward its byte budget and never offers them to
 retention. A backup is never a rollback: restoring one is a fenced restore
-that needs resume and the upgrade again, and an older executable does not
-open a database this build migrated.
+that needs resume and the upgrade again. Do not run an older executable on a
+database this build migrated or repaired.
+
+To return to an earlier release, install it separately and restore a backup
+taken before the change into new data and state directories. Later writes are
+missing there. Follow
+[Return to a previous release](authorization-upgrade.md#return-to-a-previous-release).
 
 `--backup-before-migration` is still accepted, because installed service
 definitions carry it, but it takes no copy and prints one notice. `--backup-dir`

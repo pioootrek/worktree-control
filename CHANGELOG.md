@@ -5,6 +5,30 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ## Unreleased
 
+### Upgrade notes for the integration build
+
+These notes apply to the unreleased `integration/auth-unification` build, which
+runs schema 64. Use it only with disposable synthetic data. The
+[authorization upgrade guide](docs/authorization-upgrade.md) has the procedure.
+
+- **One-way.** There is no in-place downgrade.
+- **Downtime.** Stop the controller and the service, and keep them stopped until
+  the upgrade completes.
+- **Explicit command.** An ordinary start refuses an older database. Run
+  `upgrade inspect`, review the plan, then `upgrade apply`. A `0.1.1` database
+  needs `auth fence establish` first.
+- **Reset.** Old grants, agent tokens, worker tokens, owner sessions and claims
+  end, and pending work stops.
+- **Kept.** Projects, Knowledge and history, accounts, and in `open`, `token`
+  and `better-auth` mode the mode and installation token.
+- **Legacy exception.** `legacy` mode converts to `token` only when the
+  decisions file confirms it. No token is kept, so generate one before the
+  first start.
+- **Return costs.** Going back takes a separate installation restored from an
+  earlier backup. Later writes are missing there, and credentials need
+  attention. See
+  [Return to a previous release](docs/authorization-upgrade.md#return-to-a-previous-release).
+
 ### Added
 
 - **Offline project ID repair on the authorization integration branch.**
