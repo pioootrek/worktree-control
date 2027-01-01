@@ -3,16 +3,18 @@
 //   node --import tsx scripts/package-cutover.mjs --case hop --baseline 0.1.0|0.1.1
 //   node --import tsx scripts/package-cutover.mjs --case return --baseline 0.1.1|0.2.0
 //   node --import tsx scripts/package-cutover.mjs --case repair --baseline 0.2.0
+//   node --import tsx scripts/package-cutover.mjs --case provisional
 // Each takes [--community <tarball> --community-sha256 <digest>]; without them the built checkout is packed. Only the
-// schema case needs tsx, for its reference built from the source. The releases come from the public npm registry, and
-// nothing is installed before every package matched its digests. Everything is written below one private temporary
-// directory. The report and the progress lines carry fixed names and values, versions, digests and durations, never
-// command output, paths or data.
+// schema case needs tsx, for its reference built from the source. The releases come from the public npm registry. The
+// provisional case takes its third package only from dist/cutover-provisional/: package.tgz and provenance.json, staged by
+// an operator as private files. Nothing is installed before every package matched its digests. Everything is written
+// below one private temporary directory. The report and the progress lines carry fixed names and values, versions,
+// digests and durations, never command output, paths or data.
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { processesEnded, readArtifact, safeFailure, verifyRelease } from "./package-archive-baselines.mjs";
-import { cutoverOptions, installedVersion, reportableCoverage, runPackageCommand, verifyCutoverCandidate } from "./package-cutover-baselines.mjs";
+import { cutoverOptions, installedVersion, PROVISIONAL, readProvisional, reportableCoverage, runPackageCommand, verifyCutoverCandidate } from "./package-cutover-baselines.mjs";
 import { installProductionPrefix, productionInstallEnvironment } from "./package-install.mjs";
 
 const repository = resolve(import.meta.dirname, "..");
@@ -27,6 +29,7 @@ const CHECKS = {
   hop: async () => (await import("./package-cutover-hop.mjs")).checkHop,
   return: async () => (await import("./package-cutover-return.mjs")).checkReturn,
   repair: async () => (await import("./package-cutover-repair.mjs")).checkRepair,
+  provisional: async () => (await import("./package-cutover-provisional.mjs")).checkProvisional,
 };
 async function loadCase(name) {
   let check, withInstalledRuntime;
@@ -47,7 +50,7 @@ async function step(name, action) {
   finally { entry.ms = Math.round(performance.now() - started); }
 }
 
-async function acceptance(root, { name, baseline, releases, supplied, expected }) {
+async function acceptance(root, { name, baseline, releases, supplied, expected, provisional }) {
   // A missing case fails here, before any download.
   const { check, withInstalledRuntime } = await step("case-load", () => loadCase(name));
 
@@ -83,6 +86,12 @@ async function acceptance(root, { name, baseline, releases, supplied, expected }
     artifacts.push({ id: "candidate", tarball: await keep("candidate", bytes) });
     return digest;
   });
+  // Before the downloads: a missing or wrong staged file fails at once.
+  const staged = provisional && await step("provisional-artifact", async () => {
+    const { bytes, sha256: digest } = await readProvisional(provisional, sha256);
+    artifacts.push({ id: "provisional", tarball: await keep("provisional", bytes), version: PROVISIONAL.version });
+    return { sha256: digest, bytes: bytes.length };
+  });
   for (const release of releases) await step(`release-artifact-${release.version}`, async () => {
     const packed = await destination(release.version);
     await bounded("npm", ["pack", `${release.name}@${release.version}`, "--ignore-scripts", "--pack-destination", packed], { cwd: work, env });
@@ -96,6 +105,7 @@ async function acceptance(root, { name, baseline, releases, supplied, expected }
     const packageRoot = await installProductionPrefix(tarball, join(directory("installed"), id), work, env, bounded);
     const version = await installedVersion(packageRoot, pinned);
     if (id === "candidate") report.candidate = { version, sha256, source: supplied ? "supplied" : "checkout" };
+    if (id === "provisional") report.provisional = { version, source: "supplied", ...staged, commit: PROVISIONAL.commit };
     packages[id] = packageRoot;
   });
 

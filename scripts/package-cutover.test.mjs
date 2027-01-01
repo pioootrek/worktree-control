@@ -16,6 +16,8 @@ test("refused arguments end in one failed report without the argument", async t 
     [[], "archive: unsupported cutover case"],
     [["--case", "/private/path"], "archive: unsupported cutover case"],
     [["--case", "hop"], "archive: unsupported baseline for this cutover case"],
+    [["--case", "provisional", "--baseline", "0.2.0"], "archive: unsupported baseline for this cutover case"],
+    [["--case", "provisional", "--provisional", "/private/path"], "archive: invalid arguments"],
     [["--case", "schema", "--token", "private-value"], "archive: invalid arguments"],
     [["--case", "schema", "--community", "/private/path"], "archive: a supplied candidate needs its path and its sha256"],
   ]) {
@@ -35,5 +37,5 @@ test("every preset checks the build and names a supported case", async () => {
     const { name: selected, baseline } = cutoverOptions(script.slice(command.length).split(" "));
     return [name.slice("test:package:cutover:".length), selected, baseline];
   });
-  assert.deepEqual(presets, [["schema", "schema", undefined], ["hop:010", "hop", "0.1.0"], ["hop:011", "hop", "0.1.1"], ["return:011", "return", "0.1.1"], ["return:020", "return", "0.2.0"], ["repair:020", "repair", "0.2.0"]]);
+  assert.deepEqual(presets, [["schema", "schema", undefined], ["hop:010", "hop", "0.1.0"], ["hop:011", "hop", "0.1.1"], ["return:011", "return", "0.1.1"], ["return:020", "return", "0.2.0"], ["repair:020", "repair", "0.2.0"], ["provisional", "provisional", undefined]]);
 });
