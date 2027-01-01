@@ -936,11 +936,12 @@ test("a closing runtime ends an interrupted command, and its signal is no interr
 
 const OLDER = "older package on an instance of a newer one", NO_RETURN = "instance has no return point after an interrupted rehearsal";
 const inspect = async (ctx, instance) => { for (const args of [["auth", "fence", "inspect"], ["upgrade", "inspect"]]) assert.equal((await ctx.run("candidate", instance, args)).status, 0); };
-/** A stopped 0.2.0 instance with a database. */
+/** A stopped 0.2.0 instance with a database, which is private as in an installation: the copy has the mode of its source. */
 async function releasedInstance(ctx, name) {
   const instance = await ctx.instance(name);
   await ctx.serve("0.2.0", instance, [], () => {});
   await database(ctx.root, instance);
+  await chmod(join(instance.data, "state.sqlite3"), 0o600);
   return instance;
 }
 
@@ -1008,6 +1009,10 @@ test("a changed instance does not go back to 0.2.0", only, async t => {
     ["plan", each => writeFile(data(each, ".upgrade/other.json"), ""), changed],
     ["no-plan", each => rm(data(each, ".upgrade/plan.json")), changed],
     ["no-copy", each => rm(data(each, ".rehearsal/state.sqlite3")), changed],
+    ["database-mode", each => chmod(data(each, ""), 0o644), changed],
+    ["data-mode", each => chmod(each.data, 0o750), changed],
+    // The instance's own directory, and a bit beyond the permissions.
+    ["instance-mode", each => chmod(dirname(each.data), 0o1700), changed],
     ["controller-lock", each => writeFile(join(each.state, "controller.lock"), "1"), locked],
     ["owner-lock", each => writeFile(data(each, ".owner.lock"), "1"), locked],
   ];

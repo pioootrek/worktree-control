@@ -546,7 +546,7 @@ export async function withInstalledRuntime({ root, packages }, fn) {
         const path = parent ? `${parent}/${name}` : name, stat = await lstat(join(base, path)), directory = stat.isDirectory();
         if (!directory && !stat.isFile()) throw fail("instance holds a link or a special file");
         bytes += directory ? 0 : stat.size;
-        entries.push({ path, directory, size: stat.size, mode: stat.mode & 0o777 });
+        entries.push({ path, directory, size: stat.size, mode: stat.mode & 0o7777 });
         if (entries.length > TREE_ENTRIES || bytes > TREE_BYTES) throw fail("instance is too large");
         if (directory) await visit(path);
       }
@@ -579,8 +579,9 @@ export async function withInstalledRuntime({ root, packages }, fn) {
   }
 
   /**
-   * A copy of every byte and mode. The security fence of 0.2.0 and the candidate binds a database to its path and file, so
-   * they report a copy of a fenced instance as one that needs recovery. A copy from before the fence has no such state.
+   * A copy of every byte and permission, without special mode bits. The security fence of 0.2.0 and the candidate binds a
+   * database to its path and file, so they report a copy of a fenced instance as one that needs recovery. A copy from
+   * before the fence has no such state.
    */
   async function clone(from, name) {
     const origin = recordOf(from);
@@ -594,7 +595,7 @@ export async function withInstalledRuntime({ root, packages }, fn) {
           else await copyFile(join(origin.base, path), join(base, path), constants.COPYFILE_EXCL);
         }
         // Children first: a directory that is not writable could not be filled.
-        for (const { path, mode } of entries.reverse()) await chmod(join(base, path), mode);
+        for (const { path, mode } of entries.reverse()) await chmod(join(base, path), mode & 0o777);
       });
       return register(name, base, origin);
     });
@@ -789,10 +790,11 @@ export async function withInstalledRuntime({ root, packages }, fn) {
     });
   }
 
-  /** What a return compares. An empty directory has no digest, and a lock is no tracked file. */
+  /** What a return compares: the digests and modes of the tracked files, and the modes of all directories, "" for the base. */
   const snapshot = record => fixed("instance files are unreadable", async () => {
-    const entries = await entriesOf(record.base);
-    return { files: await digests(record), directories: entries.filter(({ directory }) => directory).map(({ path }) => path),
+    const entries = await entriesOf(record.base), files = await digests(record), { mode } = await lstat(record.base);
+    const tracked = entries.filter(({ path, directory }) => directory || Object.hasOwn(files, path));
+    return { files, modes: Object.fromEntries([["", mode & 0o7777], ...tracked.map(each => [each.path, each.mode])]),
       locked: entries.some(({ path }) => LOCKS.has(path)), database: entries.some(({ path, size, directory }) => path === DATABASE && !directory && size > 0) };
   });
   /** Remembers a stopped 0.2.0 instance, before the candidate runs there, for the one return that `returnTo` may allow. */
@@ -801,18 +803,19 @@ export async function withInstalledRuntime({ root, packages }, fn) {
     return exclusively(record, async () => {
       if (record.hadReturnPoint) throw fail("instance had a return point before");
       if (record.cloned || record.newest !== "0.2.0") throw fail("return point needs an instance of 0.2.0 that is no clone");
-      const { files, directories, locked, database } = await snapshot(record);
+      const { files, modes, locked, database } = await snapshot(record);
       if (!database) throw fail("instance has no database");
       if (locked) throw fail("instance holds an ownership lock");
       record.hadReturnPoint = true;
-      record.returnable = { files, directories, newest: record.newest, starter: record.starter, interrupted: false };
+      record.returnable = { files, modes, newest: record.newest, starter: record.starter, interrupted: false };
     });
   }
   /**
    * Lets 0.2.0 follow the candidate on its own instance, once, and only after an upgrade killed at `rehearsal-copy`. Since
    * the return point nothing but such interruptions and successful inspections ran here, every file of the release has its
-   * bytes, exactly the plan and the unfinished rehearsal were added, and the candidate has replaced and released the dead
-   * process's locks. This is no way back from an upgrade: after a refusal the instance stays the candidate's for good.
+   * bytes, every file and directory its mode, exactly the plan and the unfinished rehearsal were added, and the candidate
+   * has replaced and released the dead process's locks. This is no way back from an upgrade: after a refusal the instance
+   * stays the candidate's for good.
    */
   async function returnTo(instance) {
     const record = recordOf(instance);
@@ -820,11 +823,11 @@ export async function withInstalledRuntime({ root, packages }, fn) {
       const { returnable } = record;
       if (!returnable?.interrupted) throw fail("instance has no return point after an interrupted rehearsal");
       record.returnable = null;
-      const { files, directories, locked } = await snapshot(record);
+      const { files, modes, locked } = await snapshot(record);
       if (locked) throw fail("instance holds an ownership lock");
-      const released = Object.fromEntries(Object.entries(files).filter(([path]) => !REMAINS.has(path)));
-      if (![...REMAINS].every(path => Object.hasOwn(files, path)) || !isDeepStrictEqual(released, returnable.files)
-        || !isDeepStrictEqual(directories.filter(path => !REMAINS_DIRECTORIES.has(path)), returnable.directories)) throw fail("instance changed since its return point");
+      const released = found => Object.fromEntries(Object.entries(found).filter(([path]) => !REMAINS.has(path) && !REMAINS_DIRECTORIES.has(path)));
+      if (![...REMAINS].every(path => Object.hasOwn(files, path)) || !isDeepStrictEqual(released(files), returnable.files)
+        || !isDeepStrictEqual(released(modes), returnable.modes)) throw fail("instance changed since its return point");
       Object.assign(record, { newest: returnable.newest, starter: returnable.starter });
     });
   }
