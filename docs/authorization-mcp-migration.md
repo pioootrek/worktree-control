@@ -26,8 +26,8 @@ You do not need them to migrate.
 
 Change the path from `/mcp` to `/mcp/operations` on the same host and port. The
 default address is `http://127.0.0.1:47832/mcp/operations`. The old path answers
-`410 Gone` to every request. Old tool names have no aliases, so a call to one
-fails as an unknown tool.
+`410 Gone` to every request. Removed names have no aliases. The 32 Knowledge
+tools that keep their names still follow the new rules.
 
 | Mode | Credential for MCP |
 | --- | --- |
@@ -77,7 +77,7 @@ leaving them in.
 | Old tool | New tool | What to do differently | Row |
 | --- | --- | --- | --- |
 | `get_identity` | `session_describe` | Returns the actor, the mode and the permissions held on each project. Read those permissions instead of `runtimeAccess` and single action grants. The list can be cut, see `projectsTruncated` | 11.1 |
-| `list_projects` | `project_list` | Follow `nextCursor` until it is absent. Lists projects with their registrations | 1.1 |
+| `list_projects` | `project_list` | Pass `nextCursor` back as `cursor` until it is `null`. If `registrationsTruncated` is true, continue with `project_status` and `afterRegistrationId` | 1.1 |
 | `get_project_status` | `project_status` | Send `projectId`. The answer has no environment values, logs, storage or test runs. Use the tools for those | 1.2 |
 | `get_project_status_compact` | `project_status` | Add `compact: true` | 1.3 |
 | `list_worktrees` | `project_worktrees` | Check `discovery`. If it is not `complete`, a missing worktree proves nothing | 1.4 |
@@ -128,7 +128,7 @@ accept it. The other writes refuse it.
 | Old tool | New tool | What to do differently | Row |
 | --- | --- | --- | --- |
 | `list_test_presets` | `test_preset_list` | Optional `worktreePath` limits the answer to one worktree. `enqueueable` is a hint, and the enqueue checks again | 4.1 |
-| `run_test` | `test_run_enqueue` | Send `registrationId`, `worktreePath` and `presetId`. No claim is needed, but another session's claim refuses the run. If you hold the claim you may send its ID as `reservationId`. Drop `responseMode` | 4.2 |
+| `run_test` | `test_run_enqueue` | Send `registrationId`, `worktreePath` and `presetId`. No claim is needed, but another session's claim blocks the run. If you hold the claim, send its ID as `reservationId` and use the claimed worktree. Drop `responseMode` | 4.2 |
 | `get_test_run` | `test_run_read` | Output is no longer included. Read it with `test_run_logs` | 4.3 |
 | `get_test_run_status` | `test_run_read` | Add `compact: true` | 4.4 |
 | `cancel_test_run` | `test_run_cancel` | Send only `runId`, from the session that queued the run | 4.5 |
@@ -139,6 +139,7 @@ accept it. The other writes refuse it.
 | `get_test_run_logs` | `test_run_logs` | Send `runId` and a `limit` of at most 200. Not limited to your own runs | 6.9 |
 | `get_test_queue` | `test_queue_read` | Read `admissionAvailable`. Takes no arguments | 6.6 |
 
+Agent accounts can only enqueue runs with a `clean` profile.
 A run succeeded only when its phase is `passed`. A run in any other phase,
 including a cancelled or timed out one, proves nothing about the code.
 
@@ -192,9 +193,10 @@ The `secrets` role gives standing access to every value of the project. In
 | `get_remote_verification_logs` | `remote_verification_get_logs` | Same purpose | 12.3 |
 | `cancel_remote_verification` | `remote_verification_cancel` | Cancel your own request. Acceptance does not prove that the worker stopped, so read the request again | 12.4 |
 
-Use the new `projectId` of the project, not an ID stored for the old broker. If a
-submit got no answer, look for it with `remote_verification_list` before you
-send another one.
+Use the `projectId` from `project_list`. If the submit outcome is uncertain,
+do not submit again. Call `remote_verification_list` with `mine: true`, compare
+the time, commit, preset and worker, then read the match with
+`remote_verification_get`. A new key would create another request.
 
 ### Knowledge tools that keep their name
 
@@ -278,6 +280,8 @@ resource of its own.
 In `token` and `open` mode, a client has the full authority of the installation
 and sees 137 tools. In `better-auth`, an agent sees 121. **A listed tool is not a
 permission.** Each call is checked, and `session_describe` shows what you hold.
+In `open` and `token` mode account and role tools appear in the list but return
+`accounts_not_enabled`.
 
 | Role for an agent | Allows |
 | --- | --- |
@@ -302,10 +306,11 @@ A claim belongs to the MCP session that acquired it.
 2. Call `runtime_start` or `runtime_switch` if the task needs the server.
 3. Call `claim_release` when you finish.
 
-The controller renews the claim by itself while your last tool call or resource
-read is at most 15 minutes old. **After a longer pause that renewal stops for
-good**, and later calls do not bring it back. Call `claim_renew` before the claim
-expires and keep doing so, or release it and claim again.
+The controller can renew the claim for 15 minutes after the last accepted tool
+call or resource read. Listing tools, pings and `claim_renew` itself do not count.
+Automatic renewal never extends the claim beyond 45 minutes from that activity.
+Once tracking stops, ordinary calls do not restart it. Call `claim_renew` before
+expiry and keep doing so, or release the claim and acquire it again.
 
 A server can run without a claim, but then others with server control may move or
 stop it. Claim it before you rely on it.
@@ -327,15 +332,17 @@ may hold at most four waits.
 ### Retry a write
 
 `idempotencyKey` is now optional. It has 1 to 128 characters from letters,
-digits and `. _ : -`. Send one whenever a repeat would do harm, and repeat an
-uncertain call with the **same key and the same input**. A different input under
+digits and `. _ : -`. Send one whenever a repeat would do harm. If a retry is
+appropriate, use the **same key and the same input**. A different input under
 that key gives `idempotency_conflict`.
 
 - Keys from the old endpoint mean nothing here. Resolve uncertain writes before
   you switch.
 - For claims and test runs, a key works only in the session that used it. To find
-  a run from a lost answer, call `test_run_lookup_intent` with the key as
-  `originalKey`.
+  a run after losing the answer, use the same credential and call
+  `test_run_lookup_intent` with the original registration, worktree, preset,
+  arguments and the key as `originalKey`.
+- Never repeat an uncertain remote submit. Follow [Remote verification](#remote-verification).
 - `capacity_set` and `test_queue_set` take no key.
 
 ### Read an error

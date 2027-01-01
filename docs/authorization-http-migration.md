@@ -35,14 +35,15 @@ means that the rows are in the table of actions.
 ### Send a POST to the operation
 
 Use the same host and port as before. Put the operation ID in the path and its
-input in the body, without a wrapper around it.
+input in the body, without a wrapper around it. This read uses the
+[private header file](authentication.md#describe-authority-through-each-listener-integration-branch)
+to keep credentials out of the command line.
 
 ```sh
-curl --fail-with-body "$ORIGIN/api/operations/runtime.start" \
-  -H "Authorization: Bearer $TOKEN" \
+curl --fail-with-body "$WTC_API/api/operations/project.list" \
+  -H "@$WTC_HEADER_FILE" \
   -H "Content-Type: application/json" \
-  -H "Idempotency-Key: start-2027-01-01-a" \
-  --data '{"registrationId":"REGISTRATION_ID","worktreePath":"/srv/app"}'
+  --data '{"limit":50}'
 ```
 
 - Use `POST` for reads too. Another method answers `400` with the reason
@@ -65,8 +66,9 @@ curl --fail-with-body "$ORIGIN/api/operations/runtime.start" \
 | `reservationId` | `claimId` for claim operations, `reservationId` for `test_run.enqueue` |
 
 A project can now have several registrations, one for each repository on this
-machine. Call `project.list` once to see which project each registration belongs
-to. `project.status` needs the `projectId`.
+machine. Call `project.list` and pass `nextCursor` back as `cursor` until it is
+`null`. If `registrationsTruncated` is true, use `project.status` with the
+`projectId` and the last registration ID as `afterRegistrationId`.
 
 ### Send the credential of your mode
 
@@ -95,24 +97,30 @@ These operations need a coordination session.
 - `claim.acquire`, `claim.renew` and `claim.release`
 - `test_run.enqueue` and `test_run.cancel`
 
-Call `coordination.open` with `{}`. It returns `sessionId`, `secret` and
-`expiresAt`. Send the secret in the header `Coordination-Session`, next to your
+Call `coordination.open` with `{}`. Only the first answer contains the
+`secret` and `expiresAt`. A keyed replay returns just the `sessionId`. If you
+lose the secret, open a new session with a new key. It cannot take over an
+earlier claim. Send the secret in the header `Coordination-Session`, next to your
 normal credential. Use it within two minutes. It then ends after one hour
 without use or eight hours in total. `coordination.renew` and
 `coordination.close` manage it.
 
 Also send the header when you start, stop, switch or configure a server that you
-have claimed, for example with `runtime.start` or `profile.select`. Another session with the same token
-does not hold your claim. Only the session that queued a test run can cancel it.
+have claimed, for example with `runtime.start` or `profile.select`. Another
+session with the same token does not hold your claim. Only the session that
+queued a test run can use `test_run.cancel` on it.
 
 ### Move the idempotency key to a header
 
 Send `Idempotency-Key` as a header, with 1 to 128 characters from `A-Z`, `a-z`,
-`0-9` and `._:-`. An `idempotencyKey` or `operationId` of an old body is now an
-unknown field. There are two exceptions. `backup.status` can look up a backup by
-its key, and each entry of `knowledge.check_attachment_batch` keeps its own.
+`0-9` and `._:-`. Remove the old write key (`idempotencyKey` or `operationId`)
+from the body. Keep lookup fields in the body. For example, `backup.status`
+takes an `operationId` or an `idempotencyKey` with a request type. Each entry
+of `knowledge.check_attachment_batch` keeps its own key.
 
-Use the same key only to repeat the same request after a lost answer. Reads
+Use the same key only to repeat the same request after a lost answer. For an
+uncertain `remote_verification.submit`, do not submit again. Look it up with
+`remote_verification.list` and `remote_verification.get`. Reads
 refuse the header with `idempotency_not_supported`. So do `capacity.set` and
 `test_queue.set`, which you can simply repeat.
 
@@ -159,33 +167,33 @@ installation token. Neither answer means that the operation ran.
 
 ## Installation and system routes
 
-| Old route | Method | Replacement | What changes | Row |
+| Old route | Replacement | Method | What changes | Row |
 | --- | --- | --- | --- | --- |
-| `/api/identity` | GET | `session.describe` | Also returns the mode and your permissions | 11.1 |
-| `/api/identity/bootstrap` | POST | None | There is no owner to bootstrap. In account mode the operator creates the first administrator on the host with `worktree-control account` and `admin-role`. | 11.2 |
-| `/api/identity/admin` | POST | See [its actions](#apiidentityadmin) | One operation for each action | - |
-| `/api/runtime/read` | POST | See [its operations](#apiruntimeread) | Was for browser sessions only | - |
-| `/api/runtime/mutate` | POST | See [its operations](#apiruntimemutate) | Was for browser sessions only | - |
-| `/api/runtime/tests` | POST | See [its operations](#apiruntimetests) | Was for browser sessions only | - |
-| `/api/runtime/configuration` | POST | See [its operations](#apiruntimeconfiguration) | Was for browser sessions only | - |
-| `/api/knowledge` | POST | See [its operations](#apiknowledge) | The old `input` becomes the whole body | - |
-| `/api/dev-vault` | POST | See [its operations](#apidev-vault) | No owner proof and no requests to approve | - |
-| `/api/user-backups` | GET | `user_backup.overview` | | 10.1 |
-| `/api/user-backups` | POST | See [its actions](#apiuser-backups) | One operation for each action | - |
-| `/api/backups` | GET | `backup.overview` | | 9.1 |
-| `/api/backups` | POST | See [its actions](#apibackups) | One operation for each action | - |
-| `/api/mcp/diagnostics` | GET | `diagnostics.mcp` | Needs the administrator role in account mode | 13.1 |
-| `/api/dashboard` | GET | `project.list`, `project.status`, `runtime.metrics`, `events.subscribe`, `session.describe` | No single answer holds everything. List the projects, then read the ones you need. | 2.5 |
-| `/api/dashboard/live` | GET | `project.status`, `test_run.history_list`, `test_run.read`, `storage.read`, `capacity.read`, `test_queue.read`, `runtime.metrics`, `events.subscribe` | Call the operation for the section you read. `project.status` covers `runtime` and `reservation`. There is no `version`. Read again after each event. | 13.2 |
-| `/api/metrics` | GET | `runtime.metrics` | `limit` and `cursor` move to the body | 6.10 |
-| `/api/directories` | GET | `directory.browse` | `path` and `files` move to the body | 13.4 |
-| `/api/events` | GET | `events.subscribe` | Still server-sent events, but sent by a `POST` with `{}`. Browser `EventSource` cannot do that, so read the stream with `fetch`. It ends after 30 minutes. Connect again and reread your data. | 13.3 |
-| `/api/projects` | POST | `project.create`, `registration.attach` | `project.create` takes `name` and `registration`, which holds `repositoryPath`, `port`, `launchPreset` and `godotWeb`. To add a repository to an existing project use `registration.attach` with its `projectId`. | 2.1 |
-| `/api/projects/:id` | DELETE | `registration.detach` | Needs `expectedMappingVersion` from `project.list`. The project and its Knowledge stay. Use `project.archive` to archive the project. | 2.2 |
-| `/api/settings/capacity` | POST | `capacity.set` | Same `enabled` and `limit` | 6.5 |
-| `/api/settings/test-queue` | POST | `test_queue.set` | Same `limit`. `shortRunSlot` is optional. | 6.7 |
-| `/api/test-runs/:id` | GET | `test_run.read` | Send `runId`. Output is no longer included. Read it with `test_run.logs`. | 4.3 |
-| `/api/test-runs/:id/cancel` | POST | `test_run.cancel`, `test_run.admin_stop` | `test_run.cancel` needs the session that queued the run. An administrator stops any run with `test_run.admin_stop` and a `reason`. | 4.5 |
+| `/api/identity` | `session.describe` | GET | Also returns the mode and your permissions | 11.1 |
+| `/api/identity/bootstrap` | None | POST | There is no owner to bootstrap. In account mode the operator creates the first administrator on the host with `worktree-control account` and `admin-role`. | 11.2 |
+| `/api/identity/admin` | See [its actions](#apiidentityadmin) | POST | One operation for each action | - |
+| `/api/runtime/read` | See [its operations](#apiruntimeread) | POST | Was for browser sessions only | - |
+| `/api/runtime/mutate` | See [its operations](#apiruntimemutate) | POST | Was for browser sessions only | - |
+| `/api/runtime/tests` | See [its operations](#apiruntimetests) | POST | Was for browser sessions only | - |
+| `/api/runtime/configuration` | See [its operations](#apiruntimeconfiguration) | POST | Was for browser sessions only | - |
+| `/api/knowledge` | See [its operations](#apiknowledge) | POST | The old `input` becomes the whole body | - |
+| `/api/dev-vault` | See [its operations](#apidev-vault) | POST | No owner proof and no requests to approve | - |
+| `/api/user-backups` | `user_backup.overview` | GET | | 10.1 |
+| `/api/user-backups` | See [its actions](#apiuser-backups) | POST | One operation for each action | - |
+| `/api/backups` | `backup.overview` | GET | | 9.1 |
+| `/api/backups` | See [its actions](#apibackups) | POST | One operation for each action | - |
+| `/api/mcp/diagnostics` | `diagnostics.mcp` | GET | Needs the administrator role in account mode | 13.1 |
+| `/api/dashboard` | `project.list`, `project.status`, `runtime.metrics`, `events.subscribe`, `session.describe` | GET | No single answer holds everything. List the projects, then read the ones you need. | 2.5 |
+| `/api/dashboard/live` | `project.status`, `test_run.history_list`, `test_run.read`, `storage.read`, `capacity.read`, `test_queue.read`, `runtime.metrics`, `events.subscribe` | GET | Call the operation for the section you read. `project.status` covers `runtime` and `reservation`. There is no `version`. Read again after each event. | 13.2 |
+| `/api/metrics` | `runtime.metrics` | GET | `limit` and `cursor` move to the body | 6.10 |
+| `/api/directories` | `directory.browse` | GET | `path` and `files` move to the body | 13.4 |
+| `/api/events` | `events.subscribe` | GET | Still server-sent events, but sent by a `POST` with `{}`. Browser `EventSource` cannot do that, so read the stream with `fetch`. It ends after 30 minutes. Connect again and reread your data. | 13.3 |
+| `/api/projects` | `project.create`, `registration.attach` | POST | `project.create` takes `name` and `registration`, which holds `repositoryPath`, `port`, `launchPreset` and `godotWeb`. To add a repository to an existing project use `registration.attach` with its `projectId`. | 2.1 |
+| `/api/projects/:id` | `registration.detach` | DELETE | Needs `expectedMappingVersion` from `project.list`. The project and its Knowledge stay. Use `project.archive` to archive the project. | 2.2 |
+| `/api/settings/capacity` | `capacity.set` | POST | Same `enabled` and `limit` | 6.5 |
+| `/api/settings/test-queue` | `test_queue.set` | POST | Same `limit`. `shortRunSlot` is optional. | 6.7 |
+| `/api/test-runs/:id` | `test_run.read` | GET | Send `runId`. Output is no longer included. Read it with `test_run.logs`. | 4.3 |
+| `/api/test-runs/:id/cancel` | `test_run.cancel`, `test_run.admin_stop` | POST | `test_run.cancel` needs the session that queued the run. An administrator stops any run with `test_run.admin_stop` and a `reason`. | 4.5 |
 
 ## Project routes
 
@@ -193,31 +201,31 @@ Send the old `:id` as `registrationId` in every replacement, unless the table
 says otherwise. To change configuration, stop the server first where the old
 route required it.
 
-| Old route | Method | Replacement | What changes | Row |
+| Old route | Replacement | Method | What changes | Row |
 | --- | --- | --- | --- | --- |
-| `/api/projects/:id/metadata/refresh` | POST | `project.worktrees`, `test_preset.list` | Each call reads the current state. Neither starts a storage scan. Use `storage.refresh` for that. | 2.3 |
-| `/api/projects/:id/operation` | POST | See [its operations](#apiprojectsidoperation) | One operation for each action | - |
-| `/api/projects/:id/reservation` | POST | See [its actions](#apiprojectsidreservation) | One operation for each action | - |
-| `/api/projects/:id/tests` | POST | `test_run.enqueue` | Same `worktreePath` and `presetId`. Needs a coordination session. If you hold a claim on the worktree, send its ID as `reservationId`. | 4.2 |
-| `/api/projects/:id/test-runs` | GET | `test_run.history_list` | Filters move to the body | 4.6 |
-| `/api/projects/:id/test-runs/:runId` | GET | `test_run.summary` | Send only `runId` | 4.7 |
-| `/api/projects/:id/test-metrics` | GET | `test_run.metrics` | Filters move to the body | 4.8 |
-| `/api/projects/:id/test-run-comparison` | GET | `test_run.compare` | Send only `leftRunId` and `rightRunId` | 4.9 |
-| `/api/projects/:id/godot-web` | GET | `godot_web.status` | | 5.2 |
-| `/api/projects/:id/godot-web` | POST | `godot_web.configure` | Same `config`. Send `null` to remove it. | 5.1 |
-| `/api/projects/:id/godot-web/rebuild` | POST | `godot_web.rebuild` | | 5.3 |
-| `/api/projects/:id/tls` | POST | `config.tls_set` | Same `mode`, `keyPath`, `certPath` and `caPath` | 2.4 |
-| `/api/projects/:id/environment` | POST | `config.environment_structure_set`, `config.environment_values_set` | [Names and values](#names-and-values-are-separate) are separate | 3.1 |
-| `/api/projects/:id/environment-profiles` | POST | `profile.structure_save`, `profile.values_set` | [Names and values](#names-and-values-are-separate) are separate. `restart` is gone. Call `runtime.restart` yourself. | 3.3 |
-| `/api/projects/:id/environment-profiles` | DELETE | `profile.delete` | Same `name` | 3.5 |
-| `/api/projects/:id/environment-profile-selection` | POST | `profile.select` | Needs `name` and `expectedRevision` from `profile.list`. Never restarts the server. | 3.4 |
-| `/api/projects/:id/test-environment-profiles` | GET | `test_profile.list` | Shows no values. Read them with `test_profile.values_read`. | 3.6 |
-| `/api/projects/:id/test-environment-profiles` | POST | `test_profile.structure_save`, `test_profile.values_set` | [Names and values](#names-and-values-are-separate) are separate | 3.7 |
-| `/api/projects/:id/test-environment-profiles` | DELETE | `test_profile.delete` | Same `name` | 3.8 |
-| `/api/projects/:id/test-preset-timeouts` | POST | `preset.timeout_set` | Needs `worktreePath`, `presetId`, `timeoutMs` and `expectedRevision`. Send `null` as `timeoutMs` to clear it. | 3.10 |
-| `/api/projects/:id/test-preset-profiles` | POST | `test_preset.assign_profile` | Needs `presetId` and `name`. Send `null` as `name` to clear it. | 3.9 |
-| `/api/projects/:id/storage/refresh` | POST | `storage.refresh` | Same `worktreePath`. Read the result with `storage.read`. | 6.2 |
-| `/api/projects/:id/storage/cache` | DELETE | `storage.cache_delete` | Same `worktreePath`, plus `"cache": "next"` | 6.3 |
+| `/api/projects/:id/metadata/refresh` | `project.worktrees`, `test_preset.list` | POST | Each call reads the current state. Neither starts a storage scan. Use `storage.refresh` for that. | 2.3 |
+| `/api/projects/:id/operation` | See [its operations](#apiprojectsidoperation) | POST | One operation for each action | - |
+| `/api/projects/:id/reservation` | See [its actions](#apiprojectsidreservation) | POST | One operation for each action | - |
+| `/api/projects/:id/tests` | `test_run.enqueue` | POST | Same `worktreePath` and `presetId`. Needs a coordination session. If you hold a claim on the worktree, send its ID as `reservationId`. | 4.2 |
+| `/api/projects/:id/test-runs` | `test_run.history_list` | GET | Filters move to the body | 4.6 |
+| `/api/projects/:id/test-runs/:runId` | `test_run.summary` | GET | Send only `runId` | 4.7 |
+| `/api/projects/:id/test-metrics` | `test_run.metrics` | GET | Filters move to the body | 4.8 |
+| `/api/projects/:id/test-run-comparison` | `test_run.compare` | GET | Send only `leftRunId` and `rightRunId` | 4.9 |
+| `/api/projects/:id/godot-web` | `godot_web.status` | GET | | 5.2 |
+| `/api/projects/:id/godot-web` | `godot_web.configure` | POST | Same `config`. Send `null` to remove it. | 5.1 |
+| `/api/projects/:id/godot-web/rebuild` | `godot_web.rebuild` | POST | | 5.3 |
+| `/api/projects/:id/tls` | `config.tls_set` | POST | Same `mode`, `keyPath`, `certPath` and `caPath` | 2.4 |
+| `/api/projects/:id/environment` | `config.environment_structure_set`, `config.environment_values_set` | POST | [Names and values](#names-and-values-are-separate) are separate | 3.1 |
+| `/api/projects/:id/environment-profiles` | `profile.structure_save`, `profile.values_set` | POST | [Names and values](#names-and-values-are-separate) are separate. `restart` is gone. Call `runtime.restart` yourself. | 3.3 |
+| `/api/projects/:id/environment-profiles` | `profile.delete` | DELETE | Same `name` | 3.5 |
+| `/api/projects/:id/environment-profile-selection` | `profile.select` | POST | Needs `name` and `expectedRevision` from `profile.list`. Never restarts the server. | 3.4 |
+| `/api/projects/:id/test-environment-profiles` | `test_profile.list` | GET | Shows no values. Read them with `test_profile.values_read`. | 3.6 |
+| `/api/projects/:id/test-environment-profiles` | `test_profile.structure_save`, `test_profile.values_set` | POST | [Names and values](#names-and-values-are-separate) are separate | 3.7 |
+| `/api/projects/:id/test-environment-profiles` | `test_profile.delete` | DELETE | Same `name` | 3.8 |
+| `/api/projects/:id/test-preset-timeouts` | `preset.timeout_set` | POST | Needs `worktreePath`, `presetId`, `timeoutMs` and `expectedRevision`. Send `null` as `timeoutMs` to clear it. | 3.10 |
+| `/api/projects/:id/test-preset-profiles` | `test_preset.assign_profile` | POST | Needs `presetId` and `name`. Send `null` as `name` to clear it. | 3.9 |
+| `/api/projects/:id/storage/refresh` | `storage.refresh` | POST | Same `worktreePath`. Read the result with `storage.read`. | 6.2 |
+| `/api/projects/:id/storage/cache` | `storage.cache_delete` | DELETE | Same `worktreePath`, plus `"cache": "next"` | 6.3 |
 
 ### Names and values are separate
 
@@ -237,9 +245,9 @@ operation from the table.
 
 ### `/api/identity/admin`
 
-Roles and accounts exist only in account mode. In `open` and `token` mode the
-replacements answer `503` with the reason `accounts_not_enabled`. Only a person
-can call them.
+In account mode, account and role administration requires a human account.
+In `open` and `token` mode those operations answer `503` with the reason
+`accounts_not_enabled`. The `project.create` operation works in all three modes.
 
 | Old action | Replacement | What changes | Row |
 | --- | --- | --- | --- |
@@ -290,7 +298,7 @@ can call them.
 | Old operation | Replacement | What changes | Row |
 | --- | --- | --- | --- |
 | `presets` | `test_preset.list` | `worktreePath` is optional | 4.1 |
-| `enqueue` | `test_run.enqueue` | Needs a coordination session | 4.2 |
+| `enqueue` | `test_run.enqueue` | Needs a coordination session. If you hold the claim, send its ID as `reservationId` and use the claimed worktree. | 4.2 |
 | `status` | `test_run.read` | Send `runId` and `"compact": true` | 4.4 |
 | `cancel` | `test_run.cancel` | Needs the session that queued the run | 4.5 |
 | `wait` | `test_run.wait` | Send `runId`, `cursor` and `timeoutMs` up to 20000 | 1.5 |
@@ -324,7 +332,8 @@ can call them.
 ### `/api/knowledge`
 
 Send the old `input` object as the whole body and move `idempotencyKey` to the
-header. The rest of the input keeps its shape, except in the last three rows.
+header for writes. For the last five rows, use the project and registration
+operations shown below.
 
 | Old operation | Replacement | What changes | Row |
 | --- | --- | --- | --- |
@@ -408,11 +417,11 @@ approval of single requests.
 
 ## MCP and worker addresses
 
-| Old address | Method | Replacement | What changes | Row |
+| Old address | Replacement | Method | What changes | Row |
 | --- | --- | --- | --- | --- |
-| `/mcp` | All | `/mcp/operations` | Same host and port. The old address answers `410`. Tool names and resources changed too. See [MCP migration](authorization-mcp-migration.md). | 13.6, 1.R |
-| `/remote-verification/v1/poll` | POST | `/api/operations/worker.poll` | Worker listener only. The old address answers `404`. | 12.5 |
-| `/remote-verification/v1/report` | POST | `/api/operations/worker.report` | Worker listener only. The old address answers `404`. | 12.6 |
+| `/mcp` | `/mcp/operations` | All | Same host and port. The old address answers `410`. Tool names and resources changed too. See [MCP migration](authorization-mcp-migration.md). | 13.6, 1.R |
+| `/remote-verification/v1/poll` | `/api/operations/worker.poll` | POST | Worker listener only. The old address answers `404`. | 12.5 |
+| `/remote-verification/v1/report` | `/api/operations/worker.report` | POST | Worker listener only. The old address answers `404`. | 12.6 |
 
 Do not write a client for the two worker operations. Their protocol has a new
 version, so update Worktree Control on the controller and on every worker

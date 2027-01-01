@@ -69,7 +69,8 @@ installation.
   its result is unknown. Read the current state before you repeat a write. The
   command never falls back to the stopped path by itself.
 - **Sessions.** Run `session open` before `claim acquire`, `claim renew`,
-  `claim release`, `test_run.enqueue` or `test_run.cancel`. The CLI does not renew
+  `claim release`, `test-run test_run.enqueue --input-stdin` or
+  `test-run test_run.cancel --input-stdin`. The CLI does not renew
   a claim in the background, so call `claim renew` before it expires. See
   [keep an operator session](authentication.md#keep-an-operator-session-integration-branch).
 - **JSON input.** Commands with `--input-stdin` read one JSON object through a pipe
@@ -260,6 +261,9 @@ These commands exist since `0.2.0`. Workers no longer have tokens of their own.
 In `better-auth`, the worker's agent account also needs the `executor` role in each
 project, and a person or agent who submits needs a role that may run tests. The
 commands `submit`, `list`, `status`, `logs` and `cancel` are new on the CLI.
+If the outcome of a submit is uncertain, do not submit again. Run
+`remote-verification list PROJECT_ID --mine`, compare the time, commit, preset
+and worker, then run `remote-verification status REQUEST_ID` for the match.
 
 ## Start, service and other commands
 
