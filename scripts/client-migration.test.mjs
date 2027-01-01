@@ -231,6 +231,13 @@ test("the MCP page maps every released tool to current tools or None", () => {
   ]);
 });
 
+test("the MCP page names both permissions of the attachment batch check", () => {
+  const rows = tableRows(readDoc("authorization-mcp-migration.md")).filter(row => row.keys.includes("knowledge_check_attachment_batch"));
+  assert.equal(rows.length, 1);
+  const notes = codeSpans(rows[0].cells[2] ?? "");
+  for (const permission of ["attachments:read", "attachments:write"]) assert(notes.includes(permission), permission);
+});
+
 test("the HTTP page maps every released path and every dispatched action", () => {
   const page = "authorization-http-migration.md", markdown = readDoc(page), rows = tableRows(markdown);
   // A dispatching path may point at the table of its actions.
