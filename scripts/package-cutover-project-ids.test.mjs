@@ -12,7 +12,7 @@ import { repairProject } from "./package-cutover-project-ids.mjs";
 const Database = createRequire(import.meta.url)("better-sqlite3");
 
 const sha256 = value => createHash("sha256").update(value).digest("hex");
-const OLD = "_synthetic-old", NEW = "repaired-project", UUID = "00000000-0000-4000-8000-000000000000", PLAN_HASH = "a".repeat(64), PREFLIGHT = "b".repeat(64), DIGEST = "c".repeat(64);
+const OLD = "_synthetic-old", NEW = "repaired-project", UUID = "00000000-0000-4000-8000-000000000000", PLAN_HASH = "a".repeat(64), PREFLIGHT = "b".repeat(64), DIGEST = "c".repeat(64), EPOCH = "d".repeat(64);
 const FENCE = "security_fence_recovery_required: Use protected offline auth fence inspect, then establish or resume with its current preflight. Preserve recovery evidence.";
 const RESTORE = "Restore recovery stopped: invalid or corrupt journal. Preserve the database, attachments and its .restore directory; recover an isolated copy with a compatible release before retrying.";
 const NONE = { schedules: 0, executions: 0, mutations: 0 }, ONE = { schedules: 1, executions: 0, mutations: 1 };
@@ -27,7 +27,7 @@ function seededDatabase() {
     CREATE TABLE knowledge_import_batches(target_project_id TEXT);
     CREATE TABLE controller_settings(key TEXT, value_json TEXT);
     CREATE TABLE controller_audit_events(id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT, details_json TEXT);
-    CREATE TABLE security_checkpoint(epoch TEXT);
+    CREATE TABLE security_checkpoint(singleton INTEGER PRIMARY KEY, installation TEXT, epoch TEXT);
     CREATE TABLE projects(id TEXT, name TEXT);
     ${BY_PROJECT.map(table => `CREATE TABLE ${table}(project_id TEXT, note TEXT);`).join("")}
     INSERT INTO knowledge_projects VALUES('${OLD}','Old','active',2,'t1','t2'),('valid','Valid','active',1,'t1','t1');
@@ -37,13 +37,14 @@ function seededDatabase() {
     INSERT INTO knowledge_project_runtime_links VALUES('${OLD}');
     INSERT INTO controller_settings VALUES('authentication','{}');
     INSERT INTO controller_audit_events(event_type,details_json) VALUES('other','{}');
-    INSERT INTO security_checkpoint VALUES('before');
+    INSERT INTO security_checkpoint VALUES(1,'${DIGEST}','${EPOCH}');
     INSERT INTO projects VALUES('registration','Registration');`);
   const history = db.prepare("INSERT INTO knowledge_history(project_id,record_kind,record_id,previous_json) VALUES(?,?,?,?)");
   history.run(OLD, "project", OLD, null);
   history.run(OLD, "project", OLD, JSON.stringify({ id: OLD, name: "Older" }));
-  history.run(OLD, "thread", "thread", JSON.stringify({ id: "thread", projectId: OLD }));
-  history.run("valid", "project", "valid", null);
+  // The same characters as the ID of a record, in a title and in a name are no reference to the project.
+  history.run(OLD, "thread", OLD, JSON.stringify({ id: OLD, projectId: OLD, title: OLD }));
+  history.run("valid", "project", "valid", JSON.stringify({ id: "valid", name: OLD }));
   return db;
 }
 /** What the candidate counts for the rows above, by hand. */
@@ -53,11 +54,12 @@ const ROWS = { "knowledge_project_grants.project_id": 1, "knowledge_project_runt
 /** The rewrite and its evidence, as the candidate commits them. */
 function rewrite(db) {
   for (const table of [...BY_PROJECT, "knowledge_history"]) db.prepare(`UPDATE ${table} SET project_id=? WHERE project_id=?`).run(NEW, OLD);
-  db.prepare("UPDATE knowledge_history SET record_id=? WHERE record_id=?").run(NEW, OLD);
-  db.prepare("UPDATE knowledge_history SET previous_json=replace(previous_json,?,?)").run(OLD, NEW);
+  db.prepare("UPDATE knowledge_history SET record_id=? WHERE record_kind='project' AND record_id=?").run(NEW, OLD);
+  db.prepare("UPDATE knowledge_history SET previous_json=json_set(previous_json,'$.id',?) WHERE record_kind='project' AND json_extract(previous_json,'$.id')=?").run(NEW, OLD);
+  db.prepare("UPDATE knowledge_history SET previous_json=json_set(previous_json,'$.projectId',?) WHERE json_extract(previous_json,'$.projectId')=?").run(NEW, OLD);
   db.prepare("UPDATE knowledge_project_runtime_links SET knowledge_project_id=?").run(NEW);
   db.prepare("UPDATE knowledge_projects SET id=? WHERE id=?").run(NEW, OLD);
-  db.prepare("UPDATE security_checkpoint SET epoch='after'").run();
+  db.prepare("UPDATE security_checkpoint SET epoch=?").run("e".repeat(64));
   const event = db.prepare("INSERT INTO controller_audit_events(event_type,details_json) VALUES(?,?)"), run = { format: 1, plan: PLAN_HASH, receipt: UUID };
   const first = event.run("knowledge.project_id_repair_evidence", JSON.stringify({ ...run, chunk: 0, entries: [["project", OLD, NEW]] })).lastInsertRowid;
   const last = event.run("knowledge.project_ids_repair_applied", JSON.stringify({ ...run, schema: 49, chunks: 1, digest: DIGEST })).lastInsertRowid;
@@ -216,6 +218,7 @@ test("a valid ID, another variant or a source in another state is refused before
     [{ oldId: "_other" }, lacks], [{ prepare: ({ db }) => { db.exec("DELETE FROM knowledge_attachments"); } }, lacks],
     [{ prepare: ({ db }) => { db.exec(`INSERT INTO knowledge_tasks VALUES('${NEW}','taken')`); } }, repaired],
     [{ prepare: ({ db }) => { db.exec("INSERT INTO controller_settings VALUES('project_id_repair','{}')"); } }, repaired],
+    [{ prepare: ({ db }) => { db.exec("UPDATE knowledge_history SET previous_json=' '||previous_json WHERE id=3"); } }, "archive: repair source holds history in another form"],
     [{ prepare: ({ witness }) => witness({ format: 2 }) }, "archive: repair source has another witness format"],
     [{ prepare: ({ witness }) => witness({ state: "pending" }) }, "archive: security witness is not confirmed"],
     [{ prepare: ({ at }) => writeFile(at.witness, "{") }, "archive: security witness is unreadable"],
@@ -339,6 +342,29 @@ test("a repaired database that lost, kept or added a row, or names another plan,
     [(_, { witness }) => witness({ format: 2, upgrade: { ...upgrade, plan: DIGEST } }), witnessed],
     [(_, { witness }) => witness({ format: 2, state: "pending", upgrade }), "archive: security witness is not confirmed"],
   ]) assert.deepEqual(await broken(t, "project-ids apply", action), [message, 5]);
+});
+
+test("a repaired database with the same rows but another value in one of them fails", async t => {
+  const snapshot = (id, path, value) => `UPDATE knowledge_history SET previous_json=json_set(previous_json,'${path}','${value}') WHERE id=${id}`;
+  const changed = "archive: repair changed more in a row than the project ID";
+  for (const [text, message = changed] of [
+    // The valid project, and values beside the new ID.
+    ["UPDATE knowledge_threads SET note='x' WHERE project_id='valid'"],
+    ["UPDATE knowledge_project_grants SET note='x' WHERE project_id='valid'"],
+    ["UPDATE knowledge_projects SET name='x' WHERE id='valid'"],
+    [`UPDATE knowledge_threads SET note='x' WHERE project_id='${NEW}'`],
+    // History: a value of either project, the ID where it names no project, and another spelling of the same state.
+    [snapshot(2, "$.name", "x")], [snapshot(4, "$.name", "x")], ["UPDATE knowledge_history SET previous_json=NULL WHERE id=4"],
+    [snapshot(3, "$.id", NEW)], [snapshot(3, "$.title", NEW)], [snapshot(4, "$.name", NEW)],
+    [`UPDATE knowledge_history SET record_id='${NEW}' WHERE id=3`],
+    ["UPDATE knowledge_history SET previous_json=' '||previous_json WHERE id=2"],
+    // What the repair adds rows to, and the two internal tables.
+    ["UPDATE controller_settings SET value_json='{\"x\":1}' WHERE key='authentication'"],
+    ["UPDATE controller_audit_events SET details_json='{\"x\":1}' WHERE event_type='other'"],
+    ["UPDATE sqlite_sequence SET seq=seq+1 WHERE name='controller_audit_events'"],
+    [`UPDATE security_checkpoint SET installation='${PREFLIGHT}'`],
+    [`UPDATE security_checkpoint SET epoch='${EPOCH}'`, "archive: repair left the security checkpoint without a new epoch"],
+  ]) assert.deepEqual(await broken(t, "project-ids apply", (_, { db }) => { assert.ok(db.prepare(text).run().changes > 0); }), [message, 5]);
 });
 
 test("each variant accepts only its own refusal of the copy", async t => {

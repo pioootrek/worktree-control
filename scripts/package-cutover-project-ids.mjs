@@ -63,7 +63,7 @@ const SEEDED = ["knowledge_threads.project_id", "knowledge_attachments.project_i
 const ADDED = new Map([["controller_settings", 1], ["controller_audit_events", 2]]);
 /** Tables whose content may differ afterwards. Every other one must keep each row. */
 const CHANGED = new Set(["knowledge_projects", ...Object.keys(REFERENCES).map(tableOf), ...ADDED.keys(), "security_checkpoint", "sqlite_sequence"]);
-const EVENTS = Object.freeze({ chunk: "knowledge.project_id_repair_evidence", applied: "knowledge.project_ids_repair_applied" });
+const EVENTS = Object.freeze({ chunk: "knowledge.project_id_repair_evidence", applied: "knowledge.project_ids_repair_applied" }), RECEIPT_KEY = "project_id_repair";
 
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 const same = (actual, expected, problem) => check(isDeepStrictEqual(actual, expected), problem);
@@ -79,10 +79,48 @@ function named(db, id) {
   };
 }
 const NOTHING = Object.freeze({ projects: [], references: {} });
-/** What the repair is judged by, read at once: both IDs, the stored evidence as text, and a digest of every table. */
-const stateOf = oldId => db => ({
-  old: named(db, oldId), renamed: named(db, NEW_ID), contents: databaseContents(db),
-  receipts: db.prepare("SELECT value_json AS text FROM controller_settings WHERE key='project_id_repair'").all(),
+
+/**
+ * The state before a change with the new ID in the fields that {@link REFERENCES} names, and in no other. The repair
+ * replaces only the ID's own characters. 0.2.0 stores what `JSON.stringify` writes, so for its rows this is the exact text.
+ */
+function renamedSnapshot({ record_kind: kind, previous_json: text }, oldId) {
+  if (text === null) return null;
+  const form = "repair source holds history in another form", state = parse(text, form);
+  const keys = (kind === "project" ? ["id", "projectId"] : ["projectId"]).filter(key => state?.[key] === oldId);
+  if (keys.length === 0) return text;
+  check(JSON.stringify(state) === text, form);
+  return JSON.stringify({ ...state, ...Object.fromEntries(keys.map(key => [key, NEW_ID])) });
+}
+/** The row that the repair must make of a stored one: the new ID where a field names the project, and each other value as it is. */
+const renamedRow = oldId => (table, row) => {
+  const next = { ...row };
+  for (const name of ["knowledge_projects.id", ...Object.keys(REFERENCES)].filter(each => tableOf(each) === table)) {
+    const column = name.slice(table.length + 1);
+    if (column === "previous_json") next[column] = renamedSnapshot(row, oldId);
+    else if (row[column] === oldId && (column !== "record_id" || row.record_kind === "project")) next[column] = NEW_ID;
+  }
+  // The counter of the audit events moves on by those the repair adds.
+  if (table === "sqlite_sequence") next.seq += ADDED.get(row.name) ?? 0;
+  return next;
+};
+const storedRow = (table, row) => row;
+/** What the repair writes about itself is judged by its content, and the checkpoint's epoch, a random value, by being new. */
+const isEvidence = (table, row) => (table === "controller_settings" && row.key === RECEIPT_KEY) || (table === "controller_audit_events" && Object.values(EVENTS).includes(row.event_type));
+/** A digest of every table in {@link CHANGED}: all rows as `rowOf` gives them, in any order, without the two exceptions above. */
+function changedContents(db, rowOf) {
+  return Object.fromEntries([...CHANGED].map(table => {
+    const rows = db.prepare(`SELECT * FROM ${table}`).all().filter(row => !isEvidence(table, row))
+      .map(row => JSON.stringify(rowOf(table, table === "security_checkpoint" ? { ...row, epoch: null } : row)));
+    return [table, sha256(JSON.stringify(rows.sort()))];
+  }));
+}
+
+/** What the repair is judged by, read at once: both IDs, the stored evidence as text, and digests of every table, the changed ones by `rowOf`. */
+const stateOf = (oldId, rowOf) => db => ({
+  old: named(db, oldId), renamed: named(db, NEW_ID), contents: databaseContents(db), changed: changedContents(db, rowOf),
+  epochs: db.prepare("SELECT epoch FROM security_checkpoint").all().map(({ epoch }) => epoch),
+  receipts: db.prepare("SELECT value_json AS text FROM controller_settings WHERE key=@key").all({ key: RECEIPT_KEY }),
   events: db.prepare("SELECT id,event_type AS type,details_json AS text FROM controller_audit_events WHERE event_type IN (@chunk,@applied) ORDER BY id").all({ ...EVENTS }),
 });
 
@@ -214,7 +252,10 @@ async function checkBackup(ctx, path, directory) {
   await readTree(ctx, path, FENCED_SCHEMA);
 }
 
-/** Everything that named the old ID names the new one, nothing else changed, and the evidence and the witness name this plan. */
+/**
+ * Everything that named the old ID names the new one, nothing else changed, and the evidence and the witness name this
+ * plan. `before.changed` was derived from the rows before the repair, so it is what `after.changed` must be.
+ */
 function checkRepaired(before, after, oldId, planHash, witness) {
   same(after.old, NOTHING, "repaired database still names the old ID");
   same(after.renamed, before.old, "repaired project lost or changed a row");
@@ -234,6 +275,8 @@ function checkRepaired(before, after, oldId, planHash, witness) {
     && RECEIPT.test(receipt.receipt), "repair receipt describes another repair");
   same(parse(chunk.text, unreadable), { format: 1, plan: planHash, receipt: receipt.receipt, chunk: 0, entries: [["project", oldId, NEW_ID]] }, "repair evidence records another mapping");
   check(holds(parse(applied.text, unreadable), { plan: planHash, receipt: receipt.receipt, digest: receipt.digest, chunks: 1 }), "repair evidence closes another repair");
+  same(after.changed, before.changed, "repair changed more in a row than the project ID");
+  check(after.epochs.length === 1 && HASH.test(after.epochs[0]) && after.epochs[0] !== before.epochs[0], "repair left the security checkpoint without a new epoch");
   check(holds(witness, { format: 2 }) && holds(witness.upgrade, { plan: planHash, receipt: receipt.receipt }), "repaired installation has another witness");
 }
 
@@ -254,7 +297,7 @@ export async function repairProject(ctx, instance, oldId, hasLedger) {
   const others = SCHEDULE_FILES.filter(name => name !== LEDGER).map(name => `${DATABASE}.backup-operations/${name}`);
   check(others.every(path => !Object.hasOwn(files, path)), "repair source holds other schedule files");
   const restored = !hasLedger, journal = restoreJournal(files, restored, "restore journal does not fit the repair variant");
-  const before = await ctx.read(instance, stateOf(oldId));
+  const before = await ctx.read(instance, stateOf(oldId, renamedRow(oldId)));
   check(before.old.projects.length === 1 && SEEDED.every(name => before.old.references[name] > 0), "repair source lacks the seeded project");
   check(isDeepStrictEqual(before.renamed, NOTHING) && before.receipts.length === 0 && before.events.length === 0, "repair source was repaired before");
   check((await readWitness(instance, files[WITNESS])).format === 1, "repair source has another witness format");
@@ -281,7 +324,7 @@ export async function repairProject(ctx, instance, oldId, hasLedger) {
   check(restoreJournal(settled, restored, rejournaled) === journal, rejournaled);
   same(kept(settled), kept(files), "project ID repair changed other files");
   same(await readLedgers(ctx, instance, hasLedger), ledger, "project ID repair changed the schedule ledger");
-  checkRepaired(before, await ctx.read(instance, stateOf(oldId)), oldId, planHash, await readWitness(instance, settled[WITNESS]));
+  checkRepaired(before, await ctx.read(instance, stateOf(oldId, storedRow)), oldId, planHash, await readWitness(instance, settled[WITNESS]));
 
   await checkCopyRefused(ctx, instance, hasLedger ? "repaired-ledger" : "repaired-bare", restored, journal);
   return { newId: NEW_ID, backup: applied.backup };
