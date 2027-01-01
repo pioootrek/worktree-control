@@ -15,6 +15,10 @@ const ENROLLED = Object.freeze({ id: "enrolled-1", email: "enrolled@example.test
 const PEOPLE = [SEED.owner, SEED.human, ENROLLED];
 const COOKIES = Object.freeze({ owner: "released-owner-session.c2lnbmVk%3D", human: "released-human-session.c2lnbmVk%3D" });
 const INSTALLATION_PERMISSIONS = ["accounts:manage", "projects:create", "capacity:read", "capacity:write", "settings:write", "backups:manage", "workers:manage", "diagnostics:read", "vault:recover"];
+// Written out here, so that neither the module nor the product can change what these tests expect.
+const PROJECT_PERMISSIONS = ["project:read", "project:manage", "logs:read", "storage:read", "storage:manage", "config:read", "config:write",
+  "profiles:select", "claims:manage", "runtime:control", "runtime:administer", "tests:run", "tests:read", "knowledge:read", "knowledge:write", "knowledge:approve",
+  "knowledge:export", "knowledge:import", "attachments:read", "attachments:write", "roles:manage"];
 const PROTECTED = "Max-Age=28800; Path=/; HttpOnly; Secure; SameSite=Strict";
 const SECRETS = [...PEOPLE.flatMap(({ email, password }) => [email, password]), SEED.agent.token, SEED.ownerToken, SEED.installationToken, ...Object.values(COOKIES)];
 
@@ -87,14 +91,32 @@ async function released(t, fault = () => undefined) {
 }
 
 const description = (id, admin) => ({ actor: { kind: "human", accountId: id }, mode: "better-auth", listener: "api", fullAuthority: false,
-  installationPermissions: admin ? INSTALLATION_PERMISSIONS : [], projects: admin ? [{ projectId: "project-1", permissions: ["project:read", "roles:manage"] }] : [], projectsTruncated: false,
+  installationPermissions: admin ? INSTALLATION_PERMISSIONS : [], projects: admin ? ["project-1", "project-2"].map(projectId => ({ projectId, permissions: PROJECT_PERMISSIONS })) : [], projectsTruncated: false,
   freshLogin: { state: "satisfied", validUntil: new Date(Date.now() + 600_000).toISOString() } });
+/** Project lists that no administrator without a project grant has, each with the end of its failure. */
+const WRONG_PROJECTS = (() => {
+  const project = (projectId, permissions = PROJECT_PERMISSIONS) => ({ projectId, permissions }), list = "another project list", held = "other project permissions";
+  const without = name => PROJECT_PERMISSIONS.filter(permission => permission !== name), before = (name, added) => PROJECT_PERMISSIONS.flatMap(permission => permission === name ? [added, permission] : [permission]);
+  return [
+    [[], list], [[null], list], [[project("")], list], [[project(7)], list], [[project(undefined)], list],
+    [[project("project-1"), project("project-1")], list], [[project("project-1"), project("project-2"), project("project-1")], list],
+    // The added names stand where the candidate's order puts them, so only their presence is wrong.
+    [[project("project-1", before("roles:manage", "secrets:read"))], held], [[project("project-1", before("roles:manage", "secrets:write"))], held],
+    [[project("project-1", [...PROJECT_PERMISSIONS, "worker:execute"])], held],
+    ...PROJECT_PERMISSIONS.map(name => [[project("project-1", without(name))], held]),
+    [[project("project-1", ["roles:manage"])], held], [[project("project-1", [])], held], [[project("project-1", null)], held], [[{ projectId: "project-1" }], held],
+    [[project("project-1", [...PROJECT_PERMISSIONS].reverse())], held], [[project("project-1", [...PROJECT_PERMISSIONS, "roles:manage"])], held],
+    // Every project counts, not only the first.
+    [[project("project-1"), project("project-2", before("roles:manage", "secrets:write"))], held], [[project("project-1"), project("project-2", without("project:manage"))], held],
+  ];
+})();
 /** The candidate as far as the module asks it. `inherited` says which released sessions it still accepts. */
 async function candidate(t, { inherited = ["owner", "human"], fault = () => undefined } = {}) {
   const { sessions, signIn } = accounts("candidate");
   for (const who of inherited) sessions.set(COOKIES[who], SEED[who].id);
   const answer = seen => {
     if (seen.path === "/api/auth/sign-in/email") return signIn(seen);
+    if (seen.path === "/api/auth/status" && seen.method === "GET") return { status: 200, body: { mode: "better-auth", loginAvailable: true } };
     assert.deepEqual([seen.path, seen.method, seen.input], ["/api/operations/session.describe", "POST", {}]);
     if (seen.bearer !== null) return refusal(seen.bearer.startsWith("wsi_") ? "installation_token_in_account_mode" : "invalid_credential");
     const id = sessions.get(seen.cookie);
@@ -153,13 +175,27 @@ test("a sign-in passes only with the plain answer and one protected session cook
   await assert.rejects(beside.run(), refused("released owner session is not signed in"));
 });
 
-test("the candidate answers for the old sessions first, then signs three people in and refuses three tokens", async t => {
+test("the candidate gives its status, then answers for the old sessions, then signs three people in and refuses three tokens", async t => {
   const { run, requests } = await candidate(t);
   assert.deepEqual(await run(), { ownerCookie: 200, humanCookie: 200, freshLogins: 3, rejectedTokens: 3 });
-  const kinds = requests.map(({ path, cookie, bearer, input }) => path === "/api/auth/sign-in/email" ? `sign-in ${input.email}` : bearer ?? (cookie.startsWith("candidate-") ? "fresh" : cookie));
-  assert.deepEqual(kinds, [COOKIES.owner, COOKIES.human, "invented-session-value", ...PEOPLE.flatMap(({ email }) => [`sign-in ${email}`, "fresh"]), SEED.ownerToken, SEED.agent.token, SEED.installationToken]);
-  // One credential at a time, and none on a sign-in.
-  assert.ok(requests.every(({ path, cookie, bearer }) => path === "/api/auth/sign-in/email" ? cookie === null && bearer === null : (cookie === null) !== (bearer === null)));
+  const kinds = requests.map(({ path, cookie, bearer, input }) => path === "/api/auth/sign-in/email" ? `sign-in ${input.email}` : path === "/api/auth/status" ? "status" : bearer ?? (cookie.startsWith("candidate-") ? "fresh" : cookie));
+  assert.deepEqual(kinds, ["status", COOKIES.owner, COOKIES.human, "invented-session-value", ...PEOPLE.flatMap(({ email }) => [`sign-in ${email}`, "fresh"]), SEED.ownerToken, SEED.agent.token, SEED.installationToken]);
+  // One credential at a time, and none on the status or a sign-in.
+  assert.ok(requests.every(({ path, cookie, bearer }) => path.startsWith("/api/auth/") ? cookie === null && bearer === null : (cookie === null) !== (bearer === null)));
+});
+
+test("a candidate that does not offer account sign-in gets no credential", async t => {
+  const other = "candidate does not offer account sign-in", unserved = "candidate sign-in status was not served";
+  for (const [reply, message] of [
+    [{ status: 200, body: { mode: "better-auth", loginAvailable: false } }, other], [{ status: 200, body: { mode: "token", loginAvailable: false } }, other],
+    [{ status: 200, body: { mode: "token", loginAvailable: true } }, other], [{ status: 200, body: { mode: "better-auth" } }, other],
+    [{ status: 200, body: { mode: "better-auth", loginAvailable: true, setup: true } }, other], [{ status: 200, body: null }, other],
+    ...[401, 404, 503].map(status => [{ status, body: { mode: "better-auth", loginAvailable: true } }, unserved]),
+  ]) {
+    const { run, requests } = await candidate(t, { fault: seen => seen.path === "/api/auth/status" ? reply : undefined });
+    await assert.rejects(run(), refused(message));
+    assert.deepEqual(requests.map(({ path, cookie, bearer }) => [path, cookie, bearer]), [["/api/auth/status", null, null]]);
+  }
 });
 
 test("an old session that ended is a result of its own for each person", async t => {
@@ -177,9 +213,7 @@ test("an old session with another identity, authority or refusal is no result", 
     [served("owner", { mode: "token" }), "inherited owner session belongs to another account"],
     [served("owner", { fullAuthority: true }), "inherited owner session has another authority"],
     [served("owner", { installationPermissions: INSTALLATION_PERMISSIONS.slice(1) }), "inherited owner session has other installation permissions"],
-    [served("owner", { projects: [] }), "inherited owner session has other project permissions"],
-    [served("owner", { projects: [{ projectId: "project-1", permissions: ["roles:manage", "secrets:read"] }] }), "inherited owner session has other project permissions"],
-    [served("owner", { projects: [null] }), "inherited owner session has other project permissions"],
+    ...WRONG_PROJECTS.map(([projects, end]) => [served("owner", { projects }), `inherited owner session has ${end}`]),
     [served("human", { installationPermissions: ["accounts:manage"] }), "inherited human session has other installation permissions"],
     [served("human", { projects: [{ projectId: "project-1", permissions: ["knowledge:read"] }] }), "inherited human session still sees a project"],
     [served("human", { projectsTruncated: true }), "inherited human session has another authority"],
@@ -209,6 +243,7 @@ test("each new sign-in gives a new session of the right person", async t => {
     [signIn(SEED.human, { cookies: [cookieLine(COOKIES.human)] }), "fresh human sign-in repeated a session"],
     [signIn(SEED.human, { cookies: [cookieLine("session-that-was-never-stored")] }), "fresh human session was not served"],
     [fresh({ actor: { kind: "human", accountId: SEED.owner.id } }), "fresh human session belongs to another account"],
+    ...WRONG_PROJECTS.map(([projects, end]) => [fresh({ projects }), `fresh owner session has ${end}`]),
     [fresh({ freshLogin: { state: "stale", validUntil: null } }), "fresh owner session is not a fresh login"],
     [fresh({ freshLogin: undefined }), "fresh owner session is not a fresh login"],
   ]) await assert.rejects((await candidate(t, options)).run(), refused(message));

@@ -21,6 +21,13 @@ const INSTALLATION = /^wsi_[0-9a-f-]{36}_[0-9a-f]{64}$/, IDENTITY = /^wts_[0-9a-
 /** Every installation permission of the candidate, in its order. Its `admin` role holds them all. */
 const ADMIN_PERMISSIONS = Object.freeze(["accounts:manage", "projects:create", "capacity:read", "capacity:write", "settings:write",
   "backups:manage", "workers:manage", "diagnostics:read", "vault:recover"]);
+/**
+ * What `admin` holds on every project without a grant there, in the candidate's order. These are all project permissions
+ * but `secrets:read`, `secrets:write` and `worker:execute`, which only a grant on the project gives.
+ */
+const ADMIN_PROJECT_PERMISSIONS = Object.freeze(["project:read", "project:manage", "logs:read", "storage:read", "storage:manage", "config:read", "config:write",
+  "profiles:select", "claims:manage", "runtime:control", "runtime:administer", "tests:run", "tests:read", "knowledge:read", "knowledge:write", "knowledge:approve",
+  "knowledge:export", "knowledge:import", "attachments:read", "attachments:write", "roles:manage"]);
 
 const text = value => typeof value === "string" && value.length > 0;
 const same = (actual, expected, problem) => check(isDeepStrictEqual(actual, expected), problem);
@@ -122,9 +129,10 @@ function checkDescription(body, id, admin, who) {
   check(body.fullAuthority === false && body.projectsTruncated === false && Array.isArray(body.projects), `${who} session has another authority`);
   same(body.installationPermissions, admin ? ADMIN_PERMISSIONS : [], `${who} session has other installation permissions`);
   if (!admin) { check(body.projects.length === 0, `${who} session still sees a project`); return; }
-  // An administrator sees every project and administers its roles. The role never opens secrets.
-  check(body.projects.length > 0 && body.projects.every(project => Array.isArray(project?.permissions)
-    && project.permissions.includes("roles:manage") && !project.permissions.includes("secrets:read")), `${who} session has other project permissions`);
+  // An administrator sees every project, each once, with what the role gives there. The upgrade leaves no project grant to add to it.
+  const ids = body.projects.map(project => project?.projectId);
+  check(ids.length > 0 && ids.every(text) && new Set(ids).size === ids.length, `${who} session has another project list`);
+  for (const { permissions } of body.projects) same(permissions, ADMIN_PROJECT_PERMISSIONS, `${who} session has other project permissions`);
 }
 
 /** The candidate takes a cookie of 0.2.0 for the same account with its present authority, or plainly refuses it. Both are results. */
@@ -137,7 +145,8 @@ async function inheritedStatus(port, cookie, { id }, admin, who) {
 
 /**
  * Checks a served candidate whose provider was replaced. `cookies` are those of `releasedSessions`, and `enrolled` is an
- * account made and enrolled by the candidate, which holds no role. The old sessions come first. Returns numbers only.
+ * account made and enrolled by the candidate, which holds no role. The old sessions come before any new sign-in, and only
+ * the public status, which takes no credential, comes before them. Returns numbers only.
  */
 export async function checkProviderSessions(url, seed, cookies, enrolled) {
   const port = portOf(url);
@@ -146,6 +155,10 @@ export async function checkProviderSessions(url, seed, cookies, enrolled) {
   check(old.every(cookie => typeof cookie === "string" && COOKIE_VALUE.test(cookie)) && old[0] !== old[1], "provider sessions lack a released cookie");
   check(identities.every(token => typeof token === "string" && IDENTITY.test(token)) && identities[0] !== identities[1]
     && typeof seed.installationToken === "string" && INSTALLATION.test(seed.installationToken), "provider sessions lack a released token");
+
+  const served = await call(port, "GET", "/api/auth/status");
+  check(served.status === 200, "candidate sign-in status was not served");
+  same(served.body, { mode: "better-auth", loginAvailable: true }, "candidate does not offer account sign-in");
 
   const ownerCookie = await inheritedStatus(port, cookies.owner, seed.owner, true, "inherited owner");
   const humanCookie = await inheritedStatus(port, cookies.human, seed.human, false, "inherited human");
