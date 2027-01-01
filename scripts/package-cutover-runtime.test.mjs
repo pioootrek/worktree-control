@@ -898,9 +898,22 @@ test("an interrupted callback must settle before the cleanup is confirmed", only
   await fails(runtime(t, () => { process.emit("SIGHUP"); return 1; }), "interrupted");
 });
 
+test("a case that waits without a call can see the interruption and settle", only, async t => {
+  let seen = null;
+  await fails(runtime(t, async ctx => {
+    assert.equal(ctx.assertOpen(), undefined);
+    setImmediate(() => process.emit("SIGHUP"));
+    try {
+      for (let left = 1_000; left; left -= 1) { await new Promise(accept => setImmediate(accept)); ctx.assertOpen(); }
+    } catch (error) { seen = error.message; throw error; }
+  }), "interrupted");
+  assert.equal(seen, "archive: runtime is closing");
+});
+
 test("a closed runtime starts nothing", only, async t => {
   let kept, instance;
   await runtime(t, async ctx => { kept = ctx; instance = await ctx.instance("one"); });
+  assert.throws(() => kept.assertOpen(), { message: "archive: runtime is closing" });
   for (const call of [() => kept.instance("two"), () => kept.run("0.1.1", instance, ["note"]), () => kept.files(instance), () => kept.readLedger(instance, CURRENT)]) await fails(call(), "runtime is closing");
 });
 

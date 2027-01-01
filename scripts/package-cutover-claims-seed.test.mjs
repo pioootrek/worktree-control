@@ -1,12 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { safeFailure } from "./package-archive-baselines.mjs";
 import { expired, seedClaims } from "./package-cutover-claims-seed.mjs";
+import { withInstalledRuntime } from "./package-cutover-runtime.mjs";
 import { createRepository } from "./package-cutover-seed.mjs";
 
 const NAMES = ["A", "B", "C", "D", "E"];
@@ -90,6 +91,7 @@ async function fakeRelease(t, faults = {}) {
     reply({ content: [{ type: "text", text: JSON.stringify(granted) }] });
   };
   const ctx = Object.freeze({ root,
+    assertOpen() { log.push("runtime look"); },
     async run(pkg, target, args, env = {}) {
       assert.deepEqual([pkg, target, serving], ["0.2.0", instance, false]);
       calls.push([args, env]);
@@ -113,8 +115,8 @@ test("the seed leaves released, swept, expired and live reservations in this ord
   assert.deepEqual(result, { registrations: Object.fromEntries([...projects].map(([id, { letter }]) => [letter, id])), owner: "owner-secret", agent: "agent-secret", installation: "installation-secret" });
   assert.deepEqual(Object.keys(result.registrations), NAMES);
   assert.deepEqual(log, ["A acquire", "A release", "A acquire", "A force-release", "B acquire",
-    "C claim 30", "session end claimed", "wait", "probe", "C acquire", "C release", "E claim 1800", "session end claimed", "D claim 30", "session end claimed", "stop", "wait"]);
-  // The first wait has a controller, the second none. Each is for the lease the release itself named.
+    "C claim 30", "session end claimed", "wait", "probe", "C acquire", "C release", "E claim 1800", "session end claimed", "D claim 30", "session end claimed", "stop", "wait", "runtime look"]);
+  // The first wait has a controller to ask, the second only the runtime. Each is for the lease the release itself named.
   assert.deepEqual(waits, [[leases.get("C"), true], [leases.get("D"), false]]);
   assert.equal(sessions.size, 0);
 
@@ -177,6 +179,30 @@ test("a failed claim still ends its session", async t => {
   const { ctx, instance, wait, log, sessions } = await fakeRelease(t, { mcp: method => method === "tools/call" ? { status: 500, text: "secret" } : null });
   await assert.rejects(seedClaims(ctx, instance, { wait, repository: unmade }), refusal("claims seed claim was refused"));
   assert.deepEqual([log.slice(-2), sessions.size], [["session end ready", "stop"], 0]);
+});
+
+test("an interruption while no controller runs ends the last wait, and the runtime confirms its cleanup", { skip: process.platform !== "linux" }, async t => {
+  const { ctx, instance, wait, log } = await fakeRelease(t), candidate = join(ctx.root, "candidate"), ticks = [];
+  await mkdir(join(candidate, "dist", "cli"), { recursive: true });
+  await writeFile(join(candidate, "package.json"), "{\"name\":\"worktree-control\"}");
+  await writeFile(join(candidate, "dist", "cli", "index.js"), "");
+  // The lease still has half a minute. The signal comes during the first tick, and a second one would never end.
+  // Emitted, not sent: only the runtime's own listener hears it.
+  const sleep = milliseconds => {
+    ticks.push(milliseconds);
+    if (ticks.length > 1) return new Promise(() => {});
+    process.emit("SIGHUP");
+    return Promise.resolve();
+  };
+  const offline = (expiresAt, probe) => log.includes("stop") ? expired(expiresAt, probe, { sleep }) : wait(expiresAt, probe);
+  let failure = null;
+  const call = withInstalledRuntime({ root: ctx.root, packages: { candidate } }, async ({ assertOpen }) => {
+    try { await seedClaims({ ...ctx, assertOpen }, instance, { wait: offline, repository: unmade }); } catch (error) { failure = error; throw error; }
+  });
+  // An unconfirmed cleanup, which keeps the private root, would have another message.
+  await assert.rejects(call, refusal("interrupted"));
+  refusal("runtime is closing")(failure);
+  assert.deepEqual(ticks, [500]);
 });
 
 test("a wait ends two seconds after the lease and never before", async () => {

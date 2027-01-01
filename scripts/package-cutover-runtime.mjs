@@ -691,7 +691,8 @@ export async function withInstalledRuntime({ root, packages }, fn) {
   }
 
   const followed = call => (...args) => follow(call(...args));
-  const ctx = Object.freeze({ root, instance: followed(createInstance), run: followed(run), serve: followed(serve), clone: followed(clone),
+  // `assertOpen` only looks, at once: a case that waits without another call here learns from it that the runtime is closing.
+  const ctx = Object.freeze({ root, assertOpen, instance: followed(createInstance), run: followed(run), serve: followed(serve), clone: followed(clone),
     files: followed(files), read: followed(read), readLedger: followed(readLedger), copyLedger: followed(copyLedger), refusalProbe: followed(refusalProbe) });
 
   /** The last resort when this process exits before the cleanup below has ended. The second look finds new orphans. */

@@ -28,7 +28,8 @@ async function freePorts(count) {
 
 /**
  * Waits until the lease is over by its own `expiresAt` and a margin, on the real clock. `probe` runs between the looks,
- * so a wait inside a controller's callback ends soon after that controller.
+ * so a wait inside a controller's callback ends soon after that controller, and one without a controller soon after the
+ * runtime starts to close.
  */
 export async function expired(expiresAt, probe = async () => {}, { now = Date.now, sleep = pause, limit = WAIT_MS } = {}) {
   const due = Date.parse(expiresAt) + MARGIN_MS, deadline = performance.now() + limit;
@@ -146,6 +147,7 @@ export async function seedClaims(ctx, instance, { wait = expired, repository = c
     // Last, and nothing touches it afterwards: the controller stops while this lease still runs.
     return { registrations: ids, unswept: await claim(mcpUrl, installation, registered.D, "D", SHORT_SECONDS) };
   }, { mcp: true });
-  await wait(unswept);
+  // No controller is left to ask. Without this look an interrupted runtime would give up on the wait, and keep its root.
+  await wait(unswept, ctx.assertOpen);
   return { registrations, owner, agent, installation };
 }
