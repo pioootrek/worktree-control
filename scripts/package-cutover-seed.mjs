@@ -29,12 +29,13 @@ export const RUNS = Object.freeze([
   ["beta", "test:change", "failed", 0], ["beta", "test", "failed", 0],
 ].map(([repository, script, phase, exitCode]) => Object.freeze({ repository, script, phase, exitCode })));
 
+const manifest = dev => `${JSON.stringify({ name: "wtc-synthetic", version: "1.0.0", private: true, scripts: {
+  dev, test: "node ok.mjs", lint: "node ok.mjs", check: "node ok.mjs",
+  "test:fail": "node fail.mjs", "test:wait": "node wait.mjs", "test:change": "node change.mjs",
+} }, null, 2)}\n`;
 /** The files of a repository. Its `.npmrc` keeps npm offline and without notices or log files. */
 const FILES = Object.freeze({
-  "package.json": `${JSON.stringify({ name: "wtc-synthetic", version: "1.0.0", private: true, scripts: {
-    dev: "node wait.mjs", test: "node ok.mjs", lint: "node ok.mjs", check: "node ok.mjs",
-    "test:fail": "node fail.mjs", "test:wait": "node wait.mjs", "test:change": "node change.mjs",
-  } }, null, 2)}\n`,
+  "package.json": manifest("node wait.mjs"),
   "package-lock.json": `${JSON.stringify({ name: "wtc-synthetic", version: "1.0.0", lockfileVersion: 3, requires: true, packages: { "": { name: "wtc-synthetic", version: "1.0.0" } } }, null, 2)}\n`,
   ".npmrc": "offline=true\naudit=false\nfund=false\nupdate-notifier=false\nlogs-max=0\n",
   "ok.mjs": "console.log(\"synthetic ok\");\n",
@@ -44,9 +45,12 @@ const FILES = Object.freeze({
   "change.mjs": "import { writeFileSync } from \"node:fs\";\nwriteFileSync(\"changed.txt\", \"changed\\n\");\n",
 });
 
-/** A repository with one commit. No configuration, template or hook of the host takes part. */
-async function createRepository(home, name) {
-  const directory = join(home, "repos", name);
+/**
+ * A repository with one commit. No configuration, template or hook of the host takes part. With `devExits` its `dev`
+ * script ends at once instead of waiting; neither ever listens.
+ */
+export async function createRepository(home, name, { devExits = false } = {}) {
+  const directory = join(home, "repos", name), files = devExits ? { ...FILES, "package.json": manifest("node ok.mjs") } : FILES;
   const run = args => git("git", ["-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "commit.gpgsign=false", "-c", "core.fsmonitor=false",
     "-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.test", ...args], {
     cwd: directory, timeout: GIT_MS, killSignal: "SIGKILL", maxBuffer: 1024 * 1024,
@@ -54,16 +58,16 @@ async function createRepository(home, name) {
   });
   try {
     await mkdir(directory, { recursive: true, mode: 0o700 });
-    for (const [file, text] of Object.entries(FILES)) await writeFile(join(directory, file), text, { mode: 0o600, flag: "wx" });
+    for (const [file, text] of Object.entries(files)) await writeFile(join(directory, file), text, { mode: 0o600, flag: "wx" });
     await run(["init", "-q", "-b", "main", "--template="]);
-    await run(["add", "--", ...Object.keys(FILES)]);
+    await run(["add", "--", ...Object.keys(files)]);
     await run(["commit", "-q", "-m", "Synthetic project"]);
   } catch { throw new Error("archive: synthetic repository could not be created"); }
   return directory;
 }
 
 /** The released CLI. The owner session and the agent token travel in the environment only. */
-function released(ctx, baseline, instance) {
+export function released(ctx, baseline, instance) {
   const run = async (step, args, env = {}) => {
     const { status, stdout } = await ctx.run(baseline, instance, args, env);
     check(status === 0, `hop seed ${step} failed`);
@@ -82,7 +86,7 @@ function released(ctx, baseline, instance) {
 }
 
 /** The text of an answer, or null as soon as it exceeds the limit, whatever length it declares. The rest is cancelled. */
-async function boundedText(response) {
+export async function boundedText(response) {
   if (!response.body) return "";
   const reader = response.body.getReader(), chunks = [];
   for (let bytes = 0;;) {
