@@ -390,8 +390,9 @@ export async function withInstalledRuntime({ root, packages }, fn) {
   async function run(pkg, instance, args, env = {}) {
     const record = recordOf(instance), cli = cliOf(pkg), checked = finiteArguments(record, args), variables = syntheticEnvironment(env);
     const finish = () => outcome(launch(cli, record, checked, variables), COMMAND_MS);
-    // An option may precede the operation, so the word counts anywhere after `backup`.
-    const restores = checked[0] === "backup" && checked.includes("restore");
+    // The released CLI also takes its key option before the operation. A directory or a key named `restore` is no verb.
+    const verb = checked[1] === "--idempotency-key" ? 3 : 1;
+    const restores = checked[0] === "backup" && checked[verb] === "restore";
     return shared(record, pkg, async () => {
       if (!restores) return finish();
       // One at a time: of two restores, the end of one says nothing about what the other leaves behind.
@@ -401,7 +402,7 @@ export async function withInstalledRuntime({ root, packages }, fn) {
       record.restoredBy = null;
       try {
         const result = await finish();
-        if (result.status === 0 && checked[1] === "restore") record.restoredBy = pkg;
+        if (result.status === 0) record.restoredBy = pkg;
         return result;
       } finally { record.restoring = false; }
     });
