@@ -11,7 +11,9 @@ import { checkProvider, proveProvider } from "./package-cutover-provider.mjs";
 
 const ORIGIN = "https://controller.test", SECRET = Buffer.alloc(32, 7).toString("base64url"), OTHER_SECRET = Buffer.alloc(32, 8).toString("base64url");
 const SEED = { owner: { id: "owner-id" }, human: { id: "human-id" }, agent: { id: "agent-id" } };
-const COOKIES = { owner: "owner-cookie", human: "human-cookie" }, SNAPSHOT = { opaque: true }, NEW_ID = "new-id";
+const COOKIES = { owner: "owner-cookie", human: "human-cookie" }, NEW_ID = "new-id";
+// The two released sign-ins happened at different times, which the session checks need as they were before the upgrade.
+const SNAPSHOT = { opaque: true, authenticatedAt: { owner: 1_700_000_000_000, human: 1_700_000_060_000 } };
 const SESSIONS = { ownerCookie: 200, humanCookie: 401, freshLogins: 3, rejectedTokens: 3 };
 const ok = value => ({ status: 0, stdout: JSON.stringify(value), stderr: "" });
 const refusal = code => ({ status: 1, stdout: "", stderr: `a warning\n${JSON.stringify({ code, error: "Existing signing material must be preserved." })}\n` });
@@ -94,7 +96,8 @@ async function run(t, edits = {}, change = {}) {
     async verifyProviderUpgrade(...args) { assert.deepEqual(args, [ctx, instance, SEED, SNAPSHOT]); return step("verify", undefined); },
     async checkProviderSessions(...args) {
       assert.ok(running);
-      assert.deepEqual(args, [url, SEED, COOKIES, { id: NEW_ID, email: enrollment.email, password: enrollment.password }]);
+      assert.deepEqual(args, [url, SEED, COOKIES, { id: NEW_ID, email: enrollment.email, password: enrollment.password }, { owner: 1_700_000_000_000, human: 1_700_000_060_000 }]);
+      assert.equal(args[4], SNAPSHOT.authenticatedAt);
       return step("sessions", SESSIONS);
     },
   };

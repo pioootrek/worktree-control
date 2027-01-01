@@ -167,7 +167,7 @@ export async function proveProvider(ctx, entries, steps) {
 
   const sessions = await ctx.serve("candidate", instance, ["--public-url", ORIGIN], async ({ url }) => {
     await checkStatus(ctx, instance, true);
-    return steps.checkProviderSessions(url, seed, cookies, enrolled);
+    return steps.checkProviderSessions(url, seed, cookies, enrolled, snapshot.authenticatedAt);
   });
   await checkUnchanged(instance, replaced, "candidate start changed the provider configuration");
   return { sourceSchema: SCHEMA, applyMs, configurationKept: true, regenerationRefused: true, secretPreserved: true, enrolledAccounts: 1, ...sessionCoverage(sessions) };
