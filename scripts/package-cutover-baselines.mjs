@@ -51,6 +51,7 @@ const CASES = Object.freeze({
   modes: { baselines: ["0.2.0"], releases: baseline => [baseline] },
   interruption: { baselines: ["0.2.0"], releases: baseline => [baseline] },
   provider: { baselines: ["0.2.0"], releases: baseline => [baseline], providers: true },
+  worker: { baselines: ["0.2.0"], releases: baseline => [baseline] },
   provisional: { baselines: null, releases: () => ["0.2.0"], staged: true },
 });
 

@@ -357,6 +357,20 @@ with their current permissions. A `401` means the controller refused it.
 The trial checks fresh sign-ins separately. It tests a locally packed build
 and does not accept a CI tarball.
 
+### Rehearse a provisioned worker upgrade from 0.2.0
+
+On `integration/auth-unification`, run `pnpm build`, then
+`pnpm test:package:cutover:worker:020`. The test needs npm registry access.
+It installs the pinned release and a locally packed candidate, then uses the
+release to provision a synthetic broker and a separate worker installation.
+Only the broker issues a worker token.
+
+The test upgrades both installations in `token` mode without mapping decisions.
+It checks the stored revocations before and after registration. In the final
+JSON line, `coverage.brokerRegistrations` must be `1` after two calls with the
+same key, and `coverage.workerRegistrations` must be `0`. The trial uses
+loopback controllers. It does not start a worker listener or submit work.
+
 ## Release delivery
 
 Before the next breaking release, which ships the authorization unification
