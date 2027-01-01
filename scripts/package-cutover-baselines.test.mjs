@@ -5,7 +5,7 @@ import { chmod, link, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, t
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { ARCHIVE_BASELINES, safeFailure, verifyRelease } from "./package-archive-baselines.mjs";
-import { CUTOVER_RELEASES, cutoverOptions, installedVersion, isReleased, PROVISIONAL, readProvisional, reportableCoverage, runPackageCommand, verifyCutoverCandidate } from "./package-cutover-baselines.mjs";
+import { CUTOVER_RELEASES, cutoverOptions, installedVersion, isReleased, PROVISIONAL, providerDigests, readProvisional, reportableCoverage, runPackageCommand, verifyCutoverCandidate } from "./package-cutover-baselines.mjs";
 
 const versions = options => options.releases.map(({ version }) => version);
 const refusal = message => error => { assert.equal(error.message, `archive: ${message}`); assert.equal(safeFailure(error), error.message); return true; };
@@ -33,18 +33,19 @@ test("a case installs only the releases it needs", () => {
   assert.deepEqual(plan("--case", "schema"), ["schema", undefined, ["0.1.0", "0.1.1", "0.2.0"]]);
   for (const baseline of ["0.1.0", "0.1.1"]) assert.deepEqual(plan("--case", "hop", "--baseline", baseline), ["hop", baseline, [baseline, "0.2.0"]]);
   for (const baseline of ["0.1.1", "0.2.0"]) assert.deepEqual(plan("--case", "return", "--baseline", baseline), ["return", baseline, [baseline]]);
-  for (const name of ["repair", "claims", "modes", "interruption"]) assert.deepEqual(plan("--case", name, "--baseline", "0.2.0"), [name, "0.2.0", ["0.2.0"]]);
+  for (const name of ["repair", "claims", "modes", "interruption", "provider"]) assert.deepEqual(plan("--case", name, "--baseline", "0.2.0"), [name, "0.2.0", ["0.2.0"]]);
   assert.deepEqual(plan("--case", "provisional"), ["provisional", undefined, ["0.2.0"]]);
 });
 
 test("other cases, baselines and arguments are refused without repeating them", () => {
   for (const args of [[], ["--case", "toString"], ["--case", "restore"], ["--case", ""]]) assert.throws(() => cutoverOptions(args), refusal("unsupported cutover case"));
   for (const args of [["schema", "--baseline", "0.2.0"], ["hop"], ["hop", "--baseline", "0.2.0"], ["return"], ["return", "--baseline", "0.1.0"], ["return", "--baseline", "candidate"], ["provisional", "--baseline", "0.2.0"],
-    ...["repair", "claims", "modes", "interruption"].flatMap(name => [[name], ...["0.1.0", "0.1.1", "candidate"].map(baseline => [name, "--baseline", baseline])])]) {
+    ...["repair", "claims", "modes", "interruption", "provider"].flatMap(name => [[name], ...["0.1.0", "0.1.1", "candidate"].map(baseline => [name, "--baseline", baseline])])]) {
     assert.throws(() => cutoverOptions(["--case", ...args]), refusal("unsupported baseline for this cutover case"));
   }
   for (const args of [["--case"], ["--case", "schema", "/private/path"], ["--case", "schema", "--secret", "value"],
-    ["--case", "provisional", "--provisional", "/private/path"], ["--case", "provisional", "--provisional-sha256", "a".repeat(64)]]) assert.throws(() => cutoverOptions(args), refusal("invalid arguments"));
+    ["--case", "provisional", "--provisional", "/private/path"], ["--case", "provisional", "--provisional-sha256", "a".repeat(64)],
+    ["--case", "provider", "--baseline", "0.2.0", "--provider-dir", "/private/path"]]) assert.throws(() => cutoverOptions(args), refusal("invalid arguments"));
 });
 
 test("a supplied candidate needs its path and its digest", () => {
@@ -54,6 +55,30 @@ test("a supplied candidate needs its path and its digest", () => {
   assert.equal(cutoverOptions(["--case", "schema"]).supplied, undefined);
   for (const args of [["--community", "candidate.tgz"], ["--community-sha256", sha256], ["--community", "", "--community-sha256", sha256], ["--community", "candidate.tgz", "--community-sha256", "A".repeat(64)]]) {
     assert.throws(() => cutoverOptions(["--case", "schema", ...args]), refusal("a supplied candidate needs its path and its sha256"));
+  }
+});
+
+test("only the provider case takes the two providers, and only with the built checkout", () => {
+  const provider = ["--case", "provider", "--baseline", "0.2.0"], sha256 = "a".repeat(64), options = cutoverOptions(provider);
+  assert.equal(options.providers, true);
+  assert.equal(options.supplied, undefined);
+  assert.equal(options.expected, undefined);
+  assert.equal(options.provisional, undefined);
+  assert.deepEqual(options.releases, [CUTOVER_RELEASES["0.2.0"]]);
+  assert.throws(() => cutoverOptions([...provider, "--community", "/private/path", "--community-sha256", sha256]), refusal("this cutover case takes only the built checkout"));
+  for (const args of [["--community", "/private/path"], ["--community-sha256", sha256]]) assert.throws(() => cutoverOptions([...provider, ...args]), refusal("a supplied candidate needs its path and its sha256"));
+  for (const args of [["schema"], ["provisional"], ["hop", "--baseline", "0.1.0"], ["return", "--baseline", "0.2.0"], ["repair", "--baseline", "0.2.0"], ["claims", "--baseline", "0.2.0"], ["modes", "--baseline", "0.2.0"], ["interruption", "--baseline", "0.2.0"]]) {
+    assert.equal(cutoverOptions(["--case", ...args]).providers, false);
+    assert.equal(cutoverOptions(["--case", ...args, "--community", "candidate.tgz", "--community-sha256", sha256]).expected, sha256);
+  }
+});
+
+test("only two distinct provider digests reach the report", () => {
+  const released = "1".repeat(64), candidate = "2".repeat(64);
+  assert.deepEqual(providerDigests({ releasedSha256: released, candidateSha256: candidate }), { released, candidate });
+  for (const value of [{}, { releasedSha256: released }, { candidateSha256: candidate }, { releasedSha256: released, candidateSha256: released }, { releasedSha256: released, candidateSha256: "/private/path" },
+    { releasedSha256: "A".repeat(64), candidateSha256: candidate }, { releasedSha256: [released], candidateSha256: candidate }]) {
+    assert.throws(() => providerDigests(value), refusal("provider artifacts have no two distinct digests"));
   }
 });
 

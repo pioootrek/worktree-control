@@ -6,18 +6,21 @@
 //   node --import tsx scripts/package-cutover.mjs --case claims --baseline 0.2.0
 //   node --import tsx scripts/package-cutover.mjs --case modes --baseline 0.2.0
 //   node --import tsx scripts/package-cutover.mjs --case interruption --baseline 0.2.0
+//   node --import tsx scripts/package-cutover.mjs --case provider --baseline 0.2.0
 //   node --import tsx scripts/package-cutover.mjs --case provisional
 // Each takes [--community <tarball> --community-sha256 <digest>]; without them the built checkout is packed. Only the
 // schema case needs tsx, for its reference built from the source. The releases come from the public npm registry. The
 // provisional case takes its third package only from dist/cutover-provisional/: package.tgz and provenance.json, staged by
-// an operator as private files. Nothing is installed before every package matched its digests. Everything is written
-// below one private temporary directory. The report and the progress lines carry fixed names and values, versions,
-// digests and durations, never command output, paths or data.
+// an operator as private files. The provider case takes no supplied candidate. It reads two providers from fixed
+// directories below dist/, the released one and the one that scripts/package-provider.mjs built from this checkout.
+// Nothing is installed before every package matched its digests. Everything is written below one private temporary
+// directory. The report and the progress lines carry fixed names and values, versions, digests and durations, never
+// command output, paths or data.
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { processesEnded, readArtifact, safeFailure, verifyRelease } from "./package-archive-baselines.mjs";
-import { cutoverOptions, installedVersion, PROVISIONAL, readProvisional, reportableCoverage, runPackageCommand, verifyCutoverCandidate } from "./package-cutover-baselines.mjs";
+import { cutoverOptions, installedVersion, PROVISIONAL, providerDigests, readProvisional, reportableCoverage, runPackageCommand, verifyCutoverCandidate } from "./package-cutover-baselines.mjs";
 import { installProductionPrefix, productionInstallEnvironment } from "./package-install.mjs";
 
 const repository = resolve(import.meta.dirname, "..");
@@ -35,14 +38,17 @@ const CHECKS = {
   claims: async () => (await import("./package-cutover-claims.mjs")).checkClaims,
   modes: async () => (await import("./package-cutover-modes.mjs")).checkModes,
   interruption: async () => (await import("./package-cutover-interruption.mjs")).checkInterruption,
+  provider: async () => (await import("./package-cutover-provider.mjs")).checkProvider,
   provisional: async () => (await import("./package-cutover-provisional.mjs")).checkProvisional,
 };
-async function loadCase(name) {
-  let check, withInstalledRuntime;
-  try { check = await CHECKS[name](); ({ withInstalledRuntime } = await import("./package-cutover-runtime.mjs")); }
-  catch { throw new Error("archive: cutover case could not be loaded"); }
-  if (typeof check !== "function" || typeof withInstalledRuntime !== "function") throw new Error("archive: cutover case has no entry");
-  return { check, withInstalledRuntime };
+async function loadCase(name, providers) {
+  let check, withInstalledRuntime, verifyProviders;
+  try {
+    check = await CHECKS[name](); ({ withInstalledRuntime } = await import("./package-cutover-runtime.mjs"));
+    if (providers) ({ verifyProviders } = await import("./package-cutover-provider-artifacts.mjs"));
+  } catch { throw new Error("archive: cutover case could not be loaded"); }
+  if (typeof check !== "function" || typeof withInstalledRuntime !== "function" || (providers && typeof verifyProviders !== "function")) throw new Error("archive: cutover case has no entry");
+  return { check, withInstalledRuntime, verifyProviders };
 }
 
 const bounded = (file, args, options) => runPackageCommand(file, args, { ...options, signal: interruption.signal });
@@ -56,9 +62,9 @@ async function step(name, action) {
   finally { entry.ms = Math.round(performance.now() - started); }
 }
 
-async function acceptance(root, { name, baseline, releases, supplied, expected, provisional }) {
+async function acceptance(root, { name, baseline, releases, supplied, expected, provisional, providers }) {
   // A missing case fails here, before any download.
-  const { check, withInstalledRuntime } = await step("case-load", () => loadCase(name));
+  const { check, withInstalledRuntime, verifyProviders } = await step("case-load", () => loadCase(name, providers));
 
   // One directory for the packages; the rest of the root belongs to the case.
   const area = join(root, "packages"), directory = each => join(area, each);
@@ -98,6 +104,13 @@ async function acceptance(root, { name, baseline, releases, supplied, expected, 
     artifacts.push({ id: "provisional", tarball: await keep("provisional", bytes), version: PROVISIONAL.version });
     return { sha256: digest, bytes: bytes.length };
   });
+  // Also before the downloads. Its files stay in one directory of their own, and it installs nothing yet.
+  const verified = providers && await step("provider-artifacts", async () => {
+    const own = directory("providers");
+    await mkdir(own, { mode: 0o700 });
+    const { install, ...digests } = await verifyProviders({ root: own, env, bounded });
+    return { install, digests: providerDigests(digests) };
+  });
   for (const release of releases) await step(`release-artifact-${release.version}`, async () => {
     const packed = await destination(release.version);
     await bounded("npm", ["pack", `${release.name}@${release.version}`, "--ignore-scripts", "--pack-destination", packed], { cwd: work, env });
@@ -115,8 +128,14 @@ async function acceptance(root, { name, baseline, releases, supplied, expected, 
     packages[id] = packageRoot;
   });
 
+  const entries = verified ? await step("install-providers", async () => {
+    const { releasedEntry, candidateEntry } = await verified.install();
+    report.providers = verified.digests;
+    return { releasedEntry, candidateEntry };
+  }) : undefined;
+
   // Set only once every check has passed and the runtime has ended.
-  const coverage = await step(`case-${name}`, () => withInstalledRuntime({ root, packages }, ctx => check(ctx, baseline)));
+  const coverage = await step(`case-${name}`, () => withInstalledRuntime({ root, packages }, ctx => check(ctx, baseline, entries)));
   report.coverage = reportableCoverage(coverage);
 }
 
