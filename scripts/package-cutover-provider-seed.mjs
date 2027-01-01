@@ -140,7 +140,18 @@ function only(observed, table, problem) {
   return rows[0];
 }
 
-/** What the release wrote about the two people and their sessions, each row tied to its person and not only counted. */
+/** A stored instant as epoch milliseconds. It must be the exact text that the release accepts, so a day no month has is refused. */
+function millisecondsOf(value, problem) {
+  check(INSTANT.test(value), problem);
+  const stored = value.slice("text:".length), time = Date.parse(stored);
+  check(Number.isFinite(time) && new Date(time).toISOString() === stored, problem);
+  return time;
+}
+
+/**
+ * What the release wrote about the two people and their sessions, each row tied to its person and not only counted.
+ * Returns when each of them signed in, as the evidence of their one password session records it.
+ */
 function checkReleasedAccounts(observed, { owner, human }) {
   const people = [owner, human], subjects = rowsOf(observed, "authentication_provider_subjects");
   sameRows(subjects, people.map(({ id }) => ({ principal_id: text(id), provider_id: text(MODE), status: text("active"), revoked_at: "null" })), "released provider has other account mappings");
@@ -163,6 +174,14 @@ function checkReleasedAccounts(observed, { owner, human }) {
   sameRows(rowsOf(observed, "authentication_session_issuance"), evidence.map(({ session_id, original_deadline }) => ({ session_id, original_deadline, state: text("may_publish") })),
     "released provider has other issued sessions");
   check(EMPTY_TABLES.every(table => rowsOf(observed, table).length === 0), "released provider has data of an unused feature");
+
+  /** Found through the person's subject, because the order of the rows says nothing about whose they are. */
+  const signedInAt = person => {
+    const own = evidence.filter(({ subject }) => subject === subjectOf(person));
+    check(own.length === 1, "released provider has no single session of a person");
+    return millisecondsOf(own[0].authenticated_at, "released provider session has no valid sign-in time");
+  };
+  return Object.freeze({ owner: signedInAt(owner), human: signedInAt(human) });
 }
 
 function checkReleasedRights(observed, { owner, human, agent, ownerToken, installationToken }) {
@@ -195,16 +214,17 @@ const principals = ({ owner, human, agent }, ownerKind) => [[owner.id, ownerKind
 
 /**
  * Checks the stopped 0.2.0 after both people have signed in once, and returns what the upgrade may not touch or must
- * revoke. The value is for `verifyProviderUpgrade` alone. It holds verifiers and session tokens and is never reported.
+ * revoke. It holds verifiers and session tokens and is never reported. `verifyProviderUpgrade` alone reads it, except for
+ * `authenticatedAt`, the sign-in times of `owner` and `human` in epoch milliseconds, which the kept sessions must still show.
  */
 export async function snapshotProvider(ctx, instance, seed) {
   const observed = await ctx.read(instance, observe);
   checkSchema(observed, FENCED_SCHEMA, "released installation has another schema");
   const provider = providerData(observed);
   sameRows(rowsOf(observed, "remote_principals"), principals(seed, "owner"), "released installation has other principals");
-  checkReleasedAccounts(observed, seed);
+  const authenticatedAt = checkReleasedAccounts(observed, seed);
   checkReleasedRights(observed, seed);
-  return Object.freeze({ provider, grants: grantData(observed), credentials: ordered(rowsOf(observed, "principal_credentials")), policy: policyData(observed) });
+  return Object.freeze({ authenticatedAt, provider, grants: grantData(observed), credentials: ordered(rowsOf(observed, "principal_credentials")), policy: policyData(observed) });
 }
 
 /** What the operator approves: account mode stays, the owner becomes a person with the one admin grant, and every old right ends. */

@@ -144,6 +144,9 @@ test("a failed or wrong released answer ends the seed without its text and witho
 });
 
 const PASSED = "text:2026-01-02T03:04:05.678Z", AT = "text:2026-02-03T04:05:06.789Z", HASH = `text:${secret("e")}`;
+/** When each person signed in, as stored and as the snapshot returns it. */
+const SIGNED_IN = { owner: "text:2026-01-02T03:04:05.100Z", human: "text:2026-01-02T03:04:07.250Z" };
+const SIGNED_IN_AT = { owner: Date.UTC(2026, 0, 2, 3, 4, 5, 100), human: Date.UTC(2026, 0, 2, 3, 4, 7, 250) };
 const sha256 = value => createHash("sha256").update(value).digest("hex");
 const SEED = Object.freeze({ owner: { id: randomUUID(), email: "provider-owner@example.test", password: "owner-password-value" },
   human: { id: randomUUID(), email: "provider-human@example.test", password: "human-password-value" },
@@ -155,11 +158,11 @@ const GRANTS = ["knowledge_project_grants", "knowledge_role_bindings", "runtime_
 
 /** The tables of the released database as rows of encoded cells, after one sign-in of each person. */
 function releasedTables() {
-  const { owner, human, agent, ownerToken, installationToken } = SEED, people = [[owner, "subject-owner"], [human, "subject-human"]];
+  const { owner, human, agent, ownerToken, installationToken } = SEED, people = [[owner, "subject-owner", SIGNED_IN.owner], [human, "subject-human", SIGNED_IN.human]];
   const common = { provider_id: "text:better-auth" }, project = "text:knowledge", registration = "text:runtime", first = { generation: "integer:1", policy_revision: "integer:1" };
   const stored = (token, principal, kind) => ({ id: `text:${token.split("_")[1]}`, principal_id: `text:${principal}`, kind: `text:${kind}`, verifier_hash: `text:${sha256(token)}`,
     status: "text:active", revoked_at: "null" });
-  const person = mapper => people.map(([{ id, email }, subject]) => mapper({ id, email, subject: `text:${subject}`, session: `text:session-${subject}` }));
+  const person = mapper => people.map(([{ id, email }, subject, signedIn]) => mapper({ id, email, signedIn, subject: `text:${subject}`, session: `text:session-${subject}` }));
   return {
     schema_migrations: Array.from({ length: 49 }, (_, index) => ({ version: `integer:${index + 1}` })),
     knowledge_projects: [{ id: project }], projects: [{ id: registration }],
@@ -177,7 +180,8 @@ function releasedTables() {
     authentication_ba_account: person(({ subject }) => ({ id: `${subject}-account`, accountId: subject, providerId: "text:credential", userId: subject, password: `${subject}-verifier` })),
     authentication_ba_session: person(({ subject, session }) => ({ id: session, token: `${session}-token`, userId: subject })),
     authentication_account_policies: person(({ subject }) => ({ ...common, subject, ...first, totp_selected: "integer:0", passkey_selected: "integer:0" })),
-    authentication_session_evidence: person(({ subject, session }) => ({ session_id: session, ...common, subject, method: "text:password", original_deadline: AT, ...first, credential: "null" })),
+    authentication_session_evidence: person(({ subject, session, signedIn }) => ({ session_id: session, ...common, subject, method: "text:password", authenticated_at: signedIn,
+      original_deadline: AT, ...first, credential: "null" })),
     authentication_session_issuance: person(({ session }) => ({ session_id: session, state: "text:may_publish", original_deadline: AT })),
     ...Object.fromEntries(EMPTY.map(name => [name, []])),
   };
@@ -245,6 +249,34 @@ test("the released snapshot needs both mappings, one session each and the seeded
     [policy(value => { value.token = null; }), "released installation stores another token"],
     [policy(value => { value.token.verifierHash = secret("f"); }), "released installation stores another token"],
   ]) await assert.rejects(snapshotProvider(reading(changed(releasedTables, change)), "instance", SEED), refusal(message));
+});
+
+test("the snapshot returns the sign-in time of each person in whatever order the rows are", async () => {
+  const signedInAt = async (change, reversed) => (await snapshotProvider(reading(changed(releasedTables, change), reversed), "instance", SEED)).authenticatedAt;
+  assert.deepEqual(await signedInAt(() => {}), SIGNED_IN_AT);
+  assert.deepEqual(await signedInAt(() => {}, true), SIGNED_IN_AT);
+  // One table at a time, so that a match by position fails whichever two tables it pairs.
+  for (const name of ["remote_principals", "authentication_provider_subjects", "authentication_ba_user", "authentication_ba_account", "authentication_ba_session",
+    "authentication_account_policies", "authentication_session_evidence", "authentication_session_issuance"]) {
+    assert.deepEqual(await signedInAt(tables => { tables[name].reverse(); }), SIGNED_IN_AT);
+  }
+  // The times belong to the sessions, so they change sides with the stored values.
+  assert.deepEqual(await signedInAt(tables => { const [a, b] = tables.authentication_session_evidence; [a.authenticated_at, b.authenticated_at] = [b.authenticated_at, a.authenticated_at]; }),
+    { owner: SIGNED_IN_AT.human, human: SIGNED_IN_AT.owner });
+});
+
+test("a sign-in time that is missing, ambiguous or not canonical is refused without its text", async () => {
+  const refused = (change, message) => assert.rejects(snapshotProvider(reading(changed(releasedTables, change)), "instance", SEED), refusal(message));
+  const evidence = "released provider has other session evidence", time = "released provider session has no valid sign-in time";
+  for (const change of [
+    rows => rows.pop(), rows => rows.splice(0), rows => rows.push({ ...rows[0] }), rows => { rows[1] = { ...rows[0] }; },
+    rows => { rows[1].subject = rows[0].subject; }, rows => { rows[1].session_id = rows[0].session_id; },
+    rows => { [rows[0].session_id, rows[1].session_id] = [rows[1].session_id, rows[0].session_id]; },
+  ]) await refused(tables => { change(tables.authentication_session_evidence); }, evidence);
+  await refused(tables => { for (const row of tables.authentication_session_evidence) delete row.authenticated_at; }, time);
+  for (const index of [0, 1]) for (const value of ["null", "text:", "text:secret", `integer:${SIGNED_IN_AT.owner}`, "bytes:ff", "text:2026-01-02T03:04:05Z", "text:2026-01-02T03:04:05.1Z",
+    "text:2026-01-02 03:04:05.100Z", "text:2026-01-02T03:04:05.100+00:00", "text:2026-01-02T03:04:05.100Z ", "text:2026-13-02T03:04:05.100Z", "text:2026-02-30T03:04:05.100Z",
+    "text:2026-01-02T24:00:00.000Z"]) await refused(tables => { tables.authentication_session_evidence[index].authenticated_at = value; }, time);
 });
 
 /** The printed answer of `upgrade plan` and the plan file, as far as the seed checks them. */
