@@ -40,6 +40,7 @@ test("checks the imported installer companion and checksum manifest before execu
   await writeFile(join(f.root, "SHA256SUMS"), sums); await verifyTrialFiles(f.root, provenance);
   await writeFile(join(f.root, files.installer), "tampered executable helper"); await assert.rejects(verifyTrialFiles(f.root, provenance), /companion/);
 }));
+const authorizationGuides = ["upgrade", "mcp-migration", "http-migration", "cli-migration"].map(name => `docs/authorization-${name}.md`);
 test("current manifest is a publishable pre-1.0 worktree-control package whose file list stays on the allowlist", async () => {
   const root = fileURLToPath(new URL("..", import.meta.url));
   const manifest = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
@@ -50,10 +51,10 @@ test("current manifest is a publishable pre-1.0 worktree-control package whose f
   await assert.rejects(promisify(execFile)("npm", ["run", "--silent", "prepublishOnly"], { cwd: root }), error => /Refusing npm publish from a checkout/.test(error.stderr));
   const { stdout } = await promisify(execFile)("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: root, maxBuffer: 8 * 1024 * 1024 });
   const files = JSON.parse(stdout)[0].files.map(file => file.path);
-  for (const required of ["package.json", "CHANGELOG.md", "LICENSE", "README.md", "skills/worktree-control/SKILL.md", "docs/dev-environment-vault.md", "docs/environment-runtime-plan.md", "docs/godot-web.md", "docs/authorization-upgrade.md"]) assert(files.includes(required), `missing ${required}`);
-  const allowed = /^(?:package\.json|CHANGELOG\.md|LICENSE|README\.md|THIRD_PARTY_NOTICES\.md|dist\/cli\/|out\/|skills\/|docs\/(?:authentication|authorization-upgrade|controller-https|dependency-licenses|dev-environment-vault|environment-runtime-plan|package-trial|release-packaging|user-service|reservations-and-mcp|knowledge-evidence|godot-web|test-sandbox)\.md$)/;
+  for (const required of ["package.json", "CHANGELOG.md", "LICENSE", "README.md", "skills/worktree-control/SKILL.md", "docs/dev-environment-vault.md", "docs/environment-runtime-plan.md", "docs/godot-web.md", ...authorizationGuides]) assert(files.includes(required), `missing ${required}`);
+  const allowed = /^(?:package\.json|CHANGELOG\.md|LICENSE|README\.md|THIRD_PARTY_NOTICES\.md|dist\/cli\/|out\/|skills\/|docs\/(?:authentication|authorization-(?:upgrade|mcp-migration|http-migration|cli-migration)|controller-https|dependency-licenses|dev-environment-vault|environment-runtime-plan|package-trial|release-packaging|user-service|reservations-and-mcp|knowledge-evidence|godot-web|test-sandbox)\.md$)/;
   assert.deepEqual(files.filter(file => !allowed.test(file)), []);
-  for (const source of ["README.md", "docs/authorization-upgrade.md"]) {
+  for (const source of ["README.md", ...authorizationGuides]) {
     const markdown = await readFile(join(root, source), "utf8");
     for (const [, link] of markdown.matchAll(/\[[^\]]*\]\(([^)]+)\)/g)) {
       if (/^(?:https?:|mailto:|#)/.test(link)) continue;

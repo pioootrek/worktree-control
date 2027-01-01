@@ -82,6 +82,10 @@ answer come from stored data, so print them with `jq -a` and not with `jq -r`.
 Identify each package by its checksum. The integration build also reports
 version `0.2.0`, so `--version` cannot tell it from the release.
 
+**Do not probe an unknown version with help or version flags.** In `0.1.0`,
+`--help` and `--version` select `start`, and `service install --help` can
+install a service.
+
 | Release | Schema | SHA-256 of the npm tarball |
 | --- | --- | --- |
 | `0.1.0` | 28 | `070df41355923360be21495b84838543f3d29f62e5c15a3842aa006d423e9f3f` |
@@ -122,8 +126,9 @@ echo "$BUILD_SHA256  $BUILD" | sha256sum --check - &&
 
 ### Create the synthetic source
 
-For `0.1.0`, first run `"$OLD" auth token generate "${SOURCE[@]}"`. The newer
-releases print the installation token once, at their first start.
+For `0.1.0`, first run `"$OLD" auth token generate "${SOURCE[@]}"`. For
+`0.1.1` and `0.2.0`, run the first start in an interactive terminal so the
+controller can print the installation token once. Keep the token private.
 
 ```bash
 "$OLD" start --host 127.0.0.1 --port 47931 --mcp-port 47932 --no-open "${SOURCE[@]}"
@@ -146,6 +151,9 @@ grant. While the release still runs, write down the following.
   part. You need them to return to `0.1.1`, which cannot list them.
 - The startup options, service drop-ins, MCP clients, workers and export
   schedules.
+- In account mode, record the configured provider path and keep its directory.
+- For each worker, keep the provisioning files private and record the broker
+  project, local registration, allowed presets and worker ID.
 
 No backup contains `authentication-provider.json`, the Vault key file, the
 export schedule ledger or the service definition. Keep private copies of those
@@ -443,7 +451,14 @@ Run `upgrade inspect` once more. It must report `state: "current"`,
 | `open` | No credential. Clients must send none |
 | `token` | The same installation token. Agents lose their `wts_` tokens and use the installation token, which has full authority |
 | `legacy`, converted | Nothing until you run `"$NEW" auth token generate "${SOURCE[@]}"`. It prints the token once. Store it in a password manager before the first start |
-| `better-auth` | People keep their sign-in. Replace the provider first with step 7 of [the service procedure](authentication.md#upgrade-an-installation-from-020). Agents need new tokens |
+| `better-auth` | Active accounts keep their passwords and factors. Review roles again and issue new agent tokens. Test a fresh sign-in after replacing the provider |
+
+In `better-auth`, **replace the provider before the first start**. Follow step 7
+of [the service procedure](authentication.md#upgrade-an-installation-from-020)
+using a new private directory and the same checkout as the controller. The
+[released provider](authentication.md#the-optional-provider-artifact) can pass
+startup checks even though enrollment and recovery fail. The installed upgrade
+trials have yet to cover this mode or the fate of existing browser sessions.
 
 If you ran `auth fence resume`, use
 [its own credential steps](#when-the-fence-asks-for-a-resume) instead.
@@ -521,13 +536,16 @@ Nothing restores old access for you. Use the notes you took at the start.
   A token alone opens no project.
 - **MCP clients.** `/mcp` now answers `410`. Change the address to
   `/mcp/operations` and
-  [the credential for your mode](authentication.md#change-the-client). Tool names
-  differ. Claim projects again.
-- **Scripts.** Replace the
-  [retired owner and identity commands](authentication.md#retire-owner-sessions-integration-branch).
+  [the credential for your mode](authentication.md#change-the-client). Update
+  [tool names and arguments](authorization-mcp-migration.md) and acquire new
+  claims for the registrations you need.
+- **Scripts.** Look up each [HTTP route and request](authorization-http-migration.md)
+  or [CLI command and environment variable](authorization-cli-migration.md).
+  Check which identity performs the operation before retrying a write.
 - **Workers.** Upgrade the broker and each worker as separate installations with
-  this guide, then
-  [register every worker again](https://github.com/pioootrek/worktree-control/blob/3810255d01062f56a11cc658466c1cc795a05f1e/docs/remote-verification-plan.md#upgrade-an-existing-worker-integration-branch).
+  this guide. On the running broker,
+  [register each worker for each project](https://github.com/pioootrek/worktree-control/blob/3810255d01062f56a11cc658466c1cc795a05f1e/docs/remote-verification-plan.md#upgrade-an-existing-worker-integration-branch).
+  Update the worker's credential and project mappings before starting it.
   Cancelled work has to be submitted again.
 - **Export schedules.** The first start suspends each enabled schedule as
   `upgraded` and keeps the old ledger as `user-schedules.format-<n>.json`.

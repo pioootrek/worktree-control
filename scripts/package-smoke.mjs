@@ -15,6 +15,7 @@ import { productionInstallEnvironment, installProductionPrefix, installedSqlite,
 const exec = promisify(execFile);
 const STEP_TIMEOUT = 45_000;
 const SENTINEL = "portable-smoke-secret-must-not-leak";
+const authorizationGuides = ["upgrade", "mcp-migration", "http-migration", "cli-migration"].map((name) => `authorization-${name}.md`);
 const INSTALLATION_TOKEN = /wsi_[0-9a-f-]{36}_[0-9a-f]{64}/g;
 /**
  * The Knowledge tools of /mcp/operations in catalogue order (by operation ID), written out by hand: the 26 content
@@ -273,7 +274,7 @@ async function main() {
       "package/out/index.html",
       "package/skills/worktree-control/SKILL.md",
       "package/docs/authentication.md",
-      "package/docs/authorization-upgrade.md",
+      ...authorizationGuides.map((guide) => `package/docs/${guide}`),
       "package/docs/package-trial.md",
       "package/docs/user-service.md",
       "package/docs/test-sandbox.md",
@@ -318,7 +319,9 @@ async function main() {
   check(await realpath(join(prefix, "bin", "wtc")) === await realpath(cli), "Installed wtc alias does not resolve to the worktree-control CLI.");
   check(!existsSync(join(prefix, "bin", "worktree-switcher")), "The package must not install a worktree-switcher command.");
   check((await stat(join(packageRoot, "docs", "controller-https.md"))).isFile(), "Installed HTTPS guide is missing.");
-  check((await stat(join(packageRoot, "docs", "authorization-upgrade.md"))).isFile(), "Installed authorization upgrade guide is missing.");
+  for (const guide of authorizationGuides) {
+    check((await stat(join(packageRoot, "docs", guide))).isFile(), `Installed authorization guide ${guide} is missing.`);
+  }
   check((await stat(join(packageRoot, "skills", "worktree-control", "SKILL.md"))).isFile(), "Installed agent skill is missing.");
   const metadata = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));
   check(metadata.name === "worktree-control" && /^0\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(metadata.version), "Package lost its worktree-control pre-1.0 identity.");
