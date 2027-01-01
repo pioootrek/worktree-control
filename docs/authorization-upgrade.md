@@ -325,9 +325,10 @@ installation again. That includes its `auth fence resume`, even if an error of
 
 ### Decide the project mapping
 
-Without decisions, a registration of a released database gets a **new, empty**
-project. An existing link to a Knowledge project is not accepted by itself,
-because an agent could have created it. List what the plan would do.
+Without decisions, each registration and each remote identity in a released
+database gets a **separate new project**. A worker binding alone does not join
+them. An existing link to a Knowledge project needs approval because an agent
+could have created it. Review the plan on each installation.
 
 ```bash
 jq -a '.review.mapping.registrations[] | {id, name, link, outcome}' "$WORK/answers/inspect-1.json"
@@ -655,7 +656,12 @@ Nothing restores old access for you. Use the notes you took at the start.
 - **Workers.** Upgrade the broker and each worker as separate installations with
   this guide. On the running broker,
   [register each worker for each project](https://github.com/pioootrek/worktree-control/blob/3810255d01062f56a11cc658466c1cc795a05f1e/docs/remote-verification-plan.md#upgrade-an-existing-worker-integration-branch).
-  Update the worker's credential and project mappings before starting it.
+  Use the broker's project ID for `mappings[].projectId` on the worker. Keep
+  `localProjectId` set to the worker's local registration ID. Before starting
+  the worker, remove `tokenFile` for an `open` broker or replace its contents
+  with the registered agent account's token for `better-auth`. For `token`
+  mode, the file must hold the broker's installation token, which gives the
+  worker full authority over the broker.
   Cancelled work has to be submitted again.
 - **Export schedules.** The first start suspends each enabled schedule as
   `upgraded` and keeps the old ledger as `user-schedules.format-<n>.json`.
@@ -1055,6 +1061,11 @@ this branch that is not a release, covered the following.
 - Upgrades from `0.1.0`, `0.1.1` and `0.2.0`. The mapping decisions covered one
   accepted link and one new project.
 - `0.2.0` in `token` and `open` mode, and its live and expired claims.
+- A broker and a worker provisioned on `0.2.0` in `token` mode. Both upgrades
+  revoked the old grants and kept the remote and local projects separate.
+  The broker revoked the worker token. Registering the same worker ID twice
+  with one idempotency key recorded one registration. This trial ran no
+  worker process or remote job.
 - `0.2.0` already in `better-auth` mode. Replacing the provider preserved the
   signing secret. Both existing accounts signed in with their old passwords,
   and a newly enrolled person signed in too. The controller refused the old
