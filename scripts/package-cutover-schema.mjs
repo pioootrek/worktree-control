@@ -92,7 +92,7 @@ async function sourceReference() {
 }
 
 /** An installation as a release leaves it: owner, one project, an installation token, one orderly start and stop. */
-async function install(ctx, pkg, instance) {
+export async function install(ctx, pkg, instance) {
   const run = async (step, args, env) => {
     const { status, stdout } = await ctx.run(pkg, instance, args, env);
     check(status === 0, `release ${step} failed`);

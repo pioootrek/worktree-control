@@ -63,7 +63,7 @@ async function privateRoot(t) {
   t.after(() => rm(root, { recursive: true, force: true }));
   return root;
 }
-async function install(root, id, version = id === "candidate" ? "0.2.0" : id) {
+async function install(root, id, version = ["provisional", "candidate"].includes(id) ? "0.2.0" : id) {
   const packageRoot = join(root, "packages", id);
   await mkdir(join(packageRoot, "dist", "cli"), { recursive: true });
   await mkdir(join(packageRoot, "node_modules"));
@@ -77,6 +77,8 @@ async function runtime(t, fn, ids = ["0.1.0", "0.1.1", "0.2.0", "candidate"]) {
   for (const id of ids) packages[id] = await install(root, id);
   return withInstalledRuntime({ root, packages }, fn);
 }
+/** The packages of the case with the provisional build. */
+const PROVISIONAL = ["0.1.1", "0.2.0", "provisional", "candidate"];
 const plan = (instance, value) => writeFile(join(instance.home, "plan.json"), JSON.stringify(value));
 const fails = (promise, message) => assert.rejects(promise, { message: `archive: ${message}` });
 const isPid = pid => Number.isSafeInteger(pid) && pid > 0;
@@ -182,6 +184,25 @@ test("packages only move an instance forward, and its clones with it", only, asy
     assert.equal(await readFile(join(direct.data, "notes"), "utf8"), "x");
     assert.equal(await readFile(join(late.data, "notes"), "utf8"), "xxx");
   });
+});
+
+test("the provisional build stands between 0.2.0 and the candidate", only, async t => {
+  const older = "older package on an instance of a newer one";
+  await runtime(t, async ctx => {
+    const instance = await ctx.instance("one");
+    await ctx.run("0.2.0", instance, ["note"]);
+    await ctx.run("provisional", instance, ["note"]);
+    // Its version is that of 0.2.0, but not its place.
+    for (const pkg of ["0.1.1", "0.2.0"]) await fails(ctx.run(pkg, instance, ["note"]), older);
+    await fails(ctx.serve("0.2.0", instance, [], () => {}), older);
+    const copy = await ctx.clone(instance, "two");
+    await fails(ctx.run("0.2.0", copy, ["note"]), older);
+    // In place and not on a clone, as the candidate meets a plan of the provisional build.
+    assert.equal((await ctx.run("candidate", instance, ["exit", "1"])).status, 1);
+    await fails(ctx.run("provisional", instance, ["note"]), older);
+    await fails(ctx.serve("provisional", instance, [], () => {}), older);
+    assert.equal((await ctx.run("provisional", copy, ["note"])).status, 0);
+  }, PROVISIONAL);
 });
 
 test("a controller shares its instance with commands of its own package only", only, async t => {
@@ -396,6 +417,31 @@ test("a ledger goes to a restored 0.2.0 instance before its first start", only, 
   });
 });
 
+test("the provisional build is newer than 0.2.0 for a ledger as well", only, async t => {
+  await runtime(t, async ctx => {
+    const source = await ctx.instance("source"), target = await restored(ctx, "target"), other = await ctx.instance("other");
+    await ctx.serve("0.2.0", source, [], () => putLedger(source, CURRENT, "format 2"));
+    await ctx.run("provisional", source, ["note"]);
+    // A restore by the provisional build is none by 0.2.0, whatever its version.
+    assert.equal((await ctx.run("provisional", other, ["backup", "restore", "kept"])).status, 0);
+    await fails(ctx.copyLedger(source, other, CURRENT), NOT_RESTORED);
+
+    await plan(source, { refuses: true });
+    const refusing = await ctx.clone(source, "refusing");
+    await plan(source, {});
+    const starting = await ctx.clone(source, "starting");
+    await ctx.refusalProbe("candidate", refusing, ["start"], () => true);
+    await fails(ctx.refusalProbe("candidate", starting, ["start"], () => true), "candidate started on a provisional instance");
+    // Only the candidate that did start may have rewritten the ledger.
+    await fails(ctx.copyLedger(starting, target, CURRENT), "ledger belongs to a newer package");
+    await ctx.serve("provisional", source, [], () => putLedger(source, KEPT, "kept"));
+    await fails(ctx.copyLedger(source, target, CURRENT), "ledger belongs to a newer package");
+    assert.equal(await ctx.readLedger(target, CURRENT), null);
+    await ctx.copyLedger(refusing, target, CURRENT);
+    assert.equal(await readFile(ledgerPath(target, CURRENT), "utf8"), "format 2");
+  }, PROVISIONAL);
+});
+
 test("a refused ledger copy leaves its target as it was", only, async t => {
   await runtime(t, async ctx => {
     const source = await ctx.instance("source"), target = await restored(ctx, "target");
@@ -596,6 +642,66 @@ test("a probed start must refuse, and one that becomes ready is stopped", only, 
   });
 });
 
+test("the candidate may be probed on a clone of the provisional build, and nowhere else", only, async t => {
+  const older = "refusal probe needs an older package", yes = () => true;
+  await runtime(t, async ctx => {
+    const blank = await ctx.instance("blank"), released = await ctx.instance("released"), instance = await ctx.instance("one"), frozen = await ctx.instance("frozen");
+    await ctx.run("0.2.0", released, ["note"]);
+    await ctx.run("provisional", instance, ["note"]);
+    await ctx.run("candidate", frozen, ["note"]);
+    await fails(ctx.refusalProbe("candidate", instance, ["exit", "1"], yes), "refusal probe needs a clone");
+    for (const [from, name, pkgs] of [[blank, "blank-copy", ["provisional", "candidate"]], [released, "old-copy", ["0.2.0", "provisional", "candidate"]],
+      [instance, "one-copy", ["provisional"]], [frozen, "frozen-copy", ["candidate"]]]) {
+      const copy = await ctx.clone(from, name), before = await ctx.files(copy);
+      for (const pkg of pkgs) await fails(ctx.refusalProbe(pkg, copy, ["note", "1"], yes), older);
+      assert.deepEqual(await ctx.files(copy), before);
+    }
+
+    const clone = await ctx.clone(instance, "two");
+    await fails(ctx.refusalProbe("candidate", clone, ["exit", "1"]), "refusal probe has no expectation");
+    await fails(ctx.refusalProbe("candidate", clone, ["start", "--host", "0.0.0.0"], yes), "command is not a finite command on one instance");
+    await ctx.serve("provisional", clone, [], () => fails(ctx.refusalProbe("candidate", clone, ["exit", "1"], yes), "instance is in use"));
+    let seen;
+    await ctx.refusalProbe("candidate", clone, ["exit", "1"], output => { seen = output; return true; });
+    assert.deepEqual(seen, { status: 1, stdout: "out", stderr: "because" });
+    await fails(ctx.refusalProbe("candidate", clone, ["exit", "1"], () => false), "candidate refused for another reason");
+    // Nothing was written, so the next probe still finds a clone of the provisional build, and so do older packages.
+    await ctx.refusalProbe("candidate", clone, ["touch"], yes);
+    for (const pkg of ["0.1.1", "0.2.0"]) await ctx.refusalProbe(pkg, clone, ["exit", "1"], yes);
+    await fails(ctx.run("0.2.0", clone, ["note"]), "older package on an instance of a newer one");
+    assert.equal((await ctx.run("provisional", clone, ["note"])).status, 0);
+    // The reverse is the ordinary probe of an older package.
+    const reverse = await ctx.clone(frozen, "reverse");
+    await ctx.refusalProbe("provisional", reverse, ["exit", "1"], yes);
+    await fails(ctx.refusalProbe("provisional", reverse, ["exit", "0"], yes), "older package did not refuse the instance");
+    await fails(ctx.run("provisional", reverse, ["note"]), "older package on an instance of a newer one");
+  }, PROVISIONAL);
+});
+
+test("a candidate that does not refuse a clone of the provisional build keeps it", only, async t => {
+  await runtime(t, async ctx => {
+    const instance = await ctx.instance("one"), yes = () => true;
+    await ctx.run("provisional", instance, ["note"]);
+    for (const [name, args, message] of [["exits", ["exit", "0"], "candidate did not refuse the instance"], ["other", ["exit", "2"], "candidate did not refuse the instance"],
+      ["writes", ["note", "1"], "refused command changed the instance"], ["starts", ["start"], "candidate started on a provisional instance"]]) {
+      const clone = await ctx.clone(instance, name);
+      await fails(ctx.refusalProbe("candidate", clone, args, yes), message);
+      if (name === "starts") assert.ok(await ended((await started(clone)).pid));
+      // The candidate may have written, so the clone is its own now, and so is a copy.
+      for (const each of [clone, await ctx.clone(clone, `${name}-copy`)]) {
+        await fails(ctx.run("provisional", each, ["note"]), "older package on an instance of a newer one");
+        await fails(ctx.refusalProbe("candidate", each, ["exit", "1"], yes), "refusal probe needs an older package");
+      }
+      assert.equal((await ctx.run("candidate", clone, ["note"])).status, 0);
+    }
+    await plan(instance, { refuses: true });
+    const refusing = await ctx.clone(instance, "refusing");
+    await ctx.refusalProbe("candidate", refusing, ["start"], ({ status, stdout, stderr }) => status === 1 && stdout === "" && stderr === "too new");
+    assert.equal((await ctx.run("provisional", refusing, ["note"])).status, 0);
+    assert.equal((await ctx.run("provisional", instance, ["note"])).status, 0);
+  }, PROVISIONAL);
+});
+
 test("a process that leaves its command blocks the instance and fails the case after its end", only, async t => {
   let pid;
   await fails(runtime(t, async ctx => {
@@ -756,10 +862,18 @@ test("the root must be a private temporary directory and hold its packages", onl
   await refused({ packages: { "0.1.1": old } }, "runtime needs the candidate package");
   await refused({ packages: { candidate, "0.3.0": old } }, "unknown package");
   await refused({ packages: { candidate, "0.2.0": wrong } }, "installed package has another name or version");
+  const provisional = await install(root, "provisional", "provisional");
+  for (const manifest of [null, { version: "0.2.0" }, { name: "worktree-control" }, { name: "another", version: "0.2.0" },
+    ...["provisional", "0.2.1", "0.2.0-rc.1", "0.1.1"].map(version => ({ name: "worktree-control", version }))]) {
+    await writeFile(join(provisional, "package.json"), JSON.stringify(manifest));
+    await refused({ packages: { candidate, provisional } }, "installed package has another name or version");
+  }
   await refused({ packages: { candidate: join(root, "packages", "missing") } }, "installed package is unreadable");
   await refused({ packages: { candidate: resolve(import.meta.dirname, "..") } }, "installed package is outside the private root");
   await writeFile(join(old, "package.json"), JSON.stringify({ name: "worktree-control", version: "0.2.0" }));
   await refused({ packages: { candidate: old, "0.2.0": old } }, "two package names share one installation");
+  // They have one version, so nothing but the installation tells them apart here.
+  await refused({ packages: { candidate, "0.2.0": old, provisional: old } }, "two package names share one installation");
   assert.equal(await withInstalledRuntime({ root, packages: { candidate } }, () => 1), 1);
   await refused({}, "private root already holds instances");
 });

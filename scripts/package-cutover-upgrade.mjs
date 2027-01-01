@@ -22,7 +22,7 @@ const SOURCES = new Map([
 
 const sha256Of = bytes => createHash("sha256").update(bytes).digest("hex");
 /** The text whose digest names a plan: compact JSON with every object's keys in code unit order. */
-function canonical(value) {
+export function canonical(value) {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
   if (value === null || typeof value !== "object") return JSON.stringify(value);
   return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(",")}}`;
@@ -32,7 +32,7 @@ function canonical(value) {
 async function entry(path, problem) {
   try { return await lstat(path); } catch (error) { if (error?.code === "ENOENT") return null; throw new Error(`archive: ${problem}`); }
 }
-async function readJson(path, problem) {
+export async function readJson(path, problem) {
   const file = await entry(path, problem);
   check(file?.isFile() && file.nlink === 1 && file.size <= JSON_BYTES, problem);
   let text;
@@ -51,7 +51,7 @@ async function checkInstance(ctx, instance) {
 }
 
 /** A new private directory for one backup, below the root and outside every instance. */
-async function backupDirectory(ctx) {
+export async function backupDirectory(ctx) {
   try { return await mkdtemp(join(ctx.root, "backup-")); } catch { throw new Error("archive: backup directory could not be created"); }
 }
 /** The one backup the candidate wrote into `directory`: its generated name, its own manifest and its database bytes. */

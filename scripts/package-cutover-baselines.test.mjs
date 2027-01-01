@@ -1,11 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { ARCHIVE_BASELINES, safeFailure, verifyRelease } from "./package-archive-baselines.mjs";
-import { CUTOVER_RELEASES, cutoverOptions, installedVersion, isReleased, reportableCoverage, runPackageCommand, verifyCutoverCandidate } from "./package-cutover-baselines.mjs";
+import { CUTOVER_RELEASES, cutoverOptions, installedVersion, isReleased, PROVISIONAL, readProvisional, reportableCoverage, runPackageCommand, verifyCutoverCandidate } from "./package-cutover-baselines.mjs";
 
 const versions = options => options.releases.map(({ version }) => version);
 const refusal = message => error => { assert.equal(error.message, `archive: ${message}`); assert.equal(safeFailure(error), error.message); return true; };
@@ -34,14 +34,16 @@ test("a case installs only the releases it needs", () => {
   for (const baseline of ["0.1.0", "0.1.1"]) assert.deepEqual(plan("--case", "hop", "--baseline", baseline), ["hop", baseline, [baseline, "0.2.0"]]);
   for (const baseline of ["0.1.1", "0.2.0"]) assert.deepEqual(plan("--case", "return", "--baseline", baseline), ["return", baseline, [baseline]]);
   assert.deepEqual(plan("--case", "repair", "--baseline", "0.2.0"), ["repair", "0.2.0", ["0.2.0"]]);
+  assert.deepEqual(plan("--case", "provisional"), ["provisional", undefined, ["0.2.0"]]);
 });
 
 test("other cases, baselines and arguments are refused without repeating them", () => {
   for (const args of [[], ["--case", "toString"], ["--case", "restore"], ["--case", ""]]) assert.throws(() => cutoverOptions(args), refusal("unsupported cutover case"));
-  for (const args of [["schema", "--baseline", "0.2.0"], ["hop"], ["hop", "--baseline", "0.2.0"], ["return"], ["return", "--baseline", "0.1.0"], ["return", "--baseline", "candidate"], ["repair"], ["repair", "--baseline", "0.1.0"], ["repair", "--baseline", "0.1.1"], ["repair", "--baseline", "candidate"]]) {
+  for (const args of [["schema", "--baseline", "0.2.0"], ["hop"], ["hop", "--baseline", "0.2.0"], ["return"], ["return", "--baseline", "0.1.0"], ["return", "--baseline", "candidate"], ["repair"], ["repair", "--baseline", "0.1.0"], ["repair", "--baseline", "0.1.1"], ["repair", "--baseline", "candidate"], ["provisional", "--baseline", "0.2.0"]]) {
     assert.throws(() => cutoverOptions(["--case", ...args]), refusal("unsupported baseline for this cutover case"));
   }
-  for (const args of [["--case"], ["--case", "schema", "/private/path"], ["--case", "schema", "--secret", "value"]]) assert.throws(() => cutoverOptions(args), refusal("invalid arguments"));
+  for (const args of [["--case"], ["--case", "schema", "/private/path"], ["--case", "schema", "--secret", "value"],
+    ["--case", "provisional", "--provisional", "/private/path"], ["--case", "provisional", "--provisional-sha256", "a".repeat(64)]]) assert.throws(() => cutoverOptions(args), refusal("invalid arguments"));
 });
 
 test("a supplied candidate needs its path and its digest", () => {
@@ -61,6 +63,105 @@ test("a candidate matches its stated digest and is no release", () => {
   assert.equal(verifyCutoverCandidate(bytes), sha256);
   assert.equal(verifyCutoverCandidate(bytes, sha256), sha256);
   assert.throws(() => verifyCutoverCandidate(bytes, "0".repeat(64)), refusal("candidate package does not match its stated digest"));
+});
+
+test("only the provisional case reads the staged package, always from one directory", () => {
+  assert.equal(cutoverOptions(["--case", "provisional"]).provisional, resolve(import.meta.dirname, "..", "dist", "cutover-provisional"));
+  for (const args of [["schema"], ["hop", "--baseline", "0.1.0"], ["return", "--baseline", "0.2.0"], ["repair", "--baseline", "0.2.0"]]) {
+    assert.equal(cutoverOptions(["--case", ...args]).provisional, undefined);
+  }
+});
+
+const hash = bytes => createHash("sha256").update(bytes).digest("hex");
+const CANDIDATE = hash("synthetic candidate");
+/** A staged directory with synthetic bytes and their provenance. `state` writes another provenance, text or fields. */
+async function stage(t) {
+  const root = await directory(t), staged = join(root, "staged"), bytes = Buffer.from("synthetic provisional package");
+  const tarball = join(staged, "package.tgz"), provenance = join(staged, "provenance.json");
+  const fields = { source: PROVISIONAL.commit, tree: PROVISIONAL.tree, sha256: hash(bytes), bytes: bytes.length, runs: [{ id: "1" }] };
+  const state = value => writeFile(provenance, typeof value === "string" ? value : JSON.stringify({ ...fields, ...value }), { mode: 0o600 });
+  await mkdir(staged, { mode: 0o700 });
+  await writeFile(tarball, bytes, { mode: 0o600 });
+  await state({});
+  return { root, staged, tarball, provenance, bytes, state, read: (path = staged) => readProvisional(path, CANDIDATE) };
+}
+const NOT_PRIVATE_DIRECTORY = refusal("provisional directory is missing or not private");
+const NOT_PRIVATE_FILE = refusal("provisional input is missing or not a private bounded file");
+
+test("a staged package is read with its stated digest", async t => {
+  assert(Object.isFrozen(PROVISIONAL));
+  assert.deepEqual({ ...PROVISIONAL }, { version: "0.2.0", commit: "b2c3bd438e893f930f31050f5c5c28e0130dbe0e", tree: "8d481c6fbac23789cb62f1f2d6d90e9762ff0465" });
+  const { read, bytes } = await stage(t), result = await read();
+  assert(result.bytes.equals(bytes));
+  assert.equal(result.sha256, hash(bytes));
+});
+
+test("the staged directory is real and private", async t => {
+  const { root, staged, read } = await stage(t);
+  await assert.rejects(read(join(root, "absent")), NOT_PRIVATE_DIRECTORY);
+  await assert.rejects(read(join(staged, "package.tgz")), NOT_PRIVATE_DIRECTORY);
+  await symlink(staged, join(root, "link"));
+  await assert.rejects(read(join(root, "link")), NOT_PRIVATE_DIRECTORY);
+  await symlink(root, join(root, "parent"));
+  await assert.rejects(read(join(root, "parent", "staged")), NOT_PRIVATE_DIRECTORY);
+  for (const mode of [0o710, 0o704]) { await chmod(staged, mode); await assert.rejects(read(), NOT_PRIVATE_DIRECTORY); }
+  await chmod(staged, 0o700);
+  await read();
+  const uid = process.getuid();
+  t.mock.method(process, "getuid", () => uid + 1);
+  await assert.rejects(read(), NOT_PRIVATE_DIRECTORY);
+});
+
+test("each staged file is a private bounded regular file without links", async t => {
+  for (const [name, maximum] of [["tarball", 16 * 1024 * 1024], ["provenance", 32 * 1024]]) {
+    const { root, read, [name]: path } = await stage(t), aside = join(root, "aside");
+    for (const mode of [0o640, 0o604]) { await chmod(path, mode); await assert.rejects(read(), NOT_PRIVATE_FILE); }
+    await chmod(path, 0o600);
+    await read();
+    await link(path, aside);
+    await assert.rejects(read(), NOT_PRIVATE_FILE);
+    await rm(path);
+    await assert.rejects(read(), NOT_PRIVATE_FILE);
+    await symlink(aside, path);
+    await assert.rejects(read(), NOT_PRIVATE_FILE);
+    await rm(path);
+    await mkdir(path, { mode: 0o700 });
+    await assert.rejects(read(), NOT_PRIVATE_FILE);
+    await rm(path, { recursive: true });
+    await writeFile(path, "", { mode: 0o600 });
+    await assert.rejects(read(), NOT_PRIVATE_FILE);
+    await truncate(path, maximum + 1);
+    await assert.rejects(read(), NOT_PRIVATE_FILE);
+  }
+});
+
+test("the provenance names the pinned source, one digest and one size", async t => {
+  const { read, state } = await stage(t);
+  for (const text of ["private text", "{"]) { await state(text); await assert.rejects(read(), refusal("provisional provenance is unreadable")); }
+  for (const value of ["null", "[]", "1", "{}", { source: undefined }, { source: PROVISIONAL.commit.slice(0, 8) }, { source: "0".repeat(40) }, { tree: undefined }, { tree: PROVISIONAL.commit }]) {
+    await state(value);
+    await assert.rejects(read(), refusal("provisional provenance names another source"));
+  }
+  for (const value of [{ sha256: undefined }, { sha256: "A".repeat(64) }, { sha256: "a".repeat(63) }, { sha256: ["a".repeat(64)] }, { bytes: undefined }, { bytes: "29" }, { bytes: 0 }, { bytes: 1.5 }]) {
+    await state(value);
+    await assert.rejects(read(), refusal("provisional provenance states no digest and size"));
+  }
+});
+
+test("a staged package is the stated one, no release and not the candidate", async t => {
+  const { read, state, staged, tarball, bytes } = await stage(t);
+  for (const value of [{ bytes: bytes.length + 1 }, { sha256: "0".repeat(64) }]) {
+    await state(value);
+    await assert.rejects(read(), refusal("provisional package does not match its provenance"));
+  }
+  for (const { sha256, bytes: size } of Object.values(CUTOVER_RELEASES)) {
+    await state({ sha256, bytes: size });
+    await assert.rejects(read(), refusal("provisional package is a released package"));
+  }
+  await state({});
+  await assert.rejects(readProvisional(staged, hash(bytes)), refusal("provisional package is the candidate"));
+  await writeFile(tarball, Buffer.alloc(bytes.length, "x"));
+  await assert.rejects(read(), refusal("provisional package does not match its provenance"));
 });
 
 test("the installed package is a real directory of the expected version", async t => {
