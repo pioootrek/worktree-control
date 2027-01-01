@@ -384,7 +384,10 @@ On each stopped installation the candidate first tries `start`, then
 `auth status` and `session describe`. Each must exit with status 1, write
 nothing to standard output and end standard error with the expected
 `upgrade_required` JSON directing the operator to `upgrade inspect`. The test
-checks tracked file digests and both ownership locks after each refusal.
+compares installation file digests after each refusal, excluding SQLite
+shared memory and an empty write-ahead log. It checks separately that
+neither ownership lock remains. A refused start must also preserve the
+permissions of the compared files and all installation directories.
 After the explicit upgrade it checks sessions on the first start, stops
 the controller, checks the configured mode with `auth status` and starts
 the controller again.

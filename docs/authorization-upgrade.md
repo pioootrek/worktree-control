@@ -1065,10 +1065,10 @@ this branch that is not a release, covered the following.
   accepted link and one new project.
 - `0.2.0` in `token` mode and in `open` mode with and without a stored token.
   Before the explicit upgrade, `start`, `auth status` and `session describe`
-  each returned `upgrade_required`, left the tracked files unchanged and
-  left neither ownership lock behind. After the upgrade the controller started
-  twice and kept the configured mode. A separate trial covered live and
-  expired claims.
+  each returned `upgrade_required`. The database contents stayed unchanged
+  and neither ownership lock remained after any refusal. After the upgrade
+  the controller started twice and kept the configured mode. A separate
+  trial covered live and expired claims.
 - A broker and a worker provisioned on `0.2.0` in `token` mode. Both upgrades
   revoked the old grants and kept the remote and local projects separate.
   The broker revoked the worker token. Registering the same worker ID twice
