@@ -58,13 +58,11 @@ ls -d "$HOME"/.local/{share,state}/worktree-{control,switcher} \
   "$HOME"/.config/systemd/user/worktree-{control,switcher}.service
 ```
 
-Set these values in every shell, after its check. They keep each package in its
-own prefix and the backups outside the data directory. The `unset` clears a
-credential that a later step may have left in the shell.
+Set these values in every shell after its check. They keep each package in its
+own prefix and the backups outside the data directory.
 
 ```bash
 umask 077
-unset ${!WORKTREE_CONTROL_@} ${!WORKTREE_SWITCHER_@}
 WORK="$HOME/wtc-rehearsal"
 OLD="$WORK/release/bin/worktree-control"
 NEW="$WORK/candidate/bin/worktree-control"
@@ -82,8 +80,10 @@ If `mkdir` fails because the directory exists, choose another `WORK`. Never
 reuse one. No parent of `$WORK` may be writable by group or others. Keep the path
 short, because the state directory holds a Unix socket.
 
-Pass the `SOURCE` paths to **every** command. A command without them uses the
-default installation of this OS user.
+Pass the `SOURCE` paths to **every** controller command on the source. When
+you [return to an older release](#return-to-a-previous-release), use
+`"$BACK"` and the `RETURNED` paths for the separate copy. A command without
+explicit paths uses the default installation of this OS user.
 
 This guide uses two prefixes, and neither is on `PATH`. Linked pages write a bare
 `worktree-control`, which would fail or run another installed version. When this
@@ -205,7 +205,8 @@ queue, and stop each worker normally before its broker.
 1. Stop the controller. In the foreground, press `Ctrl-C` in its terminal and
    wait for the process to exit. If you installed a service,
    [disable it and verify the stop](#keep-the-service-offline) before making any
-   copies. Then `"$OLD" service status "${SOURCE[@]}"` must say `inactive/dead`.
+   copies. For that service, `"$OLD" service status "${SOURCE[@]}"` must
+   say `inactive/dead`.
 
    `service status` describes only the user service. Without one it says
    `not installed`, even while a foreground controller runs. In both cases, check
@@ -277,19 +278,22 @@ queue, and stop each worker normally before its broker.
 
    ```bash
    list_source() (
+     set -o pipefail
      cd "$WORK/source" || exit 1
      skip=(! -path ./data/state.sqlite3-shm ! '(' -path ./data/state.sqlite3-wal -empty ')')
-     find . "${skip[@]}" -printf '%y %m %p\n' | LC_ALL=C sort
+     find . "${skip[@]}" -printf '%y %m %p\n' | LC_ALL=C sort || exit 1
      find . -type f "${skip[@]}" -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
    )
-   list_source > "$WORK/answers/files.before"
+   list_source > "$WORK/answers/files.before" && echo Ready
    ```
+
+   Stop unless the command prints `Ready`. A partial list cannot establish
+   that the files stayed unchanged.
 
 The backup, the ledger and the list belong together. If the release runs again,
 also for a single `auth` or `identity` command, create all of them again under
-new names. They hold credentials and project data
-or describe them, so keep them as private as the database. Nothing deletes them
-for you.
+new names. Use those names throughout the remaining steps. Keep all three as
+private as the database. Nothing deletes them for you.
 
 ### Check the security fence
 
@@ -435,14 +439,16 @@ It must report `alreadyApplied: false`, the path of its `backup` and
 `nextStep: "upgrade inspect"`. For any other result, use
 [its recovery table](authentication.md#recover-an-interrupted-repair).
 
-**Stop here and return to [First inspection](#first-inspection).** The linked
-section goes on to apply the upgrade and start the controller. Do not follow it
-there. This guide applies the upgrade once, after you approve the final plan.
-
-Keep `pre-project-id-repair-v49-<UUID>`. The backup that the upgrade takes later
+Keep the pre-repair backup. A `pre-project-id-repair-v49-<UUID>` copy can
+return the old IDs to `0.2.0`. A repair during a pending schema 64 upgrade
+produces a `v64` backup that no release can open. The upgrade's own backup
 already has the new IDs. After the repair, do not run `0.2.0` on this
 installation again. That includes its `auth fence resume`, even if an error of
 `0.2.0` asks for it.
+
+Return to [First inspection](#first-inspection). Do not continue with the
+linked procedure. This guide applies the upgrade once, after you approve the
+final plan.
 
 ### Decide the project mapping
 
@@ -926,11 +932,12 @@ Then list the files again, with `list_source` from
 shell, define the function again but do not overwrite `files.before`.
 
 ```bash
-list_source > "$WORK/answers/files.after"
-diff "$WORK/answers/files.before" "$WORK/answers/files.after"
+list_source > "$WORK/answers/files.after" &&
+  diff "$WORK/answers/files.before" "$WORK/answers/files.after"
 ```
 
-The comparison must show exactly these eight added lines and nothing removed or
+Stop if listing fails. The expected `diff` exit code is 1. The comparison
+must show exactly these eight added lines and nothing removed or
 changed. The three checksums differ from run to run. A `.lock` file is one line
 too many.
 
@@ -1046,8 +1053,8 @@ These cases have no supported return here.
 
 1. Stop the upgraded controller. In the foreground, press `Ctrl-C` and wait for
    the process to exit. For a service,
-   [disable it and verify the stop](#keep-the-service-offline). Then
-   `"$NEW" service status "${SOURCE[@]}"` must say `inactive/dead`. It tells you
+   [disable it and verify the stop](#keep-the-service-offline) and check that
+   `"$NEW" service status "${SOURCE[@]}"` says `inactive/dead`. It tells you
    nothing about a foreground controller. Keep the definition and leave the
    service disabled throughout the return. Never run a `service` command of
    the returned package. It would act on the same unit.
@@ -1278,8 +1285,13 @@ service after stopping the copy.
 
 The trials used a supplied release tarball, additional service options and
 fixture-specific mapping decisions. They did not run the entire guide verbatim.
-The environment check, the lock file check and the identity commands before the
-backup follow from the source code and were not part of these trials.
+
+On a separate Ubuntu 24.04 VM, the environment check rejected both empty
+and nonempty XDG path overrides. With `0.2.0` running in the foreground in
+`token` mode, `auth status` worked and `service status` reported no installed
+service. Both identity listings failed on the controller lock. After the
+process exited, the lock was gone and an existing owner session could list
+the agent and its grants before backup.
 
 Not covered by any of these runs are real data, accepted bindings, `isolate`
 entries, a `legacy` conversion, second factors, passkeys, a browser, a return
