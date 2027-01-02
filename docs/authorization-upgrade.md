@@ -1271,8 +1271,8 @@ this branch that is not a release, covered the following.
   rehearsal transaction, then applying the same plan. In one further case, after
   a kill during the rehearsal copy and a check that no file or permission of
   `0.2.0` had changed, `0.2.0` continued on its own database.
-- The returns marked "Yes" above, started in the foreground. The ledger was
-  brought back only to `0.2.0` after an ID repair, from the files in the upgraded
+- The returns marked "Yes" above, started in the foreground. After an ID
+  repair we brought the ledger back to `0.2.0` from the files in the upgraded
   installation.
 
 Two disposable Ubuntu 24.04 machines with systemd 255 exercised parts of this
@@ -1292,6 +1292,15 @@ and nonempty XDG path overrides. With `0.2.0` running in the foreground in
 service. Both identity listings failed on the controller lock. After the
 process exited, the lock was gone and an existing owner session could list
 the agent and its grants before backup.
+
+On that VM, importing a synthetic project with an invalid ID stopped the
+upgrade at inspection. After the offline repair, a new inspection and an
+explicit upgrade, the running controller listed both projects, including
+the repaired ID. We restored the pre-repair backup into a separate `0.2.0`
+installation and copied in the format 2 ledger saved before the repair.
+The release could export the original ID again. Its schedule overview
+refused the old owner session and accepted the recovered one. This trial
+used a locally packed candidate and an empty schedule ledger.
 
 Not covered by any of these runs are real data, accepted bindings, `isolate`
 entries, a `legacy` conversion, second factors, passkeys, a browser, a return
