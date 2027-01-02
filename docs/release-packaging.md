@@ -1,6 +1,6 @@
 ---
 audience: "maintainers building, verifying and handing over Worktree Control release artifacts, and operators installing the optional account provider"
-last_reviewed: "2027-01-01"
+last_reviewed: "2027-01-02"
 source_of_truth: "release artifact contract for the Community package and the optional account provider"
 status: "active"
 ---
@@ -404,17 +404,21 @@ downtime on a real installation.
 
 ## Release delivery
 
-Before the next breaking release, which ships the authorization unification
-from `integration/auth-unification`, these recorded release blockers must be
-settled; each is described in the
-[authorization contract](authorization-contract.md) and the changelog:
+The next breaking release from `integration/auth-unification` remains
+[blocked on Knowledge project IDs](https://github.com/pioootrek/worktree-control/blob/9db142e556419e95dabf9dfcb0cd166d7420d844/docs/authorization-contract.md#not-implemented).
+The owner must confirm that existing IDs conform after the manual migration.
+Creation and import must prevent new invalid IDs. The integration build
+refuses to upgrade an installation with invalid IDs until the operator
+completes the [offline repair](https://github.com/pioootrek/worktree-control/blob/9db142e556419e95dabf9dfcb0cd166d7420d844/docs/authentication.md#repair-the-project-ids).
 
-- Knowledge project IDs outside the contract grammar: the hand migration,
-  prevention in create and import, and the agreed repair procedure. The
-  integration build [refuses to upgrade](authentication.md#knowledge-project-ids-that-stop-the-upgrade)
-  such an installation until the operator runs the unreleased
-  [offline repair](authentication.md#repair-the-project-ids). Its rollback with a
-  pre-repair backup still needs a trial against released package bytes.
+`pnpm test:package:cutover:repair:020` verified a
+[return from the pre-repair backup](https://github.com/pioootrek/worktree-control/blob/9db142e556419e95dabf9dfcb0cd166d7420d844/docs/authentication.md#the-pre-repair-backup-and-rollback)
+in a separate installation of the published `0.2.0` package. The trial used
+a locally built candidate, synthetic data, `token` mode, a trusted schema 49
+database and a format 2 schedule ledger. The returned installation exported
+the project under its original ID and the bytes matched the earlier export.
+The trial ran no scheduled export. It did not cover real data, other modes,
+repair during a pending schema 64 upgrade or a return to `0.1.x` after repair.
 
 For `0.2.0`:
 
