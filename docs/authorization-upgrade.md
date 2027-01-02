@@ -918,7 +918,10 @@ resume is needed.
   same hash. A hidden `.partial-` directory is not a backup. Never restore it.
 - **`upgrade_rehearsal_failed`.** Fix what `details` names, inspect again and
   review the plan before you apply its hash. Repeating it unchanged usually fails
-  again. A `storage` finding means that `state.sqlite3.rehearsal` holds something
+  again. For `io`, [check the backup location and contents](authentication.md#rehearsal-before-the-database-is-fenced)
+  as well as the database volume. A failed read or checksum check can give
+  this result. The next attempt creates a new backup.
+  A `storage` finding means that `state.sqlite3.rehearsal` holds something
   the command does not recognize.
   [Move it away](authentication.md#rehearsal-before-the-database-is-fenced), do
   not delete it.
