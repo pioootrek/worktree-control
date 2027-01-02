@@ -1,6 +1,6 @@
 ---
 audience: "operators rehearsing the unreleased authorization upgrade on disposable data"
-last_reviewed: "2027-01-01"
+last_reviewed: "2027-01-02"
 source_of_truth: "operator path for the explicit authorization upgrade, its recovery and the return to a previous release"
 status: "active"
 ---
@@ -37,17 +37,30 @@ You need Linux, `bash`, Node.js 22 or newer, npm, `jq` and the GNU core tools.
 ### Set the paths
 
 Work as a throwaway OS user, or in a throwaway VM or container, that cannot
-reach a live installation. Every line of this check must say that the file does
-not exist. If one exists, you are in the wrong place.
+reach a live installation. Run this check first in every shell that you use for
+this guide. It must print `Ready`.
+
+```bash
+[[ ! -v XDG_DATA_HOME && ! -v XDG_STATE_HOME && ! -v XDG_CONFIG_HOME &&
+  -z "${!WORKTREE_CONTROL_*}${!WORKTREE_SWITCHER_*}" ]] && echo Ready
+```
+
+If it prints nothing, stop and use another user or machine. These variables can
+point to an installation outside the usual directories. An empty `XDG` value
+counts too, because it selects the current directory. Do not unset them or
+change `HOME` to pass the check. That would only hide the installation.
+
+Then look for an installation in the usual places, once. Every line must say
+that the file does not exist. If one exists, you are in the wrong place.
 
 ```bash
 ls -d "$HOME"/.local/{share,state}/worktree-{control,switcher} \
   "$HOME"/.config/systemd/user/worktree-{control,switcher}.service
 ```
 
-Set these values in every shell that you use for this guide. They keep each
-package in its own prefix and the backups outside the data directory. The
-`unset` removes settings that would select another installation or credential.
+Set these values in every shell, after its check. They keep each package in its
+own prefix and the backups outside the data directory. The `unset` clears a
+credential that a later step may have left in the shell.
 
 ```bash
 umask 077
@@ -71,6 +84,15 @@ short, because the state directory holds a Unix socket.
 
 Pass the `SOURCE` paths to **every** command. A command without them uses the
 default installation of this OS user.
+
+This guide uses two prefixes, and neither is on `PATH`. Linked pages write a bare
+`worktree-control`, which would fail or run another installed version. When this
+guide sends you to such a command, replace the name with `"$NEW"` and add
+`"${SOURCE[@]}"` at the end.
+
+The [one-prefix procedure](authentication.md#upgrade-an-installation-from-020) is
+a separate way to upgrade. Do not run its steps on this source, except where this
+guide names one.
 
 Save answers with `> file 2>&1`, as shown below. With `>` or a pipe alone, an
 interactive terminal still gets the answer and the file stays empty. Check the
@@ -146,11 +168,10 @@ want to follow through the upgrade. For a service rehearsal, now
 The upgrade revokes every agent token, worker token, owner session and old
 grant. While the release still runs, write down the following.
 
-- The output of `"$OLD" auth status "${SOURCE[@]}"`, which names the mode.
-- Which person and agent needs which project, and with what rights.
-  `identity list-agents` and
-  `identity list-knowledge-grants --principal-id ID` help here. They need an
-  owner credential in `WORKTREE_CONTROL_OWNER_TOKEN`.
+- The output of `"$OLD" auth status "${SOURCE[@]}"`, which names the mode. This
+  command also works while the controller runs.
+- Which person and agent needs which project, and with what rights. You can list
+  the agents and their grants [after the stop](#stop-and-back-up-with-the-release).
 - The IDs of owner sessions. In a token `wts_<id>_<secret>` the ID is the middle
   part. You need them to return to `0.1.1`, which cannot list them.
 - The startup options, service drop-ins, MCP clients, workers and export
@@ -181,11 +202,56 @@ queue, and stop each worker normally before its broker.
 
 ### Stop and back up with the release
 
-1. Stop a foreground controller with `Ctrl-C` and wait for it to exit. If you
-   installed a service, [disable it and verify the stop](#keep-the-service-offline)
-   before making any copies. Check with `"$OLD" service status "${SOURCE[@]}"`
-   that it is inactive.
-2. Create the release backup.
+1. Stop the controller. In the foreground, press `Ctrl-C` in its terminal and
+   wait for the process to exit. If you installed a service,
+   [disable it and verify the stop](#keep-the-service-offline) before making any
+   copies. Then `"$OLD" service status "${SOURCE[@]}"` must say `inactive/dead`.
+
+   `service status` describes only the user service. Without one it says
+   `not installed`, even while a foreground controller runs. In both cases, check
+   that the lock file is gone.
+
+   ```bash
+   ls "$WORK/source/state/controller.lock"   # must not exist
+   ```
+
+   If it exists, a controller or a command may still run. Do not delete the file.
+   Read [A start refused by a lock file](authentication.md#a-start-refused-by-a-lock-file).
+2. List the agents and their grants for your notes. This step is optional and
+   depends on a credential that you already have.
+
+   | Mode | Credential |
+   | --- | --- |
+   | `open` | None. Skip the prompt |
+   | `token` | The installation token or an active owner session |
+   | `legacy` or `better-auth` | An active owner session |
+
+   If you lack it, skip this step. Do not run `identity bootstrap-owner` or
+   `identity recover-owner` to get one, because both change the source. Paste the
+   credential at the prompt, which does not show it.
+
+   ```bash
+   read -rsp "Owner credential " WORKTREE_CONTROL_OWNER_TOKEN && export WORKTREE_CONTROL_OWNER_TOKEN
+   ```
+
+   ```bash
+   "$OLD" identity list-agents "${SOURCE[@]}"
+   ```
+
+   Repeat the next command with the ID of each agent.
+
+   ```bash
+   "$OLD" identity list-knowledge-grants --principal-id AGENT_ID "${SOURCE[@]}"
+   ```
+
+   ```bash
+   unset WORKTREE_CONTROL_OWNER_TOKEN
+   ```
+
+   These commands fail while a foreground controller holds the lock. They also
+   record when a session was last used, so run them before the backup and the file
+   list.
+3. Create the release backup.
 
    ```bash
    "$OLD" backup create "$WORK/backups/release" "${SOURCE[@]}"
@@ -193,7 +259,7 @@ queue, and stop each worker normally before its broker.
 
    The command must print a manifest with the schema from the table. Stop on
    `backup_failed` and fix the directory or the free space.
-3. Copy the export schedule ledger, which is a separate file beside the
+4. Copy the export schedule ledger, which is a separate file beside the
    database.
 
    ```bash
@@ -205,7 +271,7 @@ queue, and stop each worker normally before its broker.
    start, also without any schedule. If it is missing and the source has ever
    been started, stop and find out why. Only a source that was never started has
    none, and then write that down in your notes.
-4. For a `0.2.0` source, list its files with their permissions and checksums
+5. For a `0.2.0` source, list its files with their permissions and checksums
    before the first command of the integration build. Without this list you
    cannot [keep using 0.2.0](#keep-using-020-instead) later.
 
@@ -220,7 +286,8 @@ queue, and stop each worker normally before its broker.
    ```
 
 The backup, the ledger and the list belong together. If the release runs again,
-create all of them again under new names. They hold credentials and project data
+also for a single `auth` or `identity` command, create all of them again under
+new names. They hold credentials and project data
 or describe them, so keep them as private as the database. Nothing deletes them
 for you.
 
@@ -294,12 +361,18 @@ For a `token`, `open` or `better-auth` installation, inspect without decisions.
 "$NEW" upgrade inspect "${SOURCE[@]}" > "$WORK/answers/inspect-1.json" 2>&1
 ```
 
-For a `legacy` installation, start with this file and pass it with
-`--decisions "$WORK/decisions.json"`. Conversion to `token` is the only way out
-of `legacy` in this build, and other modes refuse the key.
+For a `legacy` installation, save this as `$WORK/decisions.json` first.
+Conversion to `token` is the only way out of `legacy` in this build, and other
+modes refuse the key.
 
 ```json
 { "convertLegacyTo": "token" }
+```
+
+Then inspect with it.
+
+```bash
+"$NEW" upgrade inspect --decisions "$WORK/decisions.json" "${SOURCE[@]}" > "$WORK/answers/inspect-1.json" 2>&1
 ```
 
 | Answer | What to do |
@@ -314,9 +387,57 @@ of `legacy` in this build, and other modes refuse the key.
 ### Repair project IDs separately
 
 Skip this unless the inspection asks for it. The repair is a separate one-way
-change with its own plan, hash and backup. Stay offline and follow
-[Repair the project IDs](authentication.md#repair-the-project-ids), with
-`--backup-dir "$WORK/backups/repair"`.
+change with its own plan, hash and backup. Stay offline. Read
+[Repair the project IDs](authentication.md#repair-the-project-ids) for the rules,
+but run the commands below instead of its numbered steps.
+
+1. List the invalid IDs.
+
+   ```bash
+   "$NEW" project-ids inspect "${SOURCE[@]}" > "$WORK/answers/ids.json" 2>&1
+   jq -a '{preflight, nextOffset, projectIds}' "$WORK/answers/ids.json"
+   ```
+
+   If `nextOffset` is not `null`, read each further page with both values from
+   the page before.
+
+   ```bash
+   "$NEW" project-ids inspect --offset NEXT_OFFSET --expect PREFLIGHT "${SOURCE[@]}"
+   ```
+
+2. Write [the mapping file](authentication.md#the-mapping-file) for all of them as
+   `$WORK/mapping.json`, then inspect it and
+   [read the plan](authentication.md#read-the-plan-then-apply-it).
+
+   ```bash
+   "$NEW" project-ids inspect --mapping "$WORK/mapping.json" "${SOURCE[@]}" > "$WORK/answers/repair.json" 2>&1
+   jq -a . "$WORK/answers/repair.json"
+   ```
+
+3. Run this check after your review. It must end with `Ready`.
+
+   ```bash
+   REPAIR_HASH=""
+   test -f "$WORK/backups/release/manifest.json" &&
+     REPAIR_HASH="$(jq -er 'select(.nextStep == "project-ids apply") | .planHash' "$WORK/answers/repair.json")" &&
+     echo Ready
+   ```
+
+4. Apply the repair.
+
+   ```bash
+   "$NEW" project-ids apply --expect "${REPAIR_HASH:?run the check first}" \
+     --backup-dir "$WORK/backups/repair" "${SOURCE[@]}" > "$WORK/answers/repair-apply.json" 2>&1
+   jq -a . "$WORK/answers/repair-apply.json"
+   ```
+
+It must report `alreadyApplied: false`, the path of its `backup` and
+`nextStep: "upgrade inspect"`. For any other result, use
+[its recovery table](authentication.md#recover-an-interrupted-repair).
+
+**Stop here and return to [First inspection](#first-inspection).** The linked
+section goes on to apply the upgrade and start the controller. Do not follow it
+there. This guide applies the upgrade once, after you approve the final plan.
 
 Keep `pre-project-id-repair-v49-<UUID>`. The backup that the upgrade takes later
 already has the new IDs. After the repair, do not run `0.2.0` on this
@@ -448,8 +569,15 @@ It must report `state: "current"`, `schemaVersion: 64`, your `planHash` and the
 path of its `backup`. For any other result, go to
 [After an interruption](#after-an-interruption).
 
-Run `upgrade inspect` once more. It must report `state: "current"`,
-`marker: "complete"` and your hash as `appliedPlan`.
+Inspect once more.
+
+```bash
+"$NEW" upgrade inspect "${SOURCE[@]}" > "$WORK/answers/applied.json" 2>&1
+jq -a '{state, marker, appliedPlan}' "$WORK/answers/applied.json"
+```
+
+It must report `state: "current"`, `marker: "complete"` and your hash as
+`appliedPlan`.
 
 ### Prepare the credential
 
@@ -460,9 +588,38 @@ Run `upgrade inspect` once more. It must report `state: "current"`,
 | `legacy`, converted | Nothing until you run `"$NEW" auth token generate "${SOURCE[@]}"`. It prints the token once. Store it in a password manager before the first start |
 | `better-auth` | Active accounts keep their passwords and factors. Review roles again and issue new agent tokens. Test a fresh sign-in after replacing the provider |
 
-In `better-auth`, **replace the provider before the first start**. Follow step 7
-of [the service procedure](authentication.md#upgrade-an-installation-from-020)
-using a new private directory and the same checkout as the controller.
+In `better-auth`, **replace the provider before the first start**. Skip these
+steps in any other mode.
+
+1. In the checkout that you built the controller from, run only step 1 of
+   [Turn on account mode](authentication.md#turn-on-account-mode). Set
+   `PROVIDER_DIR="$WORK/provider"` in place of its example path. After
+   `pnpm build:auth-provider`, run this and compare the checksum as described
+   below before you extract the archive.
+
+   ```bash
+   sha256sum dist/private-auth-provider/worktree-control-auth-provider-better-auth-proof-0.0.0.tgz
+   ```
+
+   Do not continue with step 2 there, because this installation already has its
+   mode and accounts.
+2. Write the new configuration. Replace the example with the origin you used
+   before. `preserve` keeps the existing signing secret.
+
+   ```bash
+   jq -n --arg module "$WORK/provider/dist/index.js" --arg origin "https://controller.example" \
+     '{module: $module, origin: $origin, signingSecret: {kind: "preserve"}}' > "$WORK/provider.json"
+   ```
+
+3. Apply it to the stopped installation and check the result.
+
+   ```bash
+   "$NEW" auth provider configure --input-file "$WORK/provider.json" "${SOURCE[@]}"
+   "$NEW" auth provider status "${SOURCE[@]}"
+   ```
+
+   The first command must report `configured: true`. The second must report
+   `configuration: "valid"`. Then continue at [Start and check](#start-and-check).
 
 Both provider archives have the same filename. Stop if the replacement tarball
 has SHA-256 `a8262b7b2dabef296b0171ac4e748ddcbf6c886615974e68b4b300d68e6139cc`.
@@ -500,11 +657,18 @@ In a second shell with the same values, run these.
 ```
 
 Check the mode and compare the projects and registrations with the approved
-plan. Repeat `projects list --cursor CURSOR` with each `nextCursor` until it is
-`null`. If a project has `registrationsTruncated: true`, run
-`projects status PROJECT_ID --compact --after-registration-id ID` with the last
+plan. Repeat this with each `nextCursor` until it is `null`.
+
+```bash
+"$NEW" projects list --cursor CURSOR "${SOURCE[@]}"
+```
+
+If a project has `registrationsTruncated: true`, run this with the last
 `registrationId` you saw for that project. Repeat until the flag is false.
-Keep the same `SOURCE` paths on every page.
+
+```bash
+"$NEW" projects status PROJECT_ID --compact --after-registration-id REGISTRATION_ID "${SOURCE[@]}"
+```
 
 Open a Knowledge thread and an attachment. Check that an old agent token is
 refused. Stop and start once more, and read the same thread again.
@@ -676,7 +840,8 @@ Nothing restores old access for you. Use the notes you took at the start.
 Do not start any controller. Do not delete or edit the database, its `-wal`
 file, the plan, the backups or anything in `state.sqlite3.security`. Check that
 no command still runs, then ask for the state, with the same `DECISIONS` as for
-the plan you approved.
+the plan you approved. In a new shell, set `DECISIONS` again first. If it is
+missing, the command inspects without your decisions.
 
 ```bash
 "$NEW" upgrade inspect "${DECISIONS[@]}" "${SOURCE[@]}" > "$WORK/answers/after.json" 2>&1
@@ -696,11 +861,14 @@ Before each change, run the check that belongs to it in this guide.
 | `fenced`, `nextStep: "auth fence resume"` | A change started and its result needs recovery | [Resume](#when-the-fence-asks-for-a-resume) |
 | `fenced`, `nextStep: "start the controller"` | A normal write of an upgraded installation was cut off | If you had already finished the upgrade, start `"$NEW"` once. Do not resume |
 | `upgrade_owner_running` | A controller or command still runs | Stop it. See [lock files](authentication.md#a-start-refused-by-a-lock-file) |
-| `upgrade_restore_unfinished` | A restore was cut off | Run `auth fence inspect`, which finishes it, then follow its `nextStep` |
+| `upgrade_restore_unfinished` | A restore was cut off | Run `"$NEW" auth fence inspect "${SOURCE[@]}"`, which finishes it, then follow its `nextStep` |
 | Anything else | Not covered here | Stop and keep everything |
 
 For an interrupted repair, use
-[its own recovery table](authentication.md#recover-an-interrupted-repair). Losing
+[its own recovery table](authentication.md#recover-an-interrupted-repair) with
+`"$NEW"` and the `SOURCE` paths. If it asks for a resume, run only the fence
+commands [below](#when-the-fence-asks-for-a-resume), then go back to that table.
+Once the repair is stored, return to [First inspection](#first-inspection). Losing
 only the output is harmless. Repeating the same `apply` on a finished upgrade
 reports `alreadyApplied: true` and changes nothing.
 
@@ -754,7 +922,8 @@ jq -e --slurpfile plan "$WORK/answers/inspect.json" \
 ```
 
 Then list the files again, with `list_source` from
-[the backup step](#stop-and-back-up-with-the-release), and compare.
+[the backup step](#stop-and-back-up-with-the-release), and compare. In a new
+shell, define the function again but do not overwrite `files.before`.
 
 ```bash
 list_source > "$WORK/answers/files.after"
@@ -823,14 +992,21 @@ so never pick it just to get past an error.
 
 1. Remove `convertLegacyTo` from the decisions file. The resume has already set
    the mode.
-2. Run `upgrade inspect` with the remaining decisions. If it reports `current`,
-   skip the next step.
+2. Inspect with the remaining decisions. Use `DECISIONS=()` if none are left.
+
+   ```bash
+   "$NEW" upgrade inspect "${DECISIONS[@]}" "${SOURCE[@]}" > "$WORK/answers/inspect.json" 2>&1
+   jq -a '{state, nextStep, planHash}' "$WORK/answers/inspect.json"
+   ```
+
+   If it reports `current`, skip the next step.
 3. [Review the new plan](#approve-the-final-plan), also each `journal_reuse`,
    and apply its new hash.
 4. Only now create credentials, because the apply revokes them. In `token` mode
    run `"$NEW" auth token generate "${SOURCE[@]}"`. In `better-auth`
+   first [replace the provider](#prepare-the-credential), then
    [restore each person's sign-in](authentication.md#after-an-unclean-stop-or-a-storage-failure)
-   and then the roles.
+   and the roles.
 5. Continue at [Start and check](#start-and-check).
 
 If the resume itself fails, inspect the fence again and follow its answer. Do
@@ -868,9 +1044,11 @@ These cases have no supported return here.
 
 ### Restore the copy
 
-1. Stop the upgraded controller. For a service,
-   [disable it and verify the stop](#keep-the-service-offline), then check
-   `"$NEW" service status "${SOURCE[@]}"`. Keep the definition and leave the
+1. Stop the upgraded controller. In the foreground, press `Ctrl-C` and wait for
+   the process to exit. For a service,
+   [disable it and verify the stop](#keep-the-service-offline). Then
+   `"$NEW" service status "${SOURCE[@]}"` must say `inactive/dead`. It tells you
+   nothing about a foreground controller. Keep the definition and leave the
    service disabled throughout the return. Never run a `service` command of
    the returned package. It would act on the same unit.
 2. Set the version and its checksum from
@@ -879,18 +1057,19 @@ These cases have no supported return here.
    ```bash
    VERSION=0.2.0
    SHA256=d48e297a26174ca350a9e8ac1171f36dbc0420fa19d59dcffef6ac18af06e6d5
-   BACK="$WORK/returned/release/bin/worktree-control"
-   RETURNED=(--data-dir "$WORK/returned/data" --state-dir "$WORK/returned/state")
+   COPY="$WORK/returned"
+   BACK="$COPY/release/bin/worktree-control"
+   RETURNED=(--data-dir "$COPY/data" --state-dir "$COPY/state")
    ```
 
 3. Check the published package again and install it into a new prefix. If
-   `$WORK/returned` exists from an earlier attempt, use another name in both
-   blocks.
+   `$COPY` exists from an earlier attempt, choose another name and run the block
+   above again.
 
    ```bash
    echo "$SHA256  $WORK/worktree-control-$VERSION.tgz" | sha256sum --check - &&
-     mkdir "$WORK/returned" && mkdir "$WORK/returned/data" "$WORK/returned/state" &&
-     npm install --global --prefix "$WORK/returned/release" "$WORK/worktree-control-$VERSION.tgz"
+     mkdir "$COPY" && mkdir "$COPY/data" "$COPY/state" &&
+     npm install --global --prefix "$COPY/release" "$WORK/worktree-control-$VERSION.tgz"
    ```
 
 4. Restore by the full path of the backup directory. These releases take no
@@ -1002,9 +1181,10 @@ Set the file you chose and check it. The format must be `2`, which `0.1.1` and
 
 ```bash
 CHOSEN="$WORK/backups/user-schedules.release.json"
-TARGET="$WORK/returned/data/state.sqlite3.backup-operations"
+TARGET="$COPY/data/state.sqlite3.backup-operations"
 LEDGER_FILE=""
-jq -e '.payload.format == 2' "$CHOSEN" && test ! -e "$TARGET/user-schedules.json" &&
+test -n "$COPY" && test -d "$COPY/data" &&
+  jq -e '.payload.format == 2' "$CHOSEN" && test ! -e "$TARGET/user-schedules.json" &&
   LEDGER_FILE="$CHOSEN" && echo Ready
 ```
 
@@ -1098,6 +1278,8 @@ service after stopping the copy.
 
 The trials used a supplied release tarball, additional service options and
 fixture-specific mapping decisions. They did not run the entire guide verbatim.
+The environment check, the lock file check and the identity commands before the
+backup follow from the source code and were not part of these trials.
 
 Not covered by any of these runs are real data, accepted bindings, `isolate`
 entries, a `legacy` conversion, second factors, passkeys, a browser, a return
