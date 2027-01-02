@@ -363,6 +363,9 @@ plan whose hash you give it. It takes no decisions file.
 
 ### First inspection
 
+Use the **current** mode. After a successful fence resume, use the mode you
+chose there and remove `convertLegacyTo` from any saved decisions.
+
 For a `token`, `open` or `better-auth` installation, inspect without decisions.
 
 ```bash
@@ -381,6 +384,12 @@ Then inspect with it.
 
 ```bash
 "$NEW" upgrade inspect --decisions "$WORK/decisions.json" "${SOURCE[@]}" > "$WORK/answers/inspect-1.json" 2>&1
+```
+
+Read the result of the command for your mode.
+
+```bash
+jq -a '{code, state, nextStep, planHash, details}' "$WORK/answers/inspect-1.json"
 ```
 
 | Answer | What to do |
@@ -592,12 +601,18 @@ It must report `state: "current"`, `marker: "complete"` and your hash as
 
 ### Prepare the credential
 
+If you ran `auth fence resume`, go to step 4 of
+[the resume procedure](#when-the-fence-asks-for-a-resume). The table below
+applies only to an upgrade without a resume.
+
 | Mode before the upgrade | What works now |
 | --- | --- |
 | `open` | No credential. Clients must send none |
 | `token` | The same installation token. Agents lose their `wts_` tokens and use the installation token, which has full authority |
 | `legacy`, converted | Nothing until you run `"$NEW" auth token generate "${SOURCE[@]}"`. It prints the token once. Store it in a password manager before the first start |
 | `better-auth` | Active accounts keep their passwords and factors. Review roles again and issue new agent tokens. Test a fresh sign-in after replacing the provider |
+
+#### Configure the provider
 
 In `better-auth`, **configure the new provider before the first start**.
 Skip these steps in any other mode. Use the same disposable OS user and
@@ -638,8 +653,8 @@ Skip these steps in any other mode. Use the same disposable OS user and
    ```
 
    The first command must report `configured: true`. The second must report
-   `configuration: "valid"`. After a fence resume, return to
-   [the resume steps](#when-the-fence-asks-for-a-resume) to restore access.
+   `configuration: "valid"`. After a fence resume, continue with `account list`
+   in [step 4](#when-the-fence-asks-for-a-resume) to restore access.
    For an ordinary upgrade, continue at [Start and check](#start-and-check).
 
 Both provider archives have the same filename. Stop if the replacement tarball
@@ -651,9 +666,6 @@ It can pass startup checks even though enrollment and recovery fail.
 both session cookies issued by `0.2.0` still worked after the upgrade. The
 former owner had administrator permissions. The other person could sign in
 but saw no projects. Check the new roles even for people who stayed signed in.
-
-If you ran `auth fence resume`, use
-[its own credential steps](#when-the-fence-asks-for-a-resume) instead.
 
 ### Start and check
 
@@ -889,9 +901,9 @@ For an interrupted repair, use
 [its own recovery table](authentication.md#recover-an-interrupted-repair) with
 `"$NEW"` and the `SOURCE` paths. If it asks for a resume, run only the fence
 commands [below](#when-the-fence-asks-for-a-resume), then go back to that table.
-Once the repair is stored, continue with steps 1–5 of
-[the resume procedure](#when-the-fence-asks-for-a-resume) if you resumed the
-fence. Otherwise return to [First inspection](#first-inspection).
+Once the repair is stored, return to [First inspection](#first-inspection)
+with the current mode, even after a resume. The earlier inspection stopped
+before you could [decide the project mapping](#decide-the-project-mapping).
 
 If only the output of a finished upgrade was lost, repeating the same
 `upgrade apply` reports `alreadyApplied: true` and changes nothing.
@@ -1017,19 +1029,24 @@ so never pick it just to get past an error.
 
 1. Remove `convertLegacyTo` from the decisions file if present. The resume has
    already set the mode.
-2. Inspect with the remaining decisions. Use `DECISIONS=()` if none are left.
+2. Inspect with the remaining decisions. Set
+   `DECISIONS=(--decisions "$WORK/decisions.json")` if you have any,
+   or `DECISIONS=()` otherwise.
 
    ```bash
-   "$NEW" upgrade inspect "${DECISIONS[@]}" "${SOURCE[@]}" > "$WORK/answers/inspect.json" 2>&1
-   jq -a '{state, nextStep, planHash}' "$WORK/answers/inspect.json"
+   "$NEW" upgrade inspect "${DECISIONS[@]}" "${SOURCE[@]}" > "$WORK/answers/inspect-1.json" 2>&1
+   jq -a '{code, state, nextStep, planHash, details}' "$WORK/answers/inspect-1.json"
    ```
 
-   If it reports `current`, skip the next step.
-3. [Review the new plan](#approve-the-final-plan), also each `journal_reuse`,
-   and apply its new hash.
+   If it reports `current`, skip to step 4. For any answer other than
+   `upgrade_needed` with `nextStep: "upgrade apply"` and a plan hash, follow
+   the [first inspection table](#first-inspection) before going further.
+3. [Decide the project mapping](#decide-the-project-mapping) using this new
+   inspection. [Review the final plan](#approve-the-final-plan), including
+   each `journal_reuse`, and apply its new hash.
 4. Only now create credentials, because the apply revokes them. In `token` mode
    run `"$NEW" auth token generate "${SOURCE[@]}"`. In `better-auth`
-   first [configure the provider](#prepare-the-credential). Run
+   first [configure the provider](#configure-the-provider). Run
    `"$NEW" account list "${SOURCE[@]}"` and [check every page](authentication.md#use-the-cli).
    Reuse existing accounts. For each person who needs a new account, run
    `"$NEW" account create human "${SOURCE[@]}"` and save `account.accountId`.
@@ -1295,7 +1312,8 @@ this branch that is not a release, covered the following.
   `0.2.0` had changed, `0.2.0` continued on its own database.
 - The returns marked "Yes" above, started in the foreground. We tested
   restoring the ledger only on return to `0.2.0` after an ID repair. The
-  package test took it from the files in the upgraded installation.
+  package test used the original ledger before the upgrade and the copy
+  kept by the candidate after its first start.
 
 Two disposable Ubuntu 24.04 machines with systemd 255 exercised parts of this
 guide with `0.2.0` in `token` mode and open claims. With two prefixes, the

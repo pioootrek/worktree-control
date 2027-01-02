@@ -1,6 +1,6 @@
 ---
 audience: "people running Worktree Control and choosing how callers authenticate"
-last_reviewed: "2027-01-01"
+last_reviewed: "2027-01-02"
 source_of_truth: "authentication modes, identities, optional account mode and protected recovery for the 0.2.0 release candidate"
 status: "active"
 ---
@@ -2964,7 +2964,7 @@ This sequence was tested only with synthetic data in `token` mode, with the
 published `0.2.0` package, a provisional build of the integration branch and a
 format 2 ledger (`user-schedules.format-2.json` when a kept copy was used). It
 covered a repair of a trusted schema 49 database. The recovered owner saw the
-schedules listed with the reason `forbidden`. No export run was tried. A repair
+schedules listed with the reason `forbidden`. No scheduled export ran. A repair
 on a pending schema 64 upgrade, a return to `0.1.x` after an ID repair, other
 modes and real data have not been tested. The ordinary return to `0.1.1`,
 without an ID repair, is tested separately.
