@@ -15,7 +15,7 @@ const only = { skip: process.platform !== "linux" };
 
 /** Stands in for every installed CLI. `start` follows `plan.json` in the instance's home; the other commands are named below. */
 const CLI = `
-const { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
+const { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
 const { spawn } = require("node:child_process");
 const args = process.argv.slice(2), [command, value] = args, option = name => args[args.indexOf(name) + 1];
 const data = option("--data-dir"), state = option("--state-dir"), code = /^[0-9]$/.test(value) ? Number(value) : 0;
@@ -57,12 +57,19 @@ const commands = {
   },
   start: () => {
     const plan = existsSync("plan.json") ? JSON.parse(readFileSync("plan.json", "utf8")) : {};
-    if (plan.refuses) { process.stderr.write("too new"); process.exitCode = 1; return; }
-    if (plan.lingers) writeFileSync("descendant", String(sleeper({ stdio: "inherit" }).pid));
+    // The paths of a plan start in the instance's home. Nothing here waits for a descendant.
+    if (plan.leaves) writeFileSync(plan.leaves, "1");
+    if (plan.makes) mkdirSync(plan.makes);
+    if (plan.widens) chmodSync(plan.widens, 0o750);
+    if (plan.orphans) commands.orphan();
+    if (plan.lingers) { const child = sleeper({ stdio: "inherit" }); child.unref(); writeFileSync("descendant", String(child.pid)); }
+    if (plan.dies) process.kill(process.pid, "SIGKILL");
+    if (plan.refuses) { process.stderr.write(plan.shows ? JSON.stringify({ args, env: process.env }) : "too new"); process.exitCode = plan.code ?? 1; return; }
     if (plan.strips) { const child = sleeper({ detached: true, stdio: "ignore", env: {} }); child.unref(); writeFileSync("stripped", String(child.pid)); }
     process.on("SIGTERM", () => process.exit(plan.exit ?? 0));
     setInterval(() => { if (existsSync("end")) process.exit(0); }, 20);
     writeFileSync("started", JSON.stringify({ pid: process.pid, args }));
+    if (plan.hangs) return;
     const mcpEndpoint = "mcpEndpoint" in plan ? plan.mcpEndpoint : args.includes("--no-mcp") ? null : "http://127.0.0.1:" + option("--mcp-port") + "/mcp";
     writeFileSync(state + "/service-access.json", JSON.stringify({ pid: process.pid, localDashboardEndpoint: "http://127.0.0.1:" + option("--port"), mcpEndpoint }));
   },
@@ -1077,6 +1084,180 @@ test("any other use of the instance ends its return point", only, async t => {
   });
 });
 
+const NOT_RELEASED = "candidate refusal needs an instance of 0.2.0 that is no clone";
+const LEFT_LOCK = "refused candidate start left an ownership lock", LEFT_CHANGE = "refused candidate start changed the instance";
+/** The instance is the candidate's for good, with no older release and no second refusal, also after a failed one. */
+async function staysCandidate(ctx, instance) {
+  await fails(ctx.run("0.2.0", instance, ["exit", "0"]), OLDER);
+  await fails(ctx.serve("0.2.0", instance, [], () => assert.fail("the controller must not start")), OLDER);
+  await fails(ctx.refuseCandidateStart(instance), NOT_RELEASED);
+}
+
+test("a refused start of the candidate returns its own end and gives it the instance", only, async t => {
+  await runtime(t, async ctx => {
+    const instance = await releasedInstance(ctx, "one"), shown = await releasedInstance(ctx, "two"), target = await restored(ctx, "target");
+    // Shared memory is no change, as everywhere here.
+    await plan(instance, { refuses: true, leaves: "../data/state.sqlite3-shm" });
+    const before = await ctx.files(instance);
+    await ctx.returnPoint(instance);
+    assert.deepEqual(await ctx.refuseCandidateStart(instance), { status: 1, stdout: "", stderr: "too new" });
+    assert.deepEqual(await ctx.files(instance), before);
+    await fails(ctx.returnTo(instance), NO_RETURN);
+    await staysCandidate(ctx, instance);
+    // It counts as a controller of the candidate, so the ledger does not go back either.
+    await fails(ctx.copyLedger(instance, target, CURRENT), "ledger belongs to a newer package");
+    await plan(instance, {});
+    assert.equal(await ctx.serve("candidate", instance, [], () => 1), 1);
+
+    // Nothing but the instance comes from the caller.
+    await plan(shown, { refuses: true, shows: true });
+    const { stderr } = await ctx.refuseCandidateStart(shown, ["--host", "0.0.0.0"], { WORKTREE_CONTROL_TOKEN: "synthetic" });
+    const { args, env: { LC_WTC_CUTOVER_PROOF: proof, ...env } } = JSON.parse(stderr), port = args[args.indexOf("--port") + 1];
+    assert.match(port, /^[1-9][0-9]{3,4}$/);
+    assert.deepEqual(args, ["start", "--service-mode", "--no-open", "--no-mcp", "--host", "127.0.0.1", "--port", port, "--browse-root", shown.home,
+      "--data-dir", shown.data, "--state-dir", shown.state]);
+    assert.match(proof, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(env, { PATH: process.env.PATH, LANG: "C.UTF-8", NODE_ENV: "production", HOME: shown.home, TMPDIR: shown.home });
+  });
+});
+
+test("a refused start of the candidate needs a stopped 0.2.0 instance that it has never used", only, async t => {
+  await interrupting(t, async (ctx, { interrupt }) => {
+    const blank = await ctx.instance("blank"), old = await ctx.instance("old"), newer = await ctx.instance("newer"), empty = await ctx.instance("empty");
+    const instance = await releasedInstance(ctx, "one"), returned = await releasedInstance(ctx, "returned");
+    for (const [each, pkg] of [[old, "0.1.1"], [newer, "candidate"], [empty, "0.2.0"]]) await ctx.run(pkg, each, ["note"]);
+    for (const each of [blank, old, newer]) await database(ctx.root, each);
+    // After its return the instance is one of 0.2.0 again, but the candidate has run there.
+    await ctx.returnPoint(returned);
+    await inspect(ctx, returned);
+    await interrupt(returned, "rehearsal-copy", { left: true });
+    await inspect(ctx, returned);
+    await ctx.returnTo(returned);
+    const copy = await ctx.clone(instance, "copy");
+    for (const each of [blank, old, newer, copy, returned]) {
+      const before = await ctx.files(each);
+      await fails(ctx.refuseCandidateStart(each), NOT_RELEASED);
+      assert.deepEqual(await ctx.files(each), before);
+    }
+    await fails(ctx.refuseCandidateStart(empty), "instance has no database");
+    await writeFile(join(empty.data, "state.sqlite3"), "");
+    await fails(ctx.refuseCandidateStart(empty), "instance has no database");
+    for (const each of [{ ...instance }, undefined]) await fails(ctx.refuseCandidateStart(each), "unknown instance");
+
+    const before = await ctx.files(instance);
+    for (const lock of [join(instance.data, "state.sqlite3.owner.lock"), join(instance.state, "controller.lock")]) {
+      await writeFile(lock, "1");
+      await fails(ctx.refuseCandidateStart(instance), "instance holds an ownership lock");
+      await rm(lock);
+    }
+    assert.deepEqual(await ctx.files(instance), before);
+    await ctx.serve("0.2.0", instance, [], () => fails(ctx.refuseCandidateStart(instance), "instance is in use"));
+    // None of these launched the candidate, so each instance keeps its package.
+    for (const [each, pkg] of [[blank, "0.1.0"], [old, "0.1.1"], [copy, "0.2.0"], [returned, "0.2.0"], [empty, "0.2.0"], [instance, "0.2.0"]]) assert.equal((await ctx.run(pkg, each, ["exit", "0"])).status, 0);
+  });
+});
+
+test("nothing else uses an instance while the candidate refuses it", only, async t => {
+  await runtime(t, async ctx => {
+    const instance = await releasedInstance(ctx, "one"), busy = "instance is in use";
+    await plan(instance, { refuses: true });
+    // All of them are called before the first one has launched anything.
+    const [refused] = await Promise.all([ctx.refuseCandidateStart(instance), fails(ctx.refuseCandidateStart(instance), busy), fails(ctx.files(instance), busy),
+      fails(ctx.run("0.2.0", instance, ["note"]), busy), fails(ctx.run("candidate", instance, ["note"]), busy), fails(ctx.serve("candidate", instance, [], () => {}), busy)]);
+    assert.deepEqual(refused, { status: 1, stdout: "", stderr: "too new" });
+    await staysCandidate(ctx, instance);
+  });
+});
+
+test("a start of the candidate that is no clean refusal fails and keeps the instance", only, async t => {
+  const refuses = true, ends = [
+    ["ready", {}, "candidate started on an instance of 0.2.0"],
+    ["success", { refuses, code: 0 }, "candidate did not refuse the instance"],
+    ["other-exit", { refuses, code: 2 }, "candidate did not refuse the instance"],
+    ["signal", { dies: true }, "installed CLI ended by a signal"],
+    ["owner-lock", { refuses, leaves: "../data/state.sqlite3.owner.lock" }, LEFT_LOCK],
+    ["controller-lock", { refuses, leaves: "../state/controller.lock" }, LEFT_LOCK],
+    ["database", { refuses, leaves: "../data/state.sqlite3" }, LEFT_CHANGE],
+    ["log", { refuses, leaves: "../data/state.sqlite3-wal" }, LEFT_CHANGE],
+    // An access record left behind fails, even if the poll missed readiness. An orderly shutdown may remove it.
+    ["access", { refuses, leaves: "../state/service-access.json" }, LEFT_CHANGE],
+    ["file", { refuses, leaves: "note" }, LEFT_CHANGE],
+    ["directory", { refuses, makes: "../state/logs" }, LEFT_CHANGE],
+    ["mode", { refuses, widens: "../data" }, LEFT_CHANGE],
+  ];
+  await runtime(t, async ctx => {
+    for (const [name, planned, message] of ends) {
+      const instance = await releasedInstance(ctx, name);
+      await plan(instance, planned);
+      await ctx.returnPoint(instance);
+      await fails(ctx.refuseCandidateStart(instance), message);
+      if (name === "ready") assert.ok(await ended((await started(instance)).pid));
+      await fails(ctx.returnTo(instance), NO_RETURN);
+      await staysCandidate(ctx, instance);
+      assert.equal((await ctx.run("candidate", instance, ["exit", "0"])).status, 0);
+    }
+  });
+});
+
+test("a start of the candidate that never ends or never begins is no refusal", only, async t => {
+  const { execPath } = process, timer = globalThis.setTimeout;
+  t.after(() => { process.execPath = execPath; });
+  await runtime(t, async ctx => {
+    const hanging = await releasedInstance(ctx, "hanging"), missing = await releasedInstance(ctx, "missing");
+    await plan(hanging, { hangs: true });
+    // Only the deadline of a start is shortened.
+    const mocked = t.mock.method(globalThis, "setTimeout", (action, milliseconds, ...rest) => timer(action, milliseconds === 60_000 ? 500 : milliseconds, ...rest));
+    try { await fails(ctx.refuseCandidateStart(hanging), "installed CLI timed out"); } finally { mocked.mock.restore(); }
+    process.execPath = join(ctx.root, "missing");
+    try { await fails(ctx.refuseCandidateStart(missing), "installed CLI could not be started"); } finally { process.execPath = execPath; }
+    for (const each of [hanging, missing]) await staysCandidate(ctx, each);
+  });
+});
+
+test("a refused start that leaves a process fails, and the case with it", only, async t => {
+  let pid;
+  await fails(runtime(t, async ctx => {
+    const instance = await releasedInstance(ctx, "one");
+    await plan(instance, { refuses: true, orphans: true });
+    await fails(ctx.refuseCandidateStart(instance), "refused candidate start left a process");
+    pid = Number(await readFile(join(instance.home, "orphan"), "utf8"));
+    await fails(ctx.run("0.2.0", instance, ["note"]), OLDER);
+  }), "a process outlived its case");
+  assert.ok(await ended(pid));
+});
+
+test("a refused start whose output stays open leaves the cleanup unconfirmed", only, async t => {
+  let pid;
+  const held = recorded(async ctx => {
+    const instance = await releasedInstance(ctx, "one");
+    await plan(instance, { refuses: true, lingers: true });
+    await assert.rejects(ctx.refuseCandidateStart(instance), { message: PROCESS_CLEANUP_UNCONFIRMED });
+    pid = Number(await readFile(join(instance.home, "descendant"), "utf8"));
+    await fails(ctx.run("0.2.0", instance, ["note"]), OLDER);
+  });
+  await assert.rejects(runtime(t, held.run), { message: PROCESS_CLEANUP_UNCONFIRMED });
+  held.passed();
+  assert.ok(await ended(pid));
+});
+
+test("a closing runtime ends a start of the candidate, and its exit is no refusal", only, async t => {
+  let pid, message = null;
+  await fails(runtime(t, async ctx => {
+    const instance = await releasedInstance(ctx, "one");
+    // Its orderly stop has the exit code of a refusal.
+    await plan(instance, { hangs: true, exit: 1 });
+    await rm(join(instance.home, "started"));
+    const call = ctx.refuseCandidateStart(instance).catch(error => { ({ message } = error); });
+    for (let left = 250; left && !(await readdir(instance.home)).includes("started"); left -= 1) await new Promise(accept => setTimeout(accept, 20));
+    // Emitted and not sent, so only the runtime's own listener hears it.
+    process.emit("SIGHUP");
+    await call;
+    ({ pid } = await started(instance));
+  }), "interrupted");
+  assert.equal(message, "archive: runtime is closing");
+  assert.ok(await ended(pid));
+});
+
 test("a process that leaves its command blocks the instance and fails the case after its end", only, async t => {
   let pid;
   await fails(runtime(t, async ctx => {
@@ -1232,7 +1413,7 @@ test("a closed runtime starts nothing", only, async t => {
   let kept, instance;
   await runtime(t, async ctx => { kept = ctx; instance = await ctx.instance("one"); });
   assert.throws(() => kept.assertOpen(), { message: "archive: runtime is closing" });
-  for (const call of [() => kept.instance("two"), () => kept.run("0.1.1", instance, ["note"]), () => kept.files(instance), () => kept.readLedger(instance, CURRENT),
+  for (const call of [() => kept.instance("two"), () => kept.refuseCandidateStart(instance), () => kept.run("0.1.1", instance, ["note"]), () => kept.files(instance), () => kept.readLedger(instance, CURRENT),
     () => kept.returnPoint(instance), () => kept.returnTo(instance), () => kept.interrupt(instance, applying(join(kept.root, "backup-abcdef")), "backup-copy")]) await fails(call(), "runtime is closing");
 });
 

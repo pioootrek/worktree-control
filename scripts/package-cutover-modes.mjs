@@ -1,11 +1,13 @@
 // The authentication mode of a 0.2.0 installation is the operator's own: the upgrade keeps `open` and `token`, with the
 // installation token or without one, and takes no decision to convert them. The candidate then serves exactly the callers
 // that mode admits. Only installed CLIs write; every failure is fixed text and never holds a credential or an answer.
+// Each installation also meets the candidate's ordinary commands. They are refused before the upgrade and work after it.
 import { createHash } from "node:crypto";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { check, parse } from "./package-archive-compare.mjs";
+import { checkOrdinaryRefusals, checkOrdinaryStarts } from "./package-cutover-ordinary.mjs";
 import { upgrade } from "./package-cutover-upgrade.mjs";
 
 const BASELINE = "0.2.0", SCHEMA = 49;
@@ -100,14 +102,21 @@ export function checkSeededPolicy(rows, { mode, stored }, token) {
   check(policy.token?.id === INSTALLATION.exec(token)?.[1] && policy.token.verifierHash === createHash("sha256").update(token).digest("hex"), "released installation stores another token");
 }
 
-/** An installation of 0.2.0 in the mode of its case, stopped. Returns its two credentials; `token` is null without one. */
+/**
+ * An installation of 0.2.0 in the mode of its case, stopped. Returns its two credentials; `token` is null without one.
+ * `releaseReady` is how long its last start took to become ready, in milliseconds and without the stop.
+ */
 async function seedMode(ctx, instance, { mode, stored }) {
   const run = async (step, args, env) => {
     const { status, stdout } = await ctx.run(BASELINE, instance, args, env);
     check(status === 0, `modes seed ${step} failed`);
     return parse(stdout, `modes seed ${step} returned no JSON`);
   };
-  const start = () => ctx.serve(BASELINE, instance, [], async () => {});
+  let releaseReady;
+  const start = async () => {
+    const begun = performance.now();
+    await ctx.serve(BASELINE, instance, [], async () => { releaseReady = Math.round(performance.now() - begun); });
+  };
   const owner = (await run("owner bootstrap", ["identity", "bootstrap-owner"]))?.token;
   check(IDENTITY.test(owner), "modes seed has no owner session");
   await run("project creation", ["identity", "create-knowledge-project", "--name", "Modes"], { WORKTREE_CONTROL_OWNER_TOKEN: owner });
@@ -121,7 +130,7 @@ async function seedMode(ctx, instance, { mode, stored }) {
     check((await run("mode selection", ["auth", "mode", "set", "open"]))?.mode === "open", "modes seed did not select the open mode");
     await start();
   }
-  return { owner, token };
+  return { owner, token, releaseReady };
 }
 
 /** The candidate refuses to convert a kept mode. It writes no plan and changes no file. */
@@ -152,12 +161,13 @@ export function checkKept(plan, payload, { mode, stored }) {
 /** Returns what the run covered: counters, booleans, timings and the schema number only. */
 export async function checkModes(ctx, baseline) {
   check(baseline === BASELINE, "unsupported modes baseline");
-  const applyMs = {};
+  const applyMs = {}, ms = {};
   let refusedDecisions = 0, refusedCredentials = 0;
   for (const each of CASES) {
-    const instance = await ctx.instance(each.name), { owner, token } = await seedMode(ctx, instance, each);
+    const instance = await ctx.instance(each.name), { owner, token, releaseReady } = await seedMode(ctx, instance, each);
     const before = await storedPolicy(ctx, instance);
     checkSeededPolicy(before, each, token);
+    const refusals = await checkOrdinaryRefusals(ctx, instance);
     if (each.refused) { await checkDecisionRefused(ctx, instance, each.refused); refusedDecisions += 1; }
 
     applyMs[each.name] = (await upgrade(ctx, instance, SCHEMA, null, (plan, payload) => checkKept(plan, payload, each))).applyMs;
@@ -165,9 +175,10 @@ export async function checkModes(ctx, baseline) {
 
     // Both are refused by their kind alone, so this says nothing about a revocation. A dormant token is refused, not ignored.
     const open = each.mode === "open", rejected = [owner, ...(open && token !== null ? [token] : [])];
-    await ctx.serve("candidate", instance, [], ({ url }) => checkSession(url, each.mode, open ? null : token, rejected));
+    const starts = await checkOrdinaryStarts(ctx, instance, each.mode, url => checkSession(url, each.mode, open ? null : token, rejected));
     refusedCredentials += rejected.length;
+    ms[each.name] = { releaseReady, ...refusals, ...starts };
     same(await storedPolicy(ctx, instance), before, "candidate start changed the authentication policy");
   }
-  return { sourceSchema: SCHEMA, keptPolicies: CASES.length, refusedDecisions, refusedCredentials, missingCredentialRefused: true, dormantTokenRefused: true, applyMs };
+  return { sourceSchema: SCHEMA, keptPolicies: CASES.length, refusedDecisions, refusedCredentials, missingCredentialRefused: true, dormantTokenRefused: true, applyMs, ms };
 }
