@@ -514,8 +514,9 @@ registration and an old remote identity. The IDs are invented.
 }
 ```
 
-A `legacy` installation keeps `"convertLegacyTo": "token"` in the same file. All
-keys are optional, and unknown keys are refused.
+Keep `"convertLegacyTo": "token"` in the same file only if the installation
+is still in `legacy` mode. A fence resume has already changed the mode.
+Unknown keys are refused.
 
 ### Approve the final plan
 
@@ -888,9 +889,12 @@ For an interrupted repair, use
 [its own recovery table](authentication.md#recover-an-interrupted-repair) with
 `"$NEW"` and the `SOURCE` paths. If it asks for a resume, run only the fence
 commands [below](#when-the-fence-asks-for-a-resume), then go back to that table.
-Once the repair is stored, return to [First inspection](#first-inspection). Losing
-only the output is harmless. Repeating the same `apply` on a finished upgrade
-reports `alreadyApplied: true` and changes nothing.
+Once the repair is stored, continue with steps 1–5 of
+[the resume procedure](#when-the-fence-asks-for-a-resume) if you resumed the
+fence. Otherwise return to [First inspection](#first-inspection).
+
+If only the output of a finished upgrade was lost, repeating the same
+`upgrade apply` reports `alreadyApplied: true` and changes nothing.
 
 ### Errors before any change
 
@@ -1011,8 +1015,8 @@ so never pick it just to get past an error.
 "$NEW" auth fence resume --expect "${RESUME_HASH:?run the check first}" --mode token "${SOURCE[@]}"
 ```
 
-1. Remove `convertLegacyTo` from the decisions file. The resume has already set
-   the mode.
+1. Remove `convertLegacyTo` from the decisions file if present. The resume has
+   already set the mode.
 2. Inspect with the remaining decisions. Use `DECISIONS=()` if none are left.
 
    ```bash
@@ -1025,8 +1029,11 @@ so never pick it just to get past an error.
    and apply its new hash.
 4. Only now create credentials, because the apply revokes them. In `token` mode
    run `"$NEW" auth token generate "${SOURCE[@]}"`. In `better-auth`
-   first [configure the provider](#prepare-the-credential), then
-   [restore each person's sign-in](authentication.md#enroll-or-recover-a-human-account-integration-branch)
+   first [configure the provider](#prepare-the-credential). Run
+   `"$NEW" account list "${SOURCE[@]}"` and [check every page](authentication.md#use-the-cli).
+   Reuse existing accounts. For each person who needs a new account, run
+   `"$NEW" account create human "${SOURCE[@]}"` and save `account.accountId`.
+   Then [enroll or recover each person](authentication.md#enroll-or-recover-a-human-account-integration-branch)
    and [grant roles](authentication.md#manage-roles-integration-branch).
 5. Continue at [Start and check](#start-and-check).
 
@@ -1214,9 +1221,10 @@ install -d -m 700 "$TARGET"
 install -m 600 "${LEDGER_FILE:?run the check first}" "$TARGET/user-schedules.json"
 ```
 
-In the tested return to `0.2.0`, the new owner session saw the schedules in the
-overview with the reason `forbidden`. No export run was tried. Only the owner of
-a schedule sees it. Bringing a ledger back to `0.1.1` has not been tested.
+In the return to `0.2.0` after an ID repair, the new owner session saw the
+schedules in the overview with the reason `forbidden`. No scheduled export ran.
+Only the owner of a schedule sees it. Bringing a ledger back to `0.1.1` has
+not been tested.
 
 Files exported after the backup stay on disk, and the old release does not know
 them. Before you enable any `--user-backup-*` option, make sure that the two
@@ -1285,9 +1293,9 @@ this branch that is not a release, covered the following.
   rehearsal transaction, then applying the same plan. In one further case, after
   a kill during the rehearsal copy and a check that no file or permission of
   `0.2.0` had changed, `0.2.0` continued on its own database.
-- The returns marked "Yes" above, started in the foreground. After an ID
-  repair we brought the ledger back to `0.2.0` from the files in the upgraded
-  installation.
+- The returns marked "Yes" above, started in the foreground. We tested
+  restoring the ledger only on return to `0.2.0` after an ID repair. The
+  package test took it from the files in the upgraded installation.
 
 Two disposable Ubuntu 24.04 machines with systemd 255 exercised parts of this
 guide with `0.2.0` in `token` mode and open claims. With two prefixes, the
@@ -1314,11 +1322,12 @@ the repaired ID. We restored the pre-repair backup into a separate `0.2.0`
 installation and copied in the format 2 ledger saved before the repair.
 The release could export the original ID again. Its schedule overview
 refused the old owner session and accepted the recovered one. This trial
-used a locally packed candidate and an empty schedule ledger.
+used a locally packed candidate.
 
 Not covered by any of these runs are real data, accepted bindings, `isolate`
-entries, a `legacy` conversion, second factors, passkeys, a browser, a return
-from `better-auth`, loss of power, a kill after the
+entries, a `legacy` conversion, second factors, passkeys, a browser, first-time
+provider setup after a resume into `better-auth`, a return from `better-auth`,
+loss of power, a kill after the
 fence changed, a renamed data directory, platforms other than those named above,
 custom units and drop-ins, the older `worktree-switcher` unit, a service for a
 returned copy, and the untested returns named above. Treat each as unknown, not

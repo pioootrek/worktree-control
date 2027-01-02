@@ -415,9 +415,10 @@ completes the [offline repair](https://github.com/pioootrek/worktree-control/blo
 [return from the pre-repair backup](https://github.com/pioootrek/worktree-control/blob/9db142e556419e95dabf9dfcb0cd166d7420d844/docs/authentication.md#the-pre-repair-backup-and-rollback)
 in a separate installation of the published `0.2.0` package. The trial used
 a locally built candidate, synthetic data, `token` mode, a trusted schema 49
-database and a format 2 schedule ledger. It did not run an export or cover
-real data, other modes, repair during a pending schema 64 upgrade or a return
-to `0.1.x` after repair.
+database and a format 2 schedule ledger. The returned installation exported
+the project under its original ID and the bytes matched the earlier export.
+The trial ran no scheduled export. It did not cover real data, other modes,
+repair during a pending schema 64 upgrade or a return to `0.1.x` after repair.
 
 For `0.2.0`:
 
