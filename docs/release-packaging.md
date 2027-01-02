@@ -404,29 +404,20 @@ downtime on a real installation.
 
 ## Release delivery
 
-Before the next breaking release, which ships the authorization unification
-from `integration/auth-unification`, these recorded release blockers must be
-settled; each is described in the
-[authorization contract](authorization-contract.md) and the changelog:
+The next breaking release from `integration/auth-unification` remains
+[blocked on Knowledge project IDs](https://github.com/pioootrek/worktree-control/blob/9db142e556419e95dabf9dfcb0cd166d7420d844/docs/authorization-contract.md#not-implemented).
+The owner must confirm that existing IDs conform after the manual migration.
+Creation and import must prevent new invalid IDs. The integration build
+refuses to upgrade an installation with invalid IDs until the operator
+completes the [offline repair](https://github.com/pioootrek/worktree-control/blob/9db142e556419e95dabf9dfcb0cd166d7420d844/docs/authentication.md#repair-the-project-ids).
 
-- Knowledge project IDs outside the contract grammar: the hand migration,
-  prevention in create and import, and the agreed repair procedure. The
-  integration build [refuses to upgrade](authentication.md#knowledge-project-ids-that-stop-the-upgrade)
-  such an installation until the operator runs the unreleased
-  [offline repair](authentication.md#repair-the-project-ids). The owner still
-  holds the hand migration, and release stays
-  [blocked on conforming IDs](authorization-contract.md#not-implemented),
-  prevention and that procedure.
-
-  The [return to `0.2.0`](authorization-upgrade.md#return-to-a-previous-release)
-  from a pre-repair backup has been
-  [tested with the published package](authentication.md#the-pre-repair-backup-and-rollback)
-  in a separate installation. `pnpm test:package:cutover:repair:020` runs that
-  case. It used synthetic data, `token` mode, a trusted schema 49 database and a
-  format 2 schedule ledger, with a locally built candidate. It tried no export
-  run. A repair on a pending schema 64 upgrade, a return to `0.1.x` after an ID
-  repair, other modes and real data have not been tested. This result alone does
-  not show that the release is ready.
+`pnpm test:package:cutover:repair:020` verified a
+[return from the pre-repair backup](https://github.com/pioootrek/worktree-control/blob/9db142e556419e95dabf9dfcb0cd166d7420d844/docs/authentication.md#the-pre-repair-backup-and-rollback)
+in a separate installation of the published `0.2.0` package. The trial used
+a locally built candidate, synthetic data, `token` mode, a trusted schema 49
+database and a format 2 schedule ledger. It did not run an export or cover
+real data, other modes, repair during a pending schema 64 upgrade or a return
+to `0.1.x` after repair.
 
 For `0.2.0`:
 
