@@ -86,9 +86,10 @@ you [return to an older release](#return-to-a-previous-release), use
 explicit paths uses the default installation of this OS user.
 
 This guide uses two prefixes, and neither is on `PATH`. Linked pages write a bare
-`worktree-control`, which would fail or run another installed version. When this
-guide sends you to such a command, replace the name with `"$NEW"` and add
-`"${SOURCE[@]}"` at the end.
+`worktree-control`, which would fail or run another installed version. For
+commands on the source, substitute `"$OLD"` through the release backup and
+file inventory, then `"$NEW"` from the first fence inspection onwards.
+Append `"${SOURCE[@]}"` in both cases.
 
 The [one-prefix procedure](authentication.md#upgrade-an-installation-from-020) is
 a separate way to upgrade. Do not run its steps on this source, except where this
@@ -217,7 +218,10 @@ queue, and stop each worker normally before its broker.
    ```
 
    If it exists, a controller or a command may still run. Do not delete the file.
-   Read [A start refused by a lock file](authentication.md#a-start-refused-by-a-lock-file).
+   [Check for a running process](authentication.md#a-start-refused-by-a-lock-file)
+   before continuing. After an abrupt stop, the release can reclaim a stale
+   lock on the next offline command. Stop if you cannot identify the owner
+   or the command refuses the lock.
 2. List the agents and their grants for your notes. This step is optional and
    depends on a credential that you already have.
 
@@ -594,8 +598,9 @@ It must report `state: "current"`, `marker: "complete"` and your hash as
 | `legacy`, converted | Nothing until you run `"$NEW" auth token generate "${SOURCE[@]}"`. It prints the token once. Store it in a password manager before the first start |
 | `better-auth` | Active accounts keep their passwords and factors. Review roles again and issue new agent tokens. Test a fresh sign-in after replacing the provider |
 
-In `better-auth`, **replace the provider before the first start**. Skip these
-steps in any other mode.
+In `better-auth`, **configure the new provider before the first start**.
+Skip these steps in any other mode. Use the same disposable OS user and
+`WORK` directory as for the controller.
 
 1. In the checkout that you built the controller from, run only step 1 of
    [Turn on account mode](authentication.md#turn-on-account-mode). Set
@@ -607,10 +612,17 @@ steps in any other mode.
    sha256sum dist/private-auth-provider/worktree-control-auth-provider-better-auth-proof-0.0.0.tgz
    ```
 
-   Do not continue with step 2 there, because this installation already has its
-   mode and accounts.
-2. Write the new configuration. Replace the example with the origin you used
-   before. `preserve` keeps the existing signing secret.
+   Do not continue with step 2 there. The installation is already in account
+   mode.
+2. For an existing provider, use the same origin and keep `preserve` to
+   retain its signing secret. If the configuration is missing or damaged,
+   [restore it](authentication.md#protected-provider-maintenance) first.
+
+   Only if you selected `better-auth` during a fence resume and this
+   installation **never had a provider**, use `generate` in place of
+   `preserve` below. Set the origin to the HTTPS address users will open.
+   If you see `configuration_restore_required`, stop and recover the original
+   configuration.
 
    ```bash
    jq -n --arg module "$WORK/provider/dist/index.js" --arg origin "https://controller.example" \
@@ -625,7 +637,9 @@ steps in any other mode.
    ```
 
    The first command must report `configured: true`. The second must report
-   `configuration: "valid"`. Then continue at [Start and check](#start-and-check).
+   `configuration: "valid"`. After a fence resume, return to
+   [the resume steps](#when-the-fence-asks-for-a-resume) to restore access.
+   For an ordinary upgrade, continue at [Start and check](#start-and-check).
 
 Both provider archives have the same filename. Stop if the replacement tarball
 has SHA-256 `a8262b7b2dabef296b0171ac4e748ddcbf6c886615974e68b4b300d68e6139cc`.
@@ -1011,9 +1025,9 @@ so never pick it just to get past an error.
    and apply its new hash.
 4. Only now create credentials, because the apply revokes them. In `token` mode
    run `"$NEW" auth token generate "${SOURCE[@]}"`. In `better-auth`
-   first [replace the provider](#prepare-the-credential), then
-   [restore each person's sign-in](authentication.md#after-an-unclean-stop-or-a-storage-failure)
-   and the roles.
+   first [configure the provider](#prepare-the-credential), then
+   [restore each person's sign-in](authentication.md#enroll-or-recover-a-human-account-integration-branch)
+   and [grant roles](authentication.md#manage-roles-integration-branch).
 5. Continue at [Start and check](#start-and-check).
 
 If the resume itself fails, inspect the fence again and follow its answer. Do
