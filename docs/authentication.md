@@ -2493,9 +2493,16 @@ The error names one of these causes.
 | --- | --- |
 | `transaction` or `validation` | The live run could have failed the same way after fencing the database. Retrying without a change can fail again, although a temporary or time-dependent fault may not. Keep the database, witness and backup, and use the `details` to find the cause. |
 | `capacity` | Free space on the database volume, then try again. |
-| `io` | Check the disk, memory and permissions of the database volume, then try again. |
+| `io` | Check the disk, memory and permissions on both the database and backup volumes. The rehearsal can also report `io` if it cannot read the backup or the copied database fails a size or checksum check. |
 | `storage` | The `.rehearsal` directory holds something unexpected, lacks this database's marker or is not private to you. Nothing in it was removed. Inspect it, move it to a private location and try again. Keep files you are unsure of. |
 | `cleanup` | The rehearsal passed, but cleanup failed. The copy or its directory may remain. If `<database>.rehearsal` exists, check which files are left, then try again so the command can remove recognized leftovers. If it refuses them as `storage`, follow that row. |
+
+For `io`, check the backup directory you passed to the command. Verify that
+the backup's `state.sqlite3` is readable and that its size and SHA-256 match
+`database.size` and `database.sha256` in `manifest.json`. Keep the files for
+diagnosis. Do not restore a suspect
+backup or edit its manifest. After you fix the cause, the next attempt
+creates a new backup.
 
 A passed rehearsal does not guarantee the live run. For example, a claim can
 expire between the two, or the disk can fill. A failure after fencing is still

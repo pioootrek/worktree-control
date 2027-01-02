@@ -41,7 +41,13 @@ runs schema 64. Use it only with disposable synthetic data. The
 ### Added
 
 - **Offline project ID repair on the authorization integration branch.**
-  Knowledge project IDs outside the contract grammar stop the explicit upgrade.
+  Project creation and Hub import enforce the Knowledge project ID grammar
+  `^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$`. The `upgrade inspect` command
+  reports invalid IDs in `projectIds`, including those of archived
+  projects. It gives the count and up to 100 entries with their status.
+  If an upgrade is needed and any ID is invalid, inspection writes no plan
+  and `upgrade apply` refuses with `upgrade_project_ids_invalid`. On a current
+  database the report is informational.
   `project-ids inspect --mapping`, `project-ids apply` and `project-ids imports`
   give each such project an ID you choose, after a
   `pre-project-id-repair-v<n>-<UUID>` backup, and list the recorded results of
@@ -268,16 +274,6 @@ runs schema 64. Use it only with disposable synthetic data. The
   matches the committed database. This preserves current credentials and
   grants without replaying the write. See
   [recovery after an unclean stop](docs/authentication.md#after-an-unclean-stop-or-a-storage-failure).
-
-- **Unreleased authorization integration:** `upgrade inspect` names every
-  Knowledge project ID outside the contract grammar
-  `^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$`, active and archived alike, as
-  `projectIds` (count, the first 100 in a stable order, a `truncated` flag and
-  each project's status), in "upgrade needed" and in "current". IDs are written
-  as inert JSON strings, and one fixed line in the operator's lines names no ID.
-  The report is beside the plan: the plan hash and `upgrade apply` are
-  unchanged, and no ID is changed. Prevention in create and import and a repair
-  procedure are still missing.
 
 - **Unreleased authorization integration:** the read-only `session.describe`
   operation describes the caller's current authority on every surface:
