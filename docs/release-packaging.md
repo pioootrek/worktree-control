@@ -1,6 +1,6 @@
 ---
 audience: "maintainers building, verifying and handing over Worktree Control release artifacts, and operators installing the optional account provider"
-last_reviewed: "2027-01-01"
+last_reviewed: "2027-01-02"
 source_of_truth: "release artifact contract for the Community package and the optional account provider"
 status: "active"
 ---
@@ -413,8 +413,20 @@ settled; each is described in the
   prevention in create and import, and the agreed repair procedure. The
   integration build [refuses to upgrade](authentication.md#knowledge-project-ids-that-stop-the-upgrade)
   such an installation until the operator runs the unreleased
-  [offline repair](authentication.md#repair-the-project-ids). Its rollback with a
-  pre-repair backup still needs a trial against released package bytes.
+  [offline repair](authentication.md#repair-the-project-ids). The owner still
+  holds the hand migration, and release stays
+  [blocked on conforming IDs](authorization-contract.md#not-implemented),
+  prevention and that procedure.
+
+  The [return to `0.2.0`](authorization-upgrade.md#return-to-a-previous-release)
+  from a pre-repair backup has been
+  [tested with the published package](authentication.md#the-pre-repair-backup-and-rollback)
+  in a separate installation. `pnpm test:package:cutover:repair:020` runs that
+  case. It used synthetic data, `token` mode, a trusted schema 49 database and a
+  format 2 schedule ledger, with a locally built candidate. It tried no export
+  run. A repair on a pending schema 64 upgrade, a return to `0.1.x` after an ID
+  repair, other modes and real data have not been tested. This result alone does
+  not show that the release is ready.
 
 For `0.2.0`:
 
